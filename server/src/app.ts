@@ -49,7 +49,13 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1); // Nginx 反代：取真实客户端 IP 用于限流
 app.use(securityHeaders);
 app.use(corsGuard);
-app.use(express.json({ limit: '60mb' }));
+// P2 任务16：请求体上限与 Nginx client_max_body_size 对齐，取消此前全局 60mb（远超 Nginx 20m，代理链路永不可达且徒增 DoS 面）。
+// 分级：/api/print/render 打印 HTML 收紧到 <2m；/api/images 图片 base64（原图+缩略图）放宽到 24m；其余普通 API 20m。
+// 专用解析器必须先于全局解析器挂载——express.json 见 req._body 已置即跳过，故按路径命中的更严/更宽上限生效。
+// 注意：/api/print/job 可携带 PDF（≤20m），故只收紧 /render 子路径，不能对整个 /api/print 限 2m。
+app.use('/api/print/render', express.json({ limit: '2mb' }));
+app.use('/api/images', express.json({ limit: '24mb' }));
+app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true }));
 // P1 任务9：私有图片不得经 Express 公共静态目录直出——/uploads/images 一律拒绝，
 // 图片统一走 /api/images/file（公开图）与 /api/images/:id/content（鉴权直出私有图）。

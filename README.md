@@ -133,10 +133,24 @@ server {
     listen 80;
     server_name your-domain.com;
 
+    # 请求体上限（P2 任务16）：普通 API 20m，与 Express 全局 express.json 一致；
+    # /api/images 单独 24m（见下），/api/print/render 由 Express 收紧到 <2m（Nginx 20m 已覆盖）。
+    client_max_body_size 20m;
+
     # 前端静态文件
     location / {
         root /var/www/factory-management/client/build;
         try_files $uri $uri/ /index.html;
+    }
+
+    # 图片上传（base64 原图+缩略图）体较大，单独放宽到 24m；须与 Express 的 /api/images 24mb 解析器一致
+    location /api/images {
+        client_max_body_size 24m;
+        proxy_pass http://localhost:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
     # 后端 API

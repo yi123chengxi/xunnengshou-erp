@@ -23,7 +23,7 @@ import { businessDateDash } from '../utils/businessDate';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
-router.use(express.json({ limit: '60mb' }));
+router.use(express.json({ limit: '20mb' })); // P2 任务16：普通 API 请求体 20m，与全局解析器及 Nginx client_max_body_size 一致（原 60mb 已废）
 // 解析令牌（有则挂 req.user，无也放行；是否允许访问由各键的公开/归属规则决定）
 router.use(attachSyncUser);
 

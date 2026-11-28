@@ -19,7 +19,9 @@ import { store } from '../database/store';
 import { requireSyncAuth, currentSyncUser, SyncUser } from '../middleware/syncGuard';
 
 const router = Router();
-router.use(express.json({ limit: '60mb' }));
+// P2 任务16：图片上传体（base64 原图+缩略图）上限 24m。权威上限由 app.ts 在 /api/images 路径专用解析器执行
+// （先于全局 20m 命中），此处保留同款 24m 声明作文档与冗余防护，两处需保持一致；不得再用旧的全局 60mb。
+router.use(express.json({ limit: '24mb' }));
 
 /** 二进制同源兜底直出：生产域名站点由面板维护，可能缺 /uploads 静态别名（图片全 404），
  * 客户端 absoluteImageUrl 把 /uploads/images/* 统一改写到 /api/images/file/*，
