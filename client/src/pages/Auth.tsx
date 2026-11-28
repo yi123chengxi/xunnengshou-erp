@@ -518,7 +518,7 @@ const Auth: React.FC = () => {
                   <div style={{ fontWeight: 600 }}>{it.company || it.username}</div>
                   <div style={{ fontSize: 12, color: '#8c8c8c' }}>账号 {it.username}{it.name ? ` · ${it.name}` : ''}</div>
                 </div>
-                <Button type="primary" ghost size="small" loading={wxSelectBusy === it.username}>选择</Button>
+                <Button type="primary" size="small" style={{ borderRadius: 0, color: '#fff' }} loading={wxSelectBusy === it.username}>选择</Button>
               </div>
             </Card>
           ))}
