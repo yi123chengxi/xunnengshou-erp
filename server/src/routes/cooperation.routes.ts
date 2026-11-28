@@ -446,7 +446,7 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       if (own) { for (const k of removed) { if (k) await deleteBoundPurchaserRow(target, k); } }
     }
 
-    // ---- cooperation_apps（全局共享，沿用历史语义） ----
+    // ---- cooperation_apps（全局共享）：加归属门禁，防任意登录者自造握手凭证 ----
     const ap = body.applications;
     if (ap && typeof ap === 'object') {
       await migrateApps();
@@ -454,12 +454,62 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       const removed: string[] = Array.isArray(ap.removedKeys) ? ap.removedKeys.map((k: any) => String(k)) : [];
       const ts = Date.now();
       let i = 0;
+      // 存量申请索引：用于状态收敛与删除归属校验
+      const existingApps = new Map<string, any>();
+      try { (await listAllCoopApps()).forEach((r: any) => existingApps.set(String(r.app_key || ''), r)); } catch { /* ignore */ }
       for (const r of rows) {
         const key = String(r?.applicationId || r?.id || '');
         if (!r || !key) continue;
-        await upsertCoopApp(key, String(r.purchaserUsername || ''), String(r.supplierUsername || ''), String(r.status || ''), JSON.stringify(r), ts + (i++));
+        // 归属门禁： purchaser/supplier 任一方 root 必须等于当前登录主体，否则拒绝（防代他人发起/改申请）
+        const pRoot = rootOfAccount(idx, String(r.purchaserUsername || ''));
+        const sRoot = rootOfAccount(idx, String(r.supplierUsername || ''));
+        const touchesActor = pRoot === actorRoot || sRoot === actorRoot
+          || String(r.purchaserUsername || '') === actor || String(r.supplierUsername || '') === actor;
+        if (!touchesActor) {
+          rejected.push({ section: 'applications', owner: 'global', key, reason: '申请双方均非当前登录主体，不得代他人发起/修改合作申请' });
+          continue;
+        }
+        const prev = existingApps.get(key);
+        let prevRec: any = null;
+        if (prev?.record_json) { try { prevRec = JSON.parse(prev.record_json); } catch { prevRec = null; } }
+        const prevStatus = prev ? String(prev.status || '') : '';
+        const creator = String(prevRec?._creatorRoot || '');
+        const status = String(r.status || '');
+        // approved 只能由对方确认产生：发起方不得单方面置 approved，也不得凭空新建 approved
+        if (status === 'approved' && prevStatus !== 'approved') {
+          // 邀约链接受理例外：采购商凭供应商签发的邀约建立合作，受理闭环写入
+          // supplierInitiated=true + canDirectApprove=false 且由采购商侧推送，允许首推 approved
+          const inviteShaped = r.supplierInitiated === true && r.canDirectApprove === false && pRoot === actorRoot && !!sRoot;
+          if (inviteShaped) {
+            // 放行邀约受理
+          } else if (!prev) {
+            rejected.push({ section: 'applications', owner: 'global', key, reason: '不得直接新建 approved 申请，须先经对方确认' });
+            continue;
+          } else if (creator && creator === actorRoot) {
+            rejected.push({ section: 'applications', owner: 'global', key, reason: '发起方不得单方面将申请置为 approved' });
+            continue;
+          } else if (prevStatus !== 'pending') {
+            rejected.push({ section: 'applications', owner: 'global', key, reason: '仅 pending 状态的申请可被对方确认' });
+            continue;
+          }
+        }
+        const rec: any = { ...r, status };
+        // 记录首创主体，供后续 approved 归属判定
+        rec._creatorRoot = creator || actorRoot;
+        await upsertCoopApp(key, String(r.purchaserUsername || ''), String(r.supplierUsername || ''), status, JSON.stringify(rec), ts + (i++));
       }
-      for (const k of removed) { if (k) await deleteCoopApp(k); }
+      for (const k of removed) {
+        if (!k) continue;
+        // 删除归属门禁：非申请当事方不得删除该申请
+        const prev = existingApps.get(k);
+        const pR = rootOfAccount(idx, String(prev?.purchaser || ''));
+        const sR = rootOfAccount(idx, String(prev?.supplier || ''));
+        if (prev && pR !== actorRoot && sR !== actorRoot) {
+          rejected.push({ section: 'applications', owner: 'global', key: k, reason: '非申请当事方不得删除该申请' });
+          continue;
+        }
+        await deleteCoopApp(k);
+      }
     }
 
     if (rejected.length) {
