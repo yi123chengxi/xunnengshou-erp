@@ -19,7 +19,7 @@ import { Router, Request, Response } from 'express';
 import { verifyThreeElements, getEnterpriseConfig, testEnterpriseConfig } from '../services/enterpriseVerify';
 import { initFaceVerify, describeFaceVerify } from '../services/aliyunFaceVerify';
 import { store } from '../database/store';
-import { verifyJWT } from './auth.routes';
+import { verifyJWT, requireDev, requireSelfOrDev } from './auth.routes';
 
 const router = Router();
 // 安全加固：企业认证状态机写入须登录（调用侧 EnterpriseCertModal/DevIntegrationSettings 已带 Bearer）
@@ -28,6 +28,46 @@ router.use(verifyJWT);
 const nowStr = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const maskCode = (code: string) => (code && code.length >= 8 ? `${code.slice(0, 4)}********${code.slice(-4)}` : code);
 const maskIdCard = (s: string) => (s && s.length >= 8 ? `${s.slice(0, 3)}********${s.slice(-4)}` : s);
+// 密钥脱敏：仅回显首尾各 2 位，不回明文
+const maskSecret = (s: string) => (s && s.length >= 4 ? `${s.slice(0, 2)}****${s.slice(-2)}` : (s ? '****' : ''));
+
+// 目标账号解析：dev 可指定他人，其余一律取令牌本人（防越权操作他人认证状态）
+const targetUsername = (req: Request): string => {
+  const me = (req as any).user as { username?: string; role?: string } | undefined;
+  if (me?.role === 'dev') return String(req.body?.username || '').trim();
+  return String(me?.username || '').trim();
+};
+
+// SSRF 防护：apiUrl 必须 https 且不得指向回环/内网/云元数据地址（防改配置后服务端 fetch 打内网）
+const assertSafeApiUrl = (apiUrl: string): string | null => {
+  if (!apiUrl) return null;
+  let u: URL;
+  try { u = new URL(apiUrl); } catch { return '接口地址格式不正确'; }
+  if (u.protocol !== 'https:') return '接口地址必须使用 https://';
+  const hn = u.hostname.toLowerCase();
+  const internal = hn === 'localhost' || hn === '0.0.0.0' || hn.startsWith('127.') || hn.startsWith('10.')
+    || hn.startsWith('192.168.') || /^172\.(1[6-9]|2\d|3[01])\./.test(hn)
+    || hn === 'metadata.aliyuncs.com' || hn.endsWith('.metadata.aliyuncs.com');
+  if (internal) return '接口地址不得指向内网/回环/云元数据地址';
+  return null;
+};
+
+// certifyId ↔ 发起账号 绑定（内存 + system_settings 持久化），防重放自己的 certifyId 去认证他人账号
+const faceCertifyOwner = new Map<string, string>();
+const CERTIFY_BIND_PREFIX = 'enterprise_face_certify_';
+const bindCertify = (certifyId: string, username: string) => {
+  faceCertifyOwner.set(certifyId, username);
+  store.setSetting(CERTIFY_BIND_PREFIX + certifyId, username).catch(() => { /* ignore */ });
+};
+const certifyOwnerOf = async (certifyId: string): Promise<string> => {
+  const mem = faceCertifyOwner.get(certifyId);
+  if (mem) return mem;
+  try {
+    const v = await store.getSetting(CERTIFY_BIND_PREFIX + certifyId);
+    if (v) { faceCertifyOwner.set(certifyId, v); return v; }
+  } catch { /* ignore */ }
+  return '';
+};
 
 interface CertRow {
   username: string; company_name: string; credit_code: string; legal_person: string; id_card: string;
@@ -172,9 +212,9 @@ router.post('/status-batch', async (req: Request, res: Response) => {
   }
 });
 
-router.post('/recheck', async (req: Request, res: Response) => {
+router.post('/recheck', requireSelfOrDev, async (req: Request, res: Response) => {
   try {
-    const username = String(req.body?.username || '').trim();
+    const username = targetUsername(req);
     const row = await store.getCert(username) as CertRow | undefined;
     if (!row) { res.json({ code: 404, message: '该账号无认证记录' }); return; }
     const r = await verifyThreeElements({ companyName: row.company_name, creditCode: row.credit_code, legalPerson: row.legal_person });
@@ -192,9 +232,9 @@ router.post('/recheck', async (req: Request, res: Response) => {
   }
 });
 
-router.post('/revoke', async (req: Request, res: Response) => {
+router.post('/revoke', requireSelfOrDev, async (req: Request, res: Response) => {
   try {
-    const username = String(req.body?.username || '').trim();
+    const username = targetUsername(req);
     const reason = String(req.body?.reason || '开发者后台撤销').trim();
     const row = await store.getCert(username) as CertRow | undefined;
     if (!row) { res.json({ code: 404, message: '该账号无认证记录' }); return; }
@@ -212,9 +252,9 @@ const faceInitCache = new Map<string, { certifyId: string; certifyUrl: string; d
 const faceInitThrottle = new Map<string, number>();
 const faceQueryThrottle = new Map<string, number>();
 
-router.post('/face/init', async (req: Request, res: Response) => {
+router.post('/face/init', requireSelfOrDev, async (req: Request, res: Response) => {
   try {
-    const username = String(req.body?.username || '').trim();
+    const username = targetUsername(req);
     if (!username) { res.json({ code: 400, message: '缺少账号信息' }); return; }
     const row = await store.getCert(username) as CertRow | undefined;
     if (!row || !row.legal_person || !row.id_card) { res.json({ code: 400, message: '请先提交企业认证信息（含法人身份证号）' }); return; }
@@ -240,15 +280,17 @@ router.post('/face/init', async (req: Request, res: Response) => {
     }
     faceInitCache.set(username, { certifyId: r.certifyId, certifyUrl: r.certifyUrl, devMode: r.devMode, createdAt: now });
     faceInitThrottle.set(username, now);
+    // 记录 certifyId ↔ 发起账号 绑定，供 describe 校验归属（防重放他人认证）
+    bindCertify(r.certifyId, username);
     res.json({ code: 0, data: { certifyId: r.certifyId, certifyUrl: r.certifyUrl, devMode: !!r.devMode, expireMinutes: 30 } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
 });
 
-router.post('/face/describe', async (req: Request, res: Response) => {
+router.post('/face/describe', requireSelfOrDev, async (req: Request, res: Response) => {
   try {
-    const username = String(req.body?.username || '').trim();
+    const username = targetUsername(req);
     const certifyId = String(req.body?.certifyId || '').trim();
     if (!username || !certifyId) { res.json({ code: 400, message: '缺少账号或认证标识' }); return; }
     const now = Date.now();
@@ -256,6 +298,13 @@ router.post('/face/describe', async (req: Request, res: Response) => {
     faceQueryThrottle.set(username, now);
     const row = await store.getCert(username) as CertRow | undefined;
     if (!row) { res.json({ code: 404, message: '该账号无认证记录' }); return; }
+    // certifyId 归属校验：必须是该账号自己 face/init 签发的（或档案记录的 face_certify_id），
+    // 否则拿自己的 certifyId 指定他人 username 即可重放认证他人账号
+    const boundOwner = await certifyOwnerOf(certifyId);
+    if (boundOwner ? boundOwner !== username : row.face_certify_id !== certifyId) {
+      res.status(403).json({ code: 403, message: '认证标识与账号不匹配，无权为他人账号刷脸' });
+      return;
+    }
     const r = await describeFaceVerify(certifyId);
     if (!r.ok) { res.json({ code: 500, message: r.message || '查询刷脸结果失败' }); return; }
     if (r.passed) {
@@ -282,29 +331,41 @@ const CFG_KEYS = {
   appSecret: 'enterprise_app_secret',
 };
 
-/** 读取当前生效配置（优先后台写入，其次 .env） */
-router.get('/config', async (_req: Request, res: Response) => {
+/** 读取当前生效配置（仅 dev；不回 appSecret 明文，只回脱敏值与 configured 布尔） */
+router.get('/config', requireDev, async (_req: Request, res: Response) => {
   try {
     const c = await getEnterpriseConfig();
-    res.json({ code: 0, data: { apiUrl: c.apiUrl, appCode: c.appCode, appKey: c.appKey, appSecret: c.appSecret, source: c.source, configured: !!(c.apiUrl && c.appCode) } });
+    res.json({ code: 0, data: {
+      apiUrl: c.apiUrl, appCode: c.appCode,
+      appKey: c.appKey ? maskSecret(c.appKey) : '',
+      appSecret: '', // 明文不下发
+      appSecretMasked: c.appSecret ? maskSecret(c.appSecret) : '',
+      source: c.source, configured: !!(c.apiUrl && c.appCode),
+    } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
 });
 
-/** 保存配置（写入 system_settings；下一次核验即时读取新值） */
-router.put('/config', async (req: Request, res: Response) => {
+/** 保存配置（仅 dev；写入 system_settings；下一次核验即时读取新值） */
+router.put('/config', requireDev, async (req: Request, res: Response) => {
   try {
     const apiUrl = String(req.body?.apiUrl ?? '').trim();
     const appCode = String(req.body?.appCode ?? '').trim();
     const appKey = String(req.body?.appKey ?? '').trim();
     const appSecret = String(req.body?.appSecret ?? '').trim();
     if (appCode && !/^[a-f0-9]{16,64}$/i.test(appCode)) { res.json({ code: 400, message: 'AppCode 格式不正确（应为 16-64 位十六进制字符串）' }); return; }
-    if (apiUrl && !/^https?:\/\//i.test(apiUrl)) { res.json({ code: 400, message: '接口地址需以 http:// 或 https:// 开头' }); return; }
+    // SSRF 防护：apiUrl 必须 https 且不得指向内网/回环/元数据地址
+    const urlErr = assertSafeApiUrl(apiUrl);
+    if (urlErr) { res.status(400).json({ code: 400, message: urlErr }); return; }
+    // 脱敏后回写保护：appKey/appSecret 留空表示不修改（避免把脱敏值/空值擦除原密钥）
+    const curBefore = await getEnterpriseConfig();
+    const finalAppKey = appKey || curBefore.appKey;
+    const finalAppSecret = appSecret || curBefore.appSecret;
     await store.setSetting(CFG_KEYS.apiUrl, apiUrl);
     await store.setSetting(CFG_KEYS.appCode, appCode);
-    await store.setSetting(CFG_KEYS.appKey, appKey);
-    await store.setSetting(CFG_KEYS.appSecret, appSecret);
+    await store.setSetting(CFG_KEYS.appKey, finalAppKey);
+    await store.setSetting(CFG_KEYS.appSecret, finalAppSecret);
     const c = await getEnterpriseConfig();
     res.json({ code: 0, message: c.appCode ? '配置已保存并即时生效' : '配置已保存（AppCode 为空，核验将回退未配置状态）', data: { configured: !!(c.apiUrl && c.appCode), source: c.source } });
   } catch (err: any) {
@@ -312,12 +373,16 @@ router.put('/config', async (req: Request, res: Response) => {
   }
 });
 
-/** 测试连通：用样例真实调用一次（消耗 1 次套餐配额），返回解析结论 + 上游原始响应；支持用表单待保存值直接测 */
-router.post('/config/test', async (req: Request, res: Response) => {
+/** 测试连通（仅 dev）：用样例真实调用一次（消耗 1 次套餐配额），返回解析结论 + 上游原始响应；支持用表单待保存值直接测 */
+router.post('/config/test', requireDev, async (req: Request, res: Response) => {
   try {
     const companyName = String(req.body?.companyName ?? '').trim();
     const creditCode = String(req.body?.creditCode ?? '').trim();
     const legalPerson = String(req.body?.legalPerson ?? '').trim();
+    const bodyApiUrl = String(req.body?.apiUrl ?? '').trim();
+    // 表单待保存的 apiUrl 同样须过 SSRF 白名单
+    const urlErr = assertSafeApiUrl(bodyApiUrl);
+    if (urlErr) { res.status(400).json({ code: 400, message: urlErr }); return; }
     const cur = await getEnterpriseConfig();
     const cfg = {
       apiUrl: String(req.body?.apiUrl ?? '').trim() || cur.apiUrl,

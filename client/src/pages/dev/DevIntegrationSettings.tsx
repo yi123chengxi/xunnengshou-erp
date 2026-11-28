@@ -7,6 +7,7 @@ const { Text, Paragraph } = Typography;
 
 interface CfgState {
   apiUrl: string; appCode: string; appKey: string; appSecret: string;
+  appSecretMasked?: string;
   source: 'db' | 'env' | 'none'; configured: boolean;
 }
 
@@ -36,7 +37,8 @@ const DevIntegrationSettings: React.FC = () => {
       if (json.code === 0 && json.data) {
         const d = json.data as CfgState;
         setCfg(d);
-        form.setFieldsValue({ apiUrl: d.apiUrl || DEFAULT_URL, appCode: d.appCode, appKey: d.appKey, appSecret: d.appSecret });
+        // 服务端不再下发 appSecret/appKey 明文（仅脱敏值），故不回填密钥输入框，留空表示不修改
+        form.setFieldsValue({ apiUrl: d.apiUrl || DEFAULT_URL, appCode: d.appCode, appKey: '', appSecret: '' });
       } else {
         message.error(json.message || '读取接口配置失败');
       }
@@ -137,11 +139,11 @@ const DevIntegrationSettings: React.FC = () => {
             >
               <Input.Password placeholder="请输入 AppCode" visibilityToggle allowClear />
             </Form.Item>
-            <Form.Item name="appKey" label="AppKey（选填）" extra="当前采用 AppCode 认证，AppKey/AppSecret 仅作留档，便于日后切换签名认证方式。">
-              <Input placeholder="选填" allowClear />
+            <Form.Item name="appKey" label="AppKey（选填）" extra="当前采用 AppCode 认证，AppKey/AppSecret 仅作留档，便于日后切换签名认证方式。留空表示不修改当前值。">
+              <Input placeholder="留空表示不修改" allowClear />
             </Form.Item>
-            <Form.Item name="appSecret" label="AppSecret（选填）">
-              <Input.Password placeholder="选填" visibilityToggle allowClear />
+            <Form.Item name="appSecret" label="AppSecret（选填）" extra={cfg?.appSecretMasked ? `当前已配置：${cfg.appSecretMasked}（留空表示不修改）` : undefined}>
+              <Input.Password placeholder="留空表示不修改" visibilityToggle allowClear />
             </Form.Item>
             <Form.Item style={{ marginBottom: 0 }}>
               <Space>
