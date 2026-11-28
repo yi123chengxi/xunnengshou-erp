@@ -42,6 +42,7 @@ router.use('/file', (req: Request, res: Response) => {
     const target = `${base}.${ext}`;
     if (fs.existsSync(target)) {
       res.set('Cache-Control', 'public, max-age=86400');
+      res.set('X-Content-Type-Options', 'nosniff');
       res.sendFile(target, (err) => {
         if (err && !res.headersSent) res.status(404).json({ code: 404, message: '图片文件不存在' });
       });
@@ -120,6 +121,23 @@ function ownerDir(owner: string): string {
 
 function newId(): string {
   return `img_${Date.now().toString(36)}${crypto.randomBytes(4).toString('hex')}`;
+}
+
+/** 将索引里的图片 url（/uploads/images/<ownerDir>/<file>，不带扩展名）解析为磁盘绝对路径（含路径穿越防护）；
+ *  按允许的后缀逐个尝试命中，未命中返回 null。供鉴权直出端点 /:id/content 复用。 */
+function resolveBinaryPath(url: string): string | null {
+  const prefix = '/uploads/images/';
+  if (!url || !url.startsWith(prefix)) return null;
+  const rel = url.slice(prefix.length).replace(/\.[a-z0-9]+$/i, '');
+  if (!rel) return null;
+  const root = path.resolve(UPLOAD_ROOT);
+  const base = path.resolve(UPLOAD_ROOT, rel);
+  if (!base.startsWith(root + path.sep)) return null; // 路径穿越防护
+  for (const ext of ['jpg', 'png', 'webp', 'gif']) {
+    const target = `${base}.${ext}`;
+    if (fs.existsSync(target)) return target;
+  }
+  return null;
 }
 
 /** 索引读改写串行化：并发上传/改引用时避免相互覆盖（同账号并发写同一份索引 JSON） */
@@ -341,6 +359,41 @@ router.get('/:id', async (req: Request, res: Response) => {
     res.json({ code: 0, data: { ...found, public: found.public === true, refs: Array.isArray(found.refs) ? found.refs : [] } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片详情读取失败' });
+  }
+});
+
+/** GET /api/images/:id/content —— 鉴权直出图片二进制（P1 任务9）：
+ *  挂在 requireSyncAuth 之后，必须登录；私有图（public!==true）仅归属者/开发者可读，
+ *  公开图（public===true）任意登录者可读。响应带 Cache-Control: private + nosniff，
+ *  杜绝私有证件图经共享缓存/嗅探泄露。?thumb=1 取缩略图。dev 可传 ?owner=<账号> 代看任意租户。 */
+router.get('/:id/content', async (req: Request, res: Response) => {
+  try {
+    const user = currentSyncUser(req) as SyncUser;
+    const id = String(req.params.id || '');
+    if (!id) { res.status(400).json({ code: 400, message: '缺少图片 id' }); return; }
+    const wantThumb = String(req.query.thumb || '') === '1';
+    const owner = user.owner || user.username;
+    let asset = (await readIndex(owner)).find(a => a.id === id);
+    // dev 代看：显式指定 owner 时到该租户索引查
+    if (!asset && user.role === 'dev' && req.query.owner) {
+      asset = (await readIndex(String(req.query.owner))).find(a => a.id === id);
+    }
+    if (!asset) { res.status(404).json({ code: 404, message: '图片不存在或无权访问' }); return; }
+    const isOwnerOrDev = user.role === 'dev' || String(asset.owner || owner) === owner;
+    if (asset.public !== true && !isOwnerOrDev) {
+      res.status(403).json({ code: 403, message: '无权访问该私有图片' });
+      return;
+    }
+    const target = resolveBinaryPath(wantThumb && asset.thumbUrl ? asset.thumbUrl : asset.url);
+    if (!target) { res.status(404).json({ code: 404, message: '图片文件不存在' }); return; }
+    // 私有图禁止共享缓存；公开图也统一 private（已经鉴权通道，不入公共缓存）
+    res.set('Cache-Control', 'private, max-age=3600');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.sendFile(target, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ code: 404, message: '图片文件不存在' });
+    });
+  } catch (err: any) {
+    res.status(500).json({ code: 500, message: err.message || '图片读取失败' });
   }
 });
 

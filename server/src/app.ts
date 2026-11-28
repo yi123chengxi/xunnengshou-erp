@@ -50,6 +50,12 @@ app.use(securityHeaders);
 app.use(corsGuard);
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ extended: true }));
+// P1 任务9：私有图片不得经 Express 公共静态目录直出——/uploads/images 一律拒绝，
+// 图片统一走 /api/images/file（公开图）与 /api/images/:id/content（鉴权直出私有图）。
+// 客户端 absoluteImageUrl 已把 /uploads/images/* 改写到 /api/images/file/*，故此改动对前端无感。
+app.use('/uploads/images', (_req: express.Request, res: express.Response) => {
+  res.status(404).json({ code: 404, message: '图片请经 /api/images 鉴权通道访问' });
+});
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 // 打印客户端更新源：latest.yml + 安装包（electron-updater generic provider，客户端登录后按 serverUrl/downloads/ 检查更新）
 app.use('/downloads', express.static(path.join(__dirname, '../downloads')));
