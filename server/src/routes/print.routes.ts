@@ -19,41 +19,77 @@ import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob }
 
 const router = Router();
 
-// ============ 打印 HTML 渲染存储（免鉴权，打印客户端加载用） ============
-const renderStore = new Map<string, { html: string; createdAt: number }>();
-// 每 10 分钟清理超过 30 分钟的条目
+// ============ 打印 HTML 渲染存储（P1 任务10：JWT 提交 + 短时签名 + 一次性 + CSP） ============
+interface RenderEntry { html: string; createdAt: number; expiresAt: number; tenantId: string; userId: string; used: boolean; }
+const renderStore = new Map<string, RenderEntry>();
+// 每 5 分钟清理已过期条目
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60 * 1000;
-  for (const [k, v] of renderStore) { if (v.createdAt < cutoff) renderStore.delete(k); }
-}, 10 * 60 * 1000).unref?.();
+  const now = Date.now();
+  for (const [k, v] of renderStore) { if (v.expiresAt < now) renderStore.delete(k); }
+}, 5 * 60 * 1000).unref?.();
 
-/**
- * POST /api/print/render
- * 免鉴权：接收打印 HTML 内容，存储并返回访问 URL（供打印客户端加载）
- * 安全加固：URL 带 HMAC 签名 + 30 分钟过期——免鉴权不等于任意 HTML 永久同源可执行，
- * 未持签名者无法枚举/回访存储内容（存储型 XSS 面收敛为「持链接者一次性窗口」）
- */
-const RENDER_URL_TTL_MS = 30 * 60 * 1000;
+const RENDER_URL_TTL_MS = 5 * 60 * 1000;       // 签名 URL 5 分钟过期
+const RENDER_MAX_HTML_BYTES = 2 * 1024 * 1024; // 单次打印 HTML ≤ 2MB
+const RENDER_MAX_PER_TENANT = 50;              // 单租户活跃渲染条目上限（防内存被打爆）
+// 渲染页 CSP：禁脚本/外部资源，仅允许同源与 data:/https: 图片、内联样式（打印版式靠内联 style）
+const RENDER_CSP = "default-src 'none'; img-src 'self' data: https:; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 const renderSig = (id: string, exp: number): string =>
   crypto.createHmac('sha256', getJwtSecret() + ':print').update(`${id}.${exp}`).digest('base64url');
 
+/** 单租户活跃渲染条目超限时淘汰最旧的（fail-safe，不阻断合法打印） */
+function evictTenantRenders(tenantId: string): void {
+  const mine: [string, RenderEntry][] = [];
+  for (const [k, v] of renderStore) if (v.tenantId === tenantId) mine.push([k, v]);
+  if (mine.length < RENDER_MAX_PER_TENANT) return;
+  mine.sort((a, b) => a[1].createdAt - b[1].createdAt);
+  for (let i = 0; i <= mine.length - RENDER_MAX_PER_TENANT; i++) renderStore.delete(mine[i][0]);
+}
+
+/**
+ * 打印任务 URL 白名单校验（P1 任务10）：
+ * 仅允许 http/https，host 必须与服务端 SERVER_PUBLIC_URL（或当前请求 host）一致，
+ * 且 pathname 以 /api/print/render/ 开头 —— 杜绝把打印客户端当作 SSRF 跳板去加载任意站点/内网地址。
+ */
+function isSafePrintRenderUrl(raw: unknown, reqHost: string): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+  let u: URL;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (!u.pathname.startsWith('/api/print/render/')) return false;
+  const allowedHosts = new Set<string>();
+  const pub = String(process.env.SERVER_PUBLIC_URL || '').replace(/\/+$/, '');
+  if (pub) { try { allowedHosts.add(new URL(pub).host); } catch { /* 非法 SERVER_PUBLIC_URL 忽略 */ } }
+  if (reqHost) allowedHosts.add(reqHost.replace(/\/+$/, ''));
+  return allowedHosts.size > 0 && allowedHosts.has(u.host);
+}
+
+/**
+ * POST /api/print/render —— 存储打印 HTML，返回短时签名 URL（供打印客户端加载）
+ * P1 任务10：必须持 JWT（渲染内容绑定租户，便于限额与审计）；HTML ≤2MB；5 分钟过期；单租户限额淘汰。
+ */
 router.post('/render', (req: Request, res: Response) => {
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
+  if (!jwtUser) { res.status(401).json({ code: 401, message: '未登录或登录已过期，无法生成打印内容' }); return; }
   const { html } = req.body;
-  if (!html || typeof html !== 'string') {
-    res.status(400).json({ code: 400, message: 'html 不能为空' });
-    return;
+  if (!html || typeof html !== 'string') { res.status(400).json({ code: 400, message: 'html 不能为空' }); return; }
+  if (Buffer.byteLength(html, 'utf8') > RENDER_MAX_HTML_BYTES) {
+    res.status(413).json({ code: 413, message: '打印内容超过 2MB 上限' }); return;
   }
+  const tenantId = String((jwtUser as any).owner || jwtUser.username || '');
+  evictTenantRenders(tenantId);
   const id = uuidv4();
-  renderStore.set(id, { html, createdAt: Date.now() });
+  const now = Date.now();
+  const exp = now + RENDER_URL_TTL_MS;
+  renderStore.set(id, { html, createdAt: now, expiresAt: exp, tenantId, userId: String(jwtUser.username || ''), used: false });
   // 使用 SERVER_PUBLIC_URL 确保打印客户端能访问（而非浏览器请求的 host，后者可能是 localhost）
   const baseUrl = process.env.SERVER_PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
-  const exp = Date.now() + RENDER_URL_TTL_MS;
   res.json({ code: 0, data: { id, url: `${baseUrl}/api/print/render/${id}?exp=${exp}&sig=${renderSig(id, exp)}` } });
 });
 
 /**
- * GET /api/print/render/:id
- * 免鉴权但验签：签名/过期不符一律 403（打印客户端持签发 URL 加载）
+ * GET /api/print/render/:id —— 验签取打印 HTML（打印客户端加载）
+ * P1 任务10：签名/过期不符 403；一次性（取后即焚）；响应带 CSP + nosniff，杜绝渲染页执行脚本/加载外部资源。
  */
 router.get('/render/:id', (req: Request, res: Response) => {
   const exp = Number(req.query.exp) || 0;
@@ -65,26 +101,33 @@ router.get('/render/:id', (req: Request, res: Response) => {
     return;
   }
   const entry = renderStore.get(req.params.id);
-  if (!entry) {
+  if (!entry || entry.used || entry.expiresAt < Date.now()) {
     res.status(404).json({ code: 404, message: '打印内容已过期或不存在' });
     return;
   }
+  // 一次性：取后即焚，打印后链接立即失效（防存储型 XSS 链接被反复回访/爬取）
+  renderStore.delete(req.params.id);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Security-Policy', RENDER_CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.send(entry.html);
 });
 
 /**
  * GET /api/print/printers-public?owner=<租户名>
- * 免鉴权打印机列表查询（供 Web 页面下拉使用）：Web 端登录不签发 JWT，
- * 无法走 verifyJWT；按租户名返回打印客户端在线上报的打印机。
+ * P1 任务10：改为必须持 JWT；仅允许查询本人/本租户主账号的打印机（dev 可查任意），
+ * 查询他司一律返回空列表，杜绝任意登录者枚举全站打印机清单。
  */
 router.get('/printers-public', (req: Request, res: Response) => {
-  const owner = String(req.query.owner || '');
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
+  if (!jwtUser) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+  const requested = String(req.query.owner || '').trim();
+  const self = String(jwtUser.username || '');
+  const ownerAcct = String((jwtUser as any).owner || self);
+  const allowed = jwtUser.role === 'dev' || !requested || requested === self || requested === ownerAcct;
+  const owner = allowed ? (requested || ownerAcct) : '';
   const printers = owner ? getTenantPrinters(owner) : [];
-  res.json({
-    code: 0,
-    data: { printers, clientCount: owner ? getTenantClientCount(owner) : 0 },
-  });
+  res.json({ code: 0, data: { printers, clientCount: owner ? getTenantClientCount(owner) : 0 } });
 });
 
 // ============ 服务端本机打印机枚举（30s 缓存） ============
@@ -110,10 +153,11 @@ function getLocalPrinters(): Promise<{ name: string; isDefault: boolean }[]> {
 
 /**
  * GET /api/print/local-printers
- * 免鉴权：返回服务端所在电脑已安装的打印机列表（浏览器与服务端同机时的本地打印机来源；
- * 打印客户端未在线时的兜底）。
+ * P1 任务10：改为必须持 JWT（服务端本机打印机清单不再对匿名暴露）。
  */
-router.get('/local-printers', (_req: Request, res: Response) => {
+router.get('/local-printers', (req: Request, res: Response) => {
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
+  if (!jwtUser) { res.status(401).json({ code: 401, message: '未认证' }); return; }
   getLocalPrinters().then(printers => {
     res.json({ code: 0, data: { printers, source: 'server' } });
   });
@@ -155,6 +199,20 @@ router.post('/job', (req: Request, res: Response) => {
   if (!content || typeof content !== 'string') {
     res.status(400).json({ code: 400, message: 'content 不能为空' });
     return;
+  }
+  // P1 任务10：URL 类任务必须指向本服务的 /api/print/render/ 短时签名地址（防 SSRF/加载任意站点）；
+  // PDF 类任务 base64 解码后约算 ≤20MB（防超大负载打爆打印客户端内存）
+  if (type === 'url') {
+    if (!isSafePrintRenderUrl(content, String(req.get('host') || ''))) {
+      res.status(400).json({ code: 400, message: '打印 URL 非法：仅允许本服务的渲染地址' });
+      return;
+    }
+  } else if (type === 'pdf') {
+    const approxBytes = Math.floor((content.length * 3) / 4);
+    if (approxBytes > 20 * 1024 * 1024) {
+      res.status(413).json({ code: 413, message: 'PDF 打印内容超过 20MB 上限' });
+      return;
+    }
   }
 
   // 检查是否有在线客户端
@@ -240,8 +298,8 @@ router.get('/job/:id', (req: Request, res: Response) => {
     return;
   }
 
-  // 租户隔离校验
-  if (job.tenantId !== user.username) {
+  // 租户隔离校验：任务归属为令牌本人或本人公司主账号（子账号会话以主账号名义打印时 tenantId 记为 owner）
+  if (job.tenantId !== user.username && job.tenantId !== String((user as any).owner || '')) {
     res.status(403).json({ code: 403, message: '无权查看其他租户的打印任务' });
     return;
   }

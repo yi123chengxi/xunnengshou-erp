@@ -103,6 +103,20 @@ let reconnectDelay = 1000;
 const MAX_RECONNECT_DELAY = 30_000;
 let isAuthenticated = false;
 
+/**
+ * 打印 URL 白名单（P1 任务10，纵深防御）：
+ * 仅允许 http/https 协议且路径以 /api/print/render/ 开头的本服务短时签名渲染地址。
+ * 说明：渲染 URL 的 host 由服务端 SERVER_PUBLIC_URL 决定，可能与客户端登录域名（IP vs 域名）不同，
+ * 故此处不强校 host（服务端已按 SERVER_PUBLIC_URL 校验），只锁定协议与路径，足以挡住 file://、javascript:、外站与内网地址。
+ */
+function isSafePrintUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+  let u: URL;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  return u.pathname.startsWith('/api/print/render/');
+}
+
 // 打印任务日志（最近 100 条，推送给渲染进程显示）
 interface JobLog {
   id: string;
@@ -471,15 +485,27 @@ async function handlePrintJob(msg: {
     console.log(`[print] 任务 ${msg.id} 开始加载打印内容（${msg.jobType}）: ${msg.jobType === 'url' ? msg.content : 'base64 PDF'}`);
 
     // 创建隐藏的打印窗口
+    // P1 任务10：打印窗口加载的是服务端渲染 HTML（不可信内容），必须彻底隔离——
+    // contextIsolation+sandbox 杜绝渲染进程触达 Node/Electron 主进程能力，nodeIntegration 关闭。
     const printWin = new BrowserWindow({
       show: false,
-      webPreferences: { nodeIntegration: false },
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
     });
     printWinRef = printWin;
+
+    // 阻断渲染页的导航与新窗口：打印内容只应是静态 HTML，任何跳转/弹窗一律拦截（防重定向到恶意站点）
+    printWin.webContents.on('will-navigate', (e: any) => { e.preventDefault(); });
+    printWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
     // 带超时的 loadURL/loadFile（60 秒，服务器带宽较低时 15s 不够用）
     const loadTimeout = 60_000;
     if (msg.jobType === 'url') {
+      // P1 任务10：URL 白名单——仅允许本服务 /api/print/render/ 短时签名地址，
+      // 杜绝被诱导加载 file://、javascript: 或任意外部/内网地址（服务端已校验，此处为纵深防御）
+      if (!isSafePrintUrl(msg.content)) {
+        printWin.close();
+        throw new Error('打印 URL 非法：仅允许本服务的渲染地址');
+      }
       await Promise.race([
         printWin.loadURL(msg.content),
         new Promise<void>((_, reject) => setTimeout(() => reject(new Error('加载打印内容超时（60s），请检查网络或服务端是否可达')), loadTimeout)),
