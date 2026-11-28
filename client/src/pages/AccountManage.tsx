@@ -7,6 +7,7 @@ import {
 import { reloadAfterPull, fetchServerDataset, flushDatasetUpload, flushDatasetUploadAsync, takeRegisteredUsersRejections } from '../utils/serverSync';
 import { validatePassword } from '../utils/passwordPolicy';
 import { saveDataset } from '../utils/dataStore';
+import { API_BASE } from '../utils/apiBase';
 import { declareShrink } from '../utils/shrinkRegistry';
 import { applyIfChanged } from '../utils/useDatasetSyncReload';
 import {
@@ -33,6 +34,7 @@ import {
   UploadOutlined,
   DownloadOutlined,
   MobileOutlined,
+  DisconnectOutlined,
 } from '@ant-design/icons';
 import { useParams, useNavigate } from 'react-router-dom';
 import { modules } from '../layouts/MainLayout';
@@ -940,6 +942,37 @@ const AccountManage: React.FC = () => {
     setPwdVisible(true);
   }, [pwdForm]);
 
+  // 解除微信绑定：确认弹窗 → 服务端把该账号从各微信绑定桶中移除（同租户隔离）；
+  // 未绑定时服务端返回 removed=0，提示而非报错
+  const handleUnbindWx = useCallback((record: AccountRecord) => {
+    Modal.confirm({
+      title: '解除微信绑定',
+      content: `解除后账号「${record.displayName || record.username}」将无法再通过微信扫码登录（可重新绑定）。确认解除其现有微信绑定？`,
+      okText: '确认解除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          const res = await fetch(`${API_BASE}/wx/bind/remove-by-user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
+            body: JSON.stringify({ username: record.username }),
+          });
+          const j = await res.json().catch(() => null);
+          if (res.ok && j?.code === 0) {
+            const n = Number(j?.data?.removed) || 0;
+            if (n > 0) message.success(`已解除 ${record.displayName || record.username} 的微信绑定（共移除 ${n} 条绑定关系）`);
+            else message.info(`${record.displayName || record.username} 当前未绑定微信`);
+          } else {
+            message.error(j?.message || '解除绑定失败');
+          }
+        } catch (e: any) {
+          message.error(e?.message || '解除绑定失败');
+        }
+      },
+    });
+  }, []);
+
   const handlePwdConfirm = useCallback(() => {
     pwdForm.validateFields().then(values => {
       // 同步更新 registeredUsers 中的密码
@@ -1505,6 +1538,7 @@ const AccountManage: React.FC = () => {
             <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => { setPreviewUser(record.username); message.success(`已切换为「{record.displayName}」预览视角，页面顶部横幅可退出`); }}>预览视角</Button>
           )}
           <Button type="link" size="small" icon={<KeyOutlined />} onClick={() => handleResetPwd(record)}>重置密码</Button>
+          <Button type="link" size="small" icon={<DisconnectOutlined />} onClick={() => handleUnbindWx(record)}>解除绑定</Button>
           <Popconfirm
             title={record.status === 'normal' ? `确定要禁用 ${record.displayName} 吗？` : `确定要启用 ${record.displayName} 吗？`}
             onConfirm={() => handleToggleStatus(record)}

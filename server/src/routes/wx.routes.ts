@@ -554,6 +554,36 @@ router.get('/bind/self', verifyJWT, async (req: Request, res: Response) => {
   }
 });
 
+/** POST /api/wx/bind/remove-by-user {username} —— 账号管理解除指定账号的微信绑定（追加式绑定的移除，
+ *  同一微信若还绑有其他账号不受影响；空桶直接删除避免残留空数组） */
+router.post('/bind/remove-by-user', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const caller = (req as any).user as JWTPayload;
+    const target = String(req.body?.username || '').trim();
+    if (!target) { res.status(400).json({ code: 400, message: '缺少账号用户名' }); return; }
+    // 租户隔离：仅允许解除与调用者同租户账号的绑定（主账号 owner 即自身），防跨租户改他人绑定表
+    const [callerOwner, targetOwner] = await Promise.all([ownerOf(caller.username), ownerOf(target)]);
+    if (!callerOwner || callerOwner !== targetOwner) {
+      res.status(403).json({ code: 403, message: '无权解除非本租户账号的微信绑定' });
+      return;
+    }
+    const bs = await readBindStore();
+    let removed = 0;
+    for (const ident of Object.keys(bs.map)) {
+      const arr = bs.map[ident];
+      if (!Array.isArray(arr) || !arr.includes(target)) continue;
+      const next = arr.filter(u => u !== target);
+      removed += arr.length - next.length;
+      if (next.length) bs.map[ident] = next; else delete bs.map[ident];
+    }
+    if (removed > 0) await writeBindStore(bs);
+    res.json({ code: 0, data: { removed } });
+  } catch (err: any) {
+    console.error('[wx] bind remove-by-user error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
 /** POST /api/wx/bind/self {state} —— 凭 bind state 把当前账号追加进该微信的绑定数组。
  *  ident 只在服务端 state 内流转、不出前端，避免伪造 ident 把他人微信绑到自己账号 */
 router.post('/bind/self', verifyJWT, async (req: Request, res: Response) => {
