@@ -119,15 +119,8 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// 手动触发过期用户数据清理
-app.post('/api/system/cleanup-expired', async (_req, res) => {
-  try {
-    const result = await runCleanupFromDB();
-    res.json({ code: 0, data: result, message: `清理完成，删除 ${result?.deletedAccounts?.length || 0} 个账号` });
-  } catch (err: any) {
-    res.status(500).json({ code: 500, message: err.message });
-  }
-});
+// 过期用户数据清理：仅保留定时任务触发（每日凌晨），不再暴露 HTTP 入口——
+// 该操作为事务性删库（账号+订单+账单），曾匿名可调属 P0 风险面
 
 // 全局错误处理
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

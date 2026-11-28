@@ -36,7 +36,12 @@ function ensureLoaded(): Map<string, WriteBehindEntry> {
       if (!f.endsWith('.json')) continue;
       try {
         const e = JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8')) as WriteBehindEntry;
-        if (e && e.key) cache.set(e.key, e);
+        if (e && e.key) {
+          // 历史脏文件防御：NaN 经 JSON 序列化为 null，回放绑定 NOT NULL 列永远失败会卡死队列；
+          // 非数值 updated_at 归一为 0（库内正常行必然更新，读仲裁不会误胜）
+          if (!Number.isFinite(e.updated_at)) e.updated_at = 0;
+          cache.set(e.key, e);
+        }
       } catch { /* 坏文件跳过，回放不影响其余键 */ }
     }
     if (cache.size > 0) console.warn(`[writeBehind] 已从磁盘加载 ${cache.size} 个兜底数据集（DB 恢复后自动回放）`);

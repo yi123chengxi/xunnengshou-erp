@@ -16,7 +16,10 @@ import path from 'path';
 import pool from '../database/init';
 import { STORE_DRIVER } from '../database/store';
 
+import { verifyJWT } from './auth.routes';
 const router = Router();
+// 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
+router.use(verifyJWT);
 
 interface DiskStat { totalBytes: number; usedBytes: number; freeBytes: number; mount: string; }
 

@@ -1,7 +1,10 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 
+import { verifyJWT } from './auth.routes';
 const router = Router();
+// 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
+router.use(verifyJWT);
 
 // ============ 聚水潭开放平台配置（默认使用沙箱公共测试账号） ============
 // 测试环境网关 / 沙箱 appKey / appSecret（聚水潭开放平台沙箱提供，可直接调试）

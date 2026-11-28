@@ -247,6 +247,21 @@ try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN id_card TEXT NOT NULL DEFA
 try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN face_certify_id TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
 try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN last_change_at TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
 
+// 一次性自愈：dataset_store.updated_at 历史脏行（文本日期等非整数）会让写入链 Math.max 得 NaN，
+// 绑定 NOT NULL 列失败 → 写入永远落兜底且回放永远失败；文本日期可解析则转毫秒，否则置 0
+// （置 0 仅影响新旧仲裁，下一次写入即可覆盖；比整行写入瘫痪安全）
+try {
+  const dirty = db.prepare("SELECT dataset_key, updated_at FROM dataset_store WHERE typeof(updated_at) <> 'integer'").all() as any[];
+  if (dirty.length > 0) {
+    const fix = db.prepare('UPDATE dataset_store SET updated_at = ? WHERE dataset_key = ?');
+    for (const r of dirty) {
+      const parsed = Date.parse(String(r.updated_at));
+      fix.run(Number.isFinite(parsed) ? parsed : 0, r.dataset_key);
+      console.warn(`[sqlite] 自愈 dataset_store 脏 updated_at：${r.dataset_key} ${JSON.stringify(r.updated_at)} → ${Number.isFinite(parsed) ? parsed : 0}`);
+    }
+  }
+} catch (e: any) { console.error('[sqlite] updated_at 自愈失败:', e && e.message); }
+
 // ============ 预编译语句 ============
 
 // dataset_store

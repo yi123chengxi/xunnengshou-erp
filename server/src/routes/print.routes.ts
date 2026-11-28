@@ -9,8 +9,10 @@
  */
 import { Router, Request, Response } from 'express';
 import { execFile } from 'child_process';
+import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { verifyJWT, JWTPayload } from './auth.routes';
+import { getJwtSecret } from '../utils/jwtSecret';
 import { createJob, getJob } from '../ws/print-job-store';
 import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob } from '../ws/print-ws';
 
@@ -27,7 +29,13 @@ setInterval(() => {
 /**
  * POST /api/print/render
  * 免鉴权：接收打印 HTML 内容，存储并返回访问 URL（供打印客户端加载）
+ * 安全加固：URL 带 HMAC 签名 + 30 分钟过期——免鉴权不等于任意 HTML 永久同源可执行，
+ * 未持签名者无法枚举/回访存储内容（存储型 XSS 面收敛为「持链接者一次性窗口」）
  */
+const RENDER_URL_TTL_MS = 30 * 60 * 1000;
+const renderSig = (id: string, exp: number): string =>
+  crypto.createHmac('sha256', getJwtSecret() + ':print').update(`${id}.${exp}`).digest('base64url');
+
 router.post('/render', (req: Request, res: Response) => {
   const { html } = req.body;
   if (!html || typeof html !== 'string') {
@@ -38,14 +46,23 @@ router.post('/render', (req: Request, res: Response) => {
   renderStore.set(id, { html, createdAt: Date.now() });
   // 使用 SERVER_PUBLIC_URL 确保打印客户端能访问（而非浏览器请求的 host，后者可能是 localhost）
   const baseUrl = process.env.SERVER_PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
-  res.json({ code: 0, data: { id, url: `${baseUrl}/api/print/render/${id}` } });
+  const exp = Date.now() + RENDER_URL_TTL_MS;
+  res.json({ code: 0, data: { id, url: `${baseUrl}/api/print/render/${id}?exp=${exp}&sig=${renderSig(id, exp)}` } });
 });
 
 /**
  * GET /api/print/render/:id
- * 免鉴权：返回存储的打印 HTML（打印客户端通过此 URL 加载内容）
+ * 免鉴权但验签：签名/过期不符一律 403（打印客户端持签发 URL 加载）
  */
 router.get('/render/:id', (req: Request, res: Response) => {
+  const exp = Number(req.query.exp) || 0;
+  const sig = String(req.query.sig || '');
+  const expect = renderSig(req.params.id, exp);
+  // timingSafeEqual 要求等长：先比长度避免异常型 500
+  if (!exp || !sig || Date.now() > exp || sig.length !== expect.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) {
+    res.status(403).json({ code: 403, message: '打印链接已过期或签名无效' });
+    return;
+  }
   const entry = renderStore.get(req.params.id);
   if (!entry) {
     res.status(404).json({ code: 404, message: '打印内容已过期或不存在' });

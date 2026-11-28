@@ -7,6 +7,7 @@
  *   供应商侧已绑定采购商（boundPurchasers_，同浏览器即时回写）。
  */
 import dayjs from 'dayjs';
+import { API_BASE } from './apiBase';
 import { appMatchesSupplierEntry, noOfUser, noFromUsername, uniqueCompanyRootByName } from './cooperationCred';
 import { unarchiveParty } from './customerArchive';
 import { pushRemoteUnarchive } from './customerApi';
@@ -26,7 +27,15 @@ export interface CooperationInvitePayload {
   r: string;
 }
 
-// ========== token 编解码（base64url，链接自包含）==========
+// ========== token 编解码（base64url，链接自包含；签名由服务端签发/验签）==========
+
+/** 加密安全随机 hex（替代可预测的 Math.random 令牌/邀约码） */
+export const cryptoRand = (bytes: number): string => {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
+  return Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+};
+
 export const encodeInviteToken = (p: CooperationInvitePayload): string => {
   const bytes = new TextEncoder().encode(JSON.stringify(p));
   let bin = '';
@@ -36,7 +45,11 @@ export const encodeInviteToken = (p: CooperationInvitePayload): string => {
 
 export const decodeInviteToken = (token: string): CooperationInvitePayload | null => {
   try {
-    const b64 = String(token || '').replace(/-/g, '+').replace(/_/g, '/');
+    // 剥离服务端签名后缀（base64url 字符集不含 '.'，按最后一个点切安全）；
+    // 旧版无签 token 解码虽成功，但落地页验签必失败→一律无效
+    const dot = String(token || '').lastIndexOf('.');
+    const b64raw = dot > 0 ? String(token).slice(0, dot) : String(token || '');
+    const b64 = b64raw.replace(/-/g, '+').replace(/_/g, '/');
     const bin = atob(b64);
     const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
     const p = JSON.parse(new TextDecoder().decode(bytes));
@@ -45,8 +58,29 @@ export const decodeInviteToken = (token: string): CooperationInvitePayload | nul
   } catch { return null; }
 };
 
-export const buildInviteLink = (p: CooperationInvitePayload): string =>
-  `${window.location.origin}/purchaser-invite/${encodeInviteToken(p)}`;
+/** 向服务端申请带签邀约 token（P1 加固：签名键仅服务端持有，杜绝凭公司编号伪造邀约） */
+export const requestInviteToken = async (p: CooperationInvitePayload): Promise<string> => {
+  const res = await fetch(`${API_BASE}/cooperation/invite-token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
+    body: JSON.stringify({ payload: p }),
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok || j?.code !== 0 || !j?.data?.token) throw new Error(j?.message || '邀约链接生成失败');
+  return String(j.data.token);
+};
+
+/** 落地页公开验签（可未登录）：无签/坏签/旧版无签 token 一律 false */
+export const verifyInviteToken = async (token: string): Promise<boolean> => {
+  try {
+    const res = await fetch(`${API_BASE}/cooperation/invite-verify?token=${encodeURIComponent(token)}`);
+    const j = await res.json().catch(() => null);
+    return !!j?.data?.valid;
+  } catch { return false; }
+};
+
+export const buildInviteLink = async (p: CooperationInvitePayload): Promise<string> =>
+  `${window.location.origin}/purchaser-invite/${await requestInviteToken(p)}`;
 
 // ========== 注册账号解析 ==========
 export const loadRegisteredUsers = (): any[] => {

@@ -18,6 +18,7 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { copyText } from '../utils/clipboard';
+import { safeSetItem } from '../utils/storageQuota';
 import { dedupePurchaserSuppliers } from '../utils/cooperationDedupe';
 import { appMatchesSupplierEntry, myCompanyNo, supplierUsernameOf, ensureCredsMigrated, noFromUsername } from '../utils/cooperationCred';
 import { unarchiveParty } from '../utils/customerArchive';
@@ -278,7 +279,7 @@ const PurchaserCooperationManage: React.FC = () => {
     const currentUser = registeredUsers.find((u: any) => u.username === username);
 
     const cooperationTokens: CooperationToken[] = JSON.parse(localStorage.getItem(TOKEN_STORAGE_KEY) || '[]');
-    cooperationTokens.push({
+    const rec = {
       token,
       purchaserName: username,
       purchaserCompany: currentUser?.companyName || username,
@@ -287,8 +288,11 @@ const PurchaserCooperationManage: React.FC = () => {
       supplierId: supplier.id,
       status: 'pending',
       createdAt: dayjs().format('YYYY-MM-DD HH:mm:ss'),
-    });
+    };
+    cooperationTokens.push(rec as CooperationToken);
     localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(cooperationTokens));
+    // 单令牌单独成键并上云：确认链接由供应商在另一台电脑打开，本地列表键对方拿不到（历史死链根因）
+    safeSetItem(`cooperation_token_${token}`, JSON.stringify(rec));
   };
 
   // ========== 保存合作申请到共享存储 ==========
@@ -546,6 +550,8 @@ const PurchaserCooperationManage: React.FC = () => {
         createdAt: now,
       });
       localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(cooperationTokens));
+      // 单令牌单独成键并上云（供应商异机确认必读）；不写则 /cooperation-confirm 链接跨浏览器取不到数据
+      safeSetItem(`cooperation_token_${token}`, JSON.stringify(cooperationTokens[cooperationTokens.length - 1]));
 
       // 闭环：同步生成合作申请到供应商端「合作申请」（终止/拒绝后重新申请，对方可直接通过/拒绝）
       const apps0: any[] = JSON.parse(localStorage.getItem(COOPERATION_APPLICATIONS_KEY) || '[]');
@@ -606,7 +612,7 @@ const PurchaserCooperationManage: React.FC = () => {
         return t;
       })();
 
-    const link = `${window.location.origin}/supplier-cooperation-confirm/${token}`;
+    const link = `${window.location.origin}/cooperation-confirm/${token}`;
     setGeneratedLink(link);
     setLinkModalVisible(true);
   };

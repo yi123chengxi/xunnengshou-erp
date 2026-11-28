@@ -53,7 +53,7 @@ import { canFn, usePermTick } from '../utils/perm';
 import { compressImageFile } from '../utils/imageCompress';
 import { absoluteImageUrl } from '../utils/imageSpace';
 import { getCurrentUserDisplayName } from '../utils/billLog';
-import { buildInviteLink } from '../utils/cooperationInvite';
+import { cryptoRand } from '../utils/cooperationInvite';
 import { createInviteRecord, findUnusedInviteForCustomer, findInviteRecord, buildCustomerInviteLink } from '../utils/inviteRegistry';
 import type { InviteRecord } from '../utils/inviteRegistry';
 import { startCooperationTermination, cancelCooperationTermination, TERMINATE_GRACE_MS } from '../utils/cooperationTerminate';
@@ -859,32 +859,30 @@ const CustomerInfo: React.FC = () => {
       return String(users.find((u: any) => u.username === getDataOwner())?.companyNo || '');
     } catch { return ''; }
   }, []);
-  const inviteLink = useMemo(() => {
-    if (!inviteModalVisible || !inviteCompanyNo) return '';
-    // 客户行级邀约：携带一次性邀约码与客户标识的定向链接
-    if (inviteTarget) {
-      return buildCustomerInviteLink({
-        v: 1,
-        no: inviteCompanyNo,
-        bind: inviteBind ? 1 : 0,
-        salesman: localStorage.getItem('username') || '',
-        salesmanName: getCurrentUserDisplayName(),
-        ts: Date.now(),
-        r: Math.random().toString(36).slice(2, 8),
-        code: inviteTarget.code,
-        customerId: inviteTarget.id,
-        customerName: inviteTarget.name,
-      });
-    }
-    return buildInviteLink({
-      v: 1,
-      no: inviteCompanyNo,
-      bind: inviteBind ? 1 : 0,
-      salesman: localStorage.getItem('username') || '',
-      salesmanName: getCurrentUserDisplayName(),
-      ts: Date.now(),
-      r: Math.random().toString(36).slice(2, 8),
-    });
+  const [inviteLink, setInviteLink] = useState('');
+  useEffect(() => {
+    if (!inviteModalVisible || !inviteCompanyNo) { setInviteLink(''); return; }
+    let alive = true;
+    (async () => {
+      try {
+        const base = {
+          v: 1,
+          no: inviteCompanyNo,
+          bind: inviteBind ? 1 : 0,
+          salesman: localStorage.getItem('username') || '',
+          salesmanName: getCurrentUserDisplayName(),
+          ts: Date.now(),
+          r: cryptoRand(4),
+        };
+        // 邀约链接统一服务端签名签发（P1 加固：无签 token 可凭公司编号伪造）；
+        // 客户行级邀约携带一次性邀约码，通用链接按产品语义不带码可复用
+        const link = inviteTarget
+          ? await buildCustomerInviteLink({ ...base, code: inviteTarget.code, customerId: inviteTarget.id, customerName: inviteTarget.name } as any)
+          : await buildCustomerInviteLink(base as any);
+        if (alive) setInviteLink(link);
+      } catch { if (alive) setInviteLink(''); }
+    })();
+    return () => { alive = false; };
   }, [inviteModalVisible, inviteBind, inviteCompanyNo, inviteTarget]);
   // 邀约码使用状态（登记簿同步落地后实时展示失效）
   const inviteUsed = useMemo<InviteRecord | null>(

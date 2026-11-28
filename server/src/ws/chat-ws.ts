@@ -18,6 +18,8 @@
  */
 import { Server as HTTPServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
+import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../utils/jwtSecret';
 import { saveMessage, markConvRead, makeConvId, getHistory, getDispatchPool, findPoolOwnerForUser, savePendingMessage, getPendingMessages, deletePendingMessage } from './chat-store';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 
@@ -157,6 +159,18 @@ export function initChatWebSocket(server: HTTPServer) {
         if (!username || typeof username !== 'string') {
           ws.send(JSON.stringify({ type: 'auth_fail', message: '缺少用户名' }));
           ws.close(4002, '认证失败');
+          return;
+        }
+        // 身份加固（P1）：不再只认客户端自报用户名——携带 token 时须 JWT 校验通过且主体一致；
+        // 无 token/校验失败一律拒连（Web 端登录后恒持有 token，小程序走 /wx/chat HTTP 不走本通道）
+        const token = String(msg.token || '');
+        let jwtName = '';
+        if (token) {
+          try { jwtName = String((jwt.verify(token, getJwtSecret()) as any).username || ''); } catch { jwtName = ''; }
+        }
+        if (!jwtName || jwtName !== String(username)) {
+          ws.send(JSON.stringify({ type: 'auth_fail', message: '身份校验失败，请重新登录' }));
+          ws.close(4003, '认证失败');
           return;
         }
         meta.username = username;

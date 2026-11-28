@@ -590,10 +590,11 @@ const Auth: React.FC = () => {
         message.error(data.message || '验证码发送失败，请稍后重试');
         return false;
       }
-      // 生产环境未配置短信服务：服务端返回 smsUnconfigured（已同步记录本次 IP 信任并下发设备凭证），回退为跳过新设备验证直接登录
+      // 生产环境未配置短信服务：服务端返回 smsUnconfigured 回退为跳过新设备验证直接登录
+      // （加固后服务端跳过分支不再下发设备凭证/写信任记录，此处仅有凭证时才保存）
       if (data.data?.smsUnconfigured) {
         if (pendingLoginUser) {
-          saveDeviceToken(String(pendingLoginUser.username || ''), data.data?.deviceToken);
+          if (data.data?.deviceToken) saveDeviceToken(String(pendingLoginUser.username || ''), data.data.deviceToken);
           setDeviceVerifyVisible(false);
           completeLogin(pendingLoginUser, pendingIsViewOnly);
           message.warning('服务器未配置短信服务，本次已跳过新设备验证；配置阿里云短信后将自动恢复验证');

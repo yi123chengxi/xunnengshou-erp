@@ -277,11 +277,10 @@ router.post('/send-device-code', async (req: Request, res: Response) => {
           return;
         }
         codeStore.delete(phone);
-        // 跳过验证等同信任本次出口 IP 与本设备：否则未配置短信期间每次登录都会弹验证窗
-        const skipUser = String(req.body?.username || '').trim();
-        if (skipUser) await markIpTrusted(skipUser, req);
-        const skipDeviceToken = skipUser ? await issueDeviceToken(skipUser, req) : '';
-        res.json({ code: 0, data: { smsUnconfigured: true, deviceToken: skipDeviceToken }, message: '短信服务未配置（生产回退：跳过新设备验证）' });
+        // 安全加固：本端点登录前免鉴权且 IP 取自可伪造的代理头，跳过分支不得写任何信任记录、
+        // 不得签发设备凭证——否则匿名者可为任意 username 种 30 天可信 IP / 90 天设备凭证（账号接管辅助链）。
+        // 未配置短信时仅返回跳过标记，客户端回退「跳过本次验证」照旧；信任锚点只由真实短信校验通过建立。
+        res.json({ code: 0, data: { smsUnconfigured: true }, message: '短信服务未配置（生产回退：跳过新设备验证）' });
         return;
       }
       codeStore.set(phone, { code, expiresAt: now + 5 * 60_000, attempts: 0 });

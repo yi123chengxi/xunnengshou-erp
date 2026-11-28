@@ -350,6 +350,65 @@ export function mergeRegisteredUsersJson(existingJson: string, incomingJson: str
   } catch { return incomingJson; }
 }
 
+/** 注册表内解析归属主账号（沿 parentAccount 上溯，环/断链就地返回） */
+function registryRootOf(rows: Map<string, any>, username: string): string {
+  let cur = username;
+  const seen = new Set<string>();
+  for (let i = 0; i < 10 && !seen.has(cur); i++) {
+    seen.add(cur);
+    const h = rows.get(cur);
+    if (!h || h.isSubAccount !== true || !h.parentAccount) return cur;
+    const next = String(h.parentAccount);
+    if (!rows.has(next)) return cur;
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * registeredUsers 写入收口（P0 安全加固）：
+ * - 匿名：仅允许「新建行」（username 不在服务端存量），存量账号的任何修改（改密/_permTs/权限字段/状态）一律丢弃，
+ *   删除申报也不接受——阻断匿名经 PUT /dataset 重置任意账号密码/覆写角色权限；注册新号仍匿名可用（业务需要）。
+ * - 登录：仅本租户行（行 username=调用者本人/本行根账号=调用者 owner）可改；跨租户存量行丢弃（服务端版本保留）；
+ *   删除申报同样裁剪到本租户。
+ * 新建行准入（用户名长度/公司编号去重）仍由 filterRegisteredUsersCreations 承担，本函数只管「存量行修改权」。
+ */
+export function guardRegisteredUsersWrite(
+  incomingJson: string,
+  existingJson: string | null,
+  user: SyncUser | null,
+  removedNames: string[]
+): { cleanJson: string; cleanRemoved: string[]; dropped: number } {
+  const fallback = { cleanJson: incomingJson, cleanRemoved: user ? removedNames : [], dropped: 0 };
+  try {
+    const incoming = JSON.parse(incomingJson);
+    if (!Array.isArray(incoming)) return fallback;
+    const existing = new Map<string, any>();
+    if (existingJson) {
+      try {
+        const old = JSON.parse(existingJson);
+        if (Array.isArray(old)) old.forEach((u: any) => { if (u && u.username) existing.set(String(u.username), u); });
+      } catch { /* ignore */ }
+    }
+    const inTenant = (name: string): boolean => {
+      if (!user) return false;
+      if (name === user.username || name === user.owner) return true;
+      return registryRootOf(existing, name) === user.owner;
+    };
+    let dropped = 0;
+    const clean = incoming.filter((u: any) => {
+      if (!u || typeof u !== 'object' || !u.username) return true;
+      const name = String(u.username);
+      if (!existing.has(name)) return true; // 新建：匿名注册/租户内建号均放行，交后续准入校验
+      const ok = inTenant(name);
+      if (!ok) dropped++;
+      return ok;
+    });
+    const cleanRemoved = user ? removedNames.filter(n => inTenant(String(n))) : [];
+    return { cleanJson: JSON.stringify(clean), cleanRemoved, dropped };
+  } catch { return fallback; }
+}
+
 /**
  * 注册表新建行准入校验（服务端权威去重 + 用户名长度下限 + 公司编号唯一）：
  * 1) 服务端无同 username 的新行：用户名少于 MIN_USERNAME_LEN 位一律拒绝（注册/子账号/导入同口径）；

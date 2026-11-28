@@ -1,7 +1,10 @@
 import { Router, Request, Response } from 'express';
 import reconciliationService from '../../services/reconciliation.service';
 
+import { verifyJWT } from '../auth.routes';
 const router = Router();
+// 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
+router.use(verifyJWT);
 
 // 创建应付账单 (从收货单生成)
 router.post('/bills/generate/:receiptId', async (req: Request, res: Response) => {

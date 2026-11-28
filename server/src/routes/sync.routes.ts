@@ -13,7 +13,7 @@ import {
 import {
   attachSyncUser, currentSyncUser, requireSyncAuth, isKeyAllowed, filterMetaForUser,
   sanitizeRegisteredUsersJson, hashRegisteredUsersJson, hashPassword, mergeRegisteredUsersJson,
-  filterRegisteredUsersCreations, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
+  filterRegisteredUsersCreations, guardRegisteredUsersWrite, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
@@ -384,6 +384,17 @@ router.put('/dataset', async (req: Request, res: Response) => {
     if (key === 'registeredUsers') {
       const existing = await store.getDataset(key).catch(() => null);
       const existingJson = existing ? existing.dataset_json : null;
+      // P0 加固：写入收口——匿名仅可新建行；存量行的修改/删除申报必须登录且属同租户，
+      // 跨权限行被裁剪后服务端版本保留（合并层对 incoming 缺失行默认保留）
+      const writeGuard = guardRegisteredUsersWrite(
+        json, existingJson, user,
+        Array.isArray(req.body.removedIds) ? req.body.removedIds : []
+      );
+      if (writeGuard.dropped > 0) {
+        console.warn(`[sync] registeredUsers 越权写已裁剪 ${writeGuard.dropped} 行（user=${user ? user.username : '匿名'}）`);
+      }
+      json = writeGuard.cleanJson;
+      req.body.removedIds = writeGuard.cleanRemoved;
       // 删除墓碑：丢弃陈旧副本复活的已删账号行（username 命中墓碑且 _createTs 不晚于删除时刻）
       let deletedLedger: Record<string, number> = {};
       try {

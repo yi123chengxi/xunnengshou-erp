@@ -117,7 +117,7 @@ export async function fetchCertBatch(usernames: string[]): Promise<Record<string
   try {
     const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/status-batch`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
       body: JSON.stringify({ usernames: list }),
     });
     const j = await res.json();
@@ -131,7 +131,9 @@ export async function fetchCertBatch(usernames: string[]): Promise<Record<string
 export async function fetchCertStatus(username: string): Promise<CertInfo | null> {
   if (!username) return null;
   try {
-    const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/status?username=${encodeURIComponent(username)}`);
+    const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/status?username=${encodeURIComponent(username)}`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
+    });
     const j = await res.json();
     const info = j.code === 0 ? (j.data || null) : null;
     // 写入认证状态同步缓存（无记录记为空状态=未认证）
@@ -220,7 +222,7 @@ const EnterpriseCertModal: React.FC<{ open: boolean; onClose: () => void; onCert
       try {
         const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/face/describe`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
           body: JSON.stringify({ username, certifyId: faceRef.current.certifyId }),
         });
         const j = await res.json();
@@ -250,7 +252,7 @@ const EnterpriseCertModal: React.FC<{ open: boolean; onClose: () => void; onCert
       }
       const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/face/init`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         body: JSON.stringify({ username, metaInfo }),
       });
       const j = await res.json();
@@ -275,7 +277,7 @@ const EnterpriseCertModal: React.FC<{ open: boolean; onClose: () => void; onCert
     try {
       const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/face/describe`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         body: JSON.stringify({ username, certifyId: faceRef.current.certifyId }),
       });
       const j = await res.json();
@@ -295,7 +297,7 @@ const EnterpriseCertModal: React.FC<{ open: boolean; onClose: () => void; onCert
     try {
       const res = await fetch(`${ENTERPRISE_API_BASE}/enterprise/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         body: JSON.stringify({ username, ...values }),
       });
       const j = await res.json();

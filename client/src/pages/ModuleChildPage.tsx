@@ -20591,7 +20591,9 @@ const handleBatchAttrsConfirm = () => {
               const current = JSON.parse(localStorage.getItem(supplierKey) || '[]');
               localStorage.setItem(supplierKey, JSON.stringify([newSupplier, ...current]));
               // 自动生成合作邀约令牌
-              const token = Array.from({ length: 32 }, () => 'abcdef0123456789'[Math.floor(Math.random() * 16)]).join('');
+              const tokenBytes = new Uint8Array(16);
+              crypto.getRandomValues(tokenBytes);
+              const token = Array.from(tokenBytes, b => b.toString(16).padStart(2, '0')).join('');
               const username = localStorage.getItem('username') || 'admin';
               const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
               const currentUser = users.find((u: any) => u.username === username);

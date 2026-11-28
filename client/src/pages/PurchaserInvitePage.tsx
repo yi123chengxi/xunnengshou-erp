@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Button, Card, Descriptions, Result, Space, Typography } from 'antd';
 import { LinkOutlined, ShopOutlined } from '@ant-design/icons';
 import {
-  decodeInviteToken, savePendingInvite, resolveUserByCompanyNo,
+  decodeInviteToken, savePendingInvite, resolveUserByCompanyNo, verifyInviteToken,
 } from '../utils/cooperationInvite';
 import { INVITE_REGISTRY_KEY, findInviteRecord, rememberActiveInviteCode } from '../utils/inviteRegistry';
 import { mergeDatasetFromServer } from '../utils/serverSync';
@@ -24,11 +24,16 @@ const PurchaserInvitePage: React.FC = () => {
   const logged = !!localStorage.getItem('username');
   // 一次性邀约链接失效态：登记簿中该邀约码已被使用（同意/拒绝）
   const [expired, setExpired] = useState(false);
+  // 签名校验失败态：无签/坏签/旧版无签 token 一律无效（P1 加固：杜绝凭公司编号伪造邀约）
+  const [invalid, setInvalid] = useState(false);
 
   useEffect(() => {
     if (!payload) return;
     let alive = true;
     (async () => {
+      const sigOk = await verifyInviteToken(token || '');
+      if (!alive) return;
+      if (!sigOk) { setInvalid(true); return; }
       const code = (payload as any).code as string | undefined;
       if (code) {
         // 拉取最新登记簿（全局同步键）校验一次性邀约码是否已被消耗
@@ -45,12 +50,20 @@ const PurchaserInvitePage: React.FC = () => {
       }
     })();
     return () => { alive = false; };
-  }, [payload, navigate]);
+  }, [payload, navigate, token]);
 
   if (!payload) {
     return (
       <div style={{ minHeight: '100vh', background: '#f0f2f5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <Result status="warning" title="邀约链接无效" subTitle="链接可能已损坏，请联系供应商重新发送邀约链接" />
+      </div>
+    );
+  }
+
+  if (invalid) {
+    return (
+      <div style={{ minHeight: '100vh', background: '#f0f2f5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <Result status="error" title="邀约链接校验失败" subTitle="链接签名无效或已被篡改，请联系供应商重新生成邀约链接" />
       </div>
     );
   }

@@ -122,11 +122,11 @@ export function connectChatWS(): void {
     authenticated = false;
     lastServerAt = Date.now();
     reconnectDelay = 1000;
-    // 认证：发送用户名（与项目其他接口一致）
+    // 认证：发送用户名 + JWT（服务端验签且主体必须一致，P1 加固后不再只认自报用户名）
     // 子账号额外传入 parent_username，服务端用于 conv_id 归一化
     const isSub = localStorage.getItem('isSubAccount') === 'true';
     const parentUsername = isSub ? (localStorage.getItem('parentAccount') || '') : '';
-    ws!.send(JSON.stringify({ type: 'auth', username: currentUsername, parent_username: parentUsername }));
+    ws!.send(JSON.stringify({ type: 'auth', username: currentUsername, parent_username: parentUsername, token: localStorage.getItem('token') || '' }));
     // 心跳 + 存活检测：服务端每 30s 发 ping，超过 75s 未收到任何服务端消息判定半死连接，主动关闭触发重连
     heartbeatTimer = setInterval(() => {
       if (ws?.readyState === WebSocket.OPEN && connected && lastServerAt && Date.now() - lastServerAt > 75_000) {

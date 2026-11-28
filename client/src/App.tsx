@@ -32,7 +32,6 @@ const PurchaserSupplierList = React.lazy(() => import('./pages/PurchaserSupplier
 const PurchaserBillPage = React.lazy(() => import('./pages/PurchaserBillPage'));
 const PurchaserProfile = React.lazy(() => import('./pages/PurchaserProfile'));
 const CooperationConfirmPage = React.lazy(() => import('./pages/CooperationConfirmPage'));
-const PurchaserCooperationConfirmPage = React.lazy(() => import('./pages/PurchaserCooperationConfirmPage'));
 const PurchaserInvitePage = React.lazy(() => import('./pages/PurchaserInvitePage'));
 const WorkflowTemplatePage = React.lazy(() => import('./pages/production/WorkflowTemplatePage'));
 const JstPage = React.lazy(() => import('./pages/JstPage'));
@@ -425,8 +424,6 @@ function App() {
           <Route path="profile" element={<div style={{ padding: 24 }}><h2>企业信息</h2><p>加工厂企业资料维护</p></div>} />
         </Route>
 
-        {/* 采购商合作确认页面（独立页面，供应商邀约链接打开） */}
-        <Route path="/purchaser-cooperation-confirm/:token" element={<PurchaserCooperationConfirmPage />} />
 
         {/* 供应商邀约合作落地页（链接仅携带公司编号；已登录跳转供应商列表页弹窗受理） */}
         <Route path="/purchaser-invite/:token" element={<PurchaserInvitePage />} />

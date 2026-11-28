@@ -53,10 +53,11 @@ export const findUnusedInviteForCustomer = (supplierUsername: string, customerId
 
 export const createInviteRecord = (supplierUsername: string, customerId: string, customerName: string): InviteRecord => {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwx2356789';
+  // 加密安全随机（P2 加固：Math.random 可预测，邀约码可被离线枚举）
   const gen = () => {
-    let s = '';
-    for (let i = 0; i < 10; i++) s += chars.charAt(Math.floor(Math.random() * chars.length));
-    return s;
+    const a = new Uint8Array(10);
+    crypto.getRandomValues(a);
+    return Array.from(a, (b) => chars.charAt(b % chars.length)).join('');
   };
   const used = new Set(loadInviteRegistry().map(r => r.code));
   let code = gen();
@@ -81,8 +82,8 @@ export const markInviteUsed = (code: string, byUsername: string, byCompany: stri
   try { flushDatasetUpload(INVITE_REGISTRY_KEY, JSON.stringify(list)); } catch { /* ignore */ }
 };
 
-/** 生成客户级一次性邀约链接（复用既有自包含 token 编码，附加 code/客户标识字段） */
-export const buildCustomerInviteLink = (p: CustomerInvitePayload): string =>
+/** 生成客户级一次性邀约链接（服务端签名异步签发） */
+export const buildCustomerInviteLink = async (p: CustomerInvitePayload): Promise<string> =>
   buildInviteLink({ ...p } as CooperationInvitePayload);
 
 // ============ 受理消耗监听（事件驱动，不依赖受理页代码） ============

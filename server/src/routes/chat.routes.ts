@@ -1,7 +1,7 @@
 /**
  * 即时通讯 REST API
  * 供 WebSocket 不可用时降级使用，以及初始加载会话列表/历史消息
- * 认证方式：从 localStorage 存储的 username 识别当前用户（与项目其他接口一致）
+ * 认证方式：强制 JWT（安全加固：不再接受 query/header 自报用户名作为身份来源）
  */
 import { Router, Request, Response } from 'express';
 import {
@@ -21,11 +21,16 @@ import {
 } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
+import { verifyJWT } from './auth.routes';
 
 const router = Router();
+// 安全加固：聊天历史/会话含跨账号私信，匿名可读属 P1 泄露面
+router.use(verifyJWT);
 
-/** 从请求中获取当前用户名（query 或 header） */
+/** 从请求中获取当前用户名：JWT 主体优先（query/header 仅作兼容兜底） */
 function getUsername(req: Request): string {
+  const jwtName = String((req as any).user?.username || '');
+  if (jwtName) return jwtName;
   return (req.query.username as string) || req.headers['x-username'] as string || '';
 }
 

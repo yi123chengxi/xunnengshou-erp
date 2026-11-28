@@ -44,10 +44,14 @@ function isLocalDevOrigin(origin: string): boolean {
   }
 }
 
-function isAllowedOrigin(origin: string): boolean {
+function isAllowedOrigin(origin: string, req: Request): boolean {
   if (process.env.NODE_ENV !== 'production') return true; // 开发/自建环境保持宽松，避免本地调试被拦
   if (process.env.CORS_ALLOW_ANY === '1') return true; // 应急开关：白名单配错时可临时放开
-  if (origin === 'null') return true; // file:// 打印客户端（Electron）请求 Origin 为 null
+  // Origin: null 只放行打印客户端（Electron file://）与更新器实际调用的路径：
+  // 无条件放行 null 等于向任意 sandboxed iframe 开放跨域读权（P2 收紧）
+  if (origin === 'null') {
+    return req.path.startsWith('/print/') || req.path.startsWith('/api/print/') || req.path.startsWith('/downloads/');
+  }
   if (isLocalDevOrigin(origin)) return true;
   return envOrigins().includes(origin.replace(/\/$/, ''));
 }
@@ -60,7 +64,7 @@ export function corsGuard(req: Request, res: Response, next: NextFunction): void
   const origin = String(req.headers.origin || '');
   if (!origin) { next(); return; }
 
-  if (isAllowedOrigin(origin)) {
+  if (isAllowedOrigin(origin, req)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');

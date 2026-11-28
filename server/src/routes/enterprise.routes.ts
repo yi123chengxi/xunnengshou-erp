@@ -1,7 +1,8 @@
 /**
  * 企业认证路由（三要素核验 + 法人活体刷脸，服务端权威）
  *
- * POST /api/sms 同风格免鉴权（Web 登录不签发 JWT），靠限频+配额控成本：
+ * POST /api/sms 同风格限频+配额控成本，但身份强制 JWT（安全加固：认证提交/刷脸/撤销
+ *   均能改写企业权威状态，匿名可调属 P1 风险面；客户端调用侧已同步补 Bearer 头）：
  *   POST /verify          { username, companyName, creditCode, legalPerson, idCard } 提交认证
  *   GET  /status?username=              单账号认证状态（徽章展示）
  *   POST /status-batch    { usernames } 批量状态（对账单/列表徽章）
@@ -18,8 +19,11 @@ import { Router, Request, Response } from 'express';
 import { verifyThreeElements, getEnterpriseConfig, testEnterpriseConfig } from '../services/enterpriseVerify';
 import { initFaceVerify, describeFaceVerify } from '../services/aliyunFaceVerify';
 import { store } from '../database/store';
+import { verifyJWT } from './auth.routes';
 
 const router = Router();
+// 安全加固：企业认证状态机写入须登录（调用侧 EnterpriseCertModal/DevIntegrationSettings 已带 Bearer）
+router.use(verifyJWT);
 
 const nowStr = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const maskCode = (code: string) => (code && code.length >= 8 ? `${code.slice(0, 4)}********${code.slice(-4)}` : code);

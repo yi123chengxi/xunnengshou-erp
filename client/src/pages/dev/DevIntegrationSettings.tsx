@@ -29,7 +29,9 @@ const DevIntegrationSettings: React.FC = () => {
   const loadConfig = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/enterprise/config`);
+      const res = await fetch(`${API_BASE}/enterprise/config`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
+      });
       const json = await res.json();
       if (json.code === 0 && json.data) {
         const d = json.data as CfgState;
@@ -57,7 +59,7 @@ const DevIntegrationSettings: React.FC = () => {
       setSaving(true);
       const res = await fetch(`${API_BASE}/enterprise/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         body: JSON.stringify({ apiUrl: v.apiUrl?.trim(), appCode: v.appCode?.trim(), appKey: v.appKey?.trim(), appSecret: v.appSecret?.trim() }),
       });
       const json = await res.json();
@@ -83,7 +85,7 @@ const DevIntegrationSettings: React.FC = () => {
       setTestOut(null);
       const res = await fetch(`${API_BASE}/enterprise/config/test`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         // 用表单里"待保存"的 apiUrl/appCode 直接测试（未落库也能验证）
         body: JSON.stringify({
           companyName: tv.companyName?.trim(), creditCode: tv.creditCode?.trim(), legalPerson: tv.legalPerson?.trim(),

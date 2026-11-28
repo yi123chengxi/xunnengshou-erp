@@ -17,7 +17,9 @@
  *   快照读返回全量，写不限制发起方，保持行为 1:1；可见性收紧在客户端凭证谓词侧完成。
  */
 import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
 import { verifyJWT } from './auth.routes';
+import { getJwtSecret } from '../utils/jwtSecret';
 import { store } from '../database/store';
 import {
   listSupplierDirectory, listSupplierDirectoryKeys, upsertSupplierDirectoryRow, deleteSupplierDirectoryRow,
@@ -29,6 +31,38 @@ import { marketOwnerOf } from '../services/market-listings';
 const router = Router();
 
 const actorOf = (req: Request): string => String((req as any).user?.username || '');
+
+// ============ 邀约链接服务端签名（P1 加固） ============
+// 旧自包含 base64url token 无签名：拿到公司编号（注册表匿名可读）即可伪造邀约，
+// 去掉 code 字段还能绕过一次性登记簿。现签名键仅服务端持有：
+// 生成方（登录态）POST /invite-token 取带签 token；落地页（可未登录）GET /invite-verify 验签。
+const inviteHmac = (b64: string): string =>
+  crypto.createHmac('sha256', getJwtSecret() + ':invite').update(b64).digest('base64url');
+
+/** POST /api/cooperation/invite-token —— 签发带签邀约 token（须登录）；payload 必含公司编号 no；
+ *  code（一次性邀约码）可选：客户行级邀约携带，通用链接按产品语义可复用；防伪由签名承担 */
+router.post('/invite-token', verifyJWT, (req: Request, res: Response) => {
+  const p = req.body?.payload;
+  if (!p || typeof p !== 'object' || !String(p.no || '').trim()) {
+    res.status(400).json({ code: 400, message: '邀约载荷缺公司编号' });
+    return;
+  }
+  const payload: Record<string, any> = { v: 1, ...p, ts: Number(p.ts) || Date.now() };
+  const b64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  res.json({ code: 0, data: { token: `${b64}.${inviteHmac(b64)}` } });
+});
+
+/** GET /api/cooperation/invite-verify?token= —— 公开验签（落地页可能未登录）；无签/坏签/旧版无签 token 一律 valid=false */
+router.get('/invite-verify', (req: Request, res: Response) => {
+  const t = String(req.query.token || '');
+  const i = t.lastIndexOf('.');
+  if (i <= 0) { res.json({ code: 0, data: { valid: false } }); return; }
+  const b64 = t.slice(0, i);
+  const sig = t.slice(i + 1);
+  const expect = inviteHmac(b64);
+  const ok = sig.length === expect.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect));
+  res.json({ code: 0, data: { valid: ok } });
+});
 
 /** 行转记录：record_json 解析失败的行跳过（坏行不阻断整列表） */
 function rowsToRecords(rows: { record_json: string }[]): any[] {

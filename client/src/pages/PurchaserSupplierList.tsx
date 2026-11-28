@@ -41,6 +41,7 @@ import {
 import type { SupplierSummaryEntry } from '../utils/paySummary';
 import { writeProductList, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, declareShrink } from '../utils/serverSync';
+import { safeSetItem } from '../utils/storageQuota';
 import { fetchCustomerShared } from '../utils/customerApi';
 import {
   takePendingInvite, acceptCooperationInvite, rejectCooperationInvite, resolveUserByCompanyNo,
@@ -1620,6 +1621,8 @@ const PurchaserSupplierList: React.FC = () => {
       createdAt: now,
     });
     localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(cooperationTokens));
+    // 单令牌单独成键并上云（供应商异机确认必读）；不写则 /cooperation-confirm 链接跨浏览器取不到数据
+    safeSetItem(`cooperation_token_${token}`, JSON.stringify(cooperationTokens[cooperationTokens.length - 1]));
 
     // 2. 更新供应商状态为 pending
     const allData: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');

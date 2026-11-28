@@ -83,6 +83,21 @@ export interface StoreDriver {
 const DRIVER = String(process.env.DB_DRIVER || 'sqlite').toLowerCase();
 /** 底层驱动（回放任务直写用，不经兜底包装） */
 export const storeBase: StoreDriver = DRIVER === 'mysql' ? mysqlDriver : sqliteDriver;
+
+/**
+ * 历史脏数据归一化：updated_at 若为非数值（如文本日期），Math.max 会得 NaN，
+ * 绑定 NOT NULL 列直接失败 → 写入永远走兜底且回放永远失败（熔断反复打开）。
+ * 读路径统一归一为数值毫秒，脏行按 0 处理（任何新写入都能覆盖它）。
+ */
+function normalizeTs(v: any): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+function normalizeRow(row: DatasetRow | undefined): DatasetRow | undefined {
+  if (!row) return row;
+  const ts = normalizeTs(row.updated_at);
+  return ts === row.updated_at ? row : { ...row, updated_at: ts };
+}
 export const STORE_DRIVER = DRIVER === 'mysql' ? 'mysql' : 'sqlite';
 
 /**
@@ -94,7 +109,7 @@ export const STORE_DRIVER = DRIVER === 'mysql' ? 'mysql' : 'sqlite';
 export const store: StoreDriver = {
   ...storeBase,
   async getDataset(key) {
-    const row = await storeBase.getDataset(key);
+    const row = normalizeRow(await storeBase.getDataset(key));
     const wb = wbGet(key);
     if (!wb) return row;
     if (wb.tombstone) return row && row.updated_at > wb.updated_at ? row : undefined;
@@ -104,7 +119,7 @@ export const store: StoreDriver = {
     return row;
   },
   async getAllMeta() {
-    const rows = await storeBase.getAllMeta();
+    const rows = (await storeBase.getAllMeta()).map((r) => ({ ...r, updated_at: normalizeTs(r.updated_at) }));
     const wbList = wbAll();
     if (wbList.length === 0) return rows;
     const map = new Map<string, number>(rows.map((r) => [r.dataset_key, r.updated_at]));
@@ -116,20 +131,22 @@ export const store: StoreDriver = {
     return [...map.entries()].map(([dataset_key, updated_at]) => ({ dataset_key, updated_at }));
   },
   async forceUpsertDataset(key, json, owner, ts) {
+    // NaN/非数值 ts 会让 NOT NULL 绑定失败并触发熔断，落库前强制归一
+    const safeTs = Number.isFinite(Number(ts)) ? Number(ts) : Date.now();
     // 熔断打开期间不再白等 MySQL 写超时，直接落兜底
     if (!wbCircuitOpen()) {
       try {
-        await storeBase.forceUpsertDataset(key, json, owner, ts);
+        await storeBase.forceUpsertDataset(key, json, owner, safeTs);
         wbRemove(key);
         wbNoteWriteOk();
         return;
       } catch (err) {
-        wbPut(key, json, owner, ts);
+        wbPut(key, json, owner, safeTs);
         wbNoteWriteFailCircuit(key, err);
         return;
       }
     }
-    wbPut(key, json, owner, ts);
+    wbPut(key, json, owner, safeTs);
   },
   async deleteDataset(key) {
     if (!wbCircuitOpen()) {
