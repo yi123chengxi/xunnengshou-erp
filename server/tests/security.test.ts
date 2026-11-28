@@ -1,0 +1,383 @@
+/**
+ * 服务端安全回归集成测试（P2 任务17）
+ *
+ * 运行： npm test  （= node -r ./tests/env.js -r ts-node/register/transpile-only tests/security.test.ts）
+ * 方案： Node 内置 test runner + node:http（agent:false，Supertest 等价方案，零新增依赖）；临时 SQLite（env.js 设 DB_PATH）。
+ * 装置： 复刻 app.ts 的中间件/路由挂载，起真实 Express 于随机端口，种子账号落 registered_users 表 + registeredUsers 数据集。
+ *
+ * 覆盖规格 18 项：匿名注册提权、子账号越权改密、跨账号增删、settings/dev_/roles_ 键 ACL、聊天跨租户、
+ * 遗留接口下线、企业认证越权、私有图片、打印鉴权/跨租户投递/URL 白名单、pending 合作不授权、伪造邀约、
+ * 令牌吊销（禁用/改密）、XSS CSP、合法流程回归。
+ */
+import { test, before, after } from 'node:test';
+import http from 'node:http';
+import assert from 'node:assert';
+import express from 'express';
+import type { AddressInfo } from 'node:net';
+import bcrypt from 'bcryptjs';
+
+import { store } from '../src/database/store';
+import { upsertCoopApp } from '../src/database/cooperation-store';
+import { makeConvId } from '../src/ws/chat-store';
+import authRoutes from '../src/routes/auth.routes';
+import syncRoutes from '../src/routes/sync.routes';
+import chatRoutes from '../src/routes/chat.routes';
+import printRoutes from '../src/routes/print.routes';
+import imageRoutes from '../src/routes/image.routes';
+import enterpriseRoutes from '../src/routes/enterprise.routes';
+import cooperationRoutes from '../src/routes/cooperation.routes';
+
+// ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
+const PW = 'TestPass123';
+const A = 'alicemain';       // 主账号 A
+const A_SUB = 'alicesub1';   // A 的子账号
+const B = 'bobmain01';       // 主账号 B
+const C = 'carolmain';       // 无关主账号 C
+const D = 'daveowner';       // 用于「禁用后旧令牌失效」
+const E = 'eveowner1';       // 用于「改密后旧令牌失效」
+const NO_A = 'NOA0001', NO_B = 'NOB0002';
+const PNG_1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+let base = '';
+let server: any;
+let tokA = '', tokASub = '', tokB = '', tokC = '', tokDev = '';
+
+
+function buildApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+  // 与 app.ts 同口径的请求体解析器分级（T16）：专用路径先于全局命中
+  app.use('/api/print/render', express.json({ limit: '2mb' }));
+  app.use('/api/images', express.json({ limit: '24mb' }));
+  app.use(express.json({ limit: '20mb' }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use('/api/auth', authRoutes);
+  app.use('/api/sync', syncRoutes);
+  app.use('/api/chat', chatRoutes);
+  app.use('/api/print', printRoutes);
+  app.use('/api/images', imageRoutes);
+  app.use('/api/enterprise', enterpriseRoutes);
+  app.use('/api/cooperation', cooperationRoutes);
+  // P0 任务6：遗留 MySQL 业务接口统一下线（scenario 8）
+  const legacyGone = (label: string) => (_req: any, res: any) =>
+    res.status(410).json({ code: 410, message: `接口 ${label} 已永久下线` });
+  app.use('/api/customers', legacyGone('/api/customers'));
+  app.use('/api/suppliers', legacyGone('/api/suppliers'));
+  app.use('/api/finance/receivable', legacyGone('/api/finance/receivable'));
+  app.use('/api/finance/payable', legacyGone('/api/finance/payable'));
+  app.use((err: any, _req: any, res: any, _next: any) =>
+    res.status(err.status || 500).json({ code: err.status || 500, message: err.message }));
+  return app;
+}
+
+// HTTP 助手：用 node:http + agent:false + Connection:close，每请求即关连接，
+// 避免 fetch/undici 的 keep-alive 连接池挂留句柄阻止测试进程自然退出。
+function call(method: string, path: string, opts: { token?: string; body?: any } = {}): Promise<{ status: number; json: any; text: string; headers: { get: (k: string) => string } }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(base + path);
+    const bodyStr = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const headers: Record<string, string> = { Connection: 'close' };
+    if (bodyStr !== undefined) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = String(Buffer.byteLength(bodyStr)); }
+    if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
+    const req = http.request({ hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}`, method, headers, agent: false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const ct = String(res.headers['content-type'] || '');
+        const isJson = ct.includes('application/json');
+        let json: any = null;
+        if (isJson) { try { json = JSON.parse(raw); } catch { /* ignore */ } }
+        resolve({
+          status: res.statusCode || 0, json, text: isJson ? '' : raw,
+          headers: { get: (k: string) => { const v = res.headers[k.toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v || ''); } },
+        });
+      });
+    });
+    req.on('error', reject);
+    if (bodyStr !== undefined) req.write(bodyStr);
+    req.end();
+  });
+}
+const GET = (p: string, t?: string) => call('GET', p, { token: t });
+const POST = (p: string, body?: any, t?: string) => call('POST', p, { body, token: t });
+const PUT = (p: string, body?: any, t?: string) => call('PUT', p, { body, token: t });
+const DEL = (p: string, t?: string) => call('DELETE', p, { token: t });
+const putDataset = (key: string, value: any, token?: string) =>
+  PUT('/api/sync/dataset', { key, json: JSON.stringify(value), force: true, updatedAt: Date.now() }, token);
+
+async function login(username: string, password = PW): Promise<string> {
+  const r = await POST('/api/auth/login', { username, password });
+  assert.equal(r.status, 200, `登录 ${username} 应成功，实际 ${r.status} ${JSON.stringify(r.json)}`);
+  return r.json.data.token as string;
+}
+
+before(async () => {
+  const hash = await bcrypt.hash(PW, 10);
+  // registered_users 表：登录凭据 + status（active）
+  for (const u of [A, A_SUB, B, C, D, E]) {
+    await store.insertUser({
+      username: u, password: hash, role: 'user', company_name: u, contact_person: u,
+      phone: '', email: '', register_date: '2026-01-01', status: 'active',
+    });
+  }
+  // registeredUsers 数据集：companyNo（合作/邀约）+ 父子链（子账号归属）
+  await store.forceUpsertDataset('registeredUsers', JSON.stringify([
+    { username: A, passwordHash: hash, role: 'factory', companyName: 'A公司', companyNo: NO_A, status: 'active' },
+    { username: A_SUB, passwordHash: hash, role: 'factory', companyName: 'A公司', companyNo: NO_A, isSubAccount: true, parentAccount: A, status: 'active' },
+    { username: B, passwordHash: hash, role: 'supplier', companyName: 'B公司', companyNo: NO_B, status: 'active' },
+    { username: C, passwordHash: hash, role: 'purchaser', companyName: 'C公司', companyNo: 'NOC0003', status: 'active' },
+    { username: D, passwordHash: hash, role: 'factory', companyName: 'D公司', companyNo: 'NOD0004', status: 'active' },
+    { username: E, passwordHash: hash, role: 'factory', companyName: 'E公司', companyNo: 'NOE0005', status: 'active' },
+  ]), '', Date.now());
+  // A-B 会话种子（参与方仅 A、B）
+  await store.chatInsert({
+    id: 'seed-msg-1', conv_id: makeConvId(A, B), from_user: A, to_user: B,
+    content: 'hello', msg_type: 'text', conv_subject: '', created_at: Date.now(),
+  });
+
+  const app = buildApp();
+  server = app.listen(0);
+  await new Promise<void>((res) => server.once('listening', res));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  tokA = await login(A);
+  tokASub = await login(A_SUB);
+  tokB = await login(B);
+  tokC = await login(C);
+  const dr = await POST('/api/auth/dev-login', { username: process.env.DEV_ADMIN_USER, password: process.env.DEV_ADMIN_PASS });
+  assert.equal(dr.status, 200, `开发者登录应成功，实际 ${dr.status}`);
+  tokDev = dr.json.data.token;
+});
+
+after(async () => {
+  // 请求均用 agent:false + Connection:close（见 call），无 keep-alive 挂留连接，server.close() 可正常完成，
+  // 进程随 node:test 自然退出并由其设置退出码（失败=1）——不 force-exit，避免掩盖失败。
+  try { if (server) await new Promise<void>((res) => server.close(() => res())); } catch { /* ignore */ }
+});
+
+// ============ P0：身份与租户隔离 ============
+
+test('1. 匿名注册 role=dev 失败（清洗 + 登录角色兜底）', async () => {
+  const hacker = 'hackerdev1';
+  const w = await putDataset('registeredUsers', [
+    { username: A, companyNo: NO_A }, // 存量行（匿名不可改，仅新建行生效）
+    { username: hacker, password: 'HackPass123', role: 'dev', companyName: '黑司' },
+  ]);
+  assert.equal(w.status, 200, '匿名新建行应被受理（写入本身 200）');
+  // 回读：role 不得为 dev
+  const back = await GET('/api/sync/dataset?key=registeredUsers');
+  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
+  const row = (Array.isArray(rows) ? rows : []).find((u: any) => u.username === hacker);
+  assert.ok(row, '黑客行应已创建');
+  assert.notEqual(String(row.role), 'dev', 'role=dev 必须被清洗');
+  // 端到端：即便登录，也拿不到 dev 角色
+  const lr = await POST('/api/auth/login', { username: hacker, password: 'HackPass123' });
+  assert.equal(lr.status, 200);
+  assert.notEqual(lr.json.data.user.role, 'dev', '登录角色兜底：绝不产出 dev');
+});
+
+test('2. 匿名注册 isSubAccount/parentAccount 失败', async () => {
+  const hacker = 'hackerdev2';
+  await putDataset('registeredUsers', [
+    { username: hacker, password: 'HackPass123', role: 'user', isSubAccount: true, parentAccount: A },
+  ]);
+  const back = await GET('/api/sync/dataset?key=registeredUsers');
+  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
+  const row = (Array.isArray(rows) ? rows : []).find((u: any) => u.username === hacker);
+  assert.ok(row, '行应已创建');
+  assert.notEqual(row.parentAccount, A, '匿名不得把新账号挂到受害主账号下');
+  assert.notEqual(row.isSubAccount, true, '匿名不得自造子账号身份');
+  // 登录该账号，owner 不得解析为 A
+  const tk = await login(hacker, 'HackPass123');
+  const me = await GET('/api/auth/me', tk);
+  assert.notEqual(me.json.data.owner, A, 'owner 不得被伪造成受害主账号');
+});
+
+test('3. 子账号不能修改主账号密码（403）', async () => {
+  const r = await PUT(`/api/sync/users/${A}`, { password: 'Hacked123' }, tokASub);
+  assert.equal(r.status, 403, '子账号改主账号密码必须 403');
+});
+
+test('4. 用户 A 不能修改/删除用户 B（403）', async () => {
+  const upd = await PUT(`/api/sync/users/${B}`, { password: 'Hacked123' }, tokA);
+  assert.equal(upd.status, 403, 'A 改 B 密码必须 403');
+  const del = await DEL(`/api/sync/users/${B}`, tokA);
+  assert.equal(del.status, 403, '非 dev 删除账号必须 403');
+});
+
+test('5. 普通用户不能访问 /sync/settings/*（403）', async () => {
+  const g = await GET('/api/sync/settings/enterprise_app_secret', tokA);
+  assert.equal(g.status, 403, '普通用户读 settings 必须 403');
+  const p = await PUT('/api/sync/settings/enterprise_api_url', { value: 'http://evil' }, tokA);
+  assert.equal(p.status, 403, '普通用户写 settings 必须 403');
+});
+
+test('6. 普通用户不能写 dev_sub_accounts / 他人 roles_（403）', async () => {
+  const dev = await putDataset('dev_sub_accounts', [{ username: 'x', password: 'y', status: 'normal' }], tokA);
+  assert.equal(dev.status, 403, '普通用户写 dev_ 键必须 403');
+  const roles = await putDataset(`roles_${B}`, [{ role: 'admin' }], tokA);
+  assert.equal(roles.status, 403, '普通用户写他人 roles_ 必须 403');
+});
+
+test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {
+  const convAB = makeConvId(A, B);
+  const readC = await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokC);
+  assert.equal(readC.status, 403, 'C 读 A-B 会话必须 403');
+  const markC = await PUT(`/api/chat/messages/${encodeURIComponent(convAB)}/read`, {}, tokC);
+  assert.equal(markC.status, 403, 'C 标记 A-B 已读必须 403');
+  // 参与者可读
+  const readA = await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokA);
+  assert.equal(readA.status, 200, '参与方 A 应可读');
+  // 分流池：A 建池后，C 不得看到 A 的池
+  await POST('/api/chat/dispatch-pool', { members: [A] }, tokA);
+  const poolsC = await GET('/api/chat/dispatch-pools', tokC);
+  assert.equal(poolsC.status, 200);
+  const owners = (poolsC.json || []).map((p: any) => p.owner);
+  assert.ok(!owners.includes(A), 'C 不得枚举到 A 的分流池');
+});
+
+test('8. 遗留 MySQL 业务接口已下线（410）+ 他人私有客户键不可读（403）', async () => {
+  const cust = await GET('/api/customers', tokA);
+  assert.equal(cust.status, 410, '/api/customers 应 410 下线');
+  const sup = await GET('/api/suppliers', tokA);
+  assert.equal(sup.status, 410, '/api/suppliers 应 410 下线');
+  const recv = await GET('/api/finance/receivable', tokA);
+  assert.equal(recv.status, 410, '/api/finance/receivable 应 410 下线');
+  // 严格私有键：A 不得读 B 的 customers_
+  const crossKey = await GET(`/api/sync/dataset?key=customers_${B}`, tokA);
+  assert.equal(crossKey.status, 403, 'A 读 B 的 customers_ 必须 403');
+});
+
+test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
+  const r = await POST('/api/enterprise/verify', {
+    username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',
+    legalPerson: '张三', idCard: '310101199001011234',
+  }, tokA);
+  assert.equal(r.status, 403, 'A 为 B 提交企业认证必须 403');
+});
+
+// ============ P1：图片 / 打印 / XSS ============
+
+let uploadedImageId = '';
+test('10. 匿名不能访问私有图片（401），他租户不可读（403/404），本人可读（200）', async () => {
+  const up = await POST('/api/images', { dataUrl: PNG_1x1, name: 'priv', public: false }, tokA);
+  assert.equal(up.status, 200, `A 上传图片应成功：${JSON.stringify(up.json)}`);
+  uploadedImageId = up.json.data.id;
+  const anon = await GET(`/api/images/${uploadedImageId}/content`);
+  assert.equal(anon.status, 401, '匿名访问私有图必须 401');
+  const other = await GET(`/api/images/${uploadedImageId}/content`, tokB);
+  assert.ok(other.status === 403 || other.status === 404, `他租户访问私有图应 403/404，实际 ${other.status}`);
+  const owner = await GET(`/api/images/${uploadedImageId}/content`, tokA);
+  assert.equal(owner.status, 200, '本人应可读取私有图');
+  assert.match(owner.headers.get('cache-control') || '', /private/i, '私有图响应须 Cache-Control: private');
+});
+
+test('11. /print/render 未登录返回 401', async () => {
+  const r = await POST('/api/print/render', { html: '<b>x</b>' });
+  assert.equal(r.status, 401, '匿名 print/render 必须 401');
+});
+
+test('12. 用户 A 不能向用户 B 的打印客户端投递任务（403）', async () => {
+  const r = await POST('/api/print/job', { username: B, type: 'url', content: 'http://127.0.0.1/api/print/render/x' }, tokA);
+  assert.equal(r.status, 403, '跨租户投递打印任务必须 403');
+});
+
+test('13. 打印 URL 拒绝 file:/javascript:/私网/未授权域名（400）', async () => {
+  for (const bad of ['file:///etc/passwd', 'javascript:alert(1)', 'http://10.0.0.1/api/print/render/x', 'http://169.254.169.254/latest/meta-data/', 'https://evil.example.com/api/print/render/x']) {
+    const r = await POST('/api/print/job', { type: 'url', content: bad }, tokA);
+    assert.equal(r.status, 400, `非法打印 URL 应 400：${bad}（实际 ${r.status}）`);
+  }
+});
+
+test('17. XSS：打印渲染响应带 CSP script-src none + nosniff（脚本不被执行）', async () => {
+  const r = await POST('/api/print/render', { html: '<script>alert(1)</script><b>标题</b>' }, tokA);
+  assert.equal(r.status, 200);
+  const url = new URL(r.json.data.url);
+  const got = await call('GET', `${url.pathname}${url.search}`);
+  assert.equal(got.status, 200, '合法签名 URL 应取回渲染内容');
+  const csp = got.headers.get('content-security-policy') || '';
+  assert.match(csp, /script-src 'none'/, 'CSP 必须含 script-src \'none\'');
+  assert.equal(got.headers.get('x-content-type-options'), 'nosniff', '须带 nosniff');
+});
+
+// ============ P0：合作握手 / 邀约 ============
+
+test('14. 仅 pending 合作申请不能授权跨租户写；approved 后可写', async () => {
+  const key = `purchaser_bills_${B}`;
+  // 种子：A(采购)-B(供应) 的 pending 申请
+  await upsertCoopApp('appkey-ab-1', A, B, 'pending', JSON.stringify({
+    type: 'cooperation', status: 'pending', purchaserUsername: A, supplierUsername: B, purchaserNo: NO_A, targetSupplierNo: NO_B,
+  }), Date.now());
+  const denied = await putDataset(key, [{ id: 'bill1', amount: 1 }], tokA);
+  assert.equal(denied.status, 403, 'pending 状态下跨租户写必须 403');
+  // 对方确认 approved 后，同键可写
+  await upsertCoopApp('appkey-ab-1', A, B, 'approved', JSON.stringify({
+    type: 'cooperation', status: 'approved', purchaserUsername: A, supplierUsername: B, purchaserNo: NO_A, targetSupplierNo: NO_B,
+  }), Date.now());
+  const allowed = await putDataset(key, [{ id: 'bill1', amount: 1 }], tokA);
+  assert.equal(allowed.status, 200, 'approved 后合法跨租户写应成功');
+  assert.equal(allowed.json.saved, true);
+});
+
+test('15. 伪造邀约：不能为他人公司编号签发 invite-token（403）', async () => {
+  const r = await POST('/api/cooperation/invite-token', { payload: { no: NO_B } }, tokA);
+  assert.equal(r.status, 403, 'A 不得为 B 的公司编号签发邀约');
+  // 为本人公司编号签发应成功
+  const ok = await POST('/api/cooperation/invite-token', { payload: { no: NO_A } }, tokA);
+  assert.equal(ok.status, 200, '为本人公司编号签发应成功');
+  assert.ok(ok.json.data.token, '应返回带签 token');
+});
+
+// ============ P2：令牌吊销 ============
+
+test('16. 禁用账号 / 改密后旧 JWT 失效（401）', async () => {
+  // 禁用 D
+  const tokD = await login(D);
+  assert.equal((await GET('/api/auth/me', tokD)).status, 200, '禁用前 D 令牌可用');
+  const dis = await PUT(`/api/sync/users/${D}`, { status: 'disabled' }, tokDev);
+  assert.equal(dis.status, 200, 'dev 停用 D 应成功');
+  assert.equal((await GET('/api/auth/me', tokD)).status, 401, '禁用后旧令牌必须 401');
+  const relog = await POST('/api/auth/login', { username: D, password: PW });
+  assert.equal(relog.status, 403, '被禁用账号不得再登录');
+
+  // 改密 E
+  const tokE = await login(E);
+  assert.equal((await GET('/api/auth/me', tokE)).status, 200, '改密前 E 令牌可用');
+  const chg = await PUT(`/api/sync/users/${E}`, { password: 'BrandNewPass1' }, tokDev);
+  assert.equal(chg.status, 200, 'dev 改 E 密码应成功');
+  assert.equal((await GET('/api/auth/me', tokE)).status, 401, '改密后旧令牌必须 401');
+  assert.equal((await POST('/api/auth/login', { username: E, password: PW })).status, 401, '旧密码不得再登录');
+  assert.equal((await POST('/api/auth/login', { username: E, password: 'BrandNewPass1' })).status, 200, '新密码应可登录');
+});
+
+// ============ 合法流程回归 ============
+
+test('18. 合法登录/本人数据写/打印渲染/聊天收发 仍可用', async () => {
+  // 登录 + me
+  const me = await GET('/api/auth/me', tokA);
+  assert.equal(me.status, 200);
+  assert.equal(me.json.data.username, A);
+  // 本人私有键可写
+  const own = await putDataset(`customers_${A}`, [{ id: 'c1', name: '客户1' }], tokA);
+  assert.equal(own.status, 200, 'A 写本人 customers_ 应成功');
+  assert.equal(own.json.saved, true);
+  // 打印渲染 + 取回
+  const rr = await POST('/api/print/render', { html: '<b>单据</b>' }, tokA);
+  assert.equal(rr.status, 200);
+  const u = new URL(rr.json.data.url);
+  assert.equal((await call('GET', `${u.pathname}${u.search}`)).status, 200);
+  // 打印任务：合法 URL 通过鉴权/租户/白名单校验，仅因无在线客户端返回 503
+  const job = await POST('/api/print/job', { type: 'url', content: rr.json.data.url }, tokA);
+  assert.equal(job.status, 503, '无在线打印客户端时应 503（说明已通过前置校验）');
+  // 聊天：A 发给 B，A 可读会话
+  const convAB = makeConvId(A, B);
+  const send = await POST('/api/chat/messages', { to: B, content: '在吗' }, tokA);
+  assert.equal(send.status, 200, 'A 给 B 发消息应成功');
+  assert.equal((await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokA)).status, 200);
+  // 图片清理（同时验证 DELETE 本人图片可用）
+  if (uploadedImageId) {
+    const del = await DEL(`/api/images/${uploadedImageId}`, tokA);
+    assert.equal(del.status, 200, '本人删除图片应成功');
+  }
+});

@@ -35,7 +35,7 @@ setInterval(() => {
       jobs.delete(id);
     }
   }
-}, CLEANUP_INTERVAL);
+}, CLEANUP_INTERVAL).unref?.(); // 后台清理定时器不应阻止进程优雅退出（与 print.routes/security 等一致；生产由 HTTP/WS server 维持存活）
 
 /** 创建打印任务 */
 export function createJob(params: {

@@ -8,11 +8,14 @@ import path from 'path';
 import fs from 'fs';
 
 const DATA_DIR = path.join(__dirname, '../../data');
-const DB_PATH = path.join(DATA_DIR, 'factory.db');
+// P2 任务17：DB_PATH 可由环境变量覆盖（集成测试指向临时 SQLite，避免污染真实 server/data/factory.db）；
+// 未设置时沿用默认路径，生产行为完全不变。
+const DB_PATH = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.join(DATA_DIR, 'factory.db');
 
-// 确保 data 目录存在
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+// 确保数据库所在目录存在
+const DB_DIR = path.dirname(DB_PATH);
+if (!fs.existsSync(DB_DIR)) {
+  fs.mkdirSync(DB_DIR, { recursive: true });
 }
 
 const db: InstanceType<typeof Database> = new Database(DB_PATH);
