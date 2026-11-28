@@ -39,7 +39,11 @@ const actorOf = (req: Request): string => String((req as any).user?.username || 
 const inviteHmac = (b64: string): string =>
   crypto.createHmac('sha256', getJwtSecret() + ':invite').update(b64).digest('base64url');
 
-/** 校验邀约 token：服务端签名有效，且 token 内公司编号 === 目标供应商公司编号（受理时随申请回传）。
+/** 邀约 token 有效期（30 天）：产品语义为可复用通用链接（见 /invite-token 注释），故不设一次性 usedAt；
+ *  但超期 token 一律失效，限制链接泄露后的可重放窗口（到期需重新生成）。 */
+const INVITE_TOKEN_TTL_MS = 30 * 24 * 3600_000;
+
+/** 校验邀约 token：服务端签名有效、token 内公司编号 === 目标供应商公司编号（受理时随申请回传）、且未超期。
  *  用于 push 放行「邀约受理」的 approved，替代此前对 supplierInitiated/canDirectApprove 等客户端可控字段的信任。 */
 const verifyInviteTokenForSupplier = (token: string, supplierNo: string): boolean => {
   const t = String(token || '');
@@ -54,7 +58,11 @@ const verifyInviteTokenForSupplier = (token: string, supplierNo: string): boolea
   if (!sigOk) return false;
   try {
     const payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
-    return String(payload?.no || '').trim() === String(supplierNo).trim();
+    if (String(payload?.no || '').trim() !== String(supplierNo).trim()) return false;
+    // P0 任务8：有效期校验——ts 缺失或超过 TTL 一律失效
+    const ts = Number(payload?.ts) || 0;
+    if (!ts || Date.now() - ts > INVITE_TOKEN_TTL_MS) return false;
+    return true;
   } catch { return false; }
 };
 
@@ -153,7 +161,10 @@ export const rootOfAccount = (idx: CompanyIndex, un: string): string => {
   return s ? (idx.rootOf.get(s) || s) : '';
 };
 
-const HANDSHAKE_STATUS = new Set(['pending', 'approved']);
+// P0 任务8：仅 approved（对方已确认）才构成可用于跨租户写入的握手凭证。
+// pending 只是「待对方处理」的申请，绝不可作为写授权——否则任意登录者建一条 pending 申请
+// 即可经 hasCooperationRelation 向他人财务/目录键注入数据。pending 仅供 snapshot 查看待处理申请。
+const HANDSHAKE_STATUS = new Set(['approved']);
 
 /**
  * 握手凭证判定：是否存在 (purchaser, supplier) 这一对的未作废合作申请。
@@ -287,15 +298,21 @@ async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPu
   await migrateSuppliers(owner);
   await migrateBound(owner);
   await migrateApps();
-  const [sup, bound, apps] = await Promise.all([
+  const [sup, bound, apps, idx] = await Promise.all([
     listSupplierDirectory(owner),
     listBoundPurchasers(owner),
     listAllCoopApps(),
+    companyIndex(),
   ]);
-  return { suppliers: rowsToRecords(sup), boundPurchasers: rowsToRecords(bound), applications: rowsToRecords(apps) };
+  // P0 任务8：合作申请仅返回与本租户相关的行（本人作为采购商或供应商一方，子账号经 rootOf 归一到主账号），
+  // 不再把全站合作申请下发给任意登录者（杜绝枚举他司合作关系/公司编号）
+  const ownerRoot = rootOfAccount(idx, owner) || owner;
+  const applications = rowsToRecords(apps).filter((a: any) =>
+    rootOfAccount(idx, a?.purchaserUsername) === ownerRoot || rootOfAccount(idx, a?.supplierUsername) === ownerRoot);
+  return { suppliers: rowsToRecords(sup), boundPurchasers: rowsToRecords(bound), applications };
 }
 
-/** GET /api/cooperation/snapshot —— 拉取本人供应商目录 + 已绑定采购商 + 全量合作申请（首访自动迁移旧键） */
+/** GET /api/cooperation/snapshot —— 拉取本人供应商目录 + 已绑定采购商 + 本租户相关合作申请（首访自动迁移旧键） */
 router.get('/snapshot', verifyJWT, async (req: Request, res: Response) => {
   try {
     const owner = await marketOwnerOf(actorOf(req));
