@@ -17,7 +17,7 @@ import {
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
-import { requireDev, requireSelfOrDev } from './auth.routes';
+import { requireDev, requireExactSelfOrDev, requireTenantManagerOrDev, validatePasswordPolicy, verifyStoredPassword, auditAuth } from './auth.routes';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
@@ -746,8 +746,8 @@ router.get('/users', requireSyncAuth, requireDev, async (_req: Request, res: Res
   }
 });
 
-/** 获取单个用户（本人或 dev） */
-router.get('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Request, res: Response) => {
+/** 获取单个用户（严格本人或 dev） */
+router.get('/users/:username', requireSyncAuth, requireExactSelfOrDev, async (req: Request, res: Response) => {
   try {
     const user = await store.getUser(req.params.username);
     if (!user) { res.status(404).json({ error: 'user not found' }); return; }
@@ -774,27 +774,63 @@ router.post('/users', requireSyncAuth, requireDev, async (req: Request, res: Res
       return;
     }
     res.json({ created: true });
+    auditAuth('user_create', String((req as any).user?.username || 'dev'), String(username), 'dev-backend');
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-/** 更新用户（本人或 dev；非 dev 仅允许改自己密码） */
-router.put('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Request, res: Response) => {
+/** 更新用户（P0 任务3）：dev 任意；本人改密须严格等于自己 + 旧密码 + 密码策略；
+ *  主账号可重置本租户子账号密码/停用（处理内用 companyIndex 校验目标确属本租户）；子账号绝不可触达主账号或兄弟账号。 */
+router.put('/users/:username', requireSyncAuth, requireTenantManagerOrDev, async (req: Request, res: Response) => {
   try {
-    const { password, role, company_name, contact_person, phone, email, status } = req.body;
-    // 非 dev 仅允许修改本人密码：请求体除 password/username 外出现任何字段（角色/状态/公司名/联系人/电话/邮箱等）一律 403。
-    // 与提交说明「仅可改自己密码」一致；子账号经 requireSelfOrDev 的 owner 命中主账号时也只能改密码，不得改主账号资料。
     const me = currentSyncUser(req);
-    if (me?.role !== 'dev') {
-      const bodyObj = (req.body || {}) as Record<string, any>;
-      const extra = Object.keys(bodyObj).filter(k => k !== 'password' && k !== 'username' && bodyObj[k] !== undefined);
-      if (extra.length) {
-        res.status(403).json({ error: 'forbidden: 非开发者仅可修改本人密码' });
-        return;
+    const target = String(req.params.username || '');
+    const bodyObj = (req.body || {}) as Record<string, any>;
+    const isDev = me?.role === 'dev';
+    const isSelf = !!me && target === me.username;
+
+    if (!isDev) {
+      // 非 dev 只接受 password/status/oldPassword/username 字段（角色/公司名/联系人等仅 dev 可改）
+      const extra = Object.keys(bodyObj).filter(k => !['password', 'status', 'oldPassword', 'username'].includes(k) && bodyObj[k] !== undefined);
+      if (extra.length) { res.status(403).json({ error: 'forbidden: 非开发者仅可修改密码（主账号可另停用本租户子账号）' }); return; }
+      if (bodyObj.password === undefined && bodyObj.status === undefined) { res.status(400).json({ error: '无可更新字段' }); return; }
+      if (isSelf) {
+        // 本人改密：必须提供并校验旧密码 + 新密码符合策略；不得改自身状态
+        if (bodyObj.status !== undefined) { res.status(403).json({ error: 'forbidden: 不能修改本人状态' }); return; }
+        if (bodyObj.password === undefined) { res.status(400).json({ error: '缺少新密码' }); return; }
+        if (!(await verifyStoredPassword(target, String(bodyObj.oldPassword || '')))) {
+          auditAuth('password_change_self_rejected_oldpwd', me?.username || '匿名', target);
+          res.status(403).json({ error: '旧密码不正确' }); return;
+        }
+        const policy = validatePasswordPolicy(String(bodyObj.password), target);
+        if (!policy.ok) { res.status(400).json({ error: policy.message }); return; }
+      } else {
+        // 主账号管理子账号：校验目标确属本租户（rootOfAccount(target)===owner），否则 403
+        const idx = await companyIndex();
+        if (rootOfAccount(idx, target) !== (me?.owner || me?.username)) {
+          res.status(403).json({ error: 'forbidden: 仅可管理本租户子账号' }); return;
+        }
+        if (bodyObj.password !== undefined) {
+          const policy = validatePasswordPolicy(String(bodyObj.password), target);
+          if (!policy.ok) { res.status(400).json({ error: policy.message }); return; }
+        }
       }
     }
-    await store.updateUser({ password: password ? await hashPassword(String(password)) : null, role: role || null, company_name: company_name || null, contact_person: contact_person || null, phone: phone || null, email: email || null, status: status || null }, req.params.username);
+
+    await store.updateUser({
+      password: bodyObj.password ? await hashPassword(String(bodyObj.password)) : null,
+      role: isDev ? (bodyObj.role || null) : null,
+      company_name: isDev ? (bodyObj.company_name || null) : null,
+      contact_person: isDev ? (bodyObj.contact_person || null) : null,
+      phone: isDev ? (bodyObj.phone || null) : null,
+      email: isDev ? (bodyObj.email || null) : null,
+      status: (isDev || !isSelf) ? (bodyObj.status || null) : null,
+    }, target);
+    auditAuth(
+      bodyObj.password ? (isSelf ? 'password_change_self' : (isDev ? 'password_change_dev' : 'password_reset_by_manager')) : 'status_change_by_manager',
+      me?.username || '匿名', target, isDev ? 'dev' : (isSelf ? 'self+oldpwd' : 'tenant-manager')
+    );
     res.json({ updated: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -805,6 +841,7 @@ router.put('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Re
 router.delete('/users/:username', requireSyncAuth, requireDev, async (req: Request, res: Response) => {
   try {
     await store.deleteUser(req.params.username);
+    auditAuth('user_delete', String((req as any).user?.username || 'dev'), String(req.params.username), 'dev-backend');
     res.json({ deleted: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });

@@ -66,6 +66,61 @@ export function requireSelfOrDev(req: Request, res: Response, next: NextFunction
   next();
 }
 
+/** 严格本人或开发者（P0 任务3）：target 必须严格等于令牌本人 username（不含 owner），dev 放行任意目标。
+ *  用于改密/读取本人凭据等最敏感操作——杜绝子账号经 requireSelfOrDev 的 owner 命中重置主账号密码。 */
+export function requireExactSelfOrDev(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).user as JWTPayload | undefined;
+  if (!user) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+  if (user.role === 'dev') { next(); return; }
+  const target = String(req.params?.username || req.body?.username || '').trim();
+  if (!target) { res.status(400).json({ code: 400, message: '缺少目标账号' }); return; }
+  if (target !== user.username) { res.status(403).json({ code: 403, message: '无权操作他人账号' }); return; }
+  next();
+}
+
+/** 本租户主账号或开发者（P0 任务3）：dev 放行；目标为本人放行；调用者为主账号（username===owner）放行
+ *  （目标是否确属本租户由处理内用 companyIndex 校验）；子账号访问非本人一律 403。
+ *  用于「主账号管理本租户子账号」场景（如管理员重置子账号密码/停用），子账号绝不可经此触达主账号或兄弟账号。 */
+export function requireTenantManagerOrDev(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).user as JWTPayload | undefined;
+  if (!user) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+  if (user.role === 'dev') { next(); return; }
+  const target = String(req.params?.username || req.body?.username || '').trim();
+  if (!target) { res.status(400).json({ code: 400, message: '缺少目标账号' }); return; }
+  if (target === user.username) { next(); return; }
+  const isMainAccount = !user.owner || user.username === user.owner;
+  if (isMainAccount) { next(); return; }
+  res.status(403).json({ code: 403, message: '子账号无权操作他人账号' });
+}
+
+/** 服务端密码策略：≥8 位且 ≤128 位、同时含字母与数字、不得等于或包含用户名。改密/建号统一口径。 */
+export function validatePasswordPolicy(password: string, username: string): { ok: boolean; message: string } {
+  const p = String(password || '');
+  if (p.length < 8) return { ok: false, message: '密码至少 8 位' };
+  if (p.length > 128) return { ok: false, message: '密码过长（最多 128 位）' };
+  if (!/[A-Za-z]/.test(p) || !/[0-9]/.test(p)) return { ok: false, message: '密码须同时包含字母和数字' };
+  const un = String(username || '').trim().toLowerCase();
+  if (un && (p.toLowerCase() === un || p.toLowerCase().includes(un))) return { ok: false, message: '密码不得包含用户名' };
+  return { ok: true, message: '' };
+}
+
+/** 校验 registered_users 表中的存量密码（兼容 bcrypt 哈希与历史明文）：本人改密时验证旧密码用。 */
+export async function verifyStoredPassword(username: string, candidate: string): Promise<boolean> {
+  try {
+    const u = await store.getUser(username) as { password?: string } | undefined;
+    if (!u) return false;
+    const stored = String(u.password || '');
+    if (!stored) return false;
+    if (/^\$2[aby]\$/.test(stored)) return await bcrypt.compare(String(candidate || ''), stored);
+    return stored === String(candidate || '');
+  } catch { return false; }
+}
+
+/** 鉴权敏感操作审计日志（结构化，落 pm2/server 日志）：改密/停用/删除/角色变更等留痕。 */
+export function auditAuth(action: string, actor: string, target: string, detail = ''): void {
+  console.warn(`[audit][auth] action=${action} actor=${actor} target=${target}${detail ? ' detail=' + detail : ''} ts=${new Date().toISOString()}`);
+}
+
 // ============ 签发 JWT ============
 function signToken(username: string, role: string, owner?: string): string {
   return jwt.sign({ username, role, owner: owner || username }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
