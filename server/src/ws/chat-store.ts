@@ -4,6 +4,7 @@
  * 租户隔离：会话以参与双方为边界，分流池以池主（租户）为边界
  */
 import { store } from '../database/store';
+import { resolveCompanyRoot } from '../services/storageUsage';
 import crypto from 'crypto';
 
 // ============ 类型定义 ============
@@ -88,6 +89,48 @@ export async function getHistory(convId: string, before?: number, limit = 50): P
   const ts = before || Date.now() + 1;
   const rows = await store.chatHistory(convId, ts, limit);
   return (rows as ChatMessage[]).reverse();
+}
+
+/** 历史拉取单页上限（P0 任务4）：REST/WS 两通道统一夹制，防超大 limit 拖库 */
+export const MAX_HISTORY_LIMIT = 100;
+
+/** 夹制分页参数：limit ∈ [1,100]（默认 50）；before 必须为合法正整数时间戳否则视为 undefined */
+export function clampHistoryPaging(before: any, limit: any): { before?: number; limit: number } {
+  const b = before === undefined || before === null || before === '' ? undefined : Number(before);
+  const beforeOk = b !== undefined && Number.isFinite(b) && b > 0 ? b : undefined;
+  let l = Number(limit);
+  if (!Number.isFinite(l) || l <= 0) l = 50;
+  return { before: beforeOk, limit: Math.min(Math.floor(l), MAX_HISTORY_LIMIT) };
+}
+
+/**
+ * 会话访问校验（P0 任务4：修复聊天记录跨租户读取）：判断 actor 是否为 convId 会话的参与方。
+ * 参与关系以服务端 chat_messages 真值为准——取该会话消息的 from_user/to_user，各自用
+ * resolveCompanyRoot 归一到公司主账号（子账号→主账号，60s 缓存）；actor 本人或其公司主账号
+ * 命中任一参与方即视为合法。主账号、本租户子账号、以主账号建立会话的子账号均可访问；其他公司一律拒绝。
+ * 空会话（尚无消息）无内容可泄露，放行以支持「点开新会话」首屏拉取；异常一律 fail-closed。
+ * REST 历史读取/标记已读与 WS get_history/mark_read 共用此函数，口径一致。
+ */
+export async function canAccessConversation(actorUsername: string, convId: string): Promise<boolean> {
+  const actor = String(actorUsername || '').trim();
+  if (!actor || !convId) return false;
+  try {
+    const rows = await store.chatHistory(convId, Date.now() + 1, MAX_HISTORY_LIMIT) as any[];
+    if (!rows || rows.length === 0) return true; // 空会话：无内容可泄露，放行首屏
+    const participants = new Set<string>();
+    for (const r of rows) {
+      if (r && r.from_user) participants.add(String(r.from_user));
+      if (r && r.to_user) participants.add(String(r.to_user));
+    }
+    if (participants.has(actor)) return true; // 本人就是收发方
+    const myRoot = (await resolveCompanyRoot(actor)) || actor;
+    for (const p of participants) {
+      if (((await resolveCompanyRoot(p)) || p) === myRoot) return true; // 同公司（主/子账号归一）
+    }
+    return false;
+  } catch {
+    return false; // fail-closed
+  }
 }
 
 /** 获取用户总未读数 */

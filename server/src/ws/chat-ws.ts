@@ -20,7 +20,7 @@ import { Server as HTTPServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../utils/jwtSecret';
-import { saveMessage, markConvRead, makeConvId, getHistory, getDispatchPool, findPoolOwnerForUser, savePendingMessage, getPendingMessages, deletePendingMessage } from './chat-store';
+import { saveMessage, markConvRead, makeConvId, getHistory, getDispatchPool, findPoolOwnerForUser, savePendingMessage, getPendingMessages, deletePendingMessage, canAccessConversation, clampHistoryPaging } from './chat-store';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 
 // ============ 连接管理 ============
@@ -361,6 +361,11 @@ export function initChatWebSocket(server: HTTPServer) {
       if (msg.type === 'mark_read') {
         const { convId } = msg;
         if (!convId) return;
+        // P0 任务4：参与方校验，防跨租户抹除他人会话未读状态
+        if (!(await canAccessConversation(meta.username, convId))) {
+          ws.send(JSON.stringify({ type: 'error', message: '无权访问该会话', convId }));
+          return;
+        }
         await markConvRead(convId, meta.username);
         return;
       }
@@ -380,7 +385,13 @@ export function initChatWebSocket(server: HTTPServer) {
       if (msg.type === 'get_history') {
         const { convId, before, limit } = msg;
         if (!convId) return;
-        const messages = await getHistory(convId, before, limit || 50);
+        // P0 任务4：参与方校验 + 分页夹制（limit≤100、before 合法），与 REST 同口径
+        if (!(await canAccessConversation(meta.username, convId))) {
+          ws.send(JSON.stringify({ type: 'history', convId, messages: [], denied: true }));
+          return;
+        }
+        const paged = clampHistoryPaging(before, limit);
+        const messages = await getHistory(convId, paged.before, paged.limit);
         ws.send(JSON.stringify({
           type: 'history',
           convId,

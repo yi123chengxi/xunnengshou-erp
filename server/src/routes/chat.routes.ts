@@ -18,6 +18,8 @@ import {
   getDispatchPool,
   setDispatchPool,
   getAllDispatchPools,
+  canAccessConversation,
+  clampHistoryPaging,
 } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
@@ -57,8 +59,9 @@ router.get('/messages/:convId', async (req: Request, res: Response) => {
     const username = getUsername(req);
     if (!username) { res.status(401).json({ error: '未认证' }); return; }
     const { convId } = req.params;
-    const before = req.query.before ? Number(req.query.before) : undefined;
-    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    // P0 任务4：仅会话参与方（本人/本租户主账号或子账号）可读历史，杜绝跨租户枚举 convId 拉取他人私信
+    if (!(await canAccessConversation(username, convId))) { res.status(403).json({ error: '无权访问该会话' }); return; }
+    const { before, limit } = clampHistoryPaging(req.query.before, req.query.limit);
     const messages = await getHistory(convId, before, limit);
     res.json(messages);
   } catch (err: any) {
@@ -112,6 +115,8 @@ router.put('/messages/:convId/read', async (req: Request, res: Response) => {
     const username = getUsername(req);
     if (!username) { res.status(401).json({ error: '未认证' }); return; }
     const { convId } = req.params;
+    // P0 任务4：标记已读同样需参与方校验，防跨租户抹除他人会话未读状态
+    if (!(await canAccessConversation(username, convId))) { res.status(403).json({ error: '无权访问该会话' }); return; }
     await markConvRead(convId, username);
     res.json({ success: true });
   } catch (err: any) {
@@ -211,11 +216,15 @@ router.post('/dispatch-pool', async (req: Request, res: Response) => {
   }
 });
 
-/** GET /api/chat/dispatch-pools — 获取所有分流池（管理用途） */
+/** GET /api/chat/dispatch-pools — 获取所有分流池（仅开发者；普通用户只能看到本人名下的池） */
 router.get('/dispatch-pools', async (req: Request, res: Response) => {
   try {
+    const username = getUsername(req);
+    if (!username) { res.status(401).json({ error: '未认证' }); return; }
     const pools = await getAllDispatchPools();
-    res.json(pools);
+    // P0 任务4：全站分流池仅开发者可见；普通用户（池主）只能拿到自己名下的池，不得枚举全站
+    if (String((req as any).user?.role || '') === 'dev') { res.json(pools); return; }
+    res.json(pools.filter(p => p.owner === username));
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
