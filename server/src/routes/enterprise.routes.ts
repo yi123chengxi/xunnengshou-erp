@@ -21,6 +21,7 @@ import { initFaceVerify, describeFaceVerify } from '../services/aliyunFaceVerify
 import { store } from '../database/store';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { verifyJWT, requireDev, requireSelfOrDev } from './auth.routes';
+import { businessDateDash } from '../utils/businessDate';
 
 const router = Router();
 // 安全加固：企业认证状态机写入须登录（调用侧 EnterpriseCertModal/DevIntegrationSettings 已带 Bearer）
@@ -77,7 +78,7 @@ interface CertRow {
 
 // 变更认证限制：已认证企业每 365 天仅可申请变更一次（受理变更申请时落时间戳）
 const CHANGE_INTERVAL_MS = 365 * 24 * 3600_000;
-const dayStr = (t: number) => new Date(t).toISOString().slice(0, 10);
+const dayStr = (t: number) => businessDateDash(t);
 
 const verifyThrottle = new Map<string, { last: number; day: string; fails: number }>();
 // 限频策略：连续失败达 COOLDOWN_AFTER_FAILS 次后才冷却 COOLDOWN_MS（此前可立即重试）；每日失败上限 DAILY_FAIL_MAX 作配额保护
@@ -173,7 +174,7 @@ router.post('/verify', async (req: Request, res: Response) => {
     }
 
     // 限频：前 3 次失败可立即重试；连续 3 次未通过后冷却 60 秒；每日失败上限作配额保护
-    const day = new Date().toISOString().slice(0, 10);
+    const day = businessDateDash();
     const now = Date.now();
     const th = verifyThrottle.get(username);
     const failsToday = th && th.day === day ? th.fails : 0;

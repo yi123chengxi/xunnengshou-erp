@@ -1,4 +1,5 @@
 import pool from '../database/init';
+import { businessDateCompact } from '../utils/businessDate';
 
 /**
  * 对账服务 - 核心业务逻辑
@@ -64,8 +65,8 @@ export async function createReceivableBill(deliveryId: number, operatorId: numbe
       throw new Error(`该发货单已生成账单: ${existingBills[0].id}`);
     }
 
-    // 生成账单编号: AR + 年月日 + 序号
-    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    // 生成账单编号: AR + 年月日 + 序号（P2 任务15：按 Asia/Shanghai 取业务日）
+    const today = businessDateCompact();
     const [maxNo]: any = await conn.execute(
       `SELECT bill_no FROM receivable_bills WHERE bill_no LIKE 'AR${today}%' ORDER BY id DESC LIMIT 1`
     );
@@ -303,7 +304,7 @@ export async function createPayableBill(receiptId: number, operatorId: number) {
       throw new Error(`该收货单已生成账单: ${existingBills[0].id}`);
     }
 
-    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const today = businessDateCompact();
     const [maxNo]: any = await conn.execute(
       `SELECT bill_no FROM payable_bills WHERE bill_no LIKE 'AP${today}%' ORDER BY id DESC LIMIT 1`
     );

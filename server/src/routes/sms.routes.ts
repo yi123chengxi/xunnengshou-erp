@@ -12,6 +12,7 @@
 import { Router, Request, Response } from 'express';
 import { createHash, randomBytes } from 'crypto';
 import { isSmsConfigured, sendSmsCode } from '../services/aliyunSms';
+import { businessDateDash } from '../utils/businessDate';
 import { store } from '../database/store';
 import { issueToken } from './auth.routes';
 
@@ -172,7 +173,7 @@ router.post('/send-code', async (req: Request, res: Response) => {
 
     // 限频：同手机号 60 秒间隔、每日 10 条
     const now = Date.now();
-    const day = new Date().toISOString().slice(0, 10);
+    const day = businessDateDash();
     const th = sendThrottle.get(phone);
     if (th && now - th.last < 60_000) { res.json({ code: 429, message: '短信发送过于频繁，请 60 秒后再试' }); return; }
     if (th && th.day === day && th.count >= 10) { res.json({ code: 429, message: '今日发送次数已达上限，请明天再试' }); return; }
@@ -260,7 +261,7 @@ router.post('/send-device-code', async (req: Request, res: Response) => {
     const phone = String(req.body?.phone || '').trim();
     if (!/^1\d{10}$/.test(phone)) { res.json({ code: 400, message: '账号未绑定有效手机号，请联系管理员补充' }); return; }
     const now = Date.now();
-    const day = new Date().toISOString().slice(0, 10);
+    const day = businessDateDash();
     const th = sendThrottle.get(phone);
     if (th && now - th.last < 60_000) { res.json({ code: 429, message: '短信发送过于频繁，请 60 秒后再试' }); return; }
     if (th && th.day === day && th.count >= 10) { res.json({ code: 429, message: '今日发送次数已达上限，请明天再试' }); return; }

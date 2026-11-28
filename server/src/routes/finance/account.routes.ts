@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 
 import { verifyJWT } from '../auth.routes';
+import { businessDateCompact } from '../../utils/businessDate';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
@@ -12,8 +13,8 @@ router.post('/receive', async (req: Request, res: Response) => {
     const operatorId = (req as any).userId || 1;
     const pool = (await import('../../database/init')).default;
 
-    // 生成收款单号
-    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    // 生成收款单号（P2 任务15：按 Asia/Shanghai 取业务日，避免 UTC 在中国 00:00–08:00 归到前一天）
+    const today = businessDateCompact();
     const [maxNo]: any = await pool.execute(
       `SELECT receipt_no FROM payment_received WHERE receipt_no LIKE 'RC${today}%' ORDER BY id DESC LIMIT 1`
     );
@@ -73,7 +74,7 @@ router.post('/pay', async (req: Request, res: Response) => {
     const operatorId = (req as any).userId || 1;
     const pool = (await import('../../database/init')).default;
 
-    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const today = businessDateCompact();
     const [maxNo]: any = await pool.execute(
       `SELECT payment_no FROM payment_made WHERE payment_no LIKE 'PM${today}%' ORDER BY id DESC LIMIT 1`
     );

@@ -19,6 +19,7 @@ import {
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { requireDev, requireExactSelfOrDev, requireTenantManagerOrDev, validatePasswordPolicy, verifyStoredPassword, auditAuth } from './auth.routes';
 import { bumpTokenVersion, bumpChangedRegisteredUsers } from '../services/authVersions';
+import { businessDateDash } from '../utils/businessDate';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
@@ -772,7 +773,7 @@ router.post('/users', requireSyncAuth, requireDev, async (req: Request, res: Res
     if (!username || !password) { res.status(400).json({ error: 'username and password required' }); return; }
     const changes = await store.insertUser({
       username, password: await hashPassword(String(password)), role: role || 'user', company_name: company_name || '', contact_person: contact_person || '',
-      phone: phone || '', email: email || '', register_date: register_date || new Date().toISOString().slice(0, 10), status: status || 'active',
+      phone: phone || '', email: email || '', register_date: register_date || businessDateDash(), status: status || 'active',
     });
     if (changes === 0) {
       res.status(409).json({ error: 'username already exists' });

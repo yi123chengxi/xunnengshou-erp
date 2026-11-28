@@ -9,6 +9,7 @@ import { verifyJWT, verifyCredentials, issueToken, JWTPayload } from './auth.rou
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { getTokenVersion, bumpTokenVersion } from '../services/authVersions';
+import { businessDateDash, businessDateTime, businessDateCompact } from '../utils/businessDate';
 import { makeConvId, getHistory as chatHistory, saveMessage as chatSaveMessage, markConvRead as chatMarkRead, getConversations as chatConvs, getUnreadCount as chatUnread } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
@@ -263,12 +264,11 @@ const PAY_STATUS_TEXT: Record<string, string> = {
 };
 
 function localYmd(d = new Date()): string {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  // P2 任务15：统一按 Asia/Shanghai 取业务日期（原用服务器本地 getFullYear/getMonth/getDate，随部署时区漂移）
+  return businessDateDash(d);
 }
 function localYmdHm(d = new Date()): string {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${localYmd(d)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return businessDateTime(d);
 }
 
 /** 审核准入：主账号豁免；子账号须命中负责人名单（名单按 username 或展示名匹配） */
@@ -2607,7 +2607,7 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
       const digits = String(u?.orderPrefix || '').replace(/\D/g, '');
       if (digits) prefix = digits.padEnd(4, '0').slice(0, 4);
       const d = new Date();
-      const head = `${prefix}-${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      const head = `${prefix}-${businessDateCompact(d).slice(2)}`;
       let seq = 0;
       existing.forEach(s0 => { const s = String(s0 || ''); if (s.startsWith(head)) { const tail = s.slice(head.length); if (/^\d+$/.test(tail)) seq = Math.max(seq, parseInt(tail, 10)); } });
       return `${head}${seq + 1}`;
