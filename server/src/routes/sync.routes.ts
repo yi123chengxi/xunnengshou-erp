@@ -17,7 +17,7 @@ import {
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
-import { companyIndex, rootOfAccount, hasHandshake } from './cooperation.routes';
+import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
 router.use(express.json({ limit: '60mb' }));
@@ -94,6 +94,14 @@ const isStickyHandledKey = (key: string): boolean => STICKY_HANDLED_PREFIXES.som
 // 握手门禁的后门（否则任意登录者仍可经 /api/sync 直写他人合作镜像/客户档案）；
 // 读保留（真表一次性迁移与旧只读镜像消费端仍在用）。返回 saved+ignored 使旧客户端不进重试死循环。
 const FROZEN_SYNC_WRITE_PREFIXES = ['purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications', 'customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'];
+// 跨租户写握手门禁：这些财务协作键的合法跨租户写必伴随合作关系（供应商推账单给采购商、
+// 对账回写、开票申请/回写、付款推送收件箱），随机登录者向他人桶注入账单/明细/开票行被拦。
+// 注：payment_requests_ 不纳入——品牌授权申请（BrandApplyPage 公开链接）会跨租户写品牌方的
+// 收款确认单且无合作握手，门禁会断该流程（其安全由品牌授权 shareCode 令牌保障）。
+const CROSS_TENANT_WRITE_GATED = ['purchaser_bills_', 'invoice_record_', 'invoice_apply_requests_', 'pageData_customer_bill-detail_', 'supplier_receipt_inbox_'];
+// 纯 owner-only 写：供应商只发布自己的信用额度（published_credit_<自己>），采购商仅跨租户只读，
+// 故任何跨租户写入一律拒绝（防篡改他人已发布额度）。
+const OWNER_ONLY_WRITE_PREFIXES = ['published_credit_'];
 
 // ============ meta 版本表缓存（可用性关键路径） ============
 // dataset_store 单表承载全部业务 JSON（含图片 dataURL），SELECT dataset_key, updated_at 需要回表遍历整表，
@@ -370,6 +378,34 @@ router.put('/dataset', async (req: Request, res: Response) => {
     if (isEmptyOwnerFamilyKey(key)) {
       res.json({ saved: true, ignored: 'empty-owner', newTs: Number(req.body.updatedAt) || Date.now() });
       return;
+    }
+    // 跨租户写敏感财务协作键的握手门禁（置于错桶重定向之前，同时覆盖直写与重定向注入两条路径）：
+    // 键后缀即真实归属账号（用户名不含下划线），与调用者归主后不同租户时，
+    // owner-only 键一律拒写，协作键要求存在合作关系（未作废申请或已绑定），否则 fail-closed 拒绝。
+    if (user) {
+      const ownerOnly = OWNER_ONLY_WRITE_PREFIXES.some(p => key.startsWith(p));
+      const gated = CROSS_TENANT_WRITE_GATED.some(p => key.startsWith(p));
+      if (ownerOnly || gated) {
+        const uscore = key.lastIndexOf('_');
+        const realOwner = uscore >= 0 ? key.slice(uscore + 1) : '';
+        if (realOwner) {
+          const idx = await companyIndex();
+          const callerRoot = rootOfAccount(idx, user.username);
+          const targetRoot = rootOfAccount(idx, realOwner);
+          if (callerRoot !== targetRoot) {
+            if (ownerOnly) {
+              console.warn(`[sync] 拒绝跨租户写 owner-only 键 ${key}（user=${user.username} → owner=${realOwner}）`);
+              res.status(403).json({ error: 'forbidden', message: '无权写入其他租户的该数据集' });
+              return;
+            }
+            if (!(await hasCooperationRelation(callerRoot, targetRoot, idx))) {
+              console.warn(`[sync] 拒绝无合作关系的跨租户写 ${key}（user=${user.username} → owner=${realOwner}）`);
+              res.status(403).json({ error: 'forbidden', message: '无权写入未建立合作关系的租户数据集' });
+              return;
+            }
+          }
+        }
+      }
     }
     if (familySuffix && user) {
       const root = await resolveCompanyRoot(familySuffix).catch(() => familySuffix);

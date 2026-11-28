@@ -173,6 +173,20 @@ export async function isBoundCounterparty(actorRoot: string, targetRoot: string,
   return false;
 }
 
+/**
+ * 方向无关的合作关系判定（跨租户写门禁用）：hasHandshake 是有方向的（purchaser, supplier），
+ * 而财务协作键的跨租户写方向不一（供应商→采购商写账单、采购商→供应商写收件箱），
+ * 故双向都试：任一方向存在未作废合作申请，或任一方在另一方的已绑定名单中，即视为有合作关系。
+ */
+export async function hasCooperationRelation(rootA: string, rootB: string, idx: CompanyIndex): Promise<boolean> {
+  if (!rootA || !rootB || rootA === rootB) return false;
+  if (await hasHandshake(rootA, rootB, [], idx)) return true;
+  if (await hasHandshake(rootB, rootA, [], idx)) return true;
+  if (await isBoundCounterparty(rootA, rootB, idx)) return true;
+  if (await isBoundCounterparty(rootB, rootA, idx)) return true;
+  return false;
+}
+
 /** 一次性迁移：真表为空时从旧全局同步键导入历史数据 */
 async function migrateSuppliers(owner: string): Promise<void> {
   try {
