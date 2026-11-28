@@ -240,7 +240,8 @@ function toListItem(a: ImageAsset) {
     mime: a.mime, size: a.size, width: a.width, height: a.height,
     tags: a.tags, owner: a.owner, uploader: a.uploader,
     createdAt: a.createdAt, updatedAt: a.updatedAt,
-    public: a.public !== false,
+    // 默认私有：仅显式 public===true 才算公开，存量 undefined 一律视为私有（敏感证件不外泄）
+    public: a.public === true,
     refCount: Array.isArray(a.refs) ? a.refs.length : 0,
   };
 }
@@ -264,7 +265,7 @@ router.get('/', async (req: Request, res: Response) => {
     let all: ImageAsset[] = [];
     if (scope === 'all') {
       // 全平台公开模式：汇总各租户索引（索引键格式固定，避免遍历全部业务键）；
-      // 只返回公开图（public !== false），私有图（营业执照/身份证/银行回单等）不泄露给其他租户
+      // 只返回显式公开图（public === true），私有图与存量 undefined（营业执照/身份证/银行回单等）不泄露给其他租户
       const metas = await store.getAllMeta();
       const owners = metas
         .map(m => String(m.dataset_key || ''))
@@ -272,7 +273,7 @@ router.get('/', async (req: Request, res: Response) => {
         .map(k => k.slice('image_assets_'.length))
         .filter(Boolean);
       const lists = await Promise.all(owners.map(o => readIndex(o)));
-      all = lists.flat().filter(a => a.public !== false);
+      all = lists.flat().filter(a => a.public === true);
     } else {
       all = await readIndex(user.owner || user.username);
     }
@@ -336,7 +337,8 @@ router.get('/:id', async (req: Request, res: Response) => {
     const list = await readIndex(user.owner || user.username);
     const found = list.find(a => a.id === req.params.id);
     if (!found) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
-    res.json({ code: 0, data: { ...found, refs: Array.isArray(found.refs) ? found.refs : [] } });
+    // public 归一为布尔：存量 undefined 视为私有，前端开关状态与实际可见性一致
+    res.json({ code: 0, data: { ...found, public: found.public === true, refs: Array.isArray(found.refs) ? found.refs : [] } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片详情读取失败' });
   }
@@ -372,8 +374,9 @@ router.post('/', async (req: Request, res: Response) => {
       createdAt: now,
       updatedAt: now,
       refs: [],
-      // 默认公开（与存量一致，不断「全平台图片」功能）；上传时显式传 public:false 可直建私有图
-      public: req.body?.public === false ? false : true,
+      // 默认私有：仅当显式传 public===true 才公开（市场/发包图等跨平台展示场景）；
+      // 营业执照/身份证/银行回单/付款截图等敏感图不再默认全平台可见
+      public: req.body?.public === true,
     };
     const ref = normalizeRef(req.body?.ref, user);
     if (ref) asset.refs = [ref];
@@ -435,27 +438,56 @@ router.post('/:id/repair', async (req: Request, res: Response) => {
   }
 });
 
-/** PATCH /api/images/:id —— 改名 / 改标签 / 切换公开私有 */
+/** PATCH /api/images/:id —— 改名 / 改标签 / 切换公开私有（仅图片归属者或 dev 可改，禁止改他人图片） */
 router.patch('/:id', async (req: Request, res: Response) => {
   try {
     const user = currentSyncUser(req) as SyncUser;
-    const owner = user.owner || user.username;
-    const patched = await withOwnerLock(owner, async () => {
-      const list = await readIndex(owner);
+    const callerOwner = user.owner || user.username;
+    const isDev = user.role === 'dev';
+    // 目标归属：默认操作本人名下图片；dev 可显式传 owner 跨租户维护
+    const reqOwner = String((req.body && req.body.owner) || req.query.owner || '').trim();
+    const targetOwner = reqOwner || callerOwner;
+    // 归属门禁：目标非本人名下时仅 dev 放行，普通用户改他人图片一律 403
+    if (targetOwner !== callerOwner && !isDev) {
+      res.status(403).json({ code: 403, message: '无权修改他人图片' });
+      return;
+    }
+    // 在指定归属索引内应用补丁（改名/改标签/切换公开私有）
+    const applyPatch = (own: string) => withOwnerLock(own, async () => {
+      const list = await readIndex(own);
       const idx = list.findIndex(a => a.id === req.params.id);
       if (idx < 0) return null;
       const cur = list[idx];
       if (req.body && req.body.name !== undefined) cur.name = sanitizeName(req.body.name, cur.name);
       if (req.body && req.body.tags !== undefined) cur.tags = normalizeTags(req.body.tags);
-      // 公开/私有切换：public:false → 私有（退出全平台图片）；其余值 → 公开
-      if (req.body && req.body.public !== undefined) cur.public = req.body.public !== false && req.body.public !== 'false';
+      // 公开/私有切换：仅显式 true/'true' → 公开；其余（false/'false' 等）→ 私有
+      if (req.body && req.body.public !== undefined) cur.public = (req.body.public === true || req.body.public === 'true');
       cur.updatedAt = Date.now();
       list[idx] = cur;
-      await writeIndex(owner, list);
+      await writeIndex(own, list);
       return cur;
     });
+    let patched = await applyPatch(targetOwner);
+    // 本人名下没找到且未显式指定 owner：反查是否属于他人，把「改他人图片」明确判为 403 而非 404
+    if (!patched && !reqOwner) {
+      const metas = await store.getAllMeta();
+      const owners = metas
+        .map(m => String(m.dataset_key || ''))
+        .filter(k => k.startsWith('image_assets_'))
+        .map(k => k.slice('image_assets_'.length))
+        .filter(o => o && o !== callerOwner);
+      let holder = '';
+      for (const o of owners) {
+        const list = await readIndex(o);
+        if (list.some(a => a.id === req.params.id)) { holder = o; break; }
+      }
+      if (holder) {
+        if (!isDev) { res.status(403).json({ code: 403, message: '无权修改他人图片' }); return; }
+        patched = await applyPatch(holder);
+      }
+    }
     if (!patched) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
-    res.json({ code: 0, data: patched });
+    res.json({ code: 0, data: { ...patched, public: patched.public === true } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片修改失败' });
   }

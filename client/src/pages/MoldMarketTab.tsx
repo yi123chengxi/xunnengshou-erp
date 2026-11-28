@@ -363,6 +363,8 @@ const MoldMarketTab: React.FC<{ onContact?: (username: string, subject: string) 
           childKey: 'mold', childLabel: '模具租售',
           recordKey: 'mold-listing-image', recordName: file.name || '模具图', field: 'images',
         },
+        // 模具租售市场图：需跨账号公开可见，显式传 true
+        public: true,
       });
       return asset.url;
     } catch {
@@ -385,6 +387,8 @@ const MoldMarketTab: React.FC<{ onContact?: (username: string, subject: string) 
           module: 'market', moduleLabel: '商机市场',
           childKey: 'mold', childLabel: '模具租售',
           recordKey: 'mold-listing-image', recordName: namePrefix, field: 'images',
+          // 模具租售市场图：需跨账号公开可见，显式传 true
+          public: true,
         });
         out.push(asset.url);
       } catch {

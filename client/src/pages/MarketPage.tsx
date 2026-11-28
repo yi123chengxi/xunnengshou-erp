@@ -1755,6 +1755,8 @@ const MarketPage: React.FC = () => {
             module: 'market', moduleLabel: '商机市场',
             childKey: 'semi', childLabel: '发包市场',
             recordKey, recordName: values.shortName || recordKey, field: 'image',
+            // 商机市场发包图：需跨账号公开可见，显式传 true
+            public: true,
           });
           imageUrl = asset.url;
         } catch { /* 云端不可用：退回本地图片键，保证当前机器能继续用 */ }

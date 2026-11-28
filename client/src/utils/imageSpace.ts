@@ -369,7 +369,7 @@ export async function getImageDetail(id: string): Promise<ImageAsset> {
   return call<ImageAsset>(`/${encodeURIComponent(id)}`);
 }
 
-export async function uploadImage(input: PreparedImage & { name?: string; tags?: string[]; ref?: ImageRefInput }): Promise<ImageAsset> {
+export async function uploadImage(input: PreparedImage & { name?: string; tags?: string[]; ref?: ImageRefInput; public?: boolean }): Promise<ImageAsset> {
   return call<ImageAsset>('/', {
     method: 'POST',
     body: JSON.stringify({
@@ -380,6 +380,8 @@ export async function uploadImage(input: PreparedImage & { name?: string; tags?:
       width: input.width,
       height: input.height,
       ref: input.ref ? toRefPayload(input.ref) : undefined,
+      // 默认私有：仅市场/发包等明确公开场景显式传 true，敏感证件不外泄到全平台图片
+      public: input.public === true,
     }),
   }, 120000);
 }
@@ -440,13 +442,14 @@ export async function lookupImages(ids: string[]): Promise<Record<string, ImageA
 
 // ============ 便捷：文件直传 + 引用登记 ============
 
-export async function uploadImageFile(file: File, opts: { name?: string; tags?: string[]; ref?: ImageRefInput } = {}): Promise<ImageAsset> {
+export async function uploadImageFile(file: File, opts: { name?: string; tags?: string[]; ref?: ImageRefInput; public?: boolean } = {}): Promise<ImageAsset> {
   const prepared = await prepareImageFile(file);
   return uploadImage({
     ...prepared,
     name: opts.name || file.name || '未命名图片',
     tags: opts.tags,
     ref: opts.ref,
+    public: opts.public === true,
   });
 }
 
@@ -464,6 +467,7 @@ export async function attachImageToRecord(file: File | string, opts: {
   recordKey: string;
   recordName?: string;
   field?: string;
+  public?: boolean;
 }): Promise<{ imageId: string; url: string; thumbUrl: string; asset: ImageAsset }> {
   const prepared = typeof file === 'string' ? await prepareImageDataUrl(file) : await prepareImageFile(file);
   const ref: ImageRefInput = {
@@ -480,6 +484,7 @@ export async function attachImageToRecord(file: File | string, opts: {
     name: opts.name || opts.recordName || '未命名图片',
     tags: opts.tags,
     ref,
+    public: opts.public === true,
   });
   return { imageId: asset.id, url: asset.url, thumbUrl: asset.thumbUrl, asset };
 }
