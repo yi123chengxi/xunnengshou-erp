@@ -497,6 +497,79 @@ export function filterRegisteredUsersCreations(
   } catch { return { cleanJson: incomingJson, rejected: [] }; }
 }
 
+/** 业务角色白名单：registeredUsers 数据集行的 role 最终只允许这些令牌，dev/admin/root 等特权角色永不来自数据集 */
+const BUSINESS_ROLE_TOKENS = new Set(['supplier', 'purchaser', 'factory', 'both']);
+
+/**
+ * 归一化「来自数据集/客户端」的角色：按逗号拆分，仅保留业务角色令牌（保序去重），
+ * 剔除 dev/admin/root/superuser 及任何未知令牌；全部非法时回退最小业务角色 supplier。
+ * 登录签发 JWT 与新建行准入共用此口径——杜绝匿名建 role=dev 行再登录为开发者。
+ */
+export function sanitizeDatasetRole(raw: any): string {
+  const tokens = Array.from(new Set(
+    String(raw == null ? '' : raw).split(',').map(t => t.trim().toLowerCase()).filter(Boolean)
+  ));
+  const kept = tokens.filter(t => BUSINESS_ROLE_TOKENS.has(t));
+  if (!kept.length) return 'supplier';
+  return kept.join(',');
+}
+
+/** 新建行不得自带的权限/租户内部字段：一律剥离，由服务端默认值或后续管理流程裁决 */
+const FORBIDDEN_NEW_ROW_FIELDS = ['permOverrides', 'customPermissions', '_permTs', 'tenantId', 'owner', 'roles', 'accountStatus'] as const;
+/** 自助注册允许的审核态白名单：其余（含客户端自赋的特权状态）回退默认「已审核」 */
+const ALLOWED_NEW_ROW_STATUS = new Set(['已审核', '待审核', '正常']);
+
+/**
+ * 新建 registeredUsers 行身份清洗（P0 任务1：禁止匿名自定义 role/父账号/租户身份）：
+ * 仅作用于「服务端存量中不存在的新行」；存量行的修改由 guardRegisteredUsersWrite + mergeRegisteredUsersJson 身份守卫负责。
+ * 规则（fail-closed）：
+ *  1) role 经 sanitizeDatasetRole 归一，永不产出 dev/admin；
+ *  2) 权限/租户内部字段（permOverrides/customPermissions/_permTs/tenantId/owner/roles/accountStatus）一律剥离；
+ *  3) 子账号身份：匿名一律剥离（只能建主账号）；登录用户建子账号时 parentAccount 强制等于其 JWT.owner，
+ *     isSubAccount 由服务端据此重填——绝不采信客户端 parentAccount，杜绝挂到受害公司主账号下取得其数据归属；
+ *     开发者后台（role=dev）可信，保留其显式身份（但仍禁止经数据集建 role=dev 行）；
+ *  4) status 仅允许审核态白名单，其余回退「已审核」。
+ */
+export function sanitizeNewRegisteredUserRows(incomingJson: string, existingJson: string | null, user: SyncUser | null): string {
+  try {
+    const incoming = JSON.parse(incomingJson);
+    if (!Array.isArray(incoming)) return incomingJson;
+    const existingNames = new Set<string>();
+    try {
+      const old = JSON.parse(existingJson || '[]');
+      if (Array.isArray(old)) old.forEach((u: any) => { if (u && u.username) existingNames.add(String(u.username)); });
+    } catch { /* ignore */ }
+    const isDev = !!user && user.role === 'dev';
+    const callerOwner = user && !isDev ? String(user.owner || user.username) : '';
+    const out = incoming.map((u: any) => {
+      if (!u || typeof u !== 'object' || !u.username) return u;
+      const name = String(u.username);
+      if (existingNames.has(name)) return u; // 存量行不在此清洗（交写守卫/合并守卫）
+      const row: any = { ...u };
+      // 1) 角色归一：剔除 dev/admin/未知，永不产出特权角色
+      row.role = sanitizeDatasetRole(row.role);
+      // 2) 剥离权限/租户内部字段：新建行不得自带
+      FORBIDDEN_NEW_ROW_FIELDS.forEach(f => { delete row[f]; });
+      // 3) 子账号身份：非 dev 时 parentAccount 一律由服务端从 JWT.owner 推导；匿名只能建主账号
+      if (!isDev) {
+        const wantsSub = row.isSubAccount === true || (typeof row.parentAccount === 'string' && row.parentAccount.trim() !== '');
+        if (wantsSub && callerOwner) {
+          row.isSubAccount = true;
+          row.parentAccount = callerOwner;
+        } else {
+          delete row.isSubAccount;
+          delete row.parentAccount;
+        }
+      }
+      // 4) 审核态白名单：防客户端自赋特权状态
+      const st = String(row.status == null ? '' : row.status).trim();
+      row.status = ALLOWED_NEW_ROW_STATUS.has(st) ? st : '已审核';
+      return row;
+    });
+    return JSON.stringify(out);
+  } catch { return incomingJson; }
+}
+
 /**
 // ============ 注册表删除墓碑（防已删账号复活） ============
 

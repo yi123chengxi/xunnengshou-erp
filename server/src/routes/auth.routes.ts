@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { store } from '../database/store';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
+import { sanitizeDatasetRole } from '../middleware/syncGuard';
 
 dotenv.config();
 
@@ -150,7 +151,8 @@ export async function verifyCredentials(
           ok = storedPlain === String(password || '');
         }
         if (!ok) return { ok: false, status: 401, message: '用户名或密码错误' };
-        let role = String(hit.role || 'supplier');
+        // P0 任务1：数据集来源的角色一律经服务端归一，dev/admin/未知角色永不产出（即使存在历史脏行也无法登录为开发者）
+        let role = sanitizeDatasetRole(hit.role);
         if (role === 'supplier,purchaser' || role === 'purchaser,supplier') role = 'both';
         return {
           ok: true,

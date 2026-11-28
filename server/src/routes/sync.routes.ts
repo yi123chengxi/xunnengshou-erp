@@ -13,7 +13,7 @@ import {
 import {
   attachSyncUser, currentSyncUser, requireSyncAuth, isKeyAllowed, filterMetaForUser,
   sanitizeRegisteredUsersJson, hashRegisteredUsersJson, hashPassword, mergeRegisteredUsersJson,
-  filterRegisteredUsersCreations, guardRegisteredUsersWrite, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
+  filterRegisteredUsersCreations, guardRegisteredUsersWrite, sanitizeNewRegisteredUserRows, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
@@ -480,6 +480,9 @@ router.put('/dataset', async (req: Request, res: Response) => {
       }
       json = writeGuard.cleanJson;
       req.body.removedIds = writeGuard.cleanRemoved;
+      // P0 任务1：新建行身份清洗——匿名/普通用户不得自定义 role=dev/admin、isSubAccount、parentAccount 及权限/租户字段，
+      // 子账号 parentAccount 一律由服务端从 JWT.owner 推导（杜绝匿名注册开发者账号或挂到受害公司主账号下）
+      json = sanitizeNewRegisteredUserRows(json, existingJson, user);
       // 删除墓碑：丢弃陈旧副本复活的已删账号行（username 命中墓碑且 _createTs 不晚于删除时刻）
       let deletedLedger: Record<string, number> = {};
       try {
