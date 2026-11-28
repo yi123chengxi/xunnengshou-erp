@@ -10,6 +10,8 @@
  * 响应解析采用宽容模式：先识别外层信封 code，再在多层结构中查找匹配标志，
  * 兼容市面常见三要素接口返回形态；拿到正式接口文档后可在 parseMatch 中精确化。
  */
+import net from 'net';
+import dns from 'dns';
 import { store } from '../database/store';
 
 export interface VerifyInput { companyName: string; creditCode: string; legalPerson: string; }
@@ -31,6 +33,73 @@ async function readSetting(key: string): Promise<string> {
     const v = await store.getSetting(key);
     return String(v || '').trim();
   } catch { return ''; }
+}
+
+/** ============ SSRF 出站防护：内网/保留/云元数据地址识别 + DNS 解析校验 ============ */
+
+/** IPv4 是否为内网/保留/元数据地址（含 169.254.169.254、100.100.100.200 云元数据） */
+function isPrivateIPv4(ip: string): boolean {
+  const p = String(ip).split('.').map(n => parseInt(n, 10));
+  if (p.length !== 4 || p.some(n => Number.isNaN(n) || n < 0 || n > 255)) return false;
+  const [a, b] = p;
+  if (a === 0) return true;                          // 0.0.0.0/8
+  if (a === 10) return true;                         // 10.0.0.0/8
+  if (a === 127) return true;                        // 127.0.0.0/8 回环
+  if (a === 169 && b === 254) return true;           // 169.254.0.0/16 链路本地（含 169.254.169.254 元数据）
+  if (a === 172 && b >= 16 && b <= 31) return true;  // 172.16.0.0/12
+  if (a === 192 && b === 168) return true;           // 192.168.0.0/16
+  if (a === 192 && b === 0) return true;             // 192.0.0.0/24、192.0.2.0/24（IETF 保留）
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT（含 100.100.100.200 阿里云元数据）
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 基准测试
+  if (a >= 224) return true;                         // 224.0.0.0/4 组播、240.0.0.0/4 保留、255.255.255.255 广播
+  return false;
+}
+
+/** IPv6 是否为内网/保留地址（含 IPv4 映射内嵌） */
+function isPrivateIPv6(ip: string): boolean {
+  const s = String(ip).toLowerCase();
+  if (s === '::1' || s === '::') return true;        // 回环 / 未指定
+  const mapped = s.match(/::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/); // IPv4-mapped
+  if (mapped) return isPrivateIPv4(mapped[1]);
+  const head = s.split(':')[0] || '';
+  if (/^f[cd]/.test(head)) return true;              // fc00::/7 唯一本地地址(ULA)
+  if (/^fe[89ab]/.test(head)) return true;           // fe80::/10 链路本地
+  if (/^ff/.test(head)) return true;                 // ff00::/8 组播
+  if (s.startsWith('64:ff9b:')) return true;          // 64:ff9b::/96 NAT64
+  return false;
+}
+
+/** 主机名是否为内网（同步：IP 字面量 + 已知内网域名；普通域名需异步 DNS 解析后再判） */
+export function isInternalHost(hostname: string): boolean {
+  const hn = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!hn) return true;
+  if (hn === 'localhost' || hn.endsWith('.localhost') || hn.endsWith('.internal')
+    || hn === 'metadata.aliyuncs.com' || hn.endsWith('.metadata.aliyuncs.com')
+    || hn === 'metadata.google.internal' || hn === 'instance-data') return true;
+  if (net.isIPv4(hn)) return isPrivateIPv4(hn);
+  if (net.isIPv6(hn)) return isPrivateIPv6(hn);
+  return false;
+}
+
+/** 出站 URL 安全校验（异步）：https + 主机非内网 + DNS 解析后所有 IP 均非内网（防 DNS rebinding）。返回错误文案或 null */
+export async function assertSafeOutboundUrl(apiUrl: string): Promise<string | null> {
+  if (!apiUrl) return null;
+  let u: URL;
+  try { u = new URL(apiUrl); } catch { return '接口地址格式不正确'; }
+  if (u.protocol !== 'https:') return '接口地址必须使用 https://';
+  const hn = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isInternalHost(hn)) return '接口地址不得指向内网/回环/云元数据地址';
+  // 域名：解析后逐个 IP 校验，拦截「公网域名解析到内网 IP」的 DNS rebinding
+  if (!net.isIP(hn)) {
+    try {
+      const addrs = await dns.promises.lookup(hn, { all: true });
+      for (const a of addrs) {
+        const bad = net.isIPv4(a.address) ? isPrivateIPv4(a.address) : isPrivateIPv6(a.address);
+        if (bad) return '接口地址解析到内网/保留 IP，已拒绝（防 SSRF/DNS rebinding）';
+      }
+    } catch { /* 解析失败交由后续 fetch 报错，不在此误拦 */ }
+  }
+  return null;
 }
 
 /**
@@ -143,9 +212,13 @@ function buildVerifyUrl(apiUrl: string, input: VerifyInput): string {
 async function callRemote(input: VerifyInput, cfg?: EnterpriseConfig): Promise<VerifyResult> {
   const c = cfg || (await getEnterpriseConfig());
   if (!c.apiUrl || !c.appCode) return { ok: false, reason: 'not_configured', message: '企业三要素核验接口未配置' };
+  // 出站前二次校验（防 DNS rebinding）：解析到的 IP 若为内网/元数据一律拒绝；且禁止跟随重定向
+  const urlErr = await assertSafeOutboundUrl(c.apiUrl);
+  if (urlErr) return { ok: false, reason: 'blocked', message: urlErr };
   try {
     const resp = await fetch(buildVerifyUrl(c.apiUrl, input), {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `APPCODE ${c.appCode}`, Accept: 'application/json' },
     });
     if (!resp.ok) return { ok: false, reason: 'error', message: `接口 HTTP ${resp.status}` };
@@ -162,9 +235,13 @@ async function callRemote(input: VerifyInput, cfg?: EnterpriseConfig): Promise<V
  */
 export async function testEnterpriseConfig(input: VerifyInput, cfg: EnterpriseConfig): Promise<{ result: VerifyResult; raw: any }> {
   if (!cfg.apiUrl || !cfg.appCode) return { result: { ok: false, reason: 'not_configured', message: '请先填写接口地址与 AppCode' }, raw: null };
+  // 出站前二次校验（防 DNS rebinding）+ 禁止跟随重定向，与正式核验同口径
+  const urlErr = await assertSafeOutboundUrl(cfg.apiUrl);
+  if (urlErr) return { result: { ok: false, reason: 'blocked', message: urlErr }, raw: null };
   try {
     const resp = await fetch(buildVerifyUrl(cfg.apiUrl, input), {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `APPCODE ${cfg.appCode}`, Accept: 'application/json' },
     });
     const text = await resp.text();

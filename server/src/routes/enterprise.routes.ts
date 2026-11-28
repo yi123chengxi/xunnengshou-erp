@@ -16,7 +16,7 @@
  *       face/init 10 分钟内复用同一 CertifyId（InitFaceVerify 按次计费，30 分钟有效期）；失败 3 次/天、间隔 60s。
  */
 import { Router, Request, Response } from 'express';
-import { verifyThreeElements, getEnterpriseConfig, testEnterpriseConfig } from '../services/enterpriseVerify';
+import { verifyThreeElements, getEnterpriseConfig, testEnterpriseConfig, isInternalHost } from '../services/enterpriseVerify';
 import { initFaceVerify, describeFaceVerify } from '../services/aliyunFaceVerify';
 import { store } from '../database/store';
 import { verifyJWT, requireDev, requireSelfOrDev } from './auth.routes';
@@ -44,11 +44,9 @@ const assertSafeApiUrl = (apiUrl: string): string | null => {
   let u: URL;
   try { u = new URL(apiUrl); } catch { return '接口地址格式不正确'; }
   if (u.protocol !== 'https:') return '接口地址必须使用 https://';
-  const hn = u.hostname.toLowerCase();
-  const internal = hn === 'localhost' || hn === '0.0.0.0' || hn.startsWith('127.') || hn.startsWith('10.')
-    || hn.startsWith('192.168.') || /^172\.(1[6-9]|2\d|3[01])\./.test(hn)
-    || hn === 'metadata.aliyuncs.com' || hn.endsWith('.metadata.aliyuncs.com');
-  if (internal) return '接口地址不得指向内网/回环/云元数据地址';
+  // 复用出站防护的内网识别（含 169.254.169.254/100.100.100.200 元数据、IPv6 回环/ULA/链路本地等）；
+  // 保存期为同步字符串校验，真正 fetch 前还会在 enterpriseVerify 做 DNS 解析级二次校验并禁跟随重定向
+  if (isInternalHost(u.hostname)) return '接口地址不得指向内网/回环/云元数据地址';
   return null;
 };
 
