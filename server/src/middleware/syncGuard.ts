@@ -413,8 +413,12 @@ export function guardRegisteredUsersWrite(
     }
     const inTenant = (name: string): boolean => {
       if (!user) return false;
-      if (name === user.username || name === user.owner) return true;
-      return registryRootOf(existing, name) === user.owner;
+      if (user.role === 'dev') return true; // 开发者后台可跨租户维护（客户领取/资料编辑）
+      if (name === user.username) return true; // 本人行始终可改（个人资料/改密）
+      // 仅主账号可改本租户其他行（用于子账号管理）；子账号只能改自己，
+      // 杜绝子账号经 PUT registeredUsers 改主账号/兄弟账号的密码·权限·续期字段实现租户内接管
+      const isMainAccount = !user.owner || user.username === user.owner;
+      return isMainAccount && registryRootOf(existing, name) === (user.owner || user.username);
     };
     let dropped = 0;
     const clean = incoming.filter((u: any) => {
