@@ -7,7 +7,7 @@ const { Text, Paragraph } = Typography;
 
 interface CfgState {
   apiUrl: string; appCode: string; appKey: string; appSecret: string;
-  appSecretMasked?: string;
+  appCodeMasked?: string; appSecretMasked?: string;
   source: 'db' | 'env' | 'none'; configured: boolean;
 }
 
@@ -37,8 +37,8 @@ const DevIntegrationSettings: React.FC = () => {
       if (json.code === 0 && json.data) {
         const d = json.data as CfgState;
         setCfg(d);
-        // 服务端不再下发 appSecret/appKey 明文（仅脱敏值），故不回填密钥输入框，留空表示不修改
-        form.setFieldsValue({ apiUrl: d.apiUrl || DEFAULT_URL, appCode: d.appCode, appKey: '', appSecret: '' });
+        // 服务端不再下发 appCode/appSecret/appKey 明文（仅脱敏值），故不回填这些凭据输入框，留空表示不修改
+        form.setFieldsValue({ apiUrl: d.apiUrl || DEFAULT_URL, appCode: '', appKey: '', appSecret: '' });
       } else {
         message.error(json.message || '读取接口配置失败');
       }
@@ -134,10 +134,10 @@ const DevIntegrationSettings: React.FC = () => {
             </Form.Item>
             <Form.Item
               name="appCode" label="AppCode"
-              extra="阿里云市场「已购买的服务 → AppCode」，请求头以 Authorization: APPCODE <值> 认证。"
-              rules={[{ required: true, message: '请填写 AppCode' }, { pattern: /^[a-f0-9]{16,64}$/i, message: '应为 16-64 位十六进制字符串' }]}
+              extra={cfg?.appCodeMasked ? `阿里云市场「已购买的服务 → AppCode」，请求头以 Authorization: APPCODE <值> 认证。当前已配置：${cfg.appCodeMasked}（留空表示不修改）` : '阿里云市场「已购买的服务 → AppCode」，请求头以 Authorization: APPCODE <值> 认证。留空表示不修改当前值。'}
+              rules={[{ pattern: /^[a-f0-9]{16,64}$/i, message: '应为 16-64 位十六进制字符串' }]}
             >
-              <Input.Password placeholder="请输入 AppCode" visibilityToggle allowClear />
+              <Input.Password placeholder="留空表示不修改" visibilityToggle allowClear />
             </Form.Item>
             <Form.Item name="appKey" label="AppKey（选填）" extra="当前采用 AppCode 认证，AppKey/AppSecret 仅作留档，便于日后切换签名认证方式。留空表示不修改当前值。">
               <Input placeholder="留空表示不修改" allowClear />

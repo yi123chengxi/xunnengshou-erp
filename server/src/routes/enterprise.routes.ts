@@ -19,6 +19,7 @@ import { Router, Request, Response } from 'express';
 import { verifyThreeElements, getEnterpriseConfig, testEnterpriseConfig, isInternalHost } from '../services/enterpriseVerify';
 import { initFaceVerify, describeFaceVerify } from '../services/aliyunFaceVerify';
 import { store } from '../database/store';
+import { resolveCompanyRoot } from '../services/storageUsage';
 import { verifyJWT, requireDev, requireSelfOrDev } from './auth.routes';
 
 const router = Router();
@@ -100,9 +101,48 @@ function publicView(r: CertRow) {
   };
 }
 
+/** P0 任务7：认证徽章视图（非本租户/非 dev 可见）——只回状态与企业名等公开信息，
+ *  绝不含法人姓名/身份证/失败原因/核验结果等 PII */
+function badgeView(r: CertRow) {
+  return {
+    username: r.username,
+    status: r.status,
+    companyName: r.company_name,
+    creditCodeMasked: maskCode(r.credit_code),
+    verifiedAt: r.verified_at,
+  };
+}
+
+/** P0 任务7：认证信息可见级别——full=本人/本租户（主账号或子账号）/开发者，可看全部含 PII；
+ *  badge=其他（含合作方），仅公开徽章。杜绝任意登录者读取他人法人·身份证·核验详情 */
+async function certVisibility(req: Request, target: string): Promise<'full' | 'badge'> {
+  const me = (req as any).user as { username?: string; role?: string; owner?: string } | undefined;
+  if (!me) return 'badge';
+  if (me.role === 'dev') return 'full';
+  const t = String(target || '').trim();
+  if (!t) return 'badge';
+  if (t === me.username) return 'full';
+  const myRoot = String(me.owner || me.username || '');
+  if (t === myRoot) return 'full';
+  const targetRoot = await resolveCompanyRoot(t).catch(() => t);
+  return targetRoot === myRoot ? 'full' : 'badge';
+}
+
 router.post('/verify', async (req: Request, res: Response) => {
   try {
-    const username = String(req.body?.username || '').trim();
+    // P0 任务7：目标账号严格由 JWT 推导——dev 可指定他人；普通用户只能为本人提交，
+    // body.username 指向他人/他司账号一律 403（杜绝越权改写、覆盖他人企业认证状态机）
+    const me = (req as any).user as { username?: string; role?: string } | undefined;
+    const requested = String(req.body?.username || '').trim();
+    let username: string;
+    if (me?.role === 'dev') {
+      username = requested || String(me?.username || '');
+    } else {
+      if (requested && requested !== String(me?.username || '')) {
+        res.status(403).json({ code: 403, message: '无权为其他账号提交企业认证' }); return;
+      }
+      username = String(me?.username || '');
+    }
     const companyName = String(req.body?.companyName || '').trim();
     const creditCode = String(req.body?.creditCode || '').trim();
     const legalPerson = String(req.body?.legalPerson || '').trim();
@@ -190,7 +230,10 @@ router.get('/status', async (req: Request, res: Response) => {
     const username = String(req.query.username || '').trim();
     if (!username) { res.json({ code: 400, message: '缺少 username' }); return; }
     const row = await store.getCert(username) as CertRow | undefined;
-    res.json({ code: 0, data: row ? publicView(row) : null });
+    if (!row) { res.json({ code: 0, data: null }); return; }
+    // P0 任务7：仅本人/本租户/dev 可见完整认证信息（含法人·身份证·核验详情）；其他（含合作方）仅公开徽章
+    const vis = await certVisibility(req, username);
+    res.json({ code: 0, data: vis === 'full' ? publicView(row) : badgeView(row) });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
@@ -202,7 +245,8 @@ router.post('/status-batch', async (req: Request, res: Response) => {
     const map: Record<string, any> = {};
     for (const u of usernames.slice(0, 200)) {
       const row = await store.getCert(u) as CertRow | undefined;
-      if (row) map[u] = publicView(row);
+      // P0 任务7：逐个按可见级别返回——非本人/本租户/dev 只给公开徽章，杜绝批量枚举全站法人·身份证信息
+      if (row) map[u] = (await certVisibility(req, u)) === 'full' ? publicView(row) : badgeView(row);
     }
     res.json({ code: 0, data: { map } });
   } catch (err: any) {
@@ -334,7 +378,9 @@ router.get('/config', requireDev, async (_req: Request, res: Response) => {
   try {
     const c = await getEnterpriseConfig();
     res.json({ code: 0, data: {
-      apiUrl: c.apiUrl, appCode: c.appCode,
+      apiUrl: c.apiUrl,
+      appCode: '', // P0 任务7：AppCode 属敏感凭据，即便对 dev 也不回明文，只回脱敏值
+      appCodeMasked: c.appCode ? maskCode(c.appCode) : '',
       appKey: c.appKey ? maskSecret(c.appKey) : '',
       appSecret: '', // 明文不下发
       appSecretMasked: c.appSecret ? maskSecret(c.appSecret) : '',
@@ -360,8 +406,10 @@ router.put('/config', requireDev, async (req: Request, res: Response) => {
     const curBefore = await getEnterpriseConfig();
     const finalAppKey = appKey || curBefore.appKey;
     const finalAppSecret = appSecret || curBefore.appSecret;
+    // P0 任务7：AppCode 留空表示不修改（GET 不再回明文，与 appKey/appSecret 同口径，防脱敏值/空值擦除原凭据）
+    const finalAppCode = appCode || curBefore.appCode;
     await store.setSetting(CFG_KEYS.apiUrl, apiUrl);
-    await store.setSetting(CFG_KEYS.appCode, appCode);
+    await store.setSetting(CFG_KEYS.appCode, finalAppCode);
     await store.setSetting(CFG_KEYS.appKey, finalAppKey);
     await store.setSetting(CFG_KEYS.appSecret, finalAppSecret);
     const c = await getEnterpriseConfig();
