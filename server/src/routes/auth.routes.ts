@@ -7,6 +7,7 @@ import { store } from '../database/store';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { sanitizeDatasetRole } from '../middleware/syncGuard';
+import { getTokenVersion, getTokenVersionSync } from '../services/authVersions';
 
 dotenv.config();
 
@@ -23,6 +24,8 @@ export interface JWTPayload {
   role: string;
   /** 数据归属账号：子账号为主账号，主账号为自己（/api/sync 的租户校验用） */
   owner?: string;
+  /** P2 任务14：令牌版本号，与账号当前 tokenVersion 不符即失效（改密/停用/强制下线后旧令牌作废） */
+  tv?: number;
   iat?: number;
   exp?: number;
 }
@@ -36,6 +39,11 @@ export function verifyJWT(req: Request, res: Response, next: NextFunction) {
   const token = authHeader.slice(7);
   try {
     const payload = jwt.verify(token, JWT_SECRET) as JWTPayload;
+    // P2 任务14：令牌版本校验——账号改密/停用/改角色/强制下线后版本自增，旧令牌 tv 落后即失效
+    if (getTokenVersionSync(payload.username) !== Number((payload as any).tv ?? 0)) {
+      res.status(401).json({ code: 401, message: '登录状态已失效，请重新登录' });
+      return;
+    }
     (req as any).user = payload;
     next();
   } catch {
@@ -122,8 +130,8 @@ export function auditAuth(action: string, actor: string, target: string, detail 
 }
 
 // ============ 签发 JWT ============
-function signToken(username: string, role: string, owner?: string): string {
-  return jwt.sign({ username, role, owner: owner || username }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
+function signToken(username: string, role: string, owner?: string, tv = 0): string {
+  return jwt.sign({ username, role, owner: owner || username, tv }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
 }
 
 /** 解析数据归属账号：子账号沿 parentAccount 链追溯到真正的主账号。
@@ -146,7 +154,7 @@ export async function issueToken(username: string, role?: string): Promise<strin
       finalRole = String(dbUser?.role || 'supplier');
     } catch { finalRole = 'supplier'; }
   }
-  return signToken(username, finalRole, await resolveOwner(username));
+  return signToken(username, finalRole, await resolveOwner(username), await getTokenVersion(username));
 }
 
 // ============ 凭据三源校验（mock → registered_users → registeredUsers 数据集）============
@@ -317,7 +325,7 @@ router.post('/login', async (req: Request, res: Response) => {
       return;
     }
     const u = result.user;
-    const token = signToken(u.username, u.role, await resolveOwner(u.username));
+    const token = signToken(u.username, u.role, await resolveOwner(u.username), await getTokenVersion(u.username));
     res.json({ code: 200, data: { token, user: u }, message: '登录成功' });
     return;
   } catch (err: any) {

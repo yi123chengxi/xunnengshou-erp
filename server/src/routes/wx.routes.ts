@@ -8,6 +8,7 @@ import { listBoundPurchasers } from '../database/cooperation-store';
 import { verifyJWT, verifyCredentials, issueToken, JWTPayload } from './auth.routes';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
+import { getTokenVersion, bumpTokenVersion } from '../services/authVersions';
 import { makeConvId, getHistory as chatHistory, saveMessage as chatSaveMessage, markConvRead as chatMarkRead, getConversations as chatConvs, getUnreadCount as chatUnread } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
@@ -176,9 +177,11 @@ async function accountBriefs(usernames: string[]): Promise<{ username: string; n
   });
 }
 
-/** 微信登录令牌：与网页 signToken 同构 {username, role, owner} + wxIdent（绑定管理查看/解绑用） */
-function issueWxToken(username: string, role: string, owner: string, wxIdent: string): string {
-  return jwt.sign({ username, role, owner, wxIdent }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' } as jwt.SignOptions);
+/** 微信登录令牌：与网页 signToken 同构 {username, role, owner, tv} + wxIdent（绑定管理查看/解绑用） */
+async function issueWxToken(username: string, role: string, owner: string, wxIdent: string): Promise<string> {
+  // P2 任务14：微信令牌也必须携带当前令牌版本，否则账号一旦吐销过（版本>0）微信登录会被误拒
+const tv = await getTokenVersion(username);
+  return jwt.sign({ username, role, owner, wxIdent, tv }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' } as jwt.SignOptions);
 }
 
 /** 选择公司票据（内存 5 分钟）：多绑定扫码登录后选定账号再凭票发令牌 */
@@ -196,7 +199,7 @@ async function consumeSelectTicket(ticket: string, username: string) {
   if (!t || t.exp < Date.now() || !t.usernames.includes(String(username || ''))) return null;
   const un = String(username);
   const [role, owner, name] = await Promise.all([roleOf(un), ownerOf(un), displayNameOf(un)]);
-  return { token: issueWxToken(un, role, owner, t.ident), user: { username: un, role, owner, name } };
+  return { token: await issueWxToken(un, role, owner, t.ident), user: { username: un, role, owner, name } };
 }
 
 /** 网页扫码 state 表（内存 5 分钟）：callback 写结果、网页轮询取走后即删；
@@ -231,7 +234,7 @@ async function loginOutcome(openid: string, unionid?: string) {
   if (users.length === 1) {
     const un = users[0];
     const [role, owner, name] = await Promise.all([roleOf(un), ownerOf(un), displayNameOf(un)]);
-    return { bound: true, token: issueWxToken(un, role, owner, ident), user: { username: un, role, owner, name } };
+    return { bound: true, token: await issueWxToken(un, role, owner, ident), user: { username: un, role, owner, name } };
   }
   if (users.length > 1) {
     return { bound: false, needSelect: true, ticket: issueSelectTicket(ident, users), list: await accountBriefs(users) };
@@ -441,8 +444,10 @@ router.post('/bind', async (req: Request, res: Response) => {
     if (!arr.includes(result.user.username)) arr.push(result.user.username);
     bs.map[ident] = arr;
     await writeBindStore(bs);
+    // P2 任务14：微信绑定改变账号登录面，绑定后递增令牌版本（吊销此前所有会话），再签发带新版本的本端令牌
+    await bumpTokenVersion(result.user.username);
     const [role, owner] = await Promise.all([roleOf(result.user.username), ownerOf(result.user.username)]);
-    const token = issueWxToken(result.user.username, role, owner, ident);
+    const token = await issueWxToken(result.user.username, role, owner, ident);
     res.json({ code: 200, data: { bound: true, token, user: { ...result.user, role, owner } } });
   } catch (err: any) {
     console.error('[wx] bind error:', err.message);

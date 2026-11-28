@@ -6,6 +6,7 @@ import path from 'path';
 import './database/sqlite';
 import { runCleanupFromDB } from './tasks/cleanup.task';
 import { ensureUsageBackfill } from './services/storageUsage';
+import { initAuthVersions } from './services/authVersions';
 import { STORE_DRIVER, store, storeBase } from './database/store';
 import { startWriteBehindReplay } from './database/writeBehind';
 import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
@@ -144,6 +145,8 @@ initChatWebSocket(server);
 server.listen(PORT, async () => {
   console.log(`🚀 工厂管理系统服务已启动: http://localhost:${PORT}`);
   console.log(`✅ 数据库已就绪（驱动：${STORE_DRIVER}）`);
+  // P2 任务14：令牌版本表启动即加载（越早越好，避免已吊销账号在加载窗口内因版本未知而误判）+ 60s 定时刷新
+  initAuthVersions();
   // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
   // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
   setTimeout(() => warmMetaCache(), 2000);

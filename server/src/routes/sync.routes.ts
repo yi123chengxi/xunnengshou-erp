@@ -18,6 +18,7 @@ import {
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { requireDev, requireExactSelfOrDev, requireTenantManagerOrDev, validatePasswordPolicy, verifyStoredPassword, auditAuth } from './auth.routes';
+import { bumpTokenVersion, bumpChangedRegisteredUsers } from '../services/authVersions';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
@@ -502,6 +503,8 @@ router.put('/dataset', async (req: Request, res: Response) => {
       // （子账号会话也要能建号：旧逻辑把子账号写入直接拦在客户端，导致新账号只留在本机）
       const guarded = existingJson ? mergeRegisteredUsersJson(existingJson, filtered.cleanJson, req.body.removedIds) : filtered.cleanJson;
       json = await hashRegisteredUsersJson(guarded, existingJson);
+      // P2 任务14：网页端账号改密/停用/改角色经数据集合并落库，比对前后凭据字段，对变化账号自增令牌版本令旧 JWT 失效
+      try { await bumpChangedRegisteredUsers(existingJson, json); } catch { /* 吊销失败不阻断账号写入 */ }
       // 本次申报删除的账号（仅认存量中确实存在的 username）记入墓碑，后续陈旧副本无法再复活它；
       // 同名重建（_createTs 晚于删除时刻）会由 applyDeletedUsersLedger 自动清除墓碑
       try {
@@ -833,6 +836,10 @@ router.put('/users/:username', requireSyncAuth, requireTenantManagerOrDev, async
       bodyObj.password ? (isSelf ? 'password_change_self' : (isDev ? 'password_change_dev' : 'password_reset_by_manager')) : 'status_change_by_manager',
       me?.username || '匿名', target, isDev ? 'dev' : (isSelf ? 'self+oldpwd' : 'tenant-manager')
     );
+    // P2 任务14：改密/停用/改角色后自增令牌版本，吊销该账号此前签发的所有旧 JWT
+    if (bodyObj.password !== undefined || bodyObj.status !== undefined || bodyObj.role !== undefined) {
+      try { await bumpTokenVersion(target); } catch { /* 吊销失败不阻断更新 */ }
+    }
     res.json({ updated: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -845,6 +852,32 @@ router.delete('/users/:username', requireSyncAuth, requireDev, async (req: Reque
     await store.deleteUser(req.params.username);
     auditAuth('user_delete', String((req as any).user?.username || 'dev'), String(req.params.username), 'dev-backend');
     res.json({ deleted: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/sync/users/:username/force-logout （P2 任务14）
+ * 强制下线：自增目标账号令牌版本，令其此前签发的所有 JWT 立即失效（下次请求即 401 需重登）。
+ * 权限：dev 可对任意账号；本人可下线自己；主账号可下线本租户子账号（companyIndex 校验）；子账号不可对他人。
+ */
+router.post('/users/:username/force-logout', requireSyncAuth, requireTenantManagerOrDev, async (req: Request, res: Response) => {
+  try {
+    const me = currentSyncUser(req);
+    const target = String(req.params.username || '');
+    if (!target) { res.status(400).json({ error: '缺少目标账号' }); return; }
+    const isDev = me?.role === 'dev';
+    const isSelf = !!me && target === me.username;
+    if (!isDev && !isSelf) {
+      const idx = await companyIndex();
+      if (rootOfAccount(idx, target) !== (me?.owner || me?.username)) {
+        res.status(403).json({ error: 'forbidden: 仅可强制下线本租户账号' }); return;
+      }
+    }
+    const ver = await bumpTokenVersion(target);
+    auditAuth('force_logout', me?.username || '匿名', target, `tv=${ver}`);
+    res.json({ ok: true, tokenVersion: ver });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

@@ -12,6 +12,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { getJwtSecret } from '../utils/jwtSecret';
+import { getTokenVersionSync } from '../services/authVersions';
 
 export interface SyncUser {
   username: string;
@@ -21,6 +22,7 @@ export interface SyncUser {
 }
 
 export interface SyncJWTPayload extends SyncUser {
+  tv?: number;
   iat?: number;
   exp?: number;
 }
@@ -37,6 +39,8 @@ export function readSyncUser(req: Request): SyncUser | null {
     const payload = jwt.verify(token, getJwtSecret()) as SyncJWTPayload;
     const username = String(payload.username || '');
     if (!username) return null;
+    // P2 任务14：令牌版本校验（与 verifyJWT 同口径）——账号改密/停用/强制下线后版本自增，旧令牌即失效
+    if (getTokenVersionSync(username) !== Number(payload.tv ?? 0)) return null;
     return { username, role: String(payload.role || ''), owner: String(payload.owner || username) };
   } catch {
     return null;
