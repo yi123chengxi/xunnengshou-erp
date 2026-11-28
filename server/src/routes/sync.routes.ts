@@ -780,11 +780,16 @@ router.post('/users', requireSyncAuth, requireDev, async (req: Request, res: Res
 router.put('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Request, res: Response) => {
   try {
     const { password, role, company_name, contact_person, phone, email, status } = req.body;
-    // 非 dev 只允许传 password；出现角色/状态/公司名等管理字段一律 403
+    // 非 dev 仅允许修改本人密码：请求体除 password/username 外出现任何字段（角色/状态/公司名/联系人/电话/邮箱等）一律 403。
+    // 与提交说明「仅可改自己密码」一致；子账号经 requireSelfOrDev 的 owner 命中主账号时也只能改密码，不得改主账号资料。
     const me = currentSyncUser(req);
-    if (me?.role !== 'dev' && (role !== undefined || status !== undefined || company_name !== undefined)) {
-      res.status(403).json({ error: 'forbidden: 仅开发者可修改角色/状态/公司名' });
-      return;
+    if (me?.role !== 'dev') {
+      const bodyObj = (req.body || {}) as Record<string, any>;
+      const extra = Object.keys(bodyObj).filter(k => k !== 'password' && k !== 'username' && bodyObj[k] !== undefined);
+      if (extra.length) {
+        res.status(403).json({ error: 'forbidden: 非开发者仅可修改本人密码' });
+        return;
+      }
     }
     await store.updateUser({ password: password ? await hashPassword(String(password)) : null, role: role || null, company_name: company_name || null, contact_person: contact_person || null, phone: phone || null, email: email || null, status: status || null }, req.params.username);
     res.json({ updated: true });
@@ -804,8 +809,10 @@ router.delete('/users/:username', requireSyncAuth, requireDev, async (req: Reque
 });
 
 // ============ 系统设置 ============
-
-router.get('/settings/:key', requireSyncAuth, async (req: Request, res: Response) => {
+// system_settings 存放企业认证密钥/接口地址/certifyId 归属等敏感系统配置（enterprise_*、wx 绑定、巡检游标等），
+// 均由服务端内部经 store 直接读写，客户端无任何调用；此前仅 requireSyncAuth 会让任意登录者明文读走
+// appSecret、改 apiUrl 打内网(SSRF)、改 certifyId 归属冒名认证，绕过企业认证全部加固，故整体收紧为仅开发者后台可访问。
+router.get('/settings/:key', requireSyncAuth, requireDev, async (req: Request, res: Response) => {
   try {
     const value = await store.getSetting(req.params.key);
     res.json({ value: value || '' });
@@ -814,7 +821,7 @@ router.get('/settings/:key', requireSyncAuth, async (req: Request, res: Response
   }
 });
 
-router.put('/settings/:key', requireSyncAuth, async (req: Request, res: Response) => {
+router.put('/settings/:key', requireSyncAuth, requireDev, async (req: Request, res: Response) => {
   try {
     await store.setSetting(req.params.key, String(req.body.value || ''));
     res.json({ saved: true });
