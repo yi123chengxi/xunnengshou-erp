@@ -17,6 +17,7 @@ import {
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { getDataOwner } from '../utils/brandAuth';
+import { safeColor, safeFontFamily, safeImageUrl } from '../utils/printSafe';
 import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { basicDataPages } from '../config/pageConfig';
 import { getCurrentUserDisplayName } from '../utils/billLog';
@@ -404,20 +405,20 @@ const ProductPrintPage: React.FC = () => {
           if (el.mirrorY) transforms.push('scaleY(-1)');
           const deco = [el.isUnderline ? 'underline' : '', el.isStrikethrough ? 'line-through' : ''].filter(Boolean).join(' ') || 'none';
           // 与编辑器画布一致：无 width 时用自然宽度（nowrap），避免整行宽盒造成错位间距
-          const pos = `position:absolute;left:${x}mm;top:${y}mm;z-index:${el.zIndex || 0};${w ? `width:${w}mm;` : 'width:auto;white-space:nowrap;'}${h ? `height:${h}mm;` : ''}font-size:${fs}pt;font-family:${el.fontFamily || 'inherit'};font-weight:${el.isBold ? 'bold' : 'normal'};font-style:${el.isItalic ? 'italic' : 'normal'};text-decoration:${deco};text-align:${el.textAlign || 'left'};${el.color && !el.isBlackReverse ? `color:${el.color};` : ''}${typeof el.opacity === 'number' && el.opacity < 1 ? `opacity:${Math.max(0, el.opacity)};` : ''}${transforms.length ? `transform:${transforms.join(' ')};` : ''}${el.isBlackReverse ? 'background:#000;color:#fff;' : ''}overflow:visible;`;
+          const pos = `position:absolute;left:${x}mm;top:${y}mm;z-index:${el.zIndex || 0};${w ? `width:${w}mm;` : 'width:auto;white-space:nowrap;'}${h ? `height:${h}mm;` : ''}font-size:${fs}pt;font-family:${safeFontFamily(el.fontFamily)};font-weight:${el.isBold ? 'bold' : 'normal'};font-style:${el.isItalic ? 'italic' : 'normal'};text-decoration:${deco};text-align:${el.textAlign || 'left'};${el.color && !el.isBlackReverse ? `color:${safeColor(el.color, '#000')};` : ''}${typeof el.opacity === 'number' && el.opacity < 1 ? `opacity:${Math.max(0, el.opacity)};` : ''}${transforms.length ? `transform:${transforms.join(' ')};` : ''}${el.isBlackReverse ? 'background:#000;color:#fff;' : ''}overflow:visible;`;
           const adj = '-webkit-print-color-adjust:exact;print-color-adjust:exact;color-adjust:exact;';
           if (el.type === 'text') { innerParts.push(`<div style="${pos}">${esc(el.content || '')}</div>`); continue; }
-          if (el.type === 'hline') { innerParts.push(`<div style="${pos}width:${w || 40}mm;height:${h || 1}mm;border-top:${el.borderWidth || 1}px solid ${el.borderColor || '#000'};"></div>`); continue; }
-          if (el.type === 'vline') { innerParts.push(`<div style="${pos}width:${w || 1}mm;height:${h || 40}mm;border-left:${el.borderWidth || 1}px solid ${el.borderColor || '#000'};"></div>`); continue; }
-          if (el.type === 'rect') { innerParts.push(`<div style="${pos}width:${w || 20}mm;height:${h || 10}mm;border:${el.borderWidth || 1}px solid ${el.borderColor || '#000'};box-sizing:border-box;"></div>`); continue; }
-          if (el.type === 'ellipse') { innerParts.push(`<div style="${pos}width:${w || 20}mm;height:${h || 10}mm;border:${el.borderWidth || 1}px solid ${el.borderColor || '#000'};border-radius:50%;box-sizing:border-box;"></div>`); continue; }
-          if (el.type === 'image') { innerParts.push(`<div style="${pos}">${el.content ? `<img src="${el.content}" style="width:${w || 30}mm;height:${h || 30}mm;object-fit:contain;" />` : ''}</div>`); continue; }
+          if (el.type === 'hline') { innerParts.push(`<div style="${pos}width:${w || 40}mm;height:${h || 1}mm;border-top:${el.borderWidth || 1}px solid ${safeColor(el.borderColor, '#000')};"></div>`); continue; }
+          if (el.type === 'vline') { innerParts.push(`<div style="${pos}width:${w || 1}mm;height:${h || 40}mm;border-left:${el.borderWidth || 1}px solid ${safeColor(el.borderColor, '#000')};"></div>`); continue; }
+          if (el.type === 'rect') { innerParts.push(`<div style="${pos}width:${w || 20}mm;height:${h || 10}mm;border:${el.borderWidth || 1}px solid ${safeColor(el.borderColor, '#000')};box-sizing:border-box;"></div>`); continue; }
+          if (el.type === 'ellipse') { innerParts.push(`<div style="${pos}width:${w || 20}mm;height:${h || 10}mm;border:${el.borderWidth || 1}px solid ${safeColor(el.borderColor, '#000')};border-radius:50%;box-sizing:border-box;"></div>`); continue; }
+          if (el.type === 'image') { innerParts.push(`<div style="${pos}">${el.content ? `<img src="${safeImageUrl(el.content)}" style="width:${w || 30}mm;height:${h || 30}mm;object-fit:contain;" />` : ''}</div>`); continue; }
           const val = el.type === 'field' ? fieldVal(p, el.field || '') : (el.content || '');
           const isQr = el.type === 'qrcode' || el.displayAs === 'qrcode';
           const isBc = el.type === 'barcode' || el.displayAs === 'barcode';
           const isImg = el.displayAs === 'image';
           if (isImg) {
-            innerParts.push(`<div style="${pos}">${val ? `<img src="${val}" style="width:${w || 30}mm;height:${h || 30}mm;object-fit:contain;" />` : ''}</div>`);
+            innerParts.push(`<div style="${pos}">${val ? `<img src="${safeImageUrl(val)}" style="width:${w || 30}mm;height:${h || 30}mm;object-fit:contain;" />` : ''}</div>`);
             continue;
           }
           if (isQr) {
@@ -453,7 +454,7 @@ const ProductPrintPage: React.FC = () => {
             };
             const ths = cols.map((c, ci) => `<th style="border:1px solid #333;padding:1px 2px;background:#f0f5ff;font-weight:600;text-align:center;width:${cwArr[ci]}%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c)}</th>`).join('');
             const tds = cols.map(c => `<td style="border:1px solid #333;padding:1px 2px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cellVal(c))}</td>`).join('');
-            innerParts.push(`<div style="position:absolute;left:${x}mm;top:${y}mm;width:${w || 60}mm;font-size:${tfs}pt;font-family:${el.fontFamily || 'inherit'};-webkit-print-color-adjust:exact;print-color-adjust:exact;"><table style="border-collapse:collapse;width:100%;table-layout:fixed;word-break:break-all;"><thead><tr>${ths}</tr></thead><tbody><tr>${tds}</tr></tbody></table></div>`);
+            innerParts.push(`<div style="position:absolute;left:${x}mm;top:${y}mm;width:${w || 60}mm;font-size:${tfs}pt;font-family:${safeFontFamily(el.fontFamily)};-webkit-print-color-adjust:exact;print-color-adjust:exact;"><table style="border-collapse:collapse;width:100%;table-layout:fixed;word-break:break-all;"><thead><tr>${ths}</tr></thead><tbody><tr>${tds}</tr></tbody></table></div>`);
             continue;
           }
           if (el.type === 'matrixTable') {
@@ -461,7 +462,7 @@ const ProductPrintPage: React.FC = () => {
             const fsM = el.fontSize || 9;
             const pad = '1px 2px';
             const diagTh = `<th style="border:1px solid #333;padding:0;position:relative;width:14%;height:${(fsM * 0.3528 + 1.8).toFixed(1)}mm;"><svg style="position:absolute;left:0;top:0;width:100%;height:100%;" viewBox="0 0 100 100" preserveAspectRatio="none"><line x1="0" y1="0" x2="100" y2="100" stroke="#333" stroke-width="1" vector-effect="non-scaling-stroke"/></svg><span style="position:absolute;left:3px;bottom:1px;">颜色</span><span style="position:absolute;right:3px;top:1px;">规格</span></th>`;
-            innerParts.push(`<div style="position:absolute;left:${x}mm;top:${y}mm;width:${w || 120}mm;font-size:${fsM}pt;font-family:${el.fontFamily || 'inherit'};-webkit-print-color-adjust:exact;print-color-adjust:exact;"><table style="border-collapse:collapse;width:100%;table-layout:fixed;"><thead><tr><th style="border:1px solid #333;padding:${pad};text-align:center;width:18%;">款式编码</th>${diagTh}</tr></thead><tbody><tr><td style="border:1px solid #333;padding:${pad};text-align:center;">—</td><td style="border:1px solid #333;padding:${pad};text-align:center;">—</td></tr></tbody></table></div>`);
+            innerParts.push(`<div style="position:absolute;left:${x}mm;top:${y}mm;width:${w || 120}mm;font-size:${fsM}pt;font-family:${safeFontFamily(el.fontFamily)};-webkit-print-color-adjust:exact;print-color-adjust:exact;"><table style="border-collapse:collapse;width:100%;table-layout:fixed;"><thead><tr><th style="border:1px solid #333;padding:${pad};text-align:center;width:18%;">款式编码</th>${diagTh}</tr></thead><tbody><tr><td style="border:1px solid #333;padding:${pad};text-align:center;">—</td><td style="border:1px solid #333;padding:${pad};text-align:center;">—</td></tr></tbody></table></div>`);
             continue;
           }
           const fnPrefix = el.type === 'field' && el.showFieldName && el.field ? `${esc(el.field)}：` : '';

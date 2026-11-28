@@ -12,6 +12,7 @@ import {
   CloseCircleOutlined, InboxOutlined, QuestionCircleOutlined, SettingOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import DOMPurify from 'dompurify';
 import ImageSlot from '../components/ImageSlot';
 import { compressImageFile, recompressDataUrl, OVERSIZE_DATAURL_CHARS } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
@@ -1712,7 +1713,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
               <span style={{ fontSize: 12, color: '#aaa' }}>正文与纸张四边留白（px），预览与生成同步生效，可避开背景图边框</span>
             </div>
             <div ref={editorRef} contentEditable suppressContentEditableWarning onInput={syncHtml} onClick={onEditorClick} onPaste={onEditorPaste}
-              dangerouslySetInnerHTML={{ __html: editorInitHtml }}
+              dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(editorInitHtml) }}
               style={{
                 border: '1px solid #d9d9d9', borderRadius: '0 0 6px 6px', minHeight: 280, maxHeight: 320, overflow: 'auto',
                 padding: '10px 12px', background: '#fff', outline: 'none',
@@ -1761,14 +1762,14 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
               {previewPages.map((pg, i) => (
                 <div key={i} style={{ width: A4_W * pScale, height: A4_H * pScale, margin: '0 auto', marginBottom: 12, position: 'relative' }}>
                   <div style={{ width: A4_W, height: A4_H, overflow: 'hidden', transform: `scale(${pScale})`, transformOrigin: 'top left', background: '#fff', boxShadow: '0 2px 10px rgba(0,0,0,.18)' }}>
-                    <div dangerouslySetInnerHTML={{ __html: buildCertPageHtml(pg, tplDraft.bgImage, tplDraft.style, buildWatermarkHtml(substituteTokens(wm.text, sampleValues), wm)) }} />
+                    <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(buildCertPageHtml(pg, tplDraft.bgImage, tplDraft.style, buildWatermarkHtml(substituteTokens(wm.text, sampleValues), wm))) }} />
                   </div>
                 </div>
               ))}
             </div>
             {/* 隐藏测量容器：与可见页同源渲染，供分页高度计算 */}
             <div ref={measureRef} style={{ position: 'absolute', left: -99999, top: 0, width: A4_W, visibility: 'hidden', pointerEvents: 'none' }}
-              dangerouslySetInnerHTML={{ __html: buildCertPageHtml(substituteTokens(tplDraft.html || '', sampleValues), '', tplDraft.style, '') }} />
+              dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(buildCertPageHtml(substituteTokens(tplDraft.html || '', sampleValues), '', tplDraft.style, '')) }} />
           </Col>
         </Row>
       </Modal>
@@ -1826,7 +1827,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
           <Button key="close" onClick={() => setCertView(null)}>关闭</Button>,
         ]}>
         <div style={{ border: '1px solid #eee', borderRadius: 6, overflow: 'auto', maxHeight: '65vh', background: '#fff' }}
-          dangerouslySetInnerHTML={{ __html: certView?.certHtml || '' }} />
+          dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(certView?.certHtml || '') }} />
       </Modal>
 
       {/* 上传授权书图片 → 递送代理商（renewMode=续签授权书） */}

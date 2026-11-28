@@ -3,6 +3,7 @@
  * 数据均按租户隔离：键名后缀为 getDataOwner()（子账号归父账号）
  */
 import { getSessionOwner } from './dataOwner';
+import DOMPurify from 'dompurify';
 
 // ============ 租户归属 ============
 /** 数据归属账号统一走 dataOwner 口径（本会话服务端确认 → JWT 声明 → parentAccount 链）：
@@ -378,7 +379,13 @@ const pxToMmCss = (css: string): string => css.replace(/(\d+(?:\.\d+)?)px/g, (_m
 const pxToMmHtml = (html: string): string => html.replace(/style="([^"]*)"/g, (_m, css: string) => `style="${pxToMmCss(css)}"`);
 
 /** 通过隐藏 iframe 打印授权书 HTML */
-export const printHtml = (html: string, title = '授权书'): void => {
+export const printHtml = (rawHtml: string, title = '授权书'): void => {
+  // P1 任务11：打印前统一经 DOMPurify 白名单消毒（禁 script/iframe/object/embed/link/meta/form 及 on* 事件、javascript:/file:），
+  // 收口授权书/协议书等存储型富文本经隐藏 iframe document.write 的注入面（覆盖 OwnBrand/MyBrandCerts/BrandCert/BrandApply 各打印入口）。
+  const html = DOMPurify.sanitize(String(rawHtml || ''), {
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'link', 'meta', 'form'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
+  });
   const iframe = document.createElement('iframe');
   iframe.style.position = 'fixed';
   iframe.style.right = '0';
@@ -396,7 +403,7 @@ export const printHtml = (html: string, title = '授权书'): void => {
   const mmHtml = pxToMmHtml(html);
   const certCss = isCertPage ? `<style>.cert-page{width:210mm!important;height:297mm!important;min-height:297mm!important;padding:0!important;margin:0!important;box-sizing:border-box!important;overflow:hidden!important}</style>` : '';
   const bodyHtml = isCertPage ? `<div class="cert-page">${mmHtml}</div>` : mmHtml;
-  doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title>
+  doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
     <style>@page{size:A4 portrait;margin:0}html,body{margin:0;padding:0;width:210mm;height:297mm;overflow:hidden}body{font-family:"SimSun","Songti SC",serif}${certCss}</style>
     </head><body>${bodyHtml}</body></html>`);
   doc.close();

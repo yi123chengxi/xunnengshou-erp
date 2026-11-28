@@ -21,6 +21,7 @@ import { uploadDatasetNow, reconcileProductListWithServer, resetProductListRecon
 import { reconcileServerFirst } from '../utils/serverFirstDataset';
 import { getSessionOwner } from '../utils/dataOwner';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
+import { escapeHtml } from '../utils/printSafe';
 import useResizableColumns from '../hooks/useResizableColumns';
 import BatchAddProductModal from '../components/BatchAddProductModal';
 import MoldPickerModal from '../components/MoldPickerModal';
@@ -4392,7 +4393,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                     <Button size="small" icon={<PrinterOutlined />} onClick={() => {
                       const w = window.open('', '_blank');
                       if (!w) return;
-                      w.document.write(`<html><head><title>${title}</title><style>table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #333;padding:4px 6px;text-align:center}th{background:#f0f0f0}</style></head><body><h3>${title}</h3><table><thead><tr>${cols.map((c: any) => `<th>${c.title}</th>`).join('')}</tr></thead><tbody>${data.map((r: any) => `<tr>${cols.map((c: any) => `<td>${r[c.dataIndex] ?? ''}</td>`).join('')}</tr>`).join('')}</tbody></table><p>合计：¥${totalCost.toFixed(2)}</p></body></html>`);
+                      w.document.write(`<html><head><title>${escapeHtml(title)}</title><style>table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #333;padding:4px 6px;text-align:center}th{background:#f0f0f0}</style></head><body><h3>${escapeHtml(title)}</h3><table><thead><tr>${cols.map((c: any) => `<th>${escapeHtml(c.title)}</th>`).join('')}</tr></thead><tbody>${data.map((r: any) => `<tr>${cols.map((c: any) => `<td>${escapeHtml(r[c.dataIndex] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table><p>合计：¥${totalCost.toFixed(2)}</p></body></html>`);
                       w.document.close(); w.print();
                     }}>打印</Button>
                   </Space>

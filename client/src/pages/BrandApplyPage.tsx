@@ -12,6 +12,7 @@ import { fetchServerDataset } from '../utils/serverSync';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { safeSetItem } from '../utils/storageQuota';
+import DOMPurify from 'dompurify';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -295,8 +296,12 @@ const BrandApplyPage: React.FC = () => {
     };
   };
   const renderAgrHtml = (): string =>
-    (agrReady && agrRendered) ? agrRendered
-      : substituteTokens(agrDoc?.html || '', agrValues()).replace(/\{[^{}]+\}/g, '＿＿＿＿＿＿＿＿');
+    // P1 任务11：富文本协议书经 DOMPurify 白名单消毒后再渲染（禁 script/iframe/on* 等），
+    // substituteTokens 已转义占位值，此处再对模板 HTML 本体做一道净化，覆盖查看/打印/导出三个消费点。
+    DOMPurify.sanitize(
+      (agrReady && agrRendered) ? agrRendered
+        : substituteTokens(agrDoc?.html || '', agrValues()).replace(/\{[^{}]+\}/g, '＿＿＿＿＿＿＿＿'),
+    );
   // 生成协议书：先校验表单必填是否填写完整，完整才生成；生成后开放下载
   const genAgr = () => {
     if (!agrDoc) { message.warning('品牌方尚未发布协议书模版'); return; }

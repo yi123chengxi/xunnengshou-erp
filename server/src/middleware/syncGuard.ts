@@ -172,7 +172,7 @@ export type SyncAction = 'read' | 'write' | 'delete';
 
 /**
  * 判定当前用户能否对该键执行动作：
- * - 公开键：匿名即可（market_* 访客下单/加购、print_template_* 打印模板、registeredUsers 注册）
+ * - 公开键：匿名即可（market_* 访客下单/加购、registeredUsers 注册；print_template_* 读公开、写需登录）
  * - 共享键：需要登录
  * - 严格私有键：需要登录且归属账号必须是自己/自己所在的父账号
  * - 其余租户协作键：需要登录（对方账号下的账单/对账/品牌授权等链路按既有业务语义放行）
@@ -218,7 +218,14 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
     if (suffix === user.username) return true;
     return user.username === user.owner; // 主账号：交异步门禁校验目标属本租户
   }
-  // 公开键：匿名可读写（market_* 访客下单、print_template_*、registeredUsers 注册），
+  // P1 任务11：打印模板 print_template_*（print_template_<type>[_<id>]、print_template_list_<type> 等）。
+  // 键无 owner 后缀且为系统级共享（预设模板下发、换浏览器恢复均依赖全局可读），故不做匿名可读的收敛；
+  // 但绝不允许匿名覆盖：写必须登录，杜绝未认证用户篡改全租户共用的打印模板（读沿用公开语义，删除沿用下方公开键 dev-only 策略）。
+  // 注：真正的按 owner 隔离需客户端将键改为 print_template_<owner>_<type> 并迁移存量数据，属较大改造，另行评估。
+  if (key.startsWith('print_template_')) {
+    if (action === 'write') return !!user;
+  }
+  // 公开键：匿名可读写（market_* 访客下单、registeredUsers 注册；print_template_* 的匿名写已在上方收窄为需登录），
   // 但整表删除属破坏性操作：仅开发者后台允许（账号删除走 PUT 的 removedIds 墓碑机制，不依赖 DELETE 整表）
   if (isPublicKey(key)) {
     if (action === 'delete') return user?.role === 'dev';

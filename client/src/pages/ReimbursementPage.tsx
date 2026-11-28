@@ -19,6 +19,7 @@ import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
+import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -1821,25 +1822,25 @@ const ReimbursementPage: React.FC = () => {
               img{max-width:120px;max-height:120px;border:1px solid #ddd;border-radius:4px;margin:4px}
             </style></head><body>
               <div class="title">记 账 凭 证</div>
-              <div class="voucher-no">凭证编号：${r.key}</div>
+              <div class="voucher-no">凭证编号：${escapeHtml(r.key)}</div>
               <table>
-                <tr><th>报销标题</th><td colspan="3">${r.title}</td></tr>
-                <tr><th>凭证日期</th><td>${r.payDate || dayjs().format('YYYY-MM-DD')}</td><th>申请日期</th><td>${r.applyDate}</td></tr>
-                <tr><th>费用分类</th><td>${r.category}</td><th>收支类型</th><td>支出</td></tr>
+                <tr><th>报销标题</th><td colspan="3">${escapeHtml(r.title)}</td></tr>
+                <tr><th>凭证日期</th><td>${escapeHtml(r.payDate || dayjs().format('YYYY-MM-DD'))}</td><th>申请日期</th><td>${escapeHtml(r.applyDate)}</td></tr>
+                <tr><th>费用分类</th><td>${escapeHtml(r.category)}</td><th>收支类型</th><td>支出</td></tr>
                 <tr><th>报销金额</th><td class="amount" colspan="3">¥${(r.amount || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}</td></tr>
-                <tr><th>申请人</th><td>${r.applicantName}</td><th>状态</th><td>${statusText}</td></tr>
-                <tr><th>审核人</th><td>${r.financeReviewer || '—'}</td><th>审核日期</th><td>${r.financeReviewDate || '—'}</td></tr>
-                ${r.financeComment ? `<tr><th>审核意见</th><td colspan="3">${r.financeComment}</td></tr>` : ''}
-                ${r.payBankAccount ? `<tr><th>付款账户</th><td>${r.payBankAccount}</td><th>开户银行</th><td>${r.payBankName || ''}</td></tr>` : ''}
-                <tr><th>费用说明</th><td colspan="3">${r.description || '—'}</td></tr>
-                ${r.payRemark ? `<tr><th>支付备注</th><td colspan="3">${r.payRemark}</td></tr>` : ''}
+                <tr><th>申请人</th><td>${escapeHtml(r.applicantName)}</td><th>状态</th><td>${escapeHtml(statusText)}</td></tr>
+                <tr><th>审核人</th><td>${escapeHtml(r.financeReviewer || '—')}</td><th>审核日期</th><td>${escapeHtml(r.financeReviewDate || '—')}</td></tr>
+                ${r.financeComment ? `<tr><th>审核意见</th><td colspan="3">${escapeHtml(r.financeComment)}</td></tr>` : ''}
+                ${r.payBankAccount ? `<tr><th>付款账户</th><td>${escapeHtml(r.payBankAccount)}</td><th>开户银行</th><td>${escapeHtml(r.payBankName || '')}</td></tr>` : ''}
+                <tr><th>费用说明</th><td colspan="3">${escapeHtml(r.description || '—')}</td></tr>
+                ${r.payRemark ? `<tr><th>支付备注</th><td colspan="3">${escapeHtml(r.payRemark)}</td></tr>` : ''}
               </table>
-              ${r.receipts?.length ? '<div style="margin-top:12px"><strong>发票/收据：</strong><br/>' + r.receipts.map((img: string) => `<img src="${img}"/>`).join('') + '</div>' : ''}
-              ${r.payScreenshots?.length ? '<div style="margin-top:12px"><strong>支付截图：</strong><br/>' + r.payScreenshots.map((img: string) => `<img src="${img}"/>`).join('') + '</div>' : ''}
+              ${r.receipts?.length ? '<div style="margin-top:12px"><strong>发票/收据：</strong><br/>' + r.receipts.map((img: string) => `<img src="${safeImageUrl(img)}"/>`).join('') + '</div>' : ''}
+              ${r.payScreenshots?.length ? '<div style="margin-top:12px"><strong>支付截图：</strong><br/>' + r.payScreenshots.map((img: string) => `<img src="${safeImageUrl(img)}"/>`).join('') + '</div>' : ''}
               <div class="footer">
-                <div><div class="stamp">制单人：${getDisplayName()}</div></div>
-                <div><div class="stamp">审核人：${r.financeReviewer || '—'}</div></div>
-                <div><div class="stamp">出纳：${r.status === 'paid' ? getDisplayName() : '—'}</div></div>
+                <div><div class="stamp">制单人：${escapeHtml(getDisplayName())}</div></div>
+                <div><div class="stamp">审核人：${escapeHtml(r.financeReviewer || '—')}</div></div>
+                <div><div class="stamp">出纳：${r.status === 'paid' ? escapeHtml(getDisplayName()) : '—'}</div></div>
               </div>
             </body></html>`);
             w.document.close();
