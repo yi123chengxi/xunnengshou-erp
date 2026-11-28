@@ -13,18 +13,9 @@ import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
 
 // 路由导入
-import customerRoutes from './routes/customer.routes';
-import supplierRoutes from './routes/supplier.routes';
-import productRoutes from './routes/product.routes';
-import materialRoutes from './routes/material.routes';
-import orderRoutes from './routes/order.routes';
-import productionRoutes from './routes/production.routes';
-import purchaseRoutes from './routes/purchase.routes';
-import inventoryRoutes from './routes/inventory.routes';
-import financeReceivableRoutes from './routes/finance/receivable.routes';
-import financePayableRoutes from './routes/finance/payable.routes';
-import financeReconciliationRoutes from './routes/finance/reconciliation.routes';
-import financeAccountRoutes from './routes/finance/account.routes';
+// P0 任务6：遗留 MySQL 业务 CRUD 路由（customer/supplier/product/material/order/production/
+// purchase/inventory/finance.*）已下线不再导入——它们查改全表且平行 MySQL 表无可靠 owner/tenant_id，
+// 属跨租户全局泄露/篡改面；业务数据早已迁至 dataset_store（按 owner 隔离）与 /api/customer、/api/cooperation 等权威接口。
 import dashboardRoutes from './routes/dashboard.routes';
 import authRoutes from './routes/auth.routes';
 import wxRoutes from './routes/wx.routes';
@@ -89,18 +80,26 @@ app.use('/api/wx', wxRoutes);
 app.use('/api/sms', smsRoutes);
 app.use('/api/enterprise', enterpriseRoutes);
 app.use('/api/sync', syncRoutes);
-app.use('/api/customers', customerRoutes);
-app.use('/api/suppliers', supplierRoutes);
-app.use('/api/products', productRoutes);
-app.use('/api/materials', materialRoutes);
-app.use('/api/orders', orderRoutes);
-app.use('/api/production', productionRoutes);
-app.use('/api/purchases', purchaseRoutes);
-app.use('/api/inventory', inventoryRoutes);
-app.use('/api/finance/receivable', financeReceivableRoutes);
-app.use('/api/finance/payable', financePayableRoutes);
-app.use('/api/finance/reconciliation', financeReconciliationRoutes);
-app.use('/api/finance/accounts', financeAccountRoutes);
+// P0 任务6：遗留 MySQL 业务接口统一返回 410 Gone 永久下线。
+// 这些路由只验 JWT 却查改全表、相关平行 MySQL 表无可靠 owner/tenant_id，属跨租户全局数据泄露/篡改面；
+// 经核实 client/miniprogram/print-client 三端 0 调用（业务数据早已迁至 dataset_store 按 owner 隔离的
+// 权威接口 /api/customer、/api/cooperation、/api/sync 等）。保留路径返回 410 以让任何残留调用方
+// 明确得知已永久移除（而非 404 误判为偶发）。
+const legacyGone = (label: string) => (_req: express.Request, res: express.Response) => {
+  res.status(410).json({ code: 410, message: `接口 ${label} 已永久下线：遗留全局数据面，请改用租户隔离的权威接口` });
+};
+app.use('/api/customers', legacyGone('/api/customers'));
+app.use('/api/suppliers', legacyGone('/api/suppliers'));
+app.use('/api/products', legacyGone('/api/products'));
+app.use('/api/materials', legacyGone('/api/materials'));
+app.use('/api/orders', legacyGone('/api/orders'));
+app.use('/api/production', legacyGone('/api/production'));
+app.use('/api/purchases', legacyGone('/api/purchases'));
+app.use('/api/inventory', legacyGone('/api/inventory'));
+app.use('/api/finance/receivable', legacyGone('/api/finance/receivable'));
+app.use('/api/finance/payable', legacyGone('/api/finance/payable'));
+app.use('/api/finance/reconciliation', legacyGone('/api/finance/reconciliation'));
+app.use('/api/finance/accounts', legacyGone('/api/finance/accounts'));
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/jst', jstRoutes);
 app.use('/api/push', pushRoutes);
