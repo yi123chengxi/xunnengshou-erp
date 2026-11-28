@@ -42,6 +42,8 @@ export interface ImageAsset {
   updatedAt: number;
   refCount?: number;
   refs?: ImageRef[];
+  /** 是否公开到「全平台图片」；缺省视为公开（存量兼容），false=私有仅本人可见 */
+  public?: boolean;
 }
 
 export interface ImageRefInput {
@@ -382,8 +384,13 @@ export async function uploadImage(input: PreparedImage & { name?: string; tags?:
   }, 120000);
 }
 
-export async function updateImage(id: string, patch: { name?: string; tags?: string[] }): Promise<ImageAsset> {
+export async function updateImage(id: string, patch: { name?: string; tags?: string[]; public?: boolean }): Promise<ImageAsset> {
   return call<ImageAsset>(`/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+}
+
+/** 切换图片公开/私有（私有图退出「全平台图片」scope=all，仅本人 scope=mine 可见） */
+export async function setImagePublic(id: string, isPublic: boolean): Promise<ImageAsset> {
+  return updateImage(id, { public: isPublic });
 }
 
 export async function deleteImage(id: string, force = false): Promise<void> {

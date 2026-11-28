@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Checkbox, Drawer, Empty, Image as AntdImage, Input, message, Modal, Popconfirm, Segmented,
-  Select, Space, Spin, Statistic, Tag, Tooltip, Progress, Badge,
+  Select, Space, Spin, Statistic, Switch, Tag, Tooltip, Progress, Badge,
 } from 'antd';
 import {
   CloudUploadOutlined, CopyOutlined, DeleteOutlined, EditOutlined, LinkOutlined, PictureOutlined,
   ReloadOutlined, SearchOutlined, TagsOutlined, ArrowRightOutlined, DatabaseOutlined, CheckCircleOutlined,
-  ExclamationCircleOutlined, ToolOutlined,
+  ExclamationCircleOutlined, ToolOutlined, LockOutlined, GlobalOutlined,
 } from '@ant-design/icons';
 import { copyText } from '../utils/clipboard';
 import {
   absoluteImageUrl, deleteImage, getImageDetail, imageRefLink, listImages, listImageTags,
-  prepareImageFile, updateImage, uploadImage, repairImage, ImageAsset, ImageRef, PreparedImage,
+  prepareImageFile, updateImage, uploadImage, repairImage, setImagePublic, ImageAsset, ImageRef, PreparedImage,
 } from '../utils/imageSpace';
 import { migrateLocalImages, scanLocalImages, readCandidateDataUrl, LocalImageCandidate } from '../utils/imageMigration';
 import { sessionDataOwner } from '../utils/storageQuota';
@@ -68,6 +68,7 @@ const ImageSpacePage: React.FC = () => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [editingName, setEditingName] = useState('');
   const [savingName, setSavingName] = useState(false);
+  const [savingPublic, setSavingPublic] = useState(false);
 
   // 迁移
   const [localCandidates, setLocalCandidates] = useState<LocalImageCandidate[]>([]);
@@ -362,6 +363,22 @@ const ImageSpacePage: React.FC = () => {
     }
   }, [detail, editingName, load]);
 
+  // 切换公开/私有：私有图退出「全平台图片」，仅本人可见（营业执照/身份证/银行回单等敏感图应设私有）
+  const handleTogglePublic = useCallback(async (nextPublic: boolean) => {
+    if (!detail) return;
+    setSavingPublic(true);
+    try {
+      const rec = await setImagePublic(detail.id, nextPublic);
+      setDetail(rec);
+      message.success(nextPublic ? '已设为公开（全平台可见）' : '已设为私有（仅自己可见）');
+      void load();
+    } catch (err: any) {
+      message.error(err?.message || '设置失败');
+    } finally {
+      setSavingPublic(false);
+    }
+  }, [detail, load]);
+
     // 修复云端缺失/不可读的二进制：本机候选原图按名称匹配后按原 ID 补传（URL 不变，引用不受影响）
     const runRepair = useCallback(async () => {
       const targets = items.filter(a => brokenKeys.has(assetKey(a)) && canDelete(a));
@@ -550,6 +567,11 @@ const ImageSpacePage: React.FC = () => {
                         title={`被 ${asset.refCount} 处引用`}
                       />
                     )}
+                    {asset.public === false && (
+                      <Tooltip title="私有：仅自己可见，不在全平台图片展示">
+                        <LockOutlined style={{ position: 'absolute', bottom: 6, left: 6, zIndex: 3, color: '#fff', fontSize: 14, textShadow: '0 1px 3px rgba(0,0,0,0.7)' }} />
+                      </Tooltip>
+                    )}
                   </div>
                 }
                 actions={[
@@ -666,6 +688,32 @@ const ImageSpacePage: React.FC = () => {
                 <Button type="primary" loading={savingName} disabled={editingName === detail.name} onClick={handleSaveName}>保存</Button>
               </Space.Compact>
             </div>
+
+            {canDelete(detail) && (
+              <div style={{ marginTop: 14, border: '1px solid #f0f0f0', borderRadius: 8, padding: '10px 12px', background: '#fafafa' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>
+                      {detail.public === false
+                        ? <span><LockOutlined style={{ color: '#fa8c16', marginRight: 6 }} />私有（仅自己可见）</span>
+                        : <span><GlobalOutlined style={{ color: PRIMARY, marginRight: 6 }} />公开（全平台可见）</span>}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 4 }}>
+                      关闭后该图退出「全平台图片」，其他租户不再可见。营业执照/身份证/银行回单等敏感图建议设为私有。
+                    </div>
+                  </div>
+                  <Tooltip title={detail.public === false ? '设为公开' : '设为私有'}>
+                    <Switch
+                      checked={detail.public !== false}
+                      loading={savingPublic}
+                      checkedChildren="公开"
+                      unCheckedChildren="私有"
+                      onChange={checked => void handleTogglePublic(checked)}
+                    />
+                  </Tooltip>
+                </div>
+              </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px 16px', marginTop: 14, fontSize: 13 }}>
               <div><span style={{ color: '#8c8c8c' }}>尺寸：</span>{detail.width || '-'} × {detail.height || '-'}</div>

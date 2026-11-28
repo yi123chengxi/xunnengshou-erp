@@ -104,6 +104,9 @@ export interface ImageAsset {
   createdAt: number;
   updatedAt: number;
   refs: ImageRef[];
+  /** 是否公开到「全平台图片」(scope=all)；缺省/undefined 视为公开（存量向后兼容），
+   *  显式 false 表示私有（仅本人 scope=mine 可见）——营业执照/身份证/银行回单等敏感图应设私有 */
+  public?: boolean;
 }
 
 const indexKeyOf = (owner: string): string => `image_assets_${owner}`;
@@ -237,6 +240,7 @@ function toListItem(a: ImageAsset) {
     mime: a.mime, size: a.size, width: a.width, height: a.height,
     tags: a.tags, owner: a.owner, uploader: a.uploader,
     createdAt: a.createdAt, updatedAt: a.updatedAt,
+    public: a.public !== false,
     refCount: Array.isArray(a.refs) ? a.refs.length : 0,
   };
 }
@@ -259,7 +263,8 @@ router.get('/', async (req: Request, res: Response) => {
 
     let all: ImageAsset[] = [];
     if (scope === 'all') {
-      // 全平台公开模式：汇总各租户索引（索引键格式固定，避免遍历全部业务键）
+      // 全平台公开模式：汇总各租户索引（索引键格式固定，避免遍历全部业务键）；
+      // 只返回公开图（public !== false），私有图（营业执照/身份证/银行回单等）不泄露给其他租户
       const metas = await store.getAllMeta();
       const owners = metas
         .map(m => String(m.dataset_key || ''))
@@ -267,7 +272,7 @@ router.get('/', async (req: Request, res: Response) => {
         .map(k => k.slice('image_assets_'.length))
         .filter(Boolean);
       const lists = await Promise.all(owners.map(o => readIndex(o)));
-      all = lists.flat();
+      all = lists.flat().filter(a => a.public !== false);
     } else {
       all = await readIndex(user.owner || user.username);
     }
@@ -367,6 +372,8 @@ router.post('/', async (req: Request, res: Response) => {
       createdAt: now,
       updatedAt: now,
       refs: [],
+      // 默认公开（与存量一致，不断「全平台图片」功能）；上传时显式传 public:false 可直建私有图
+      public: req.body?.public === false ? false : true,
     };
     const ref = normalizeRef(req.body?.ref, user);
     if (ref) asset.refs = [ref];
@@ -428,7 +435,7 @@ router.post('/:id/repair', async (req: Request, res: Response) => {
   }
 });
 
-/** PATCH /api/images/:id —— 改名 / 改标签 */
+/** PATCH /api/images/:id —— 改名 / 改标签 / 切换公开私有 */
 router.patch('/:id', async (req: Request, res: Response) => {
   try {
     const user = currentSyncUser(req) as SyncUser;
@@ -440,6 +447,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
       const cur = list[idx];
       if (req.body && req.body.name !== undefined) cur.name = sanitizeName(req.body.name, cur.name);
       if (req.body && req.body.tags !== undefined) cur.tags = normalizeTags(req.body.tags);
+      // 公开/私有切换：public:false → 私有（退出全平台图片）；其余值 → 公开
+      if (req.body && req.body.public !== undefined) cur.public = req.body.public !== false && req.body.public !== 'false';
       cur.updatedAt = Date.now();
       list[idx] = cur;
       await writeIndex(owner, list);
