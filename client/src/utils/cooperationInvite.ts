@@ -105,8 +105,9 @@ export const resolveUserByCompanyNo = (no: string): any | null => {
 };
 
 // ========== 待受理邀约（落地页写入 → 供应商列表页弹窗读取）==========
-export const savePendingInvite = (p: CooperationInvitePayload): void => {
-  try { localStorage.setItem(PENDING_INVITE_KEY, JSON.stringify(p)); } catch { /* ignore */ }
+export const savePendingInvite = (p: CooperationInvitePayload, rawToken?: string): void => {
+  // 一并保存服务端签名的原始 token：受理时随合作申请回传服务端验签，杜绝凭客户端字段自造 approved 握手
+  try { localStorage.setItem(PENDING_INVITE_KEY, JSON.stringify({ ...p, _raw: rawToken || '' })); } catch { /* ignore */ }
 };
 
 export const takePendingInvite = (): CooperationInvitePayload | null => {
@@ -223,6 +224,8 @@ export const acceptCooperationInvite = (p: CooperationInvitePayload, purchaserOw
     applyDate: now,
     approveDate: now,
     status: 'approved',
+    // 服务端签名的原始邀约 token（落地页写入 _raw）：受理时回传，服务端据此验签放行 approved（防伪造握手）
+    inviteToken: String((p as any)._raw || ''),
     type: 'cooperation',
     salesman: p.bind === 1 ? p.salesman : '',
     salesmanName: p.bind === 1 ? p.salesmanName : '',

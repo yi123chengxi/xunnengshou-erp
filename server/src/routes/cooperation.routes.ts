@@ -39,12 +39,42 @@ const actorOf = (req: Request): string => String((req as any).user?.username || 
 const inviteHmac = (b64: string): string =>
   crypto.createHmac('sha256', getJwtSecret() + ':invite').update(b64).digest('base64url');
 
+/** 校验邀约 token：服务端签名有效，且 token 内公司编号 === 目标供应商公司编号（受理时随申请回传）。
+ *  用于 push 放行「邀约受理」的 approved，替代此前对 supplierInitiated/canDirectApprove 等客户端可控字段的信任。 */
+const verifyInviteTokenForSupplier = (token: string, supplierNo: string): boolean => {
+  const t = String(token || '');
+  const i = t.lastIndexOf('.');
+  if (i <= 0 || !supplierNo) return false;
+  const b64 = t.slice(0, i);
+  const sig = t.slice(i + 1);
+  const expect = inviteHmac(b64);
+  if (sig.length !== expect.length) return false;
+  let sigOk = false;
+  try { sigOk = crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect)); } catch { sigOk = false; }
+  if (!sigOk) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+    return String(payload?.no || '').trim() === String(supplierNo).trim();
+  } catch { return false; }
+};
+
 /** POST /api/cooperation/invite-token —— 签发带签邀约 token（须登录）；payload 必含公司编号 no；
  *  code（一次性邀约码）可选：客户行级邀约携带，通用链接按产品语义可复用；防伪由签名承担 */
-router.post('/invite-token', verifyJWT, (req: Request, res: Response) => {
+router.post('/invite-token', verifyJWT, async (req: Request, res: Response) => {
   const p = req.body?.payload;
   if (!p || typeof p !== 'object' || !String(p.no || '').trim()) {
     res.status(400).json({ code: 400, message: '邀约载荷缺公司编号' });
+    return;
+  }
+  // 绑定本人公司：只能为「自己所属公司编号」签发邀约。否则任意登录者可为受害者公司编号签发合法签名 token，
+  // 再据此伪造 approved 握手（push 验签只认签名+编号，故签发口必须锁死到本人公司编号）
+  const actor = actorOf(req);
+  const owner = await marketOwnerOf(actor);
+  const idx = await companyIndex();
+  const actorRoot = rootOfAccount(idx, owner) || owner;
+  const actorNo = idx.noOf.get(actorRoot) || '';
+  if (!actorNo || String(p.no).trim() !== actorNo) {
+    res.status(403).json({ code: 403, message: '只能为本人所属公司签发邀约链接' });
     return;
   }
   const payload: Record<string, any> = { v: 1, ...p, ts: Number(p.ts) || Date.now() };
@@ -477,11 +507,12 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
         const status = String(r.status || '');
         // approved 只能由对方确认产生：发起方不得单方面置 approved，也不得凭空新建 approved
         if (status === 'approved' && prevStatus !== 'approved') {
-          // 邀约链接受理例外：采购商凭供应商签发的邀约建立合作，受理闭环写入
-          // supplierInitiated=true + canDirectApprove=false 且由采购商侧推送，允许首推 approved
-          const inviteShaped = r.supplierInitiated === true && r.canDirectApprove === false && pRoot === actorRoot && !!sRoot;
-          if (inviteShaped) {
-            // 放行邀约受理
+          // 邀约链接受理例外：必须携带「服务端验签通过、且编号与本行供应商一致」的邀约 token，且由采购商侧受理。
+          // 不再信任 supplierInitiated/canDirectApprove 等客户端可控字段，杜绝自造 approved 握手凭证。
+          const supplierNo = idx.noOf.get(sRoot) || '';
+          const inviteAccepted = pRoot === actorRoot && !!sRoot && verifyInviteTokenForSupplier(String(r.inviteToken || ''), supplierNo);
+          if (inviteAccepted) {
+            // 放行邀约受理（服务端已验签）
           } else if (!prev) {
             rejected.push({ section: 'applications', owner: 'global', key, reason: '不得直接新建 approved 申请，须先经对方确认' });
             continue;

@@ -44,7 +44,8 @@ const PurchaserInvitePage: React.FC = () => {
       }
       // 记住当前邀约码（会话级）：受理完成事件据此消耗一次性链接
       rememberActiveInviteCode((payload as any).code);
-      savePendingInvite(payload);
+      // 一并透传原始签名 token：受理时随申请回传服务端验签（防伪造 approved 握手）
+      savePendingInvite(payload, token || '');
       if (localStorage.getItem('username')) {
         navigate('/purchaser/suppliers/list', { replace: true });
       }
