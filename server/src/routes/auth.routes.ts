@@ -42,6 +42,29 @@ export function verifyJWT(req: Request, res: Response, next: NextFunction) {
   }
 }
 
+/** 仅开发者后台角色可访问：角色非 dev 一律 403（须挂在 verifyJWT/requireSyncAuth 之后） */
+export function requireDev(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).user as JWTPayload | undefined;
+  if (!user) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+  if (user.role !== 'dev') { res.status(403).json({ code: 403, message: '仅开发者后台可操作' }); return; }
+  next();
+}
+
+/** 本人或开发者可访问：target 取路由参数 username 或 body.username，
+ *  必须等于令牌本人 username 或其归属 owner（子账号操作主账号名下资源）；dev 放行任意目标 */
+export function requireSelfOrDev(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).user as JWTPayload | undefined;
+  if (!user) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+  if (user.role === 'dev') { next(); return; }
+  const target = String(req.params?.username || req.body?.username || '').trim();
+  if (!target) { res.status(400).json({ code: 400, message: '缺少目标账号' }); return; }
+  if (target !== user.username && target !== (user.owner || user.username)) {
+    res.status(403).json({ code: 403, message: '无权操作他人账号' });
+    return;
+  }
+  next();
+}
+
 // ============ 签发 JWT ============
 function signToken(username: string, role: string, owner?: string): string {
   return jwt.sign({ username, role, owner: owner || username }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);

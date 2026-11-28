@@ -17,6 +17,7 @@ import {
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
+import { requireDev, requireSelfOrDev } from './auth.routes';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
 const router = Router();
@@ -726,8 +727,8 @@ router.post('/usage-recompute', requireSyncAuth, async (req: Request, res: Respo
 
 // ============ 用户账号 CRUD ============
 
-/** 获取所有注册用户 */
-router.get('/users', requireSyncAuth, async (_req: Request, res: Response) => {
+/** 获取所有注册用户（仅开发者后台） */
+router.get('/users', requireSyncAuth, requireDev, async (_req: Request, res: Response) => {
   try {
     const users = await store.getAllUsers();
     // 读取脱敏：不返回密码凭据
@@ -742,8 +743,8 @@ router.get('/users', requireSyncAuth, async (_req: Request, res: Response) => {
   }
 });
 
-/** 获取单个用户 */
-router.get('/users/:username', requireSyncAuth, async (req: Request, res: Response) => {
+/** 获取单个用户（本人或 dev） */
+router.get('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Request, res: Response) => {
   try {
     const user = await store.getUser(req.params.username);
     if (!user) { res.status(404).json({ error: 'user not found' }); return; }
@@ -756,8 +757,8 @@ router.get('/users/:username', requireSyncAuth, async (req: Request, res: Respon
   }
 });
 
-/** 注册用户 */
-router.post('/users', requireSyncAuth, async (req: Request, res: Response) => {
+/** 注册用户（仅开发者后台） */
+router.post('/users', requireSyncAuth, requireDev, async (req: Request, res: Response) => {
   try {
     const { username, password, role, company_name, contact_person, phone, email, register_date, status } = req.body;
     if (!username || !password) { res.status(400).json({ error: 'username and password required' }); return; }
@@ -775,10 +776,16 @@ router.post('/users', requireSyncAuth, async (req: Request, res: Response) => {
   }
 });
 
-/** 更新用户 */
-router.put('/users/:username', requireSyncAuth, async (req: Request, res: Response) => {
+/** 更新用户（本人或 dev；非 dev 仅允许改自己密码） */
+router.put('/users/:username', requireSyncAuth, requireSelfOrDev, async (req: Request, res: Response) => {
   try {
     const { password, role, company_name, contact_person, phone, email, status } = req.body;
+    // 非 dev 只允许传 password；出现角色/状态/公司名等管理字段一律 403
+    const me = currentSyncUser(req);
+    if (me?.role !== 'dev' && (role !== undefined || status !== undefined || company_name !== undefined)) {
+      res.status(403).json({ error: 'forbidden: 仅开发者可修改角色/状态/公司名' });
+      return;
+    }
     await store.updateUser({ password: password ? await hashPassword(String(password)) : null, role: role || null, company_name: company_name || null, contact_person: contact_person || null, phone: phone || null, email: email || null, status: status || null }, req.params.username);
     res.json({ updated: true });
   } catch (err: any) {
@@ -786,8 +793,8 @@ router.put('/users/:username', requireSyncAuth, async (req: Request, res: Respon
   }
 });
 
-/** 删除用户 */
-router.delete('/users/:username', requireSyncAuth, async (req: Request, res: Response) => {
+/** 删除用户（仅开发者后台） */
+router.delete('/users/:username', requireSyncAuth, requireDev, async (req: Request, res: Response) => {
   try {
     await store.deleteUser(req.params.username);
     res.json({ deleted: true });
