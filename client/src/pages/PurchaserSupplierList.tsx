@@ -50,6 +50,7 @@ import {
 } from '../utils/cooperationCred';
 import type { CooperationInvitePayload } from '../utils/cooperationInvite';
 import { dedupePurchaserSuppliers } from '../utils/cooperationDedupe';
+import { pruneInvalidCooperationRows } from '../utils/cooperationReconcile';
 import { loadSupplierFinishedProducts } from '../utils/supplierProducts';
 import { findInviteRecord, markInviteUsed } from '../utils/inviteRegistry';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -375,6 +376,8 @@ const PurchaserSupplierList: React.FC = () => {
       ensureCredsMigrated();
       // 同源去重兜底：历史多写点+同步并集合并可能留下同供应商多 id 条目，加载时先合并
       dedupePurchaserSuppliers(username);
+      // 自愈剪枝：自引用行与三无行（渲染即空白供应商行）先清掉，回写经钩子同步到服务端真表
+      pruneInvalidCooperationRows(username);
       const data: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
       const apps: any[] = JSON.parse(localStorage.getItem(COOPERATION_APPLICATIONS_KEY) || '[]');
       let hasChange = false;

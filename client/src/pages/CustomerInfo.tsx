@@ -59,7 +59,7 @@ import type { InviteRecord } from '../utils/inviteRegistry';
 import { startCooperationTermination, cancelCooperationTermination, TERMINATE_GRACE_MS } from '../utils/cooperationTerminate';
 import { resolveLatestCompanyName, buildCredIndex } from '../utils/nameSync';
 import { withCooperationCreds, myCompanyNo, purchaserNoOf, ensureCredsMigrated, noOfUser, isTargetSupplierApp, amTargetSupplier, noFromUsername, noFromCompanyName, findUserByNoOrUniqueName, ambiguousCompanyNames, uniqueCompanyRootByName } from '../utils/cooperationCred';
-import { reconcileCooperationPairs } from '../utils/cooperationReconcile';
+import { reconcileCooperationPairs, pruneInvalidCooperationRows } from '../utils/cooperationReconcile';
 import { dedupeBoundPurchasers } from '../utils/boundPurchaserDedupe';
 import { copyText } from '../utils/clipboard';
 import { loadSupplierReceiptInbox, markReceiptInboxHandled, inboxRowBelongsTo } from '../utils/supplierReceiptInbox';
@@ -312,6 +312,8 @@ export const loadBoundPurchasersFromStorage = (): BoundPurchaser[] => {
   // 同一采购商被不同写点以不同 id 重复落行（供应商审批 BIND-<时间戳> / 派生补入 BIND-<账号后6位>）时先归并自愈：
   // 只显示一行，并申报被合并行的删除，避免服务端并集把旧行复活
   dedupeBoundPurchasers(getDataOwner());
+  // 自愈剪枝：自引用行（自己绑自己）与三无行先清掉，否则历史脏行经 hydrate 镜像回流后恒显为客户
+  pruneInvalidCooperationRows(getDataOwner());
   let bound: BoundPurchaser[] = [];
   try {
     const storageKey = 'boundPurchasers_' + getDataOwner();
@@ -373,6 +375,10 @@ export const loadBoundPurchasersFromStorage = (): BoundPurchaser[] => {
       apps.forEach((a: any) => {
         if ((a.type || 'cooperation') !== 'cooperation' || a.status !== 'approved' || a.superseded) return;
         if (!amSupplier(a)) return;
+        // 自引用申请（历史同名 find-first 把合作目标认成发起方自己）：派生绑定客户会让「自己」出现在自己客户列表
+        if (String(a.purchaserUsername || '').trim() === owner) return;
+        // 采购商无任何凭证的申请无法归属到主体，跳过派生
+        if (!String(a.purchaserUsername || '').trim() && !purchaserNoOf(a)) return;
         const name = a.purchaserCompanyName || a.purchaserUsername;
         if (!name) return;
         // 归档命中：已批准申请不得把已归档客户补回（无时间戳让位，解除仅恢复/批准写点两条显式出口）

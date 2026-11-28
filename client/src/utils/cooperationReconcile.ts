@@ -14,6 +14,7 @@
 import { getDataOwner } from './brandAuth';
 import { declareShrink } from './shrinkRegistry';
 import { loadCustomerArchives, archiveMatchesParty, filterArchivedBound, CustomerArchiveEntry } from './customerArchive';
+import { uniqueCompanyRootByName } from './cooperationCred';
 
 const STATUS_RANK: Record<string, number> = { approved: 1, terminating: 2, terminated: 3 };
 const BOUND_PREFIX = 'boundPurchasers_';
@@ -50,9 +51,71 @@ interface Rec {
 
 const pairKey = (s: string, p: string) => (s < p ? s + '|' + p : p + '|' + s);
 
+/** 行级主键双列（服务端按 key || id 匹配删除申报） */
+const rowIds = (e: any): string[] => {
+  const ids: string[] = [];
+  if (e?.key) ids.push(String(e.key));
+  if (e?.id && String(e.id) !== String(e.key || '')) ids.push(String(e.id));
+  return ids;
+};
+
+/** 无任何身份凭证的采购商卡片（双方凭证全空）：不可能命中任何凭证谓词，纯垃圾。
+ *  注意：带供应商凭证的误混行（misplaced）不在此列——它们由 reconcile 的 misplaced 分支
+ *  先补全正确侧镜像再清理申报，提前剪掉会丢合作痕迹 */
+const isIdentitylessBound = (e: any): boolean =>
+  !String(e?.purchaserUsername || '').trim() && !String(e?.purchaserNo || '').trim() && !String(e?.purchaserName || '').trim() &&
+  !String(e?.supplierUsername || '').trim() && !String(e?.supplierNo || '').trim() && !String(e?.supplierName || '').trim();
+
+/** 无供应商凭证的行（账号/编号/名称全空，含误混入 ps 键的采购商卡片）：渲染即空白行，且 reconcile 建对时直接跳过，永不清理 */
+const isIdentitylessPs = (e: any): boolean =>
+  !String(e?.supplierUsername || '').trim() && !String(e?.supplierNo || '').trim() && !String(e?.supplierName || '').trim();
+
+/**
+ * 自愈剪枝：自引用行（采购商=供应商同账号）与三无行。
+ * 自引用行源于历史同名账号 find-first 写点把合作目标认成发起方自己（role both 账号尤甚），
+ * 三无行源于空凭证申请/旧版写点残留；两者都无法参与公司对仲裁、不命中任何凭证谓词，
+ * 落在真表里会经 hydrate 镜像回所有设备，表现为「供应商客户列表多出自己 / 采购商供应商列表多出空白行」。
+ * 剪枝后经 setItem 回写，合作上传钩子按 lastKeys 差集向服务端真表申报删除（这两键已退出全局同步）。
+ */
+export function pruneInvalidCooperationRows(owner: string): { boundRemoved: string[]; psRemoved: string[] } {
+  const out: { boundRemoved: string[]; psRemoved: string[] } = { boundRemoved: [], psRemoved: [] };
+  const me = String(owner || '').trim();
+  if (!me) return out;
+  try {
+    const bKey = BOUND_PREFIX + me;
+    const bList = JSON.parse(localStorage.getItem(bKey) || '[]');
+    if (Array.isArray(bList)) {
+      const keep = bList.filter((e: any) => {
+        if (!e || typeof e !== 'object') { return false; }
+        if (String(e.purchaserUsername || '').trim() === me) { out.boundRemoved.push(...rowIds(e)); return false; }
+        if (isIdentitylessBound(e)) { out.boundRemoved.push(...rowIds(e)); return false; }
+        return true;
+      });
+      if (keep.length !== bList.length) localStorage.setItem(bKey, JSON.stringify(keep));
+    }
+  } catch { /* ignore */ }
+  try {
+    const pKey = PS_PREFIX + me;
+    const pList = JSON.parse(localStorage.getItem(pKey) || '[]');
+    if (Array.isArray(pList)) {
+      const keep = pList.filter((e: any) => {
+        if (!e || typeof e !== 'object') { return false; }
+        if (String(e.supplierUsername || '').trim() === me) { out.psRemoved.push(...rowIds(e)); return false; }
+        if (isIdentitylessPs(e)) { out.psRemoved.push(...rowIds(e)); return false; }
+        return true;
+      });
+      if (keep.length !== pList.length) localStorage.setItem(pKey, JSON.stringify(keep));
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
 export function reconcileCooperationPairs(): void {
   try {
     const me = getDataOwner();
+    // 加载即自愈：自引用/三无行先剪掉，避免它们参与后续仲裁与镜像补全（剪枝回写经钩子同步到服务端真表）
+    const pruned = pruneInvalidCooperationRows(me);
+    const prunedAny = pruned.boundRemoved.length > 0 || pruned.psRemoved.length > 0;
     /** 本端是否持有该镜像键的权威副本：只有自己账号下的键会被启动拉取刷新，其余都是陈旧快照 */
     const isTrusted = (key: string): boolean => {
       const owner = key.indexOf(BOUND_PREFIX) === 0 ? key.slice(BOUND_PREFIX.length) : key.slice(PS_PREFIX.length);
@@ -106,7 +169,8 @@ export function reconcileCooperationPairs(): void {
         (a.type || 'cooperation') === 'cooperation' && !a.superseded &&
         (a.status === 'approved' || a.status === 'pending') &&
         a.purchaserUsername === r.p &&
-        (a.supplierUsername === r.s || (sRec?.companyName && a.targetSupplierName === sRec.companyName)) &&
+        // 名称档比较必须过同名歧义守卫：同名另一家租户的申请不得参与本公司对的状态仲裁
+        (a.supplierUsername === r.s || (!!sRec?.companyName && String(a.targetSupplierName || '') === sRec.companyName && uniqueCompanyRootByName(a.targetSupplierName) === r.s)) &&
         appTs(a) > r.ts);
     };
     const guardedRecs = recs.filter(r => !supersededByNewerCoop(r));
@@ -260,7 +324,7 @@ export function reconcileCooperationPairs(): void {
       localStorage.setItem(key, JSON.stringify(list));
     });
     // 通知已挂载页面（客户列表/供应商列表）重读存储，立即呈现一致状态
-    if (changed.size > 0) {
+    if (changed.size > 0 || prunedAny) {
       try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
