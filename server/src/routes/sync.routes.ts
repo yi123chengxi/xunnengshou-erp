@@ -17,6 +17,7 @@ import {
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
+import { companyIndex, rootOfAccount, hasHandshake } from './cooperation.routes';
 
 const router = Router();
 router.use(express.json({ limit: '60mb' }));
@@ -45,7 +46,9 @@ const APPEND_ONLY_KEYS = ['market_trade_orders', 'purchaser_pushed_orders'];
 // 墓碑语义键：即便 baseTs 与服务端版本一致也执行记录级并集合并。
 // 这类键的删除/完成靠 delisted 墓碑表达，整体替换会让未同步墓碑的旧端（如另一端浏览器）
 // 把已完成/已删除的对账记录重新写回，导致「刷新后又出现」「对账结果不回写」。
-const MERGE_ALWAYS_KEYS = ['recon_records'];
+// company_renames（全局改名登记簿）同口径：读侧已按握手凭证过滤（各端只看到自己+合作方的行），
+// 若整键替换上传会用残缺副本抹掉他人改名行，故恒并集（按行 key 去重）保留服务端全量。
+const MERGE_ALWAYS_KEYS = ['recon_records', 'company_renames'];
 // 墓碑语义键前缀：分平台对账独立库（recon_db_supplier_<账号> / recon_db_purchaser_<账号>）；
 // 客户删除墓碑（customer_del_tomb_<账号>）为 append-only：未同步墓碑的陈旧端整键上传
 // 不得抹掉其他端刚登记的删除记录，否则已删客户会在派生兜底链路重新复活
@@ -86,6 +89,11 @@ import { applyNeverShrinkLedgerToSaved, ledgerIdsOf, filterLedgerRowsJson } from
 // 供应商端已处理的行不得被采购商端的陈旧副本（离线期间缓存的 handled=false）复活。
 const STICKY_HANDLED_PREFIXES = ['supplier_receipt_inbox_'];
 const isStickyHandledKey = (key: string): boolean => STICKY_HANDLED_PREFIXES.some(p => key.startsWith(p));
+// 已迁服务端权威真表的旧同步键（合作三键 → /api/cooperation/*，客户四键 → /api/customer/*）：
+// 当前客户端已退出对它们的写入（serverSync EXCLUDE_PREFIXES），服务端同步封写堵住绕过真表
+// 握手门禁的后门（否则任意登录者仍可经 /api/sync 直写他人合作镜像/客户档案）；
+// 读保留（真表一次性迁移与旧只读镜像消费端仍在用）。返回 saved+ignored 使旧客户端不进重试死循环。
+const FROZEN_SYNC_WRITE_PREFIXES = ['purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications', 'customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'];
 
 // ============ meta 版本表缓存（可用性关键路径） ============
 // dataset_store 单表承载全部业务 JSON（含图片 dataURL），SELECT dataset_key, updated_at 需要回表遍历整表，
@@ -290,6 +298,26 @@ router.get('/dataset', async (req: Request, res: Response) => {
     if (!row) { res.status(404).json({ error: 'not found' }); return; }
     // 账号数据集读取脱敏：不下发任何密码凭据
     let json = key === 'registeredUsers' ? sanitizeRegisteredUsersJson(row.dataset_json) : row.dataset_json;
+    // 全局改名登记簿读侧过滤：伪造的他人改名行会随各端 nameSync 把历史快照批量改错名，
+    // 下发仅保留「本人 / 与调用者存在握手凭证的合作方 / 开发者」的行（fail-closed，过滤失败下发空表）
+    if (key === 'company_renames' && user && user.role !== 'dev') {
+      try {
+        const allRenames = JSON.parse(json);
+        if (Array.isArray(allRenames)) {
+          const idx = await companyIndex();
+          const meRoot = rootOfAccount(idx, user.username);
+          const allowed = new Set<string>([user.username, user.owner]);
+          for (const r of allRenames) {
+            const un = String((r && r.username) || '');
+            if (!un || allowed.has(un)) continue;
+            if (await hasHandshake(meRoot, rootOfAccount(idx, un), [], idx)) allowed.add(un);
+          }
+          json = JSON.stringify(allRenames.filter((r: any) => r && allowed.has(String(r.username || ''))));
+        }
+      } catch {
+        json = '[]';
+      }
+    }
     let ledgerRemoved: string[] = [];
     if (isNeverShrinkKey(key)) {
       const ledIds = await ledgerIdsOf(key);
@@ -329,6 +357,11 @@ router.put('/dataset', async (req: Request, res: Response) => {
     }
     const user = currentSyncUser(req);
     if (!isKeyAllowed(key, user, 'write')) { denyKey(res, user, key, '写入'); return; }
+    // 已迁权威真表的旧同步键：服务端封写（读保留），写入走 /api/cooperation|customer/* 的凭证门禁
+    if (FROZEN_SYNC_WRITE_PREFIXES.some(p => key.startsWith(p))) {
+      res.json({ saved: true, ignored: 'migrated-to-authoritative-api', newTs: Number(updatedAt) || Date.now() });
+      return;
+    }
     // 错桶防线（服务端最后防线，覆盖旧版本客户端）：
     // 1) 空 owner 后缀键（会话缺失期污染键）拒写，返回 saved 使旧客户端不进入重试死循环；
     // 2) 子账号后缀键（后缀是子账号用户名）的写入重定向并入主账号桶并排空来源键，
@@ -379,6 +412,21 @@ router.put('/dataset', async (req: Request, res: Response) => {
     }
     // 权限/待办类数据集落库成功后通知该租户在线端立即拉取（响应正常结束才算保存成功）
     res.on('finish', () => { if (res.statusCode < 400) { notifyPermDatasetChanged(key, user); notifyTodoDatasetChanged(key, user); } });
+    // 全局改名登记簿收口：company_renames 驱动各端按名称改写历史快照，伪造他人改名链可让
+    // 所有按名称兜底的身份判定串号——写入仅保留 username 属于调用者本租户的行（开发者后台除外）
+    if (key === 'company_renames' && user && user.role !== 'dev') {
+      try {
+        const mine = new Set([user.username, user.owner]);
+        const parsedRenames = JSON.parse(json);
+        if (Array.isArray(parsedRenames)) {
+          const cleanRenames = parsedRenames.filter((r: any) => r && typeof r === 'object' && mine.has(String(r.username || '')));
+          if (cleanRenames.length !== parsedRenames.length) {
+            console.warn(`[sync] company_renames 越权改名行已裁剪 ${parsedRenames.length - cleanRenames.length} 条（user=${user.username}）`);
+          }
+          json = JSON.stringify(cleanRenames);
+        }
+      } catch { /* 非数组交给后续合并层处理 */ }
+    }
     // 账号数据集写入前处理：新建行准入（用户名≥8位 + 全局去重含跨租户）→ 明文密码统一转 bcrypt 哈希
     let registeredRejected: { username: string; reason: string }[] = [];
     if (key === 'registeredUsers') {
@@ -609,20 +657,28 @@ router.delete('/dataset', async (req: Request, res: Response) => {
  *  保证同一企业的主账号与任意子账号、任意浏览器查到完全同一个数字 */
 router.get('/usage', requireSyncAuth, async (req: Request, res: Response) => {
   const u = currentSyncUser(req);
-  const owner = String(u?.owner || u?.username || req.query.owner || '');
+  // owner 恒取令牌声明（忽略 query.owner）：用量数字本身按公司口径聚合，不接受调用者指定他人
+  const owner = String(u?.owner || u?.username || '');
   if (!owner) { res.status(400).json({ error: 'missing owner' }); return; }
   res.json({ code: 0, data: { owner, bytes: await getCompanyUsageBytes(owner) } });
 });
 
 /** 全站用量映射（开发者后台用）：键为主账号，值为该公司（含名下子账号）云端用量合计，口径与 /usage 一致 */
-router.get('/usage-all', requireSyncAuth, async (_req: Request, res: Response) => {
+router.get('/usage-all', requireSyncAuth, async (req: Request, res: Response) => {
+  const u = currentSyncUser(req);
+  if (u?.role !== 'dev') { res.status(403).json({ error: 'forbidden' }); return; }
   res.json({ code: 0, data: await getAllUsageBytesByCompany() });
 });
 
-/** 重新扫描：全量重算某租户（或全部）用量计数器 */
+/** 重新扫描：全量重算用量计数器——任意登录者仅限本公司；全站重算（不指定 owner）限开发者 */
 router.post('/usage-recompute', requireSyncAuth, async (req: Request, res: Response) => {
-  const owner = String(req.query.owner || req.body?.owner || '');
-  const result = await recomputeUsage(owner || undefined);
+  const u = currentSyncUser(req);
+  const requested = String(req.query.owner || req.body?.owner || '');
+  const mine = String(u?.owner || u?.username || '');
+  const isDev = u?.role === 'dev';
+  if (requested && requested !== mine && !isDev) { res.status(403).json({ error: 'forbidden' }); return; }
+  if (!requested && !isDev) { res.status(403).json({ error: 'forbidden' }); return; }
+  const result = await recomputeUsage(requested || (isDev ? undefined : mine));
   res.json({ code: 0, data: result });
 });
 

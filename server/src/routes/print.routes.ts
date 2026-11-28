@@ -12,6 +12,7 @@ import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { verifyJWT, JWTPayload } from './auth.routes';
+import { readSyncUser } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { createJob, getJob } from '../ws/print-job-store';
 import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob } from '../ws/print-ws';
@@ -121,15 +122,23 @@ router.get('/local-printers', (_req: Request, res: Response) => {
 /**
  * POST /api/print/job
  * 提交打印任务，通过 WebSocket 转发给租户的打印客户端
- * 免鉴权（Web 前端无 JWT）：从 body.username 取租户标识；打印客户端走 JWT 时由 verifyJWT 填充 req.user
+ * 兼容免鉴权（存量旧 Web 缓存包无令牌）：但携带 JWT 时 body.username 必须与令牌同租户，
+ * 否则登录态攻击者可把任意内容投递给受害租户的在线打印机
  */
 router.post('/job', (req: Request, res: Response) => {
-  const jwtUser = (req as any).user as JWTPayload | undefined;
+  // 本路由在 router.use(verifyJWT) 之前，req.user 不会被填充；主动可选解析令牌做租户一致性校验
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
   const { type, content, printerName, copies, username } = req.body;
-  // Web 前端无 JWT，从 body 取 username；打印客户端走 JWT
-  const tenantId = jwtUser?.username || String(username || '');
+  // 租户标识优先 body.username（Web 端子账号会话以主账号名义打印），打印客户端无 body 时用 JWT；
+  // 下方一致性校验保证 body.username 只能是调用者自己/自己公司主账号
+  const tenantId = String(username || '') || jwtUser?.username || '';
   if (!tenantId) {
     res.status(400).json({ code: 400, message: '缺少租户标识（JWT 或 username）' });
+    return;
+  }
+  // 持令牌时校验中递租户一致性：仅允许投给自己/自己公司主账号的打印客户端
+  if (jwtUser && String(username || '') && String(username) !== jwtUser.username && String(username) !== String((jwtUser as any).owner || '')) {
+    res.status(403).json({ code: 403, message: '无权向其他租户的打印客户端投递任务' });
     return;
   }
 
@@ -184,13 +193,18 @@ router.post('/job', (req: Request, res: Response) => {
 
 /**
  * POST /api/print/job/:id/cancel
- * 取消打印任务（免鉴权）：向打印客户端发送取消指令
+ * 取消打印任务：携带 JWT 时 body.username 必须与令牌同租户（与 /job 同口径）
  */
 router.post('/job/:id/cancel', (req: Request, res: Response) => {
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
   const { username } = req.body;
-  const tenantId = String(username || '');
+  const tenantId = String(username || '') || jwtUser?.username || '';
   if (!tenantId) {
     res.status(400).json({ code: 400, message: '缺少 username' });
+    return;
+  }
+  if (jwtUser && String(username || '') && String(username) !== jwtUser.username && String(username) !== String((jwtUser as any).owner || '')) {
+    res.status(403).json({ code: 403, message: '无权取消其他租户的打印任务' });
     return;
   }
   const sent = cancelPrintJob(tenantId, req.params.id);

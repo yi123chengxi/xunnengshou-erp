@@ -8,7 +8,7 @@
  */
 import dayjs from 'dayjs';
 import { API_BASE } from './apiBase';
-import { appMatchesSupplierEntry, noOfUser, noFromUsername, uniqueCompanyRootByName } from './cooperationCred';
+import { appMatchesSupplierEntry, noOfUser, noFromUsername, uniqueCompanyRootByName, rootOfUsername } from './cooperationCred';
 import { unarchiveParty } from './customerArchive';
 import { pushRemoteUnarchive } from './customerApi';
 
@@ -90,10 +90,18 @@ export const loadRegisteredUsers = (): any[] => {
   } catch { return []; }
 };
 
-/** 按公司编号解析注册账号（兼容老账号回退公司简称） */
+/** 按公司编号解析注册账号（兼容老账号回退公司简称）：只做唯一主体命中——
+ *  同编号多主体时 find-first 会把合作写到第一个命中的公司（同名歧义纪律），歧义视为未找到；
+ *  同一公司的主/子账号同号不算歧义（沿 parentAccount 归主后只有一个主体），优先返回主账号行 */
 export const resolveUserByCompanyNo = (no: string): any | null => {
   const users = loadRegisteredUsers();
-  return users.find((u: any) => String(u.companyNo || '') === no || String(u.companyShortName || '') === no) || null;
+  const hits = users.filter((u: any) => String(u.companyNo || '') === no || String(u.companyShortName || '') === no);
+  if (hits.length === 0) return null;
+  if (hits.length === 1) return hits[0];
+  const roots = new Set(hits.map((u: any) => rootOfUsername(u.username)));
+  if (roots.size !== 1) return null;
+  const [root] = Array.from(roots);
+  return hits.find((u: any) => u.username === root) || hits[0];
 };
 
 // ========== 待受理邀约（落地页写入 → 供应商列表页弹窗读取）==========

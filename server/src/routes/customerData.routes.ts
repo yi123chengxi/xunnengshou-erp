@@ -158,14 +158,22 @@ router.get('/snapshot', verifyJWT, async (req: Request, res: Response) => {
 });
 
 /**
- * GET /api/customer/shared?owner=<账号> —— 跨租户读某账号的客户档案 + 额度调整（登录即可）。
- * 等价旧 SHARED 键 customers_<对方> / credit_adjustments_<对方> 的跨租户读，
- * 供采购商侧现算供应商给予的有效信用额度。
+ * GET /api/customer/shared?owner=<账号> —— 跨租户读某账号的客户档案 + 额度调整。
+ * 安全收口：仅限本人，或与目标存在握手凭证（未作废合作申请）的合作方（同 bound-purchasers 口径）；
+ * 无凭证时 fail-closed 返回空，堵住任意登录者枚举全平台客户档案。
  */
 router.get('/shared', verifyJWT, async (req: Request, res: Response) => {
   try {
     const target = String(req.query.owner || '');
     if (!target) { res.json({ code: 200, data: { customers: [], creditAdjustments: [] } }); return; }
+    const actor = actorOf(req);
+    const idx = await companyIndex();
+    const actorRoot = rootOfAccount(idx, actor);
+    const targetRoot = rootOfAccount(idx, target);
+    if (actorRoot !== targetRoot && !(await hasHandshake(actorRoot, targetRoot, [], idx))) {
+      res.json({ code: 200, data: { customers: [], creditAdjustments: [] } });
+      return;
+    }
     await migrateCustomers(target);
     await migrateCreditAdj(target);
     const [cust, adj] = await Promise.all([listCustomerProfiles(target), listCustomerCreditAdj(target)]);

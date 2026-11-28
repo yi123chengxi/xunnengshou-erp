@@ -242,13 +242,22 @@ router.get('/snapshot', verifyJWT, async (req: Request, res: Response) => {
 });
 
 /**
- * GET /api/cooperation/bound-purchasers?owner=<账号> —— 跨租户读某账号的已绑定采购商（登录即可）。
- * 等价旧 SHARED 键 boundPurchasers_<对方> 的跨租户读，供采购商侧现算供应商发布的有效信用额度兜底。
+ * GET /api/cooperation/bound-purchasers?owner=<账号> —— 跨租户读某账号的已绑定采购商。
+ * 安全收口：仅限本人，或与目标存在握手凭证（未作废合作申请）的合作方——
+ * 任意登录者可读任意租户客户名单会泄露合作力情报；无凭证时 fail-closed 返回空列表。
  */
 router.get('/bound-purchasers', verifyJWT, async (req: Request, res: Response) => {
   try {
     const target = String(req.query.owner || '');
     if (!target) { res.json({ code: 200, data: { list: [] } }); return; }
+    const actor = actorOf(req);
+    const idx = await companyIndex();
+    const actorRoot = rootOfAccount(idx, actor);
+    const targetRoot = rootOfAccount(idx, target);
+    if (actorRoot !== targetRoot && !(await hasHandshake(actorRoot, targetRoot, [], idx))) {
+      res.json({ code: 200, data: { list: [] } });
+      return;
+    }
     await migrateBound(target);
     res.json({ code: 200, data: { list: rowsToRecords(await listBoundPurchasers(target)) } });
   } catch (err: any) {

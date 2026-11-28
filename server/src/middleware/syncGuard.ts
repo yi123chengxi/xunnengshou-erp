@@ -152,6 +152,13 @@ export function keyOwnerOf(key: string): string | null {
   if (key.startsWith('supplier_analytics_') || key.startsWith('purchaser_analytics_')) {
     return key.split('_')[2] || '';
   }
+  // 站内通知键 user_notice_<账号>_<ts>_<rand>：通知 id 自身含下划线而账号名不含（项目约定），
+  // 账号段取前缀后第一段；读写归属在 isKeyAllowed 内另行收窄（本人/同租户/开发者）
+  if (key.startsWith('user_notice_')) {
+    const rest = key.slice('user_notice_'.length);
+    const fi = rest.indexOf('_');
+    return fi > 0 ? rest.slice(0, fi) : rest;
+  }
   const idx = key.lastIndexOf('_');
   if (idx < 0) return key;
   return key.slice(idx + 1);
@@ -177,6 +184,14 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
   // 服务端自用键（如新设备验证的 IP 信任期 sys_trusted_ips_<账号>、设备凭证 sys_trusted_devices_<账号>）：对客户端全禁读写，
   // 否则账号本人可经 /api/sync 自封可信 IP，短信二次验证形同虚设
   if (key.startsWith('sys_')) return false;
+  // 站内通知（user_notice_<账号>_*）：键中段是账号而末段是通知 id，通用末段归属判定会把它
+  // 当成「无主键」对任意登录者放行读写删；收窄为本人/同租户可读、开发者后台可代写
+  if (key.startsWith('user_notice_')) {
+    if (!user) return false;
+    if (user.role === 'dev') return true;
+    const acct = keyOwnerOf(key);
+    return !!acct && (acct === user.username || acct === user.owner);
+  }
   if (isPublicKey(key)) return true;
   if (!user) return false;
   if (action === 'read') {
@@ -319,7 +334,8 @@ export function mergeRegisteredUsersJson(existingJson: string, incomingJson: str
       //  a) 主→子：一律拒绝（存量主账号不可能合法地变成子账号）；
       //  b) 子→主：仅作为污染修复通道放行——存量行父账号悬空（指向不存在的账号）
       //     且被其他行当作父账号引用时，才允许 incoming 把它恢复为主账号；
-      //  c) 子→子改父：父目标悬空（不存在/自环）时保留服务端值，防污染父链。
+      //  c) 子→子改父：仅允许污染修复方向（旧父悬空/缺失）；旧父健在时的改父一律拒绝——
+      //     把自建子账号改挂到他人主账号可让错桶迁移把攻击者控制的桶并入受害公司（并桶注入）。
       const oldIsSub = old.isSubAccount === true;
       const incIsSub = u.isSubAccount === true;
       const oldParent = old.parentAccount ? String(old.parentAccount) : '';
@@ -329,7 +345,7 @@ export function mergeRegisteredUsersJson(existingJson: string, incomingJson: str
         const keepOldIdentity = () => { row.isSubAccount = old.isSubAccount; row.parentAccount = old.parentAccount; };
         if (!oldIsSub && incIsSub) keepOldIdentity();
         else if (oldIsSub && !incIsSub) { if (!(oldDangling && referencedAsParent.has(name))) keepOldIdentity(); }
-        else if (!incParent || !allNames.has(incParent) || incParent === name) keepOldIdentity();
+        else if (!incParent || !allNames.has(incParent) || incParent === name || !oldDangling) keepOldIdentity();
       }
       // 客户端显式改密（明文）：丢掉继承的旧哈希，交给 hashRegisteredUsersJson 重算
       if (typeof u.password === 'string' && u.password && u.passwordHash === undefined) {
