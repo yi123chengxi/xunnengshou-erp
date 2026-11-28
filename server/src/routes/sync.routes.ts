@@ -102,7 +102,9 @@ const FROZEN_SYNC_WRITE_PREFIXES = ['purchaser_suppliers_', 'boundPurchasers_', 
 const CROSS_TENANT_WRITE_GATED = ['purchaser_bills_', 'invoice_record_', 'invoice_apply_requests_', 'pageData_customer_bill-detail_', 'supplier_receipt_inbox_'];
 // 纯 owner-only 写：供应商只发布自己的信用额度（published_credit_<自己>），采购商仅跨租户只读，
 // 故任何跨租户写入一律拒绝（防篡改他人已发布额度）。
-const OWNER_ONLY_WRITE_PREFIXES = ['published_credit_'];
+// P0 任务5：user_perm_overrides_<账号> 纳入——主账号可写本租户子账号的三态权限覆写（callerRoot===targetRoot 放行），
+// 但任意登录者向其他公司账号的权限覆写键注入一律 403（isKeyAllowed 对主账号放行后由此异步门禁按 rootOf 精确收口）。
+const OWNER_ONLY_WRITE_PREFIXES = ['published_credit_', 'user_perm_overrides_'];
 
 // ============ meta 版本表缓存（可用性关键路径） ============
 // dataset_store 单表承载全部业务 JSON（含图片 dataURL），SELECT dataset_key, updated_at 需要回表遍历整表，

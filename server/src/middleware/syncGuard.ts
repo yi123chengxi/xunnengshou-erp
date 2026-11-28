@@ -192,6 +192,32 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
     const acct = keyOwnerOf(key);
     return !!acct && (acct === user.username || acct === user.owner);
   }
+  // P0 任务5：dev_ 开发者域——写仅开发者；普通用户仅可读「本人」的客户权限/拒绝键。
+  // 杜绝任意登录者写 dev_sub_accounts 再经开发者登录接口提权为 dev，或读走 dev 子账号凭据/他人客户权限。
+  if (key.startsWith('dev_')) {
+    if (!user) return false;
+    if (user.role === 'dev') return true;
+    if (action !== 'read') return false; // 普通用户绝不可写任何 dev_ 键
+    return [user.username, user.owner].some(s => !!s && (key === `dev_customer_perms_${s}` || key === `dev_customer_deny_${s}`));
+  }
+  // P0 任务5：角色/权限预设键（roles_/role_permsettings_/preset_role_overrides_，后缀恒为归属主账号）：
+  // 仅本租户可读写、其他租户一律拒绝；dev 放行。后缀即主账号，同步比对 user.owner/username 即可判租户。
+  if (key.startsWith('roles_') || key.startsWith('role_permsettings_') || key.startsWith('preset_role_overrides_')) {
+    if (!user) return false;
+    if (user.role === 'dev') return true;
+    const suffix = key.slice(key.lastIndexOf('_') + 1);
+    return suffix === user.owner || suffix === user.username;
+  }
+  // P0 任务5：账号个人三态权限覆写 user_perm_overrides_<账号>（后缀可为子账号）：
+  // 本人可读写；主账号放行（目标是否属本租户由 sync.routes 的 owner-only 异步门禁按 rootOf 精确校验）；
+  // 子账号访问非本人一律拒绝。dev 放行。
+  if (key.startsWith('user_perm_overrides_')) {
+    if (!user) return false;
+    if (user.role === 'dev') return true;
+    const suffix = key.slice('user_perm_overrides_'.length);
+    if (suffix === user.username) return true;
+    return user.username === user.owner; // 主账号：交异步门禁校验目标属本租户
+  }
   // 公开键：匿名可读写（market_* 访客下单、print_template_*、registeredUsers 注册），
   // 但整表删除属破坏性操作：仅开发者后台允许（账号删除走 PUT 的 removedIds 墓碑机制，不依赖 DELETE 整表）
   if (isPublicKey(key)) {
