@@ -175,9 +175,14 @@ export async function verifyCredentials(
 // 表现为「子账号提交的意见反馈在开发者后台看不到」。此处提供服务端校验 + 令牌签发，
 // 使开发者后台具备与业务登录同级的同步读写能力（dev_ 共享键登录即可读写）。
 
-/** 主开发者凭据：环境变量优先，默认值与客户端 DevLogin 历史内置凭据一致 */
+/** 主开发者凭据：仅从环境变量读取。密码绝不再硬编码默认值——历史默认密码曾随仓库泄露，
+ *  任何持仓库者都能据此登录开发者后台。未配置 DEV_ADMIN_PASS 时主开发者登录 fail-closed（一律拒绝），
+ *  开发者子账号（dev_sub_accounts）通道不受影响。用户名非机密，保留默认便于只配密码即可启用。 */
 const DEV_ADMIN_USER = String(process.env.DEV_ADMIN_USER || 'yichengxi1@qq.com');
-const DEV_ADMIN_PASS = String(process.env.DEV_ADMIN_PASS || 'Yi109342668');
+const DEV_ADMIN_PASS = String(process.env.DEV_ADMIN_PASS || '');
+if (!DEV_ADMIN_PASS) {
+  console.warn('[security] 未配置 DEV_ADMIN_PASS：主开发者账号登录已禁用(fail-closed)。请在 server/.env 设置强随机密码后重启，或改用开发者子账号登录。');
+}
 
 /** 定长安全比较：避免凭据校验的计时侧信道 */
 function safeEqual(a: string, b: string): boolean {
@@ -201,7 +206,8 @@ router.post('/dev-login', async (req: Request, res: Response) => {
     const u = String(username || '').trim();
     const p = String(password || '');
     if (!u || !p) { res.status(400).json({ code: 400, message: '账号和密码不能为空' }); return; }
-    if (safeEqual(u, DEV_ADMIN_USER) && safeEqual(p, DEV_ADMIN_PASS)) {
+    // 主开发者：必须已配置 DEV_ADMIN_PASS 且账号密码均匹配；未配置时 fail-closed 不放行（防空密码绕过）
+    if (DEV_ADMIN_PASS && safeEqual(u, DEV_ADMIN_USER) && safeEqual(p, DEV_ADMIN_PASS)) {
       const token = signToken('dev', 'dev', 'dev');
       res.json({ code: 200, data: { token, user: { username: 'dev', displayName: '主开发者', isSub: false, parentDev: 'dev' } }, message: '登录成功' });
       return;
