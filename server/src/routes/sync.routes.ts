@@ -14,7 +14,7 @@ import {
   attachSyncUser, currentSyncUser, requireSyncAuth, isKeyAllowed, filterMetaForUser,
   sanitizeRegisteredUsersJson, hashRegisteredUsersJson, hashPassword, mergeRegisteredUsersJson,
   filterRegisteredUsersCreations, guardRegisteredUsersWrite, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
-  filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds,
+  filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
@@ -675,6 +675,12 @@ router.delete('/dataset', async (req: Request, res: Response) => {
     if (!key) { res.status(400).json({ error: 'missing key' }); return; }
     const delUser = currentSyncUser(req);
     if (!isKeyAllowed(key, delUser, 'delete')) { denyKey(res, delUser, key, '删除'); return; }
+    // 硬闸：公开键（registeredUsers / market_* / print_template_* 等）整表删除仅 dev 允许，
+    // 匿名或普通用户一律 403，防止匿名 DELETE 删掉全站账号表（账号删除走 PUT 墓碑机制）
+    if (isPublicKey(key) && delUser?.role !== 'dev') {
+      res.status(403).json({ error: 'forbidden: 公开数据集整表删除仅开发者允许' });
+      return;
+    }
     const oldJson = await getDatasetJson(key);
     await store.deleteDataset(key);
     await applyUsageDeltaForWrite(key, oldJson, null);

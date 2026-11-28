@@ -192,7 +192,12 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
     const acct = keyOwnerOf(key);
     return !!acct && (acct === user.username || acct === user.owner);
   }
-  if (isPublicKey(key)) return true;
+  // 公开键：匿名可读写（market_* 访客下单、print_template_*、registeredUsers 注册），
+  // 但整表删除属破坏性操作：仅开发者后台允许（账号删除走 PUT 的 removedIds 墓碑机制，不依赖 DELETE 整表）
+  if (isPublicKey(key)) {
+    if (action === 'delete') return user?.role === 'dev';
+    return true;
+  }
   if (!user) return false;
   if (action === 'read') {
     const owner = keyOwnerOf(key);
