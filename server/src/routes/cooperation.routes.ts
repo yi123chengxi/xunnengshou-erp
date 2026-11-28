@@ -152,6 +152,27 @@ export async function hasHandshake(purchaser: string, supplier: string, incoming
   return rows.some((r) => { try { return match(JSON.parse(r.record_json)); } catch { return false; } });
 }
 
+/**
+ * 已绑定关系判定（握手申请的补充）：target 的已绑定采购商名单中是否存在 actor。
+ * 覆盖合作申请已终止/被取代但绑定镜像仍在（如 7 天宽限期）的场景，避免合法信用额度显示被误伤。
+ * 调用前应确保已 migrateBound(target)（否则真表为空时漏判）。
+ */
+export async function isBoundCounterparty(actorRoot: string, targetRoot: string, idx: CompanyIndex): Promise<boolean> {
+  if (!actorRoot || !targetRoot || actorRoot === targetRoot) return false;
+  try {
+    await migrateBound(targetRoot); // 真表为空时先从旧同步键迁移，避免漏判（幂等）
+    const rows = await listBoundPurchasers(targetRoot);
+    for (const r of rows) {
+      try {
+        const rec = JSON.parse(r.record_json);
+        const pRoot = rootOfAccount(idx, rec?.purchaserUsername);
+        if (pRoot && pRoot === actorRoot) return true;
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
 /** 一次性迁移：真表为空时从旧全局同步键导入历史数据 */
 async function migrateSuppliers(owner: string): Promise<void> {
   try {
@@ -254,11 +275,14 @@ router.get('/bound-purchasers', verifyJWT, async (req: Request, res: Response) =
     const idx = await companyIndex();
     const actorRoot = rootOfAccount(idx, actor);
     const targetRoot = rootOfAccount(idx, target);
-    if (actorRoot !== targetRoot && !(await hasHandshake(actorRoot, targetRoot, [], idx))) {
+    await migrateBound(target);
+    // 门禁：本人 / 握手凭证（未作废合作申请） / 已在对方绑定名单（覆盖终止宽限期）三者之一；否则 fail-closed 空列表
+    if (actorRoot !== targetRoot
+      && !(await hasHandshake(actorRoot, targetRoot, [], idx))
+      && !(await isBoundCounterparty(actorRoot, targetRoot, idx))) {
       res.json({ code: 200, data: { list: [] } });
       return;
     }
-    await migrateBound(target);
     res.json({ code: 200, data: { list: rowsToRecords(await listBoundPurchasers(target)) } });
   } catch (err: any) {
     console.error('[cooperation] bound-purchasers error:', err?.message || err);

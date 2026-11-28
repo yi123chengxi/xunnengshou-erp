@@ -26,7 +26,7 @@ import {
   listCustomerCreditAdj, listCustomerCreditAdjKeys, upsertCustomerCreditAdjRow, deleteCustomerCreditAdjRow,
   listCustomerPaySummary, listCustomerPaySummaryKeys, upsertCustomerPaySummaryRow, deleteCustomerPaySummaryRow,
 } from '../database/customer-store';
-import { companyIndex, rootOfAccount, hasHandshake, CompanyIndex } from './cooperation.routes';
+import { companyIndex, rootOfAccount, hasHandshake, isBoundCounterparty, CompanyIndex } from './cooperation.routes';
 import { listAllCoopApps } from '../database/cooperation-store';
 import { marketOwnerOf } from '../services/market-listings';
 
@@ -170,7 +170,10 @@ router.get('/shared', verifyJWT, async (req: Request, res: Response) => {
     const idx = await companyIndex();
     const actorRoot = rootOfAccount(idx, actor);
     const targetRoot = rootOfAccount(idx, target);
-    if (actorRoot !== targetRoot && !(await hasHandshake(actorRoot, targetRoot, [], idx))) {
+    // 门禁：本人 / 握手凭证 / 已在对方绑定名单（覆盖终止宽限期）三者之一；否则 fail-closed 空
+    if (actorRoot !== targetRoot
+      && !(await hasHandshake(actorRoot, targetRoot, [], idx))
+      && !(await isBoundCounterparty(actorRoot, targetRoot, idx))) {
       res.json({ code: 200, data: { customers: [], creditAdjustments: [] } });
       return;
     }
