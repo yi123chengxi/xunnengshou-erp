@@ -36,6 +36,24 @@ jobs:
           ref: ${{ github.event.inputs.rollback_ref || 'main' }}
           fetch-depth: 1
 
+      - name: 密钥泄露扫描（禁止硬编码凭据入库）
+        # P1 任务12：源码出现云 AccessKey / PEM 私钥 / process.env.<凭据> || '字面量' 回退默认值，即中止构建与部署
+        run: |
+          set -e
+          DIRS="server/src client/src print-client/src miniprogram/src"
+          FAIL=0
+          echo "== 扫描阿里云 AccessKey ID (LTAI...) =="
+          if grep -rnE 'LTAI[A-Za-z0-9]{12,}' $DIRS 2>/dev/null; then echo "::error::发现疑似阿里云 AccessKey ID，请移除并轮换"; FAIL=1; fi
+          echo "== 扫描 PEM 私钥 =="
+          if grep -rn 'BEGIN [A-Z ]*PRIVATE KEY' $DIRS 2>/dev/null; then echo "::error::发现 PEM 私钥，请移除并轮换"; FAIL=1; fi
+          echo "== 扫描凭据硬编码默认回退值 (process.env.<SECRET|TOKEN|KEY|PASS> || '字面量') =="
+          if grep -rnE 'process\.env\.[A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|PASS|KEY|CREDENTIAL)[A-Za-z0-9_]*[[:space:]]*\|\|[[:space:]]*.?[A-Za-z0-9/+_-]{6,}' $DIRS 2>/dev/null; then echo "::error::发现凭据硬编码默认回退值，请改为仅从 .env/Secrets 注入（未配置时应 fail-closed/503）"; FAIL=1; fi
+          if [ "$FAIL" != "0" ]; then
+            echo "密钥扫描未通过：请移除上述硬编码凭据后重试。凭据一旦入库即视为已泄露，需轮换。"
+            exit 1
+          fi
+          echo "密钥扫描通过：未发现硬编码凭据。"
+
       - name: 安装 Node 20
         uses: actions/setup-node@v4
         with:

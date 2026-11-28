@@ -237,8 +237,12 @@ export async function verifyCredentials(
  *  开发者子账号（dev_sub_accounts）通道不受影响。用户名非机密，保留默认便于只配密码即可启用。 */
 const DEV_ADMIN_USER = String(process.env.DEV_ADMIN_USER || 'yichengxi1@qq.com');
 const DEV_ADMIN_PASS = String(process.env.DEV_ADMIN_PASS || '');
-if (!DEV_ADMIN_PASS) {
-  console.warn('[security] 未配置 DEV_ADMIN_PASS：主开发者账号登录已禁用(fail-closed)。请在 server/.env 设置强随机密码后重启，或改用开发者子账号登录。');
+// P1 任务12：开发者登录总闸——默认关闭，仅当服务端显式配置 ENABLE_DEV_LOGIN=1 时才开放（主开发者与子账号通道同受此闸约束）。
+const DEV_LOGIN_ENABLED = String(process.env.ENABLE_DEV_LOGIN || '').trim() === '1';
+if (!DEV_LOGIN_ENABLED) {
+  console.warn('[security] 未配置 ENABLE_DEV_LOGIN=1：开发者后台登录已整体关闭(fail-closed)。如需使用请在 server/.env 设 ENABLE_DEV_LOGIN=1 并配置 DEV_ADMIN_PASS 后重启。');
+} else if (!DEV_ADMIN_PASS) {
+  console.warn('[security] 已开 ENABLE_DEV_LOGIN 但未配置 DEV_ADMIN_PASS：主开发者账号登录仍 fail-closed（仅开发者子账号可登）。');
 }
 
 /** 定长安全比较：避免凭据校验的计时侧信道 */
@@ -263,6 +267,11 @@ router.post('/dev-login', async (req: Request, res: Response) => {
     const u = String(username || '').trim();
     const p = String(password || '');
     if (!u || !p) { res.status(400).json({ code: 400, message: '账号和密码不能为空' }); return; }
+    // P1 任务12：开发者登录默认关闭，未显式开启 ENABLE_DEV_LOGIN=1 时整个端点 fail-closed
+    if (!DEV_LOGIN_ENABLED) {
+      res.status(403).json({ code: 403, message: '开发者登录未启用（需服务端配置 ENABLE_DEV_LOGIN=1）' });
+      return;
+    }
     // 主开发者：必须已配置 DEV_ADMIN_PASS 且账号密码均匹配；未配置时 fail-closed 不放行（防空密码绕过）
     if (DEV_ADMIN_PASS && safeEqual(u, DEV_ADMIN_USER) && safeEqual(p, DEV_ADMIN_PASS)) {
       const token = signToken('dev', 'dev', 'dev');

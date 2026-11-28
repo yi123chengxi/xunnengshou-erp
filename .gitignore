@@ -78,6 +78,18 @@ client/public/downloads/*.exe
 /workspace/
 
 # ========================
+# 临时验证目录与工作助手缓存（P1 任务12：仅忽略不删除业务数据，由用户确认后手工清理）
+# ========================
+/server/tmp_verify/
+/server/tmp_verify2/
+/server/tmp_verify_device/
+/.workbuddy/
+/_chunks2/
+/_chunks3/
+/prod_chunks/
+/diag/
+
+# ========================
 # IDE & 编辑器
 # ========================
 .vscode/

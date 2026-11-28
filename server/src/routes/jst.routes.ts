@@ -6,14 +6,16 @@ const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
 
-// ============ 聚水潭开放平台配置（默认使用沙箱公共测试账号） ============
-// 测试环境网关 / 沙箱 appKey / appSecret（聚水潭开放平台沙箱提供，可直接调试）
+// ============ 聚水潭开放平台配置（凭据仅从环境变量读取，绝不再硬编码默认值） ============
+// P1 任务12：删除源码内置的沙箱 appKey/appSecret/access_token 默认值——内置值随仓库泄露即等同凭据外泄，
+// 且会把“未配置”误当“已配置”而用内置 Token 出站。未配置时相关接口一律 503，绝不回退内置凭据。网关地址非机密，保留默认便于联调。
 const JST_SERVER_URL = process.env.JST_SERVER_URL || 'https://dev-api.jushuitan.com';
 const JST_OPENWEB_URL = process.env.JST_OPENWEB_URL || 'https://openweb.jushuitan.com';
-const JST_APP_KEY = process.env.JST_APP_KEY || 'b0b7d1db226d4216a3d58df9ffa2dde5';
-const JST_APP_SECRET = process.env.JST_APP_SECRET || '99c4cef262f34ca882975a7064de0b87';
-// 沙箱公共测试 access_token（平台提供，可直接拉取测试数据）
-const JST_ACCESS_TOKEN = process.env.JST_ACCESS_TOKEN || 'b7e3b1e24e174593af8ca5c397e53dad';
+const JST_APP_KEY = String(process.env.JST_APP_KEY || '');
+const JST_APP_SECRET = String(process.env.JST_APP_SECRET || '');
+const JST_ACCESS_TOKEN = String(process.env.JST_ACCESS_TOKEN || '');
+// appKey + appSecret 齐全才算已配置（签名依赖二者）
+const jstConfigured = (): boolean => !!(JST_APP_KEY && JST_APP_SECRET);
 
 // 兼容 Node18+ 全局 fetch
 const doFetch: any = (globalThis as any).fetch;
@@ -53,21 +55,25 @@ async function postForm(url: string, params: Record<string, string>): Promise<an
 
 // 返回当前配置（供前端展示，secret 打码）
 router.get('/config', (_req: Request, res: Response) => {
+  const configured = jstConfigured();
   res.json({
     code: 200,
     data: {
+      configured,
       serverUrl: JST_SERVER_URL,
       openWebUrl: JST_OPENWEB_URL,
-      appKey: JST_APP_KEY,
-      appSecretMasked: JST_APP_SECRET.slice(0, 6) + '******' + JST_APP_SECRET.slice(-4),
+      // 未配置时不回显任何 appKey/secret；已配置时 appKey 非机密可回显，secret 仅打码
+      appKey: configured ? JST_APP_KEY : '',
+      appSecretMasked: configured ? (JST_APP_SECRET.slice(0, 6) + '******' + JST_APP_SECRET.slice(-4)) : '',
       hasDefaultToken: !!JST_ACCESS_TOKEN,
-      env: '测试环境(沙箱)',
+      env: configured ? '已配置' : '未配置(需在 server/.env 设置 JST_APP_KEY/JST_APP_SECRET)',
     },
   });
 });
 
 // 生成业务授权 URL（商家登录授权后回调返回 code）
 router.post('/authUrl', (req: Request, res: Response) => {
+  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
   try {
     const state = req.body?.state || 'factory-erp';
     const params: Record<string, string> = {
@@ -86,6 +92,7 @@ router.post('/authUrl', (req: Request, res: Response) => {
 
 // 用授权 code 换取 access_token
 router.post('/token', async (req: Request, res: Response) => {
+  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
   try {
     const { code } = req.body || {};
     if (!code) return res.status(400).json({ code: 400, message: '缺少授权 code' });
@@ -106,13 +113,21 @@ router.post('/token', async (req: Request, res: Response) => {
 
 // 通用业务接口代理：{ path, biz, accessToken }
 router.post('/call', async (req: Request, res: Response) => {
+  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
   try {
     const { path, biz, accessToken } = req.body || {};
     if (!path) return res.status(400).json({ code: 400, message: '缺少接口路径 path' });
+    // SSRF 加固：path 必须是单斜杠开头的相对路径，禁止 //host、\、@ 等改写目标主机与 .. 穿越
+    if (typeof path !== 'string' || !/^\/[^/\\@]/.test(path) || path.includes('..')) {
+      return res.status(400).json({ code: 400, message: 'path 非法：仅允许 / 开头的聚水潭接口路径' });
+    }
+    // P1 任务12：未传 accessToken 且服务端未配置 JST_ACCESS_TOKEN 时 503，绝不用内置 Token
+    const tok = String(accessToken || JST_ACCESS_TOKEN || '');
+    if (!tok) return res.status(503).json({ code: 503, message: '缺少 access_token（未传入且服务端未配置 JST_ACCESS_TOKEN）' });
     const bizStr = typeof biz === 'string' ? biz : JSON.stringify(biz || {});
     const params: Record<string, string> = {
       app_key: JST_APP_KEY,
-      access_token: accessToken || JST_ACCESS_TOKEN,
+      access_token: tok,
       timestamp: nowSec(),
       version: '2',
       charset: 'utf-8',
