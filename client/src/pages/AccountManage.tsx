@@ -6,6 +6,7 @@ import {
 } from 'antd';
 import { reloadAfterPull, fetchServerDataset, flushDatasetUpload, flushDatasetUploadAsync, takeRegisteredUsersRejections } from '../utils/serverSync';
 import { validatePassword } from '../utils/passwordPolicy';
+import { validateTenantUsername } from '../utils/tenantUsername';
 import { saveDataset } from '../utils/dataStore';
 import { API_BASE } from '../utils/apiBase';
 import { declareShrink } from '../utils/shrinkRegistry';
@@ -1020,8 +1021,9 @@ const AccountManage: React.FC = () => {
     addForm.validateFields().then(async values => {
       // 校验用户名是否已存在（子账号列表 + 已注册账号）
       const inputUsername = values.username.trim();
-      if (inputUsername.length < 8) {
-        message.error('用户名至少 8 位（字母开头，8-20 位字母数字下划线）');
+      const usernameCheck = validateTenantUsername(inputUsername);
+      if (!usernameCheck.ok) {
+        message.error(usernameCheck.message);
         return;
       }
       const existsInList = dataSource.some(
@@ -1094,7 +1096,7 @@ const AccountManage: React.FC = () => {
       const newAccount: AccountRecord = {
         key: newKey,
         id: `ACC-${String(nextIdNo).padStart(3, '0')}`,
-        username: values.username,
+        username: inputUsername,
         displayName: values.displayName,
         role: values.role,
         // 新建窗已移除「权限角色」：子账号权限由所属部门（分组）预设承载
@@ -1207,10 +1209,13 @@ const AccountManage: React.FC = () => {
           else if (!groups.some(g => g.name === group)) row.error = `分组「{group}」不存在，请先在分组管理中创建`;
           if (!row.error) {
             if (!username) row.error = '缺少用户名（必填）';
-            else if (!/^[a-zA-Z][a-zA-Z0-9_]{7,19}$/.test(username)) row.error = '用户名须字母开头8-20位字母数字下划线';
-            else if (seen.has(username.toLowerCase())) row.error = '文件内用户名重复';
-            else if (dataSource.some(a => a.username.toLowerCase() === username.toLowerCase())) row.error = '用户名已存在于账号列表';
-            else if (registered.some((u: any) => String(u.username || '').toLowerCase() === username.toLowerCase())) row.error = '用户名已被注册';
+            else {
+              const usernameCheck = validateTenantUsername(username);
+              if (!usernameCheck.ok) row.error = usernameCheck.message;
+            }
+            if (!row.error && seen.has(username.toLowerCase())) row.error = '文件内用户名重复';
+            else if (!row.error && dataSource.some(a => a.username.toLowerCase() === username.toLowerCase())) row.error = '用户名已存在于账号列表';
+            else if (!row.error && registered.some((u: any) => String(u.username || '').toLowerCase() === username.toLowerCase())) row.error = '用户名已被注册';
           }
           if (!row.error && !displayName) row.error = '缺少姓名（必填）';
           if (!row.error && !validatePassword(password, { username }).ok) row.error = validatePassword(password, { username }).message;
@@ -1322,7 +1327,7 @@ const AccountManage: React.FC = () => {
         if (rest.length !== reg.length) {
           persistRegisteredUsers(rest);
           commitRows(dataSourceRef.current.filter(a => !names.has(a.username)));
-          message.error(`账号 ${Array.from(names).join('、')} 被服务端拒绝（重名或不足8位），已本地回滚`);
+          message.error(`账号 ${Array.from(names).join('、')} 被服务端拒绝（用户名不合规或重复），已本地回滚`);
         }
       } catch { /* ignore */ }
     };
@@ -2000,7 +2005,11 @@ const AccountManage: React.FC = () => {
                 label="用户名"
                 rules={[
                   { required: true, message: '请输入用户名' },
-                  { pattern: /^[a-zA-Z][a-zA-Z0-9_]{7,19}$/, message: '字母开头，8-20位字母数字下划线' },
+                  ({ validator(_, value) {
+                    if (!value) return Promise.resolve();
+                    const result = validateTenantUsername(value);
+                    return result.ok ? Promise.resolve() : Promise.reject(new Error(result.message));
+                  } }),
                 ]}
               >
                 <Input placeholder="请输入用户名" prefix={<UserOutlined />} />

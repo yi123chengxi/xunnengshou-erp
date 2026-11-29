@@ -24,6 +24,7 @@ const PRIMARY = '#1e4a7e';
 import { API_BASE as SMS_API_BASE } from '../utils/apiBase';
 import { cleanupDemoAccountsAndSession } from '../utils/demoAccountCleanup';
 import { validatePassword } from '../utils/passwordPolicy';
+import { validateTenantUsername } from '../utils/tenantUsername';
 
 /**
  * Web 登录服务端裁决：服务端可用时以其结论为准（服务端只存 bcrypt 哈希，本地不再作为凭据来源）。
@@ -1906,7 +1907,11 @@ const Auth: React.FC = () => {
                 label="登录账号"
                 rules={[
                   { required: true, message: '请输入登录账号' },
-                  { pattern: /^[a-zA-Z][a-zA-Z0-9_]{7,19}$/, message: '字母开头，8-20位字母数字下划线' },
+                  ({ validator(_, value) {
+                    if (!value) return Promise.resolve();
+                    const result = validateTenantUsername(value);
+                    return result.ok ? Promise.resolve() : Promise.reject(new Error(result.message));
+                  } }),
                 ]}
               >
                 <Input prefix={<UserAddOutlined />} placeholder="请输入登录账号" />
