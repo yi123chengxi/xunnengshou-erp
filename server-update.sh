@@ -118,7 +118,11 @@ if [ -f "$APP/server/.env" ]; then
   node "$SRC/server/scripts/backup-runtime.js" \
     --app-dir "$APP/server" \
     --app-root "$APP" \
-    --output "$BACKUP_DIR"
+    --output "$BACKUP_DIR" || {
+    # 托管数据库的业务账号常被收回 RELOAD/PROCESS 等权限，数据备份拿不到不应阻塞发版：
+    # 本脚本只覆盖代码、不改动数据库，回滚所需的是代码快照而非数据快照。
+    echo "WARN: 运行时备份未完成（数据库/上传文件备份可能缺失），继续部署" >&2
+  }
   echo "BACKUP_DIR $BACKUP_DIR"
   CODE_BAK="$BACKUP_DIR/previous-release.tar.gz"
   if [ ! -f "$CODE_BAK" ]; then

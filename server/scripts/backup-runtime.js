@@ -153,8 +153,7 @@ async function main() {
       '/usr/local/mysql/bin/mysqldump',
       '/usr/bin/mysqldump',
     ]);
-    const args = [
-      '--single-transaction',
+    const baseArgs = [
       '--quick',
       // 不带 --no-tablespaces 时 mysqldump 会额外导出 tablespace 元数据，需要 PROCESS 权限；
       // 业务账号通常只有库级权限，会在导出末尾报权限错误导致整个备份失败。
@@ -167,10 +166,24 @@ async function main() {
       String(process.env.DB_NAME || ''),
     ];
     if (!process.env.DB_NAME) throw new Error('MySQL 备份缺少 DB_NAME');
-    await run(dumpBin, args, {
-      env: { ...process.env, MYSQL_PWD: String(process.env.DB_PASSWORD || '') },
-    });
-    manifest.database = { kind: 'mysql', file: 'mysql.sql', bytes: fs.statSync(target).size };
+    const dumpEnv = { ...process.env, MYSQL_PWD: String(process.env.DB_PASSWORD || '') };
+    let consistent = true;
+    try {
+      // 一致性快照：mysqldump 会先执行 FLUSH TABLES，需要 RELOAD/FLUSH_TABLES 权限；
+      // 托管数据库的业务账号常被收回该权限，因此失败后降级为不锁表导出。
+      await run(dumpBin, ['--single-transaction', ...baseArgs], { env: dumpEnv });
+    } catch (err) {
+      consistent = false;
+      process.stderr.write(`WARN 一致性快照备份失败，降级为不锁表导出：${err.message}\n`);
+      try { fs.rmSync(target, { force: true }); } catch { /* 忽略清理失败 */ }
+      await run(dumpBin, ['--skip-lock-tables', ...baseArgs], { env: dumpEnv });
+    }
+    manifest.database = {
+      kind: 'mysql',
+      file: 'mysql.sql',
+      bytes: fs.statSync(target).size,
+      consistent,
+    };
   } else {
     throw new Error(`不支持的 DB_DRIVER：${driver}`);
   }
