@@ -1,0 +1,326 @@
+/**
+ * 首屏同步范围。
+ *
+ * 启动只同步登录、权限、菜单和少量全局配置；业务大表通过当前路由按需同步。
+ * 这里只做键名归类，不读取页面状态，便于单测和后续继续细化。
+ */
+
+const BOOTSTRAP_EXACT = new Set([
+  'registeredUsers',
+  'company_renames',
+  'subscription_orders',
+  'storage_orders',
+]);
+
+const BOOTSTRAP_PREFIXES = [
+  'accounts_',
+  'account_groups_',
+  'roles_',
+  'role_permsettings_',
+  'preset_role_overrides_',
+  'preset_acct_deny_rev_',
+  'user_perm_overrides_',
+  'notification_settings_',
+  'user_notice_',
+];
+
+const UI_CONFIG_PREFIXES = [
+  'colWidths_',
+  'visible_columns_',
+  'vc_merged_',
+  'mainTablePageSize_',
+  'print_template_',
+];
+
+const PRODUCT_PREFIXES = [
+  'pageData_basic-data_',
+  'bom_',
+  'prodImgUrl_',
+  'batchAddTemplates_',
+  'addColorSpecTemplates_',
+  'moldFieldOrder_',
+  'moldFieldVis_',
+  'product_visible_columns_',
+];
+
+const SALES_PREFIXES = [
+  'pageData_sales_',
+  'sales_outbound_',
+  'purchaser_pushed_orders',
+  'market_trade_orders',
+  'orderQtyTemplates_',
+  'order_tags_',
+  'pickListFields_',
+  'salesFieldOrder_',
+  'salesFieldVisibility_',
+  'picking_reject_reasons_',
+  'bom_',
+  'prodImgUrl_',
+];
+
+const CUSTOMER_PREFIXES = [
+  'pageData_customer_',
+  'customerReceipts_',
+  'customer_statements_',
+  'customer_del_tomb_',
+  'autoReconSettings_',
+  'price_strategy_',
+  'published_credit_',
+  'boundPurchasers_',
+  'purchaser_suppliers_',
+  'cooperation_',
+  'payment_requests_',
+  'payment_request_managers_',
+  'supplier_receipt_inbox_',
+  'invoice_record_',
+  'invoice_apply_requests_',
+  'supplier_payments_',
+  'purchaser_bills_',
+  'recon_',
+  'customerFieldOrder_',
+  'customerFieldVisibility_',
+  'supplierFieldOrder_',
+  'supplierFieldVisibility_',
+  'custom_',
+];
+
+const PRODUCTION_PREFIXES = [
+  'pageData_production_',
+  'pageData_basic-data_product-list_',
+  'production_schedule_lines_',
+  'productionFeeQty_',
+  'sb_deferred_',
+  'stock_change_log_',
+  'sales_outbound_',
+  'purchaser_pushed_orders',
+  'bom_',
+  'prodImgUrl_',
+];
+
+const PURCHASE_PREFIXES = [
+  'pageData_purchase_',
+  'pageData_basic-data_product-list_',
+  'purchaser_bills_',
+  'supplier_payments_',
+  'purchase_receiving_',
+  'recon_',
+  'bom_',
+  'prodImgUrl_',
+  'purchaser_pushed_orders',
+];
+
+const INVENTORY_PREFIXES = [
+  'pageData_inventory_',
+  'pageData_basic-data_product-list_',
+  'warehouses_',
+  'inventory_check_',
+  'inventory_outbound_',
+  'purchase_receiving_',
+  'stock_change_log_',
+  'sales_outbound_',
+  'inventoryBanner_',
+  'ws_',
+  'bom_',
+  'prodImgUrl_',
+];
+
+const FINANCE_PREFIXES = [
+  'pageData_finance_',
+  'reimbursement_',
+  'receiving_accounts_',
+  'daily_bookkeeping_',
+  'daily_book_categories_',
+  'daily_book_main_categories_',
+  'general_ledger_',
+  'ledger_',
+  'other_payables_',
+  'other_receivables_',
+  'bank_reconciliation_',
+  'installment_posted_',
+  'tax_rate_templates_',
+  'invoice_apply_settings_',
+  'payment_requests_',
+  'payment_request_managers_',
+  'invoice_record_',
+  'invoice_apply_requests_',
+  'customerReceipts_',
+  'supplier_payments_',
+  'purchaser_pushed_orders',
+  'pageData_sales_finance-audit_',
+  'pageData_customer_bill-detail_',
+  'pageData_sales_order-manage_',
+];
+
+const LEDGER_PREFIXES = [
+  'pageData_finance_',
+  'reimbursement_',
+  'receiving_accounts_',
+  'daily_bookkeeping_',
+  'daily_book_categories_',
+  'daily_book_main_categories_',
+  'general_ledger_',
+  'ledger_',
+  'other_payables_',
+  'other_receivables_',
+  'bank_reconciliation_',
+  'installment_posted_',
+  'tax_rate_templates_',
+  'invoice_apply_settings_',
+];
+
+const HR_PREFIXES = [
+  'hr_',
+  'account_groups_',
+  'notification_settings_',
+];
+
+const SETTINGS_PREFIXES = [
+  'pageData_settings_',
+  'customBanks_',
+  'business_license_',
+  'notification_settings_',
+  'roles_',
+  'role_permsettings_',
+  'preset_role_overrides_',
+  'preset_acct_deny_rev_',
+  'user_perm_overrides_',
+];
+
+const ECOMMERCE_PREFIXES = [
+  'market_',
+  'newstyle_',
+  'shop_info_',
+  'shop_profit_',
+  'shopmgr_',
+  'month_end_',
+  'withdrawal_',
+  'recharge_record_',
+  'inventoryBanner_',
+  'published_credit_',
+  'price_strategy_',
+  'ws_',
+];
+
+const BRAND_PREFIXES = [
+  'brandauth_',
+];
+
+const DEV_PREFIXES = [
+  'dev_',
+  'month_end_return_',
+  'month_end_ship_',
+  'recharge_record_',
+  'supplier_analytics_',
+  'purchaser_analytics_',
+];
+
+const SHARE_PREFIXES = [
+  'market_',
+  'purchaser_pushed_orders',
+  'published_credit_',
+  'pageData_basic-data_product-list_',
+];
+
+function startsWithAny(key: string, prefixes: string[]): boolean {
+  return prefixes.some(prefix => key === prefix || key.startsWith(prefix));
+}
+
+function merged(base: string[], extra: string[] = []): string[] {
+  return Array.from(new Set([...base, ...UI_CONFIG_PREFIXES, ...extra]));
+}
+
+export function isBootstrapSyncKey(key: string): boolean {
+  return BOOTSTRAP_EXACT.has(key) || startsWithAny(key, BOOTSTRAP_PREFIXES);
+}
+
+export function syncScopeForPath(rawPath: string): string[] {
+  const path = String(rawPath || '/').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+
+  if (/^\/(shared|brand-apply|brand-cert|cooperation-confirm|purchaser-invite)(\/|$)/.test(path)) {
+    return merged(SHARE_PREFIXES);
+  }
+  if (path.startsWith('/xunnengs')) return merged(DEV_PREFIXES);
+  if (/^\/(?:purchaser\/)?finance\/(simple-ledger|daily-bookkeeping|daily-bookkeeping-stats)/.test(path)) {
+    return merged(LEDGER_PREFIXES);
+  }
+  if (path === '/ecommerce/warehouse-stats') {
+    return merged([...ECOMMERCE_PREFIXES, ...PRODUCT_PREFIXES, ...SALES_PREFIXES, ...INVENTORY_PREFIXES]);
+  }
+  if (path === '/ecommerce/manage') {
+    return merged([...ECOMMERCE_PREFIXES, ...BRAND_PREFIXES, ...PRODUCT_PREFIXES]);
+  }
+  if (path.startsWith('/finance/shop-management')) {
+    return merged([...FINANCE_PREFIXES, ...ECOMMERCE_PREFIXES, ...PRODUCT_PREFIXES]);
+  }
+  if (path === '/finance/boss-dashboard') {
+    return merged([...FINANCE_PREFIXES, ...SALES_PREFIXES, ...PRODUCT_PREFIXES, ...INVENTORY_PREFIXES]);
+  }
+  if (path.startsWith('/factory/finance')) return merged([...FINANCE_PREFIXES, ...CUSTOMER_PREFIXES]);
+  if (path.startsWith('/factory')) return merged([...PRODUCTION_PREFIXES, ...CUSTOMER_PREFIXES]);
+  if (/^\/purchaser\/finance\/reimbursement/.test(path)) return merged([...FINANCE_PREFIXES, ...CUSTOMER_PREFIXES]);
+  if (path.startsWith('/purchaser/finance')) return merged(FINANCE_PREFIXES);
+  if (/^\/(purchaser|factory)\/settings(\/|$)/.test(path)) return merged(SETTINGS_PREFIXES);
+  if (/^\/purchaser\/suppliers(\/|$)/.test(path)) return merged([...CUSTOMER_PREFIXES, ...PRODUCT_PREFIXES]);
+  if (path.startsWith('/purchaser/product-data')) return merged(PRODUCT_PREFIXES);
+  if (path.startsWith('/purchaser/orders')) return merged([...SALES_PREFIXES, 'market_']);
+  if (/^\/purchaser\/(ecommerce|newstyle|brandauth|market)(\/|$)/.test(path)) {
+    return merged([
+      ...ECOMMERCE_PREFIXES,
+      ...PRODUCT_PREFIXES,
+      ...(path.endsWith('/manage') || path.includes('/brandauth') ? BRAND_PREFIXES : []),
+    ]);
+  }
+  if (path === '/purchaser/dashboard') {
+    return merged([...PRODUCT_PREFIXES, ...SALES_PREFIXES, ...CUSTOMER_PREFIXES, 'market_']);
+  }
+  if (path.startsWith('/purchaser')) return merged([...CUSTOMER_PREFIXES, ...PRODUCT_PREFIXES, 'market_']);
+
+  const moduleKey = path.split('/').filter(Boolean)[0] || 'dashboard';
+  switch (moduleKey) {
+    case 'dashboard':
+      return merged([
+        ...PRODUCT_PREFIXES,
+        ...SALES_PREFIXES,
+        ...INVENTORY_PREFIXES,
+        ...CUSTOMER_PREFIXES,
+        'shop_info_',
+        'shop_profit_',
+        'month_end_',
+        'withdrawal_',
+      ]);
+    case 'basic-data':
+      return merged(PRODUCT_PREFIXES);
+    case 'customer':
+      return merged(CUSTOMER_PREFIXES);
+    case 'sales':
+      return merged(SALES_PREFIXES);
+    case 'production':
+      return merged(PRODUCTION_PREFIXES);
+    case 'purchase':
+      return merged(PURCHASE_PREFIXES);
+    case 'inventory':
+      return merged(INVENTORY_PREFIXES);
+    case 'finance':
+      return merged(FINANCE_PREFIXES);
+    case 'hr-manage':
+      return merged(HR_PREFIXES);
+    case 'settings':
+      return merged(SETTINGS_PREFIXES);
+    case 'ecommerce':
+    case 'market':
+    case 'newstyle':
+      return merged([...ECOMMERCE_PREFIXES, ...PRODUCT_PREFIXES]);
+    case 'brandauth':
+      return merged([...ECOMMERCE_PREFIXES, ...BRAND_PREFIXES, ...PRODUCT_PREFIXES]);
+    case 'supplier':
+      return merged([...CUSTOMER_PREFIXES, ...PRODUCT_PREFIXES]);
+    case 'jst':
+      return merged([...PRODUCT_PREFIXES, ...SALES_PREFIXES, ...INVENTORY_PREFIXES]);
+    default:
+      return merged(['pageData_']);
+  }
+}
+
+export function isKeyInPathScope(key: string, rawPath: string): boolean {
+  return isBootstrapSyncKey(key) || startsWithAny(key, syncScopeForPath(rawPath));
+}

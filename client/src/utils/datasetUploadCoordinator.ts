@@ -1,0 +1,162 @@
+export interface UploadOutcome {
+  ok: boolean;
+  status: number;
+  permanent: boolean;
+}
+
+interface Waiter {
+  value: string;
+  ts: number;
+  resolve: (outcome: UploadOutcome) => void;
+}
+
+interface Lane {
+  account: string;
+  current: Waiter;
+  promise: Promise<UploadOutcome>;
+  queued: Waiter | null;
+  lastAckedValue: string;
+  blocked: boolean;
+  blockedStatus: number;
+}
+
+/**
+ * 同一 dataset key 的“单飞行 + 最新版本排队”协调器。
+ *
+ * - 相同内容已经成功上传：直接跳过。
+ * - 请求正在上传：新内容只保留最后一份，旧排队版本视为已被更新版本取代。
+ * - 403/400 等永久失败：当前会话不再重复请求同一 key。
+ * - 账号或令牌变化：清空状态，允许新会话重新判断权限。
+ */
+export class DatasetUploadCoordinator {
+  private readonly lanes = new Map<string, Lane>();
+
+  request(
+    key: string,
+    value: string,
+    ts: number,
+    account: string,
+    task: (value: string, ts: number) => Promise<UploadOutcome>,
+  ): Promise<UploadOutcome> {
+    const existing = this.lanes.get(key);
+    if (existing && existing.account !== account) this.lanes.delete(key);
+    const lane = this.lanes.get(key);
+    if (!lane) return this.start(key, value, ts, account, task);
+
+    if (lane.blocked) {
+      return Promise.resolve({ ok: false, status: lane.blockedStatus, permanent: true });
+    }
+    if (lane.lastAckedValue === value) {
+      return Promise.resolve({ ok: true, status: 200, permanent: false });
+    }
+    if (lane.current.value === value) return lane.promise;
+
+    // 相同 key 正在上传时，只保留最新版本。被取代的版本不再需要由调用方重试。
+    if (lane.queued?.value !== value) {
+      lane.queued?.resolve({ ok: true, status: 200, permanent: false });
+      return new Promise(resolve => {
+        lane.queued = { value, ts, resolve };
+      });
+    }
+    return new Promise(resolve => {
+      const old = lane.queued!;
+      const waiters = [old.resolve, resolve];
+      lane.queued = {
+        value,
+        ts,
+        resolve: outcome => waiters.forEach(fn => fn(outcome)),
+      };
+    });
+  }
+
+  isBlocked(key: string, account: string): boolean {
+    const lane = this.lanes.get(key);
+    return !!lane && lane.account === account && lane.blocked;
+  }
+
+  private start(
+    key: string,
+    value: string,
+    ts: number,
+    account: string,
+    task: (value: string, ts: number) => Promise<UploadOutcome>,
+  ): Promise<UploadOutcome> {
+    let resolveCurrent!: (outcome: UploadOutcome) => void;
+    const promise = new Promise<UploadOutcome>(resolve => { resolveCurrent = resolve; });
+    const lane: Lane = {
+      account,
+      current: { value, ts, resolve: resolveCurrent },
+      promise,
+      queued: null,
+      lastAckedValue: '',
+      blocked: false,
+      blockedStatus: 0,
+    };
+    this.lanes.set(key, lane);
+
+    void (async () => {
+      try {
+        const outcome = await task(value, ts);
+        if (outcome.ok) lane.lastAckedValue = value;
+        if (outcome.permanent) {
+          lane.blocked = true;
+          lane.blockedStatus = outcome.status;
+        }
+        lane.current.resolve(outcome);
+        if (lane.queued && !lane.blocked) {
+          const next = lane.queued;
+          lane.queued = null;
+          this.restart(key, lane, next, task);
+        } else if (lane.blocked && lane.queued) {
+          lane.queued.resolve({ ok: false, status: outcome.status, permanent: true });
+          lane.queued = null;
+        }
+      } catch {
+        lane.current.resolve({ ok: false, status: 0, permanent: false });
+      }
+    })();
+    return promise;
+  }
+
+  private restart(
+    key: string,
+    oldLane: Lane,
+    next: Waiter,
+    task: (value: string, ts: number) => Promise<UploadOutcome>,
+  ): void {
+    let resolveCurrent!: (outcome: UploadOutcome) => void;
+    const promise = new Promise<UploadOutcome>(resolve => { resolveCurrent = resolve; });
+    const lane: Lane = {
+      account: oldLane.account,
+      current: { value: next.value, ts: next.ts, resolve: resolveCurrent },
+      promise,
+      queued: null,
+      lastAckedValue: oldLane.lastAckedValue,
+      blocked: false,
+      blockedStatus: 0,
+    };
+    this.lanes.set(key, lane);
+    void promise.then(next.resolve);
+    void (async () => {
+      try {
+        const outcome = await task(next.value, next.ts);
+        if (outcome.ok) lane.lastAckedValue = next.value;
+        if (outcome.permanent) {
+          lane.blocked = true;
+          lane.blockedStatus = outcome.status;
+        }
+        lane.current.resolve(outcome);
+        if (lane.queued && !lane.blocked) {
+          const queued = lane.queued;
+          lane.queued = null;
+          this.restart(key, lane, queued, task);
+        } else if (lane.blocked && lane.queued) {
+          lane.queued.resolve({ ok: false, status: outcome.status, permanent: true });
+          lane.queued = null;
+        }
+      } catch {
+        lane.current.resolve({ ok: false, status: 0, permanent: false });
+      }
+    })();
+  }
+}
