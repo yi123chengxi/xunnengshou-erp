@@ -10,7 +10,7 @@ import { useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo';
 import { safeSetItem } from '../utils/storageQuota';
 import { FREE_PERIOD } from '../utils/billingPolicy';
-import { fetchServerDataset, flushDatasetUpload, flushDatasetUploadAsync, takeRegisteredUsersRejections, reloadAfterPull, pullAllDatasets } from '../utils/serverSync';
+import { fetchServerDataset, flushDatasetUpload, flushDatasetUploadAsync, takeRegisteredUsersRejections, reloadAfterPull, pullBootstrapDatasets } from '../utils/serverSync';
 import { readOwnerFromToken, syncOwnerFromToken } from '../utils/dataOwner';
 import { initPushNotifications } from '../utils/pushNotification';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
@@ -368,7 +368,7 @@ const Auth: React.FC = () => {
     // 必须先校正再拉取，保证拉的是企业主桶。
     void syncOwnerFromToken()
       .catch(() => '')
-      .then(() => pullAllDatasets())
+      .then(() => pullBootstrapDatasets())
       .then(() => {
         try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ }
       })
@@ -920,7 +920,7 @@ const Auth: React.FC = () => {
     // 必须先校正再拉取，保证拉的是企业主桶。
     void syncOwnerFromToken()
       .catch(() => '')
-      .then(() => pullAllDatasets())
+      .then(() => pullBootstrapDatasets())
       .then(() => {
         try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ }
       })

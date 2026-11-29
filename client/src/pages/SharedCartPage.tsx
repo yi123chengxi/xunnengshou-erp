@@ -7,7 +7,7 @@ import {
   ShoppingCartOutlined, UserOutlined, CheckCircleOutlined, EnvironmentOutlined,
 } from '@ant-design/icons';
 import { loadDataset, saveDataset } from '../utils/dataStore';
-import { pullAllDatasets } from '../utils/serverSync';
+import { pullDatasetsForPath } from '../utils/serverSync';
 import { copyText as copyToClipboard } from '../utils/clipboard';
 import { absoluteImageUrl } from '../utils/imageSpace';
 
@@ -140,7 +140,7 @@ const SharedCartPage: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      try { await pullAllDatasets(); } catch { /* ignore */ }
+      try { await pullDatasetsForPath(window.location.pathname); } catch { /* ignore */ }
       const code = codeParam.trim();
       if (!code) { if (!cancelled) { setLoading(false); } return; }
       const list = await loadListLatest(CART_SHARES_KEY);

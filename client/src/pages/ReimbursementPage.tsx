@@ -14,7 +14,7 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { safeSetItem } from '../utils/storageQuota';
 import { declareShrink } from '../utils/shrinkRegistry';
-import { flushDatasetUpload, fetchServerDataset, pullAllDatasets } from '../utils/serverSync';
+import { flushDatasetUpload, fetchServerDataset, pullDatasetsForPath } from '../utils/serverSync';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
@@ -1223,7 +1223,7 @@ const ReimbursementPage: React.FC = () => {
             const hideLoading = message.loading('正在同步最新数据…', 0);
             void (async () => {
               try {
-                await Promise.race([pullAllDatasets(), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
+                await Promise.race([pullDatasetsForPath(window.location.pathname), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
               } catch { /* ignore */ }
               load();
               hideLoading();

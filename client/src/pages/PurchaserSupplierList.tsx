@@ -912,6 +912,8 @@ const PurchaserSupplierList: React.FC = () => {
 
   // 供应商发布的有效信用额度（published_credit_<供应商账号>，跨浏览器从服务端拉取）
   const [publishedCredit, setPublishedCredit] = useState<Record<string, number>>({});
+  const creditRefreshInFlightRef = useRef(false);
+  const creditRefreshPendingRef = useRef(false);
   // 服务器是该值的唯一权威源：列表数据变化、同步事件、页面重新可见、以及 30s 心跳都要重拉。
   // 此前只在 dataSource 变化时拉一次，页面保活不卸载时供应商增/减额度后本端永远显示旧值，
   // 表现为“服务器上有新额度、界面不更新”
@@ -919,6 +921,13 @@ const PurchaserSupplierList: React.FC = () => {
     const apiBase = API_BASE;
     const owners = dataSource.map((s) => ({ id: s.id, name: s.supplierName, entry: s }));
     if (!owners.length) { setPublishedCredit({}); return; }
+    if (creditRefreshInFlightRef.current) {
+      creditRefreshPendingRef.current = true;
+      return;
+    }
+    creditRefreshInFlightRef.current = true;
+    const abortController = new AbortController();
+    const abortTimer = setTimeout(() => abortController.abort(), 15000);
     let users: any[] = [];
     try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
     if (!Array.isArray(users)) users = [];
@@ -947,7 +956,10 @@ const PurchaserSupplierList: React.FC = () => {
       try { const t = localStorage.getItem('token'); if (t) auth = { Authorization: `Bearer ${t}` }; } catch { /* ignore */ }
       for (const c of cands) {
         try {
-          const res = await fetch(`${apiBase}/sync/dataset?key=published_credit_${c.username}`, { headers: auth });
+          const res = await fetch(`${apiBase}/sync/dataset?key=published_credit_${c.username}`, {
+            headers: auth,
+            signal: abortController.signal,
+          });
           if (!res.ok) continue;
           const data = await res.json();
           const rows: any[] = JSON.parse(data?.json || '[]');
@@ -979,7 +991,10 @@ const PurchaserSupplierList: React.FC = () => {
             const shared = await fetchCustomerShared(owner);
             return shared.creditAdjustments;
           }
-          const r = await fetch(`${apiBase}/sync/dataset?key=${encodeURIComponent(k)}`, { headers: auth });
+          const r = await fetch(`${apiBase}/sync/dataset?key=${encodeURIComponent(k)}`, {
+            headers: auth,
+            signal: abortController.signal,
+          });
           if (!r.ok) return [];
           const d = await r.json();
           const arr = JSON.parse(d?.json || '[]');
@@ -1009,6 +1024,15 @@ const PurchaserSupplierList: React.FC = () => {
         const unchanged = ks.length === Object.keys(prev).length && ks.every((k) => prev[k] === m[k]);
         return unchanged ? prev : m;
       });
+    }).catch(() => {
+      // 网络失败保持原值，下一轮心跳或同步事件再试。
+    }).finally(() => {
+      clearTimeout(abortTimer);
+      creditRefreshInFlightRef.current = false;
+      if (creditRefreshPendingRef.current) {
+        creditRefreshPendingRef.current = false;
+        setTimeout(refreshPublishedCredit, 250);
+      }
     });
   }, [dataSource, makeMyPartyMatcher]);
 
@@ -1016,12 +1040,18 @@ const PurchaserSupplierList: React.FC = () => {
     refreshPublishedCredit();
     const timer = window.setInterval(refreshPublishedCredit, 30_000);
     const onVis = () => { if (document.visibilityState === 'visible') refreshPublishedCredit(); };
+    let syncTimer: any = null;
+    const onSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(refreshPublishedCredit, 500);
+    };
     document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('sync-data-updated', refreshPublishedCredit);
+    window.addEventListener('sync-data-updated', onSync);
     return () => {
       window.clearInterval(timer);
+      if (syncTimer) clearTimeout(syncTimer);
       document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('sync-data-updated', refreshPublishedCredit);
+      window.removeEventListener('sync-data-updated', onSync);
     };
   }, [refreshPublishedCredit]);
 

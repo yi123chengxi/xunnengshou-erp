@@ -493,44 +493,10 @@ export async function fetchUnreadCount(): Promise<number> {
     const res = await authFetch(`${API_BASE()}/chat/unread-count`);
     if (!res.ok) { await warnChatFail('unread-count', res); return 0; }
     const data = await res.json();
-    let count = data.count || 0;
-    const isSub = localStorage.getItem('isSubAccount') === 'true';
-    if (isSub) {
-      // 子账号同时加载主账号未读数
-      const parent = localStorage.getItem('parentAccount') || '';
-      if (parent) {
-        try {
-          const res2 = await fetch(`${API_BASE()}/chat/unread-count`, {
-            headers: { 'Content-Type': 'application/json', 'X-Username': parent },
-          });
-          if (res2.ok) {
-            const data2 = await res2.json();
-            count += data2.count || 0;
-          }
-        } catch { /* ignore */ }
-      }
-    } else {
-      // 主账号加载分流池成员的未读数
-      try {
-        const poolRes = await authFetch(`${API_BASE()}/chat/dispatch-pool`);
-        if (poolRes.ok) {
-          const poolData = await poolRes.json();
-          const members: string[] = poolData.members || [];
-          for (const member of members) {
-            try {
-              const res3 = await fetch(`${API_BASE()}/chat/unread-count`, {
-                headers: { 'Content-Type': 'application/json', 'X-Username': member },
-              });
-              if (res3.ok) {
-                const data3 = await res3.json();
-                count += data3.count || 0;
-              }
-            } catch { /* ignore */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
-    return count;
+    // 聊天接口强制 JWT，服务端不会接受 X-Username 冒充其他成员。
+    // 旧实现用无 Authorization 的 fetch 逐个请求父账号/分流池成员，必然产生多次 401；
+    // 这里先只返回当前 JWT 主体的未读数，避免首屏请求风暴。
+    return Number(data.count) || 0;
   } catch {
     return 0;
   }

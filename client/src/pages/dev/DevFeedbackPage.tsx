@@ -5,7 +5,7 @@ import ImageSlot from '../../components/ImageSlot';
 import useResizableColumns from '../../hooks/useResizableColumns';
 import { getDevIdentity } from '../../utils/devStore';
 import { saveDataset } from '../../utils/dataStore';
-import { pullAllDatasets, flushDatasetUploadAsync } from '../../utils/serverSync';
+import { pullDatasetsForPath, flushDatasetUploadAsync } from '../../utils/serverSync';
 import { FEEDBACK_KEY_PREFIX, FeedbackEntry, FeedbackHandleInfo, loadFeedbackRecords } from '../../components/FeedbackPanel';
 import { addUserNotice } from '../../utils/userNotice';
 
@@ -60,7 +60,7 @@ const DevFeedbackPage: React.FC = () => {
     load();
     // 打开页面即从服务端拉取最新反馈（dev-login 已签发令牌，dev_ 共享键登录即可读），
     // 避免页面先于拉取渲染时只显示本机旧副本；落地后 sync-data-updated 会触发重载
-    void pullAllDatasets().catch(() => { /* 离线时静默降级为本机副本 */ });
+    void pullDatasetsForPath(window.location.pathname).catch(() => { /* 离线时静默降级为本机副本 */ });
     const onStorage = (e: StorageEvent) => { if (e.key && e.key.startsWith(FEEDBACK_KEY_PREFIX)) load(); };
     // 同步轮询落地新反馈后自动刷新列表（此前只监听跨标签 storage，同标签拉取落地不会触发）
     const onSync = () => load();
@@ -76,7 +76,7 @@ const DevFeedbackPage: React.FC = () => {
   const handleRefresh = () => {
     const hide = message.loading('正在同步最新反馈…', 0);
     void (async () => {
-      try { await Promise.race([pullAllDatasets(), new Promise<void>(resolve => setTimeout(resolve, 4000))]); } catch { /* ignore */ }
+      try { await Promise.race([pullDatasetsForPath(window.location.pathname), new Promise<void>(resolve => setTimeout(resolve, 4000))]); } catch { /* ignore */ }
       load();
       hide();
     })();

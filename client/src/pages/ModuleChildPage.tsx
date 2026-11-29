@@ -119,7 +119,7 @@ import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
-import { pullAllDatasets, flushDatasetUploadAsync, ensureDatasetFromServer, appendRowsToRemoteKey, declareShrink, isNeverShrinkKey, fetchServerDataset, serverAvailable, shouldWarnOffline } from '../utils/serverSync';
+import { pullDatasetsForPath, flushDatasetUploadAsync, ensureDatasetFromServer, appendRowsToRemoteKey, declareShrink, isNeverShrinkKey, fetchServerDataset, serverAvailable, shouldWarnOffline } from '../utils/serverSync';
 import { reconcileServerFirst, shouldSkipServerFirst } from '../utils/serverFirstDataset';
 import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegistry';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
@@ -919,10 +919,9 @@ const loadAutoReconSettings = (owner: string) => {
  * 背景：同步上传挂在 localStorage 写入成功的钩子上，一旦本地 5MB 配额满，数据只留在本机 IndexedDB，
  * 其他端与换机后都看不到；此处补一条与本地写盘结果无关的直传通道。
  */
-const uploadDatasetWithRetry = (key: string, json: string, attempt = 0): void => {
-  const delays = [1000, 3000, 8000];
-  const retry = () => { if (attempt < delays.length) setTimeout(() => uploadDatasetWithRetry(key, json, attempt + 1), delays[attempt]); };
-  flushDatasetUploadAsync(key, json).then(ok => { if (!ok) retry(); }).catch(retry);
+const uploadDatasetWithRetry = (key: string, json: string): void => {
+  // 重试统一交给持久化上传队列：同一 key 只允许一个请求，403 会立即终止。
+  void flushDatasetUploadAsync(key, json).catch(() => false);
 };
 
 /**
@@ -5599,7 +5598,7 @@ const ModuleChildPage: React.FC = () => {
     const forcePullTimer = setTimeout(async () => {
       if (dataSourceRef.current.length > 0) return;
       try {
-        await pullAllDatasets();
+        await pullDatasetsForPath(window.location.pathname);
         // pullAllDatasets 完成后，重新读取 localStorage
         if (dataSourceRef.current.length > 0) return;
         const stored = localStorage.getItem(sharedDataKey);
@@ -9371,7 +9370,7 @@ const ModuleChildPage: React.FC = () => {
     const hideLoading = message.loading('正在同步最新数据…', 0);
     void (async () => {
       try {
-        await Promise.race([pullAllDatasets(), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
+        await Promise.race([pullDatasetsForPath(window.location.pathname), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
       } catch { /* 弱网拉取失败回退本地显示 */ }
       reloadFromStorage();
       unionMissingFromServer(sharedDataKey);

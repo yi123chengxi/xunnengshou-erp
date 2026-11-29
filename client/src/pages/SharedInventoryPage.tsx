@@ -5,7 +5,7 @@ import {
 const { Text, Paragraph } = Typography;
 import { ShopOutlined, ShoppingCartOutlined, LoginOutlined, LogoutOutlined, DeleteOutlined, ShareAltOutlined, CopyOutlined, PlusOutlined, MinusOutlined, UserOutlined, EnvironmentOutlined, PhoneOutlined, FileExcelOutlined, MessageOutlined } from '@ant-design/icons';
 import { loadDataset, saveDataset } from '../utils/dataStore';
-import { pullAllDatasets } from '../utils/serverSync';
+import { pullDatasetsForPath } from '../utils/serverSync';
 import { fetchMarketListings } from '../utils/marketApi';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { connectChatWS, setGuestIdentity, sendMessage, onNewMessage, fetchHistory, httpMarkRead } from '../utils/chatSocket';
@@ -186,7 +186,7 @@ const SharedInventoryPage: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      try { await pullAllDatasets(); } catch { /* ignore */ }
+      try { await pullDatasetsForPath(window.location.pathname); } catch { /* ignore */ }
       const code = shareCodeParam;
       const lists = await loadSharedInventoriesLatest();
       let found = code ? (lists || []).find((s: any) => s.shareCode === code.trim()) : null;

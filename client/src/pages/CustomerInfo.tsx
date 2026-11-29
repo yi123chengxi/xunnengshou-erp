@@ -1304,15 +1304,12 @@ const CustomerInfo: React.FC = () => {
     const json = JSON.stringify(rows);
     safeSetItem(key, json);
     safeSetItem(`${key}_ts`, String(Date.now()));
-    // 服务端是该值的唯一权威源：上传失败不得静默吞掉，否则采购商端永远读不到本次增/减。
-    // 失败 3s 后重试一次，仍失败则告警到控制台供排查
+    // 服务端是该值的唯一权威源。页面只发起一次上传，失败后由持久化队列统一收敛；
+    // 403 等永久拒绝不会在这里反复重试。
     flushDatasetUploadAsync(key, json)
       .then((ok) => {
-        if (ok) return true;
-        return flushDatasetUploadAsync(key, json).then((ok2) => {
-          if (!ok2) console.warn('[published_credit] 额度发布上传两次均未成功，采购商端将读不到本次变更', key);
-          return ok2;
-        });
+        if (!ok) console.warn('[published_credit] 额度发布未成功，已交给持久化队列处理', key);
+        return ok;
       })
       .catch(() => { /* ignore */ });
   }, [allCustomers, creditAdjustments]);
