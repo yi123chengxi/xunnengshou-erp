@@ -5,11 +5,11 @@
  * 该键为私有键——采购商浏览器只拉取本账号键，跨浏览器时本地读不到供应商数据，
  * 导致「供应商货品」页签/货品列表弹窗/推送校验在生产环境恒为空。
  * 本模块统一口径：本地命中（同浏览器或已镜像同步）直接返回；
- * 本地缺失时经 fetchServerDataset 从服务端数据集按需拉取（服务端 GET /sync/dataset 不限 owner）。
+ * 本地缺失时经 /api/bizdata 拉取记录级快照（仅限本租户或已有合作关系的供应商）。
  */
-import { fetchServerDataset } from './serverSync';
-import { readFreshDataset, saveDatasetAt } from './dataStore';
+import { readFreshDataset } from './dataStore';
 import { uniqueUserByName, usernameFromNo } from './cooperationCred';
+import { loadBusinessRecordList } from './businessRecordApi';
 
 export const supplierProductKey = (owner: string): string => `pageData_basic-data_product-list_${owner}`;
 
@@ -67,16 +67,9 @@ export const loadSupplierProducts = async (owner: string): Promise<any[]> => {
     }
   } catch { /* ignore */ }
   try {
-    // 数万条商品的大数据集在弱网下常超默认 5s 超时（表现为弹窗加载失败），放宽到 30s；
-    // 拉成功后按服务端版本号落地 IDB，下次打开本地快读、离线也可用
-    const rec = await fetchServerDataset(supplierProductKey(owner), 30000);
-    if (rec && rec.json) {
-      const list = JSON.parse(rec.json);
-      if (Array.isArray(list)) {
-        saveDatasetAt(supplierProductKey(owner), rec.json, rec.updatedAt);
-        return list;
-      }
-    }
+    // 记录级快照只允许“本租户、已合作方或正在市场发布商品的供应商”读取。
+    const list = await loadBusinessRecordList('products', owner);
+    if (Array.isArray(list) && list.length > 0) return list;
   } catch { /* ignore */ }
   return [];
 };

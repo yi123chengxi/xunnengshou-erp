@@ -44,12 +44,14 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('brandauth_apps_supplier01', path)).toBe(false);
   });
 
-  it('仓库统计加载商品、订单、库存和仓库数据，不拉无关品牌表', () => {
+  it('仓库统计只加载 ws 与店铺月度数据，不拉商品、订单和品牌表', () => {
     const path = '/ecommerce/warehouse-stats';
-    expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(true);
-    expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(true);
-    expect(isKeyInPathScope('inventory_outbound_main001', path)).toBe(true);
     expect(isKeyInPathScope('ws_stock_main001', path)).toBe(true);
+    expect(isKeyInPathScope('ws_orderLabel_main001', path)).toBe(false);
+    expect(isKeyInPathScope('shop_info_main001', path)).toBe(true);
+    expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(false);
+    expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(false);
+    expect(isKeyInPathScope('inventory_outbound_main001', path)).toBe(false);
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
   });
 
@@ -58,5 +60,14 @@ describe('syncScope', () => {
       username: 'main001',
       owner: 'main001',
     })).toBe(true);
+  });
+
+  it('库存盘点只加载盘点单、商品和库存日志，不拉订单与仓库统计表', () => {
+    const path = '/inventory/inventory-check';
+    expect(isKeyInPathScope('inventory_check_main001', path)).toBe(true);
+    expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(true);
+    expect(isKeyInPathScope('stock_change_log_main001', path)).toBe(true);
+    expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(false);
+    expect(isKeyInPathScope('ws_orderLabel_main001', path)).toBe(false);
   });
 });

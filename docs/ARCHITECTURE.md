@@ -17,6 +17,20 @@
 4. `dataset_store` 仅用于低风险配置、偏好、打印模板等小数据。
 5. 所有业务行必须显式保存 `tenant_id`/`owner`；禁止依赖键名末段推断租户。
 
+仓库统计的“导入数据源”已完成首个记录级迁移：`warehouse_order_labels` 按记录保存，客户端通过 `/api/warehouse/order-labels/batch` 只提交变化行；旧 `ws_orderLabel_<owner>` 仅作为一次性迁移和回滚来源，不再参与整键同步。
+
+商品清单、销售订单和客户账单现使用三张记录级权威表：
+
+- `product_records`：替代 `pageData_basic-data_product-list_<owner>`；
+- `sales_order_records`：替代 `pageData_sales-order-manage_<owner>`；
+- `bill_records`：替代 `pageData_customer_bill-detail_<owner>`。
+
+读写统一走 `/api/bizdata/{products|orders|bills}/snapshot|batch`。快照支持分页和 `since` 增量游标：首次进入页面拉全量并水合本机，游标保存在本机；之后刷新或重新打开也只拉新增、修改和删除。批量写入按 `owner + rec_key` 幂等，删除使用墓碑行，旧请求不能复活已删除记录。页面暂时继续读取本地兼容镜像，`Storage.setItem` 钩子把整表保存转换为“只上传变化行”，因此无需重写 `ModuleChildPage.tsx` 即可上线。旧三键已从全局同步白名单移除，并由服务端冻结整键写入；旧读接口只返回记录表的最新聚合结果，供尚未刷新的旧客户端过渡。
+
+首次进入某个业务页面时仍需把该业务数据水合到本机兼容镜像，之后打开页面优先读本地缓存，写入只发送增量。后续彻底做服务端分页表格时，可继续复用现有 snapshot 的 `limit/offset`，无需再次迁移数据。
+
+记录级增量版本当前由单进程串行分配，符合现有“单 PM2 实例”部署约束；在改为多实例前，必须把版本分配锁迁移到数据库或 Redis，否则不同实例可能复用同一游标。
+
 ## 客户端加载与同步
 
 - 首屏必须优先使用本地可信缓存渲染，不得等待全量数据集下载完成。

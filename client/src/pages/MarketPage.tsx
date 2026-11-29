@@ -2153,6 +2153,8 @@ const addToCart = useCallback((rec: any, qty?: number) => {
       const orderTags = payMethod === '余额支付' ? '余额支付' : '';
       olist.unshift({
         key: order.key, id: oid, orderStatus: '已付款', auditStatus: '待财务审核', customerName: purCompany, person: vals.contactPerson || '',
+        // 跨租户订单来源凭证：记录级接口只接受指向当前采购商的跨租户写入。
+        purchaserUsername: username, pushRef: `${order.key}@${username}`,
         // 付款截图同步写入供应商订单，财务审核详情/列表可见
         payScreenshot: payShot,
         // 付款账户（勾选的银行账户/收款码）同步写入，财务审核付款账户列可见

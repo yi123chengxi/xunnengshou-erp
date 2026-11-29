@@ -200,6 +200,53 @@ const ECOMMERCE_PREFIXES = [
   'ws_',
 ];
 
+const WAREHOUSE_STATS_PREFIXES = [
+  'ws_',
+  'shop_info_',
+  'shop_profit_',
+  'shopmgr_',
+  'month_end_',
+  'withdrawal_',
+  'recharge_record_',
+  'inventoryBanner_',
+];
+
+const INVENTORY_PAGE_SCOPES: Record<string, string[]> = {
+  'inventory/inventory-check': [
+    'inventory_check_',
+    'pageData_basic-data_product-list_',
+    'stock_change_log_',
+    'prodImgUrl_',
+  ],
+  'inventory/purchase-receiving': [
+    'purchase_receiving_',
+    'pageData_basic-data_product-list_',
+    'stock_change_log_',
+    'prodImgUrl_',
+  ],
+  'inventory/inventory-outbound': [
+    'inventory_outbound_',
+    'pageData_basic-data_product-list_',
+    'stock_change_log_',
+    'prodImgUrl_',
+  ],
+  'inventory/prod-in-stats': [
+    'pageData_inventory_prod-in-stats_',
+    'pageData_basic-data_product-list_',
+    'pageData_production_production-order_',
+    'stock_change_log_',
+    'prodImgUrl_',
+  ],
+  'inventory/sales-out-stats': [
+    'sales_outbound_',
+    'pageData_sales_order-manage_',
+    'pageData_basic-data_product-list_',
+    'sos_fieldOrder_',
+    'sos_fieldVis_',
+    'prodImgUrl_',
+  ],
+};
+
 const BRAND_PREFIXES = [
   'brandauth_',
 ];
@@ -257,8 +304,10 @@ export function syncScopeForPath(rawPath: string): string[] {
     return merged(LEDGER_PREFIXES);
   }
   if (path === '/ecommerce/warehouse-stats') {
-    return merged([...ECOMMERCE_PREFIXES, ...PRODUCT_PREFIXES, ...SALES_PREFIXES, ...INVENTORY_PREFIXES]);
+    return merged(WAREHOUSE_STATS_PREFIXES);
   }
+  const inventoryScope = INVENTORY_PAGE_SCOPES[path.replace(/^\//, '')];
+  if (inventoryScope) return merged(inventoryScope);
   if (path === '/ecommerce/manage') {
     return merged([...ECOMMERCE_PREFIXES, ...BRAND_PREFIXES, ...PRODUCT_PREFIXES]);
   }
@@ -335,6 +384,8 @@ export function syncScopeForPath(rawPath: string): string[] {
 }
 
 export function isKeyInPathScope(key: string, rawPath: string, identity?: SyncScopeIdentity): boolean {
+  // 已迁移记录级真表的数据键不再参与整键拉取。
+  if (key.startsWith('ws_orderLabel_')) return false;
   if (isBootstrapSyncKey(key, identity)) return true;
   const inScope = startsWithAny(key, syncScopeForPath(rawPath));
   if (!inScope) return false;

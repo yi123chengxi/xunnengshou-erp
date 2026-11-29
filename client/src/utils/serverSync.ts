@@ -20,6 +20,13 @@ import { queuePut, queueDelete, queueAll } from './uploadQueue';
 import { takeRemovedIds, peekRemovedIds, declareShrink, tombstoneIds, removedIdSet, rowIdentities, rowPrimaryId, pruneTombstonesByRows, recordTombstones } from './shrinkRegistry';
 import { DatasetUploadCoordinator, UploadConcurrencyGate, UploadOutcome } from './datasetUploadCoordinator';
 import { isBootstrapSyncKey, isKeyInPathScope } from './syncScope';
+import {
+  isBusinessRecordKey,
+  scheduleBusinessRecordUpload,
+  flushBusinessRecordUpload,
+  flushBusinessRecordUploadAsync,
+  hydrateBusinessRecord,
+} from './businessRecordApi';
 export { declareShrink } from './shrinkRegistry';
 
 // 需要同步的业务数据 key 前缀/精确名
@@ -107,6 +114,10 @@ const SYNC_EXACT = ['registeredUsers', 'subscription_orders', 'storage_orders', 
 // 读取靠 fetchMarketListings 水合，避免旧全局键整键替换/墓碑并集把权威数据覆盖
 // 图片块体积大，不参与跨浏览器同步（各浏览器独立）
 const EXCLUDE_PREFIXES = ['prodImg_', 'thumb_', 'payShot_', 'mold_img_',
+  // 仓库统计“导入数据源”已迁移 /api/warehouse/order-labels 记录级真表，本地仅保留镜像缓存
+  'ws_orderLabel_',
+  // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表；旧整键只作首次迁移来源。
+  'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
   // 新款进度四个数据键已迁服务端权威真表 /api/newstyle/*（行级存储），
   // 退出全局键同步；本地 localStorage 同名键仅作统计页同步读的镜像缓存
   'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_',
@@ -638,6 +649,10 @@ export async function salvageLocalFromUploadQueue(): Promise<number> {
 
 /** 写入钩子回调：业务 key 变更后调度上传，并刷新本地 _ts 时间戳 */
 export function scheduleDatasetUpload(key: string, value: string): void {
+  if (isBusinessRecordKey(key)) {
+    scheduleBusinessRecordUpload(key, value);
+    return;
+  }
   if (!isSyncKey(key) || isEmptyOwnerKey(key)) return;
   // 记录本地写入时间戳，供启动拉取时新旧比对（原生写入，不触发钩子递归）
   const ts = Date.now();
@@ -670,6 +685,10 @@ export function scheduleDatasetUpload(key: string, value: string): void {
 
 /** 立即上传（注册等关键操作后调用） */
 export function flushDatasetUpload(key: string, value: string): void {
+  if (isBusinessRecordKey(key)) {
+    flushBusinessRecordUpload(key, value);
+    return;
+  }
   if (!isSyncKey(key) || isEmptyOwnerKey(key)) return;
   const e = pending.get(key);
   if (e) { clearTimeout(e.timer); pending.delete(key); }
@@ -682,6 +701,7 @@ export function flushDatasetUpload(key: string, value: string): void {
 
 /** 立即上传并等待完成（关键数据保存后确保服务端已落库） */
 export async function flushDatasetUploadAsync(key: string, value: string): Promise<boolean> {
+  if (isBusinessRecordKey(key)) return flushBusinessRecordUploadAsync(key, value);
   if (!isSyncKey(key) || isEmptyOwnerKey(key)) return false;
   const e = pending.get(key);
   if (e) { clearTimeout(e.timer); pending.delete(key); }
@@ -695,6 +715,14 @@ export async function flushDatasetUploadAsync(key: string, value: string): Promi
 
 /** 从服务端恢复指定 key 的数据到 localStorage（当本地数据丢失时调用） */
 export async function ensureDatasetFromServer(key: string): Promise<boolean> {
+  if (isBusinessRecordKey(key)) {
+    try {
+      const snapshot = await hydrateBusinessRecord(key, true);
+      return snapshot.list.length > 0;
+    } catch {
+      return false;
+    }
+  }
   if (!isSyncKey(key)) { console.log('[ensureDataset] not sync key:', key); return false; }
   // 先检查 localStorage 是否真的有数据
   try {
@@ -778,6 +806,17 @@ export function noteServerVersion(key: string, ts: number): void {
 const datasetFetchInFlight = new Map<string, Promise<{ json: string; updatedAt: number } | null>>();
 
 export function fetchServerDataset(key: string, timeoutMs = 5000): Promise<{ json: string; updatedAt: number } | null> {
+  if (isBusinessRecordKey(key)) {
+    const recordTask = (async () => {
+      try {
+        const snapshot = await hydrateBusinessRecord(key, true);
+        return { json: JSON.stringify(snapshot.list), updatedAt: snapshot.updatedAt };
+      } catch {
+        return null;
+      }
+    })();
+    return recordTask;
+  }
   const existing = datasetFetchInFlight.get(key);
   if (existing) return existing;
   const task = (async () => {

@@ -10,6 +10,7 @@ import {
   isTodoNotifyKey,
   shouldWarnOffline,
 } from './utils/serverSync';
+import { hydrateBusinessRecordsForPath, installBusinessRecordSync } from './utils/businessRecordApi';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
 import { isKeyInPathScope } from './utils/syncScope';
 import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
@@ -146,6 +147,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (!intervalRef.current) {
         intervalRef.current = setInterval(() => {
           void pullDatasetsForPath(routeRef.current);
+          void hydrateBusinessRecordsForPath(routeRef.current);
         }, 60000);
       }
       // 服务端为主全键对账：登录拉取完成后的空闲期对本机全部同步键逐个与服务端裁决，
@@ -183,7 +185,10 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     if (!ready || !bootstrapDone) return;
     const logged = !!localStorage.getItem('username') || localStorage.getItem('devLoggedIn') === 'true';
     if (!logged) return;
-    const timer = setTimeout(() => { void pullDatasetsForPath(location.pathname); }, 120);
+    const timer = setTimeout(() => {
+      void pullDatasetsForPath(location.pathname);
+      void hydrateBusinessRecordsForPath(location.pathname);
+    }, 120);
     return () => clearTimeout(timer);
   }, [location.pathname, ready, bootstrapDone]);
 
@@ -197,6 +202,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (now - lastPullTs < 30000) return; // 30秒冷却
       lastPullTs = now;
       void pullDatasetsForPath(routeRef.current);
+      void hydrateBusinessRecordsForPath(routeRef.current);
     };
     const onVisibility = () => { if (document.visibilityState === 'visible') onWake(); };
     document.addEventListener('visibilitychange', onVisibility);
@@ -205,6 +211,10 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onWake);
     };
+  }, []);
+
+  React.useEffect(() => {
+    installBusinessRecordSync();
   }, []);
 
   React.useEffect(() => () => { if (intervalRef.current) clearInterval(intervalRef.current); }, []);

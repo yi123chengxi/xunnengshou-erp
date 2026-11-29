@@ -1,0 +1,224 @@
+type Api = typeof import('../businessRecordApi');
+
+const OWNER = 'bizowner1';
+const PRODUCT_KEY = `pageData_basic-data_product-list_${OWNER}`;
+const ORDER_KEY = `pageData_sales-order-manage_${OWNER}`;
+
+let api: Api;
+let batches: any[];
+let snapshotPages: Record<string, any[][]>;
+let batchOk: boolean;
+let forbiddenKinds: Set<string>;
+let deltaData: { list: any[]; deletes: string[]; sortOrders: Record<string, number>; updatedAt: number };
+let deltaTotal: number;
+let snapshotCalls: string[];
+
+beforeEach(() => {
+  jest.resetModules();
+  localStorage.clear();
+  localStorage.setItem('username', OWNER);
+  localStorage.setItem('token', 'test-token');
+  batches = [];
+  snapshotPages = { products: [[]], orders: [[]] };
+  batchOk = true;
+  forbiddenKinds = new Set();
+  deltaData = { list: [], deletes: [], sortOrders: {}, updatedAt: 1000 };
+  deltaTotal = 0;
+  snapshotCalls = [];
+  (global as any).fetch = async (url: string, init?: any) => {
+    const text = String(url);
+    if (text.includes('/batch')) {
+      if (!batchOk) return { ok: false, status: 503, json: async () => ({}) } as any;
+      batches.push(JSON.parse(init?.body || '{}'));
+      return { ok: true, status: 200, json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [] } }) } as any;
+    }
+    const match = text.match(/\/bizdata\/(products|orders)\/snapshot/);
+    const kind = match?.[1] || 'products';
+    snapshotCalls.push(text);
+    if (forbiddenKinds.has(kind)) {
+      return { ok: false, status: 403, json: async () => ({ code: 403 }) } as any;
+    }
+    const u = new URL(text, 'http://localhost');
+    if (u.searchParams.has('since')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 200,
+          data: {
+            ...deltaData,
+            total: deltaTotal || deltaData.list.length,
+            hasMore: false,
+            count: deltaData.list.length + deltaData.deletes.length,
+          },
+        }),
+      } as any;
+    }
+    const offset = Number(u.searchParams.get('offset') || 0);
+    const limit = Number(u.searchParams.get('limit') || 20000);
+    const pages = snapshotPages[kind] || [[]];
+    const pageIndex = Math.floor(offset / limit);
+    const list = pages[pageIndex] || [];
+    const total = pages.reduce((sum, page) => sum + page.length, 0);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 200,
+        data: {
+          list,
+          total,
+          updatedAt: 1000,
+          hasMore: pageIndex < pages.length - 1,
+        },
+      }),
+    } as any;
+  };
+  api = require('../businessRecordApi');
+});
+
+afterEach(() => {
+  localStorage.clear();
+});
+
+describe('businessRecordApi 记录级同步', () => {
+  it('识别三个记录键，但不把 _ts 时间戳键当成业务记录', () => {
+    expect(api.isBusinessRecordKey(PRODUCT_KEY)).toBe(true);
+    expect(api.isBusinessRecordKey(ORDER_KEY)).toBe(true);
+    expect(api.isBusinessRecordKey(`pageData_customer_bill-detail_${OWNER}`)).toBe(true);
+    expect(api.isBusinessRecordKey(`${PRODUCT_KEY}_ts`)).toBe(false);
+  });
+
+  it('分页拉取完整快照并写入兼容镜像', async () => {
+    snapshotPages.products = [
+      [{ key: 'p1', shortName: '商品1' }],
+      [{ key: 'p2', shortName: '商品2' }],
+    ];
+    const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['p1', 'p2']);
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p1', 'p2']);
+  });
+
+  it('缺少 key/id 的旧记录会生成稳定内部键，不会在迁移时静默丢失', async () => {
+    snapshotPages.products = [[{ productCode: 'NO-KEY', shortName: '无主键商品' }]];
+    const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    expect(snap.list).toHaveLength(1);
+    expect(String(snap.list[0].key || '').startsWith('auto-products-')).toBe(true);
+    expect(snap.list[0].shortName).toBe('无主键商品');
+  });
+
+  it('首次全量后再次刷新只拉增量并正确合并新增、修改和删除', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    snapshotCalls = [];
+    deltaData = {
+      list: [
+        { key: 'p3', shortName: '商品3' },
+        { key: 'p2', shortName: '商品2-修改' },
+      ],
+      deletes: ['p1'],
+      sortOrders: { p3: -1, p2: 1 },
+      updatedAt: 2000,
+    };
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    const rows = JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]');
+    expect(rows.map((row: any) => row.key)).toEqual(['p3', 'p2']);
+    expect(rows.find((row: any) => row.key === 'p2')?.shortName).toBe('商品2-修改');
+    expect(snapshotCalls).toHaveLength(1);
+    expect(snapshotCalls[0]).toContain('since=1000');
+  });
+
+  it('浏览器刷新后仍使用本机保存的增量游标，不重新拉全量', async () => {
+    snapshotPages.products = [[{ key: 'p1', shortName: '商品1' }]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    snapshotCalls = [];
+    deltaData = {
+      list: [{ key: 'p2', shortName: '商品2' }],
+      deletes: [],
+      sortOrders: { p1: 0, p2: 1 },
+      updatedAt: 2000,
+    };
+    deltaTotal = 2;
+    jest.resetModules();
+    api = require('../businessRecordApi');
+    const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['p1', 'p2']);
+    expect(snapshotCalls).toHaveLength(1);
+    expect(snapshotCalls[0]).toContain('since=1000');
+  });
+
+  it('整表本地保存只上传变化行、删除行和顺序，不上传未变化记录', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1', actualStock: 1 },
+      { key: 'p2', shortName: '商品2', actualStock: 2 },
+      { key: 'p3', shortName: '商品3', actualStock: 3 },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    const next = [
+      { key: 'p1', shortName: '商品1-修改', actualStock: 1 },
+      { key: 'p4', shortName: '商品4', actualStock: 4 },
+      { key: 'p3', shortName: '商品3', actualStock: 3 },
+    ];
+    localStorage.setItem(PRODUCT_KEY, JSON.stringify(next));
+    const ok = await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next));
+    expect(ok).toBe(true);
+
+    const upsertKeys = new Set<string>();
+    const deletedKeys = new Set<string>();
+    let order: string[] = [];
+    batches.forEach((body) => {
+      (body.upserts || []).forEach((row: any) => upsertKeys.add(row.key));
+      (body.deletes || []).forEach((key: string) => deletedKeys.add(key));
+      if (Array.isArray(body.order) && body.order.length) order = body.order;
+    });
+    expect(Array.from(upsertKeys).sort()).toEqual(['p1', 'p4']);
+    expect(Array.from(deletedKeys)).toEqual(['p2']);
+    expect(order).toEqual(['p1', 'p4', 'p3']);
+    expect(batches.some(body => (body.upserts || []).some((row: any) => row.key === 'p3'))).toBe(false);
+  });
+
+  it('本地刚清空但时间戳更新时，会把删除同步到服务端而不是被旧快照复活', async () => {
+    snapshotPages.orders = [[{ key: 'o1', orderNo: 'SO-1' }]];
+    await api.hydrateBusinessRecord(ORDER_KEY, true);
+    localStorage.setItem(ORDER_KEY, '[]');
+    localStorage.setItem(`${ORDER_KEY}_ts`, String(Date.now() + 5000));
+    const ok = await api.flushBusinessRecordUploadAsync(ORDER_KEY, '[]');
+    expect(ok).toBe(true);
+    expect(batches.some(body => (body.deletes || []).includes('o1'))).toBe(true);
+  });
+
+  it('上传失败保留本地镜像，后续再次 flush 会重试', async () => {
+    snapshotPages.products = [[{ key: 'p1', actualStock: 1 }]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    const next = [{ key: 'p1', actualStock: 9 }];
+    localStorage.setItem(PRODUCT_KEY, JSON.stringify(next));
+    batchOk = false;
+    expect(await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next))).toBe(false);
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]')).toEqual(next);
+    expect(localStorage.getItem(`bizdata_dirty_v1_${PRODUCT_KEY}`)).toBe('1');
+    batchOk = true;
+    expect(await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next))).toBe(true);
+    expect(batches.some(body => (body.upserts || []).some((row: any) => row.actualStock === 9))).toBe(true);
+    expect(localStorage.getItem(`bizdata_dirty_v1_${PRODUCT_KEY}`)).toBeNull();
+  });
+
+  it('跨租户推单没有对方读权限时，以空基线提交且只发送带本人凭证的订单', async () => {
+    const otherOwner = 'othersupplier';
+    const key = `pageData_sales-order-manage_${otherOwner}`;
+    forbiddenKinds.add('orders');
+    const rows = [
+      { key: 'mine', purchaserUsername: OWNER, pushRef: `mine@${OWNER}`, orderNo: 'SO-MINE' },
+      { key: 'foreign', purchaserUsername: 'someoneelse', orderNo: 'SO-FOREIGN' },
+    ];
+    localStorage.setItem(key, JSON.stringify(rows));
+    expect(await api.flushBusinessRecordUploadAsync(key, JSON.stringify(rows))).toBe(true);
+    const sentKeys = batches.flatMap(body => (body.upserts || []).map((row: any) => row.key));
+    expect(sentKeys).toEqual(['mine']);
+  });
+});
+
+export {};

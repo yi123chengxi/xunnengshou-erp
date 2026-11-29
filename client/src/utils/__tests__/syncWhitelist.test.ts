@@ -37,9 +37,11 @@ describe('财务域同步白名单', () => {
     const WAREHOUSE_KEYS = [
       'ws_stock_owner1', 'ws_urgent_owner1', 'ws_pick_owner1',
       'ws_wage_owner1', 'ws_urgentWage_owner1', 'ws_pickWage_owner1',
-      'ws_group_owner1', 'ws_note_owner1', 'ws_managers_owner1', 'ws_orderLabel_owner1',
+      'ws_group_owner1', 'ws_note_owner1', 'ws_managers_owner1',
     ];
     WAREHOUSE_KEYS.forEach(k => expect(isSyncKey(k)).toBe(true));
+    // 导入数据源已迁 /api/warehouse/order-labels 记录级真表，不再参与整键同步。
+    expect(isSyncKey('ws_orderLabel_owner1')).toBe(false);
     // 提现任务状态必须同步：负责人电脑靠拉取该键才能弹出提现任务提醒
     expect(isSyncKey('withdrawal_task_status_owner1')).toBe(true);
     // 盘点任务状态必须同步（随 month_end_check_ 前缀入白名单）：负责人电脑靠拉取该键弹出盘点任务提醒
