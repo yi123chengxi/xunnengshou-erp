@@ -307,6 +307,10 @@ const buildArchiveCtx = (): PartyCtx => {
 const isArchivedCustomerRow = (c: any, archives: CustomerArchiveEntry[], ctx?: PartyCtx): boolean =>
   archives.some(a => archiveMatchesParty(a, { purchaserUsername: c?.purchaserUsername, purchaserNo: c?.purchaserNo, purchaserName: c?.name }, ctx));
 
+/** 应收欠款金额（与表格「应收欠款(元)」列、页签统计同一口径：采购总额 - 已收货款，保留两位小数） */
+const customerReceivableDebt = (r: { totalPurchase?: number; receivedPayment?: number }): number =>
+  Math.round(((Number(r.totalPurchase) || 0) - (Number(r.receivedPayment) || 0)) * 100) / 100;
+
 // 从 localStorage 读取当前登录供应商的真实绑定数据（按数据归属账号隔离）
 export const loadBoundPurchasersFromStorage = (): BoundPurchaser[] => {
   // 同一采购商被不同写点以不同 id 重复落行（供应商审批 BIND-<时间戳> / 派生补入 BIND-<账号后6位>）时先归并自愈：
@@ -2614,7 +2618,7 @@ const CustomerInfo: React.FC = () => {
     {
       title: headerWithTip('应收欠款(元)', '应收欠款 = 采购总额 - 已收货款；大于 0 显示红色，小于等于 0 显示绿色'), key: 'receivableDebt', width: 120, align: 'right',
       render: (_: unknown, record: CustomerRecord) => {
-        const debt = Math.round(((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0)) * 100) / 100;
+        const debt = customerReceivableDebt(record);
         return <Text strong style={{ color: debt > 0 ? '#ff4d4f' : '#52c41a' }}>{debt}</Text>;
       },
     },
@@ -2761,18 +2765,21 @@ const CustomerInfo: React.FC = () => {
               重新合作
             </Button>
           )}
-          {/* 归档：不毁数据不断关系，无合作存续/应收欠款/订单历史拦截（替代删除语义，不再复活） */}
-          <Popconfirm
-            title="确定归档该客户？"
-            description="归档后移入「已归档客户」，不在客户列表显示；合作关系与历史账单不受影响，可随时恢复。"
-            onConfirm={() => handleArchiveCustomer(record)}
-            okText="确定"
-            cancelText="取消"
-          >
-            <Button type="link" size="small" icon={<InboxOutlined />}>
-              归档
-            </Button>
-          </Popconfirm>
+          {/* 归档：不毁数据不断关系，无合作存续/订单历史拦截（替代删除语义，不再复活）；
+              应收欠款不为 0 时隐藏归档入口，避免把仍有未结账款的客户移出列表 */}
+          {customerReceivableDebt(record) === 0 && (
+            <Popconfirm
+              title="确定归档该客户？"
+              description="归档后移入「已归档客户」，不在客户列表显示；合作关系与历史账单不受影响，可随时恢复。"
+              onConfirm={() => handleArchiveCustomer(record)}
+              okText="确定"
+              cancelText="取消"
+            >
+              <Button type="link" size="small" icon={<InboxOutlined />}>
+                归档
+              </Button>
+            </Popconfirm>
+          )}
         </div>
         );
       },
