@@ -673,7 +673,8 @@ function setupIPC() {
     try {
       const resp = await fetch(`${base}/api/print/job/${encodeURIComponent(jobId)}/cancel`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // 服务端 /job/:id/cancel 已收紧为必须持 JWT（缺失即 401）：随请求携带已登录令牌，保持取消按钮可用
+        headers: { 'Content-Type': 'application/json', ...(jwtToken ? { Authorization: `Bearer ${jwtToken}` } : {}) },
         body: JSON.stringify({ username }),
       });
       const data = await resp.json().catch(() => null);
