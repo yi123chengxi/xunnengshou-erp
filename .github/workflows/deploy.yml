@@ -177,12 +177,34 @@ jobs:
           retention-days: 7
 
       - name: 部署到阿里云 ECS
+        id: deploy
         if: ${{ env.SERVER_HOST != '' && env.SERVER_PASSWORD != '' }}
+        continue-on-error: true
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq sshpass
-          sshpass -p "$SERVER_PASSWORD" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null factory-deploy.tar.gz root@${SERVER_HOST}:/root/factory-deploy.tar.gz
-          sshpass -p "$SERVER_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${SERVER_HOST} "mkdir -p /root/factory-deploy && tar -xzf /root/factory-deploy.tar.gz -C /root/factory-deploy && bash /root/factory-deploy/server-update.sh"
+          # 全量输出 tee 到 ci-logs：远端 server-update.sh 的失败原因只存在于本步骤输出里，
+          # 失败时由下一步回传仓库，避免只能靠人工贴日志定位。
+          set -o pipefail
+          mkdir -p ci-logs
+          {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq sshpass
+            sshpass -p "$SERVER_PASSWORD" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null factory-deploy.tar.gz root@${SERVER_HOST}:/root/factory-deploy.tar.gz
+            sshpass -p "$SERVER_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${SERVER_HOST} "mkdir -p /root/factory-deploy && tar -xzf /root/factory-deploy.tar.gz -C /root/factory-deploy && bash /root/factory-deploy/server-update.sh"
+          } 2>&1 | sed -E 's#(sshpass -p )[^ ]+#\1***#g' | tee ci-logs/deploy.log
+
+      - name: 部署失败时回传部署日志供诊断
+        if: steps.deploy.outcome == 'failure'
+        run: |
+          mkdir -p ci-logs
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -f ci-logs/deploy.log
+          git commit -m "chore: 回传部署失败日志 [skip ci]" || true
+          git push origin HEAD:main || true
+
+      - name: 部署失败判定
+        if: steps.deploy.outcome == 'failure'
+        run: exit 1
 
       - name: 未配置密钥提示
         if: ${{ env.SERVER_HOST == '' || env.SERVER_PASSWORD == '' }}
