@@ -108,6 +108,7 @@ import SalesOutboundStatsPage from './inventory/SalesOutboundStatsPage';
 import PendingProductionStatsPage from './production/PendingProductionStatsPage';
 import { safeSetItem, canCacheDataset, tryCacheDataset, invalidateDatasetCache } from '../utils/storageQuota';
 import { getDataOwner } from '../utils/brandAuth';
+import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
@@ -260,12 +261,12 @@ const useSharedProductImg = (recKey: string, fallback?: string) => {
   return { src: finalSrc, onError };
 };
 
-// 商品列表图片单元格：默认显示共享库（新品研发）图片，悬停浮层支持预览/删除，点击换图
-const ProductImageCell = ({ record, val, onUpload, onPreview, onRemove }: {
+// 商品列表图片单元格：默认显示共享库（新品研发）图片，悬停浮层支持预览，点击换图
+// （列表单元格不再放删除键以防误操作，修改/删除统一在编辑窗口内提供）
+const ProductImageCell = ({ record, val, onUpload, onPreview }: {
   record: any; val: string;
   onUpload: (r: any) => void;
   onPreview: (p: { url: string; visible: boolean }) => void;
-  onRemove: (r: any) => void;
 }) => {
   const { src, onError } = useSharedProductImg(record?.key || '', val);
   return (
@@ -288,11 +289,6 @@ const ProductImageCell = ({ record, val, onUpload, onPreview, onRemove }: {
                 onClick={(e) => { e.stopPropagation(); onPreview({ url: src, visible: true }); }}
                 style={{ fontSize: 14, color: '#fff', cursor: 'pointer', padding: 2 }} />
             </Tooltip>
-            <Tooltip title="删除图片">
-              <CloseOutlined
-                onClick={(e) => { e.stopPropagation(); onRemove(record); }}
-                style={{ fontSize: 14, color: '#ff4d4f', cursor: 'pointer', padding: 2 }} />
-            </Tooltip>
           </div>
         </div>
       ) : (
@@ -309,6 +305,34 @@ const ProductImageCell = ({ record, val, onUpload, onPreview, onRemove }: {
           </div>
         </Tooltip>
       )}
+    </div>
+  );
+};
+
+// 编辑窗口图片区：显示当前图片 + 修改/删除（列表单元格的删除键已移除，防误操作）
+const EditProductImageBlock = ({ record, onUpload, onRemove, onPreview }: {
+  record: any;
+  onUpload: (r: any) => void;
+  onRemove: (r: any) => void;
+  onPreview: (p: { url: string; visible: boolean }) => void;
+}) => {
+  const { src, onError } = useSharedProductImg(record?.key || '', record?.image || '');
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 12px', background: '#f7f9fc', border: '1px solid #e3e8ee', borderRadius: 6, marginBottom: 12 }}>
+      <span style={{ fontSize: 13, fontWeight: 500, color: '#5a6d85', flexShrink: 0 }}>商品图片</span>
+      {src ? (
+        <img src={src} alt="" onError={onError} onClick={() => onPreview({ url: src, visible: true })}
+          style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 6, border: '1px solid #d9d9d9', cursor: 'pointer' }} />
+      ) : (
+        <div style={{ width: 56, height: 56, border: '1px dashed #d9d9d9', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bfbfbf' }}>
+          <CameraOutlined style={{ fontSize: 18 }} />
+        </div>
+      )}
+      <Space>
+        <Button size="small" icon={<UploadOutlined />} onClick={() => onUpload(record)}>{src ? '修改图片' : '上传图片'}</Button>
+        {src && <Button size="small" danger icon={<DeleteOutlined />} onClick={() => onRemove(record)}>删除图片</Button>}
+      </Space>
+      <span style={{ fontSize: 12, color: '#999' }}>点击缩略图可预览；修改/删除立即生效</span>
     </div>
   );
 };
@@ -624,6 +648,8 @@ const PayScreenshotUpload: React.FC<{
           const asset = await uploadImage({
             dataUrl: compressed, thumbDataUrl: compressed, width: 0, height: 0,
             name: ref.recordName || '付款截图', tags: ['付款截图'], ref: { ...ref, field: ref.field || 'payScreenshot' },
+            // 付款截图/银行回单属敏感凭证，强制私有，不进全平台图片
+            public: false,
           });
           onChange?.(asset.url);
           return;
@@ -1920,6 +1946,89 @@ const ModuleChildPage: React.FC = () => {
   const [bankActiveTab, setBankActiveTab] = useState<'list' | 'flow'>('list');
   // 银行账户：U盾密码/取款密码 明文显示开关（默认隐藏，点击切换，键为 记录key:字段）
   const [pwdRevealed, setPwdRevealed] = useState<Record<string, boolean>>({});
+  // 银行账户：银行账号明文显示开关（默认遮罩中间字符，点小眼睛切换，键为记录 key）
+  const [bankAcctRevealed, setBankAcctRevealed] = useState<Record<string, boolean>>({});
+  // 银行账户操作日志（查看账号/复制信息/编辑）弹窗
+  const [bankLogVisible, setBankLogVisible] = useState(false);
+  const [bankLogTitle, setBankLogTitle] = useState('');
+  const [bankLogData, setBankLogData] = useState<any[]>([]);
+
+  // 银行账号遮罩：保留前4后4，中间以 **** 代替
+  const maskBankAcct = (v: any): string => {
+    const t = String(v ?? '').replace(/\s/g, '');
+    if (!t) return '';
+    if (t.length <= 6) return `${t.slice(0, 2)}****`;
+    return `${t.slice(0, 4)} **** ${t.slice(-4)}`;
+  };
+  const bankLogKey = () => `bank_access_log_${getDataOwner()}`;
+  const loadBankLog = (): any[] => {
+    try {
+      const raw = localStorage.getItem(bankLogKey());
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          let migrated = false;
+          const safe = parsed.map((row: any) => {
+            if (!row || typeof row !== 'object') return row;
+            if (row.bankAccountTail) return row;
+            const full = String(row.bankAccountNo || '').replace(/\s/g, '');
+            const next = { ...row, bankAccountTail: full.slice(-4) };
+            delete next.bankAccountNo;
+            migrated = true;
+            return next;
+          });
+          // 旧版本日志曾复制完整银行账号；读取时原地迁移为尾号并覆盖旧值。
+          if (migrated) {
+            try { localStorage.setItem(bankLogKey(), JSON.stringify(safe)); } catch { /* ignore */ }
+          }
+          return safe;
+        }
+      }
+    } catch { /* ignore */ }
+    return [];
+  };
+  const appendBankLog = (rec: Record<string, any> | null, action: string, detail = '') => {
+    if (!rec) return;
+    // 本机操作记录只保存尾号。完整账号本来就在银行账户业务记录里，
+    // 不再复制到日志键，避免遮罩后的敏感信息在 localStorage 多存一份。
+    const bankAccountTail = String(rec.bankAccountNo || '').replace(/\s/g, '').slice(-4);
+    const entry = {
+      key: `blog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      time: new Date().toLocaleString('zh-CN', { hour12: false }),
+      operator: getCurrentUserDisplayName(),
+      recordKey: rec.key || '',
+      accountName: rec.name || '',
+      bankAccountTail,
+      action, detail,
+    };
+    try { localStorage.setItem(bankLogKey(), JSON.stringify([entry, ...loadBankLog()].slice(0, 500))); } catch { /* ignore */ }
+  };
+  const openBankLog = (rec: Record<string, any>) => {
+    setBankLogTitle(`本机操作记录 - ${rec.name || '—'}`);
+    setBankLogData(loadBankLog().filter(x => x.recordKey === rec.key));
+    setBankLogVisible(true);
+  };
+  // 银行账户新增入口：银行账号已存在时弹窗提醒并提供「强制添加」，否则直接走通用新增
+  const handleAddConfirmEntry = () => {
+    if (pageConfig?.title === '银行账户') {
+      const acct = String(addForm.getFieldValue('bankAccountNo') || '').replace(/\s/g, '');
+      if (acct) {
+        const dup = dataSource.find((r: any) => String(r.bankAccountNo || '').replace(/\s/g, '') === acct);
+        if (dup) {
+          Modal.confirm({
+            title: '银行账号已存在',
+            content: `银行账号 ${acct} 已存在于账户「${dup.name || '—'}」中。如确需重复添加请点击「强制添加」。`,
+            okText: '强制添加',
+            okType: 'danger',
+            cancelText: '取消',
+            onOk: () => handleAddConfirm(),
+          });
+          return;
+        }
+      }
+    }
+    handleAddConfirm();
+  };
   // 银行账户导入：隐藏文件选择输入（Excel/CSV，银行账号重复时弹窗选择替换或更新）
   const bankImportInputRef = useRef<HTMLInputElement>(null);
   // 银行账户导入：银行账号重复处理载荷（非 null 时弹出替换/更新选择弹窗）
@@ -4976,7 +5085,7 @@ const ModuleChildPage: React.FC = () => {
             <Button size="small" icon={<PrinterOutlined />} onClick={() => {
               const w = window.open('', '_blank');
               if (!w) return;
-              w.document.write(`<html><head><title>${title}</title><style>table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #333;padding:4px 6px;text-align:center}th{background:#f0f0f0}</style></head><body><h3>${title}（计划生产数量 ${poBomPlanQty}）</h3><table><thead><tr>${cols.map(c => `<th>${c.plainTitle || c.title}</th>`).join('')}</tr></thead><tbody>${data.map(r => `<tr>${cols.map(c => `<td>${r[c.dataIndex] ?? ''}</td>`).join('')}</tr>`).join('')}</tbody></table><p>合计：¥${totalCost.toFixed(2)}</p></body></html>`);
+              w.document.write(`<html><head><title>${escapeHtml(title)}</title><style>table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #333;padding:4px 6px;text-align:center}th{background:#f0f0f0}</style></head><body><h3>${escapeHtml(title)}（计划生产数量 ${poBomPlanQty}）</h3><table><thead><tr>${cols.map(c => `<th>${escapeHtml(c.plainTitle || c.title)}</th>`).join('')}</tr></thead><tbody>${data.map(r => `<tr>${cols.map(c => `<td>${escapeHtml(r[c.dataIndex] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table><p>合计：¥${totalCost.toFixed(2)}</p></body></html>`);
               w.document.close(); w.print();
             }}>打印</Button>
           </Space>
@@ -9832,6 +9941,8 @@ const ModuleChildPage: React.FC = () => {
       if (values.openDate && typeof values.openDate === 'object' && typeof (values.openDate as any).format === 'function') {
         values.openDate = (values.openDate as any).format('YYYY-MM-DD');
       }
+      // 银行账户：保存编辑记入操作日志（谁编辑了账户信息）
+      if (pageConfig?.title === '银行账户' && selectedRecord) appendBankLog(selectedRecord, '编辑账户信息', '保存账户编辑');
       // 分段付款映射：付款方式「分段付款」→ payPlan=installment；其他方式回归一次性全额
       if ((values as any).payMethod === '分段付款') (values as any).payPlan = 'installment';
       else if ((values as any).payMethod) (values as any).payPlan = 'full';
@@ -10746,20 +10857,28 @@ const ModuleChildPage: React.FC = () => {
   }, [bomProduct, bomSemiProducts, bomRawMaterials, bomProcesses, saveBom, batchBomMode, selectedRowKeys, getBomKey, pageConfig, calcProductionFees]);
 
   // 打开添加选择弹窗
-  const handleOpenBomSelect = useCallback((type: 'semi' | 'raw' | 'process') => {
+  const handleOpenBomSelect = useCallback(async (type: 'semi' | 'raw' | 'process') => {
     setBomSelectType(type);
     setBomSelectKeys([]);
     // 加载可选数据
     const owner = getDataOwner();
+    // 产品/工序列表主存为 IndexedDB（大表 localStorage 缓存常被配额淘汰），
+    // 仅读 LS 会出现「原材料列表有数据但选择弹窗暂无数据」，须用新鲜读取 + 服务端兑底
+    const readFreshList = async (key: string): Promise<any[]> => {
+      try {
+        const json = await readFreshDataset(key);
+        if (json) { const arr = JSON.parse(json); if (Array.isArray(arr) && arr.length) return arr; }
+      } catch { /* ignore */ }
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr) && arr.length) return arr; }
+      } catch { /* ignore */ }
+      return [];
+    };
     if (type === 'process') {
       // 从生产工序加载
       try {
-        const stored = localStorage.getItem(`pageData_basic-data_prod-process_${owner}`);
-        const processConfig = allPageConfigs['basic-data']?.['prod-process'];
-        let data: any[] = [];
-        if (stored) {
-          data = JSON.parse(stored);
-        }
+        const data = await readFreshList(`pageData_basic-data_prod-process_${owner}`);
         setBomSelectData(data);
       } catch {
         setBomSelectData([]);
@@ -10768,10 +10887,13 @@ const ModuleChildPage: React.FC = () => {
       // 从共享产品列表加载（半成品或原材料）
       const filterType = type === 'semi' ? '半成品' : '原材料';
       try {
-        const stored = localStorage.getItem(`pageData_basic-data_product-list_${owner}`);
-        let data: any[] = [];
-        if (stored) {
-          data = JSON.parse(stored).filter((item: any) => item.productType === filterType);
+        let data = (await readFreshList(`pageData_basic-data_product-list_${owner}`)).filter((item: any) => item.productType === filterType);
+        // 本机主存也无数据时回源服务端数据库
+        if (data.length === 0) {
+          try {
+            const latest: any[] = await loadProductListLatest(owner);
+            if (Array.isArray(latest) && latest.length) data = latest.filter((item: any) => item.productType === filterType);
+          } catch { /* ignore */ }
         }
         // 半成品添加半成品时，只能添加同级或更低层级（层级数字 >= 当前产品层级）
         if (type === 'semi' && bomProduct?.productType === '半成品' && bomProduct?.level) {
@@ -12265,8 +12387,7 @@ const handleBatchAttrsConfirm = () => {
           baseCol.render = (val: string, record: any) => (
             <ProductImageCell record={record} val={val}
               onUpload={handleSingleImageUpload}
-              onPreview={setImagePreview}
-              onRemove={handleRemoveImage} />
+              onPreview={setImagePreview} />
           );
           break;
         case 'boolean':
@@ -12910,6 +13031,29 @@ const handleBatchAttrsConfirm = () => {
           }} style={{ color: v ? PRIMARY : '#bfbfbf' }}>{v || '绑定'}</a>
         );
       }
+      // 银行账户：银行账号默认遮罩中间字符 + 小眼睛切换明文（查看记入操作日志）
+      if (pageConfig?.title === '银行账户' && col.dataIndex === 'bankAccountNo') {
+        baseCol.render = (val: string, r: any) => {
+          if (!val) return <span style={{ color: '#bbb' }}>—</span>;
+          const shown = !!bankAcctRevealed[r.key];
+          return (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontFamily: 'monospace', fontSize: 12 }}>
+              <span>{shown ? val : maskBankAcct(val)}</span>
+              <a
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const next = !shown;
+                  setBankAcctRevealed(prev => ({ ...prev, [r.key]: next }));
+                  if (next) appendBankLog(r, '查看银行账号', '点击小眼睛查看完整账号');
+                }}
+                title={shown ? '点击隐藏' : '点击显示完整账号'}
+                style={{ color: shown ? PRIMARY : '#8c8c8c' }}>
+                {shown ? <EyeInvisibleOutlined style={{ fontSize: 12 }} /> : <EyeOutlined style={{ fontSize: 12 }} />}
+              </a>
+            </span>
+          );
+        };
+      }
       // 银行账户：U盾密码/取款密码默认隐藏（••••••），点击切换明文/隐藏
       if (pageConfig?.title === '银行账户' && (col.dataIndex === 'uShieldPwd' || col.dataIndex === 'withdrawPwd')) {
         baseCol.render = (v: string, r: any) => {
@@ -13066,7 +13210,7 @@ const handleBatchAttrsConfirm = () => {
     if (pageConfig?.title !== '订单管理' && pageConfig?.title !== '生产订单' && pageConfig?.title !== '打单拣货') {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 150 : hasBomFeature ? 320 : 200);
+      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : hasBomFeature ? 320 : 200);
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13091,9 +13235,14 @@ const handleBatchAttrsConfirm = () => {
                       `支行名称：${record.branchName || '—'}`,
                       `银行账号：${record.bankAccountNo || '—'}`,
                     ];
-                    copyText(lines.join('\n')).then(ok => (ok
-                      ? message.success('账户信息已复制到剪贴板')
-                      : message.error('复制失败，请手动复制')));
+                    copyText(lines.join('\n')).then(ok => {
+                      if (ok) {
+                        message.success('账户信息已复制到剪贴板');
+                        appendBankLog(record, '复制银行信息', '复制账户名称/开户银行/支行名称/银行账号');
+                      } else {
+                        message.error('复制失败，请手动复制');
+                      }
+                    });
                   }}
                   style={{ color: '#13c2c2' }}>复制</Button>
               </Tooltip>
@@ -13101,6 +13250,7 @@ const handleBatchAttrsConfirm = () => {
                 items: [
                   { key: 'view', icon: <EyeOutlined />, label: '查看' },
                   { key: 'reconcile', icon: <AuditOutlined />, label: '对账' },
+                  { key: 'log', icon: <FileTextOutlined />, label: '本机操作记录' },
                   { type: 'divider' as const },
                   {
                     key: 'delete', icon: <DeleteOutlined />, danger: true, disabled: bankDelDisabled,
@@ -13112,6 +13262,7 @@ const handleBatchAttrsConfirm = () => {
                 onClick: ({ key }) => {
                   if (key === 'view') handleView(record);
                   else if (key === 'reconcile') { setReconcileTarget(record); setReconcileMonth(null); setReconcileModalVisible(true); }
+                  else if (key === 'log') openBankLog(record);
                   else if (key === 'delete') {
                     Modal.confirm({
                       title: '确认删除',
@@ -16287,6 +16438,14 @@ const handleBatchAttrsConfirm = () => {
         destroyOnClose
       >
         <ConfigProvider componentDisabled={isOrderEditCtx && orderReadonly}>
+        {isProductList && editMode && selectedRecord && (
+          <EditProductImageBlock
+            record={dataSource.find((d: any) => d.key === selectedRecord.key) || selectedRecord}
+            onUpload={handleSingleImageUpload}
+            onRemove={handleRemoveImage}
+            onPreview={setImagePreview}
+          />
+        )}
         {activeTab?.formType === 'formula' ? (
           // ============ 生产管理费公式模式编辑表单 ============
           <Form autoComplete="off" form={editForm} layout="vertical" style={{ marginTop: 16 }}>
@@ -17288,6 +17447,30 @@ const handleBatchAttrsConfirm = () => {
         </ConfigProvider>
       </Modal>
 
+      {/* 银行账户操作日志弹窗（查看账号/复制信息/编辑） */}
+      <Modal
+        title={<span style={{ color: PRIMARY }}><FileTextOutlined style={{ marginRight: 8 }} />{bankLogTitle}</span>}
+        open={bankLogVisible}
+        onCancel={() => setBankLogVisible(false)}
+        footer={[<Button key="close" onClick={() => setBankLogVisible(false)}>关闭</Button>]}
+        width={760}
+      >
+        <Table
+          size="small" bordered rowKey="key" dataSource={bankLogData}
+          pagination={{ pageSize: 10, showTotal: (t: number) => `共 ${t} 条` }}
+          locale={{ emptyText: '暂无本机操作记录' }}
+          columns={[
+            { title: '时间', dataIndex: 'time', key: 'time', width: 160 },
+            { title: '操作人', dataIndex: 'operator', key: 'operator', width: 120 },
+            { title: '操作', dataIndex: 'action', key: 'action', width: 120, align: 'center' as const,
+              render: (v: string) => <Tag color={v === '查看银行账号' ? 'blue' : v === '复制银行信息' ? 'cyan' : 'orange'}>{v}</Tag> },
+            { title: '银行账号', dataIndex: 'bankAccountTail', key: 'bankAccountTail', width: 150,
+              render: (v: string) => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{v ? `尾号 ${v}` : '—'}</span> },
+            { title: '说明', dataIndex: 'detail', key: 'detail', render: (v: string) => v || '—' },
+          ] as any}
+        />
+      </Modal>
+
       {/* 新增模态框 */}
       <Modal
         centered
@@ -17309,7 +17492,7 @@ const handleBatchAttrsConfirm = () => {
           )
         }
         open={addVisible}
-        onOk={handleAddConfirm}
+        onOk={handleAddConfirmEntry}
         onCancel={() => setAddVisible(false)}
         okText={pageConfig?.title === '订单管理' ? '确定' : '确认新增'}
         cancelText="取消"

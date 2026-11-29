@@ -103,13 +103,48 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
   // 成品模式：单位字段替换为鞋底材质
   const isFinished = productType === '成品';
 
-  // 打开时：加载供应商/自定义标签，层级取默认值
+  // 颜色图片数组与颜色值数组长度可能失配（确认重置/模版回填后），写入前补齐避免越界 no-op
+  const setColorImageAt = useCallback((idx: number, dataUrl: string) => {
+    setBatchColorImages(prev => {
+      const next = prev.slice();
+      while (next.length <= idx) next.push('');
+      next[idx] = dataUrl;
+      return next;
+    });
+  }, []);
+
+  // 打开时：重置全部表单（避免上次填写遗留）+ 加载供应商/自定义标签，层级取默认值
   useEffect(() => {
     if (!open) return;
     const owner = getDataOwner();
+    setBatchStyleCode('');
+    setBatchSupplier('');
+    setBatchBasePrice(undefined);
+    setBatchProductTags('');
+    setBatchShortName('');
+    setBatchMoldNumber('');
+    setBatchUnit('');
+    setBatchProductStatus('开发');
+    setBatchCostPrice(undefined);
+    setBatchShoeUpper('');
+    setBatchShoeSole('');
+    setBatchColorChecked(true);
+    setBatchColorValues(['']);
+    setBatchColorImages(['']);
+    setBatchSpecChecked(true);
+    setBatchSpecValues(['']);
+    setBatchPreviewItems([]);
+    setBarcodeOffset(0);
     try {
       const stored = localStorage.getItem('purchaser_suppliers_' + owner);
-      if (stored) setSupplierOptions(JSON.parse(stored));
+      if (stored) {
+        const arr = JSON.parse(stored);
+        // 与采购商平台供应商列表同口径：仅显示四种合作状态的供应商，
+        // 排除商品导入自动写入的无状态裸名称条目
+        setSupplierOptions(Array.isArray(arr)
+          ? arr.filter((s: any) => ['approved', 'pending', 'terminating', 'terminated'].includes(s.cooperationStatus))
+          : []);
+      }
     } catch { /* ignore */ }
     try {
       const tags = localStorage.getItem(`custom_product_tags_${owner}`);
@@ -247,18 +282,20 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
           safeSetItem(imgKey, rec.image);
         }
       });
+      setBatchColorValues(['']);
       setBatchColorImages(['']);
-      // 权威提交：写 IndexedDB 主存与会话内存，剥除 base64 图后整键上传服务端
-      const commit = await commitProductList(owner, merged);
+      // 权威提交：写 IndexedDB 主存与会话内存（同步部分立即生效），上传在后台继续不阻塞界面
+      const commitPromise = commitProductList(owner, merged);
+      // 立即复位、回显新增结果并关闭弹窗，不让上传往返（含重试）卡住窗口
       setBatchPreviewItems([]);
       setBarcodeOffset(0);
-      if (commit.uploaded) {
-        message.success(`成功新增 ${newRecords.length} 条产品（已同步服务器）`);
-      } else {
-        message.warning(`已新增 ${newRecords.length} 条并存本机，服务器暂时未确认，后台会自动补传`);
-      }
       if (onCreated) onCreated(newRecords);
       onClose();
+      message.success(`成功新增 ${newRecords.length} 条产品`);
+      commitPromise.then(commit => {
+        if (commit.uploaded) message.success('已同步服务器');
+        else message.warning('服务器暂时未确认，已存本机并将自动补传');
+      }).catch(() => message.error('上传服务器失败，已存本机并将自动补传'));
     } catch { message.error('保存失败'); }
   }, [batchPreviewItems, isRaw, needLevel, batchSupplier, batchLevel, batchProductStatus, defaultLevel, productType, onCreated, onClose]);
 
@@ -284,10 +321,10 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
     canvas.getContext('2d')?.drawImage(video, 0, 0);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-    setBatchColorImages(prev => prev.map((v, j) => j === uploadTarget ? dataUrl : v));
+    setColorImageAt(uploadTarget, dataUrl);
     closeCam();
     message.success('已拍照');
-  }, [uploadTarget, closeCam]);
+  }, [uploadTarget, closeCam, setColorImageAt]);
 
   // 上传弹窗：粘贴剪切板图片
   useEffect(() => {
@@ -302,7 +339,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
           const reader = new FileReader();
           reader.onload = ev => {
             const dataUrl = String(ev.target?.result || '');
-            setBatchColorImages(prev => prev.map((v, j) => j === uploadTarget ? dataUrl : v));
+            setColorImageAt(uploadTarget, dataUrl);
             message.success('已粘贴剪切板图片');
           };
           reader.readAsDataURL(blob);
@@ -312,7 +349,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [uploadVisible, uploadTarget]);
+  }, [uploadVisible, uploadTarget, setColorImageAt]);
 
   const labelSpan = (text: string, required?: boolean, width = 60) => (
     <span style={{ width, textAlign: 'right', paddingRight: 6, fontSize: 13, fontWeight: 500, flexShrink: 0 }}>
@@ -471,7 +508,11 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
                 <Button size="small" icon={<SaveOutlined />} onClick={() => setTemplateModalVisible(true)}>新建模版</Button>
                 {batchTemplates.map((tpl, idx) => (
                   <Button key={idx} size="small" type="link" onClick={() => {
-                    if (tpl.colorValues?.length) { setBatchColorChecked(true); setBatchColorValues([...tpl.colorValues]); }
+                    if (tpl.colorValues?.length) {
+                      setBatchColorChecked(true);
+                      setBatchColorValues([...tpl.colorValues]);
+                      setBatchColorImages(prev => { const next = prev.slice(); while (next.length < tpl.colorValues.length) next.push(''); return next; });
+                    }
                     if (tpl.specValues?.length) { setBatchSpecChecked(true); setBatchSpecValues([...tpl.specValues]); }
                     message.success('已加载模版');
                   }}>{tpl.name}</Button>
@@ -629,7 +670,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
           <Upload.Dragger accept="image/*" maxCount={1} showUploadList={false}
             beforeUpload={(file) => {
               const reader = new FileReader();
-              reader.onload = e => setBatchColorImages(prev => prev.map((v, j) => j === uploadTarget ? String(e.target?.result || '') : v));
+              reader.onload = e => setColorImageAt(uploadTarget, String(e.target?.result || ''));
               reader.readAsDataURL(file);
               return false;
             }}
