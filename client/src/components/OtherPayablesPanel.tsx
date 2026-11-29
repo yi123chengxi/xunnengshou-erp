@@ -9,6 +9,7 @@ import dayjs from 'dayjs';
 import { safeSetItem } from '../utils/storageQuota';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -26,6 +27,17 @@ const CAT_COLORS: Record<string, string> = {
   '押金/保证金收取': 'orange', '预收款项': 'purple', '员工薪酬应付': 'blue', '外部应付款': 'green', '代垫款项': 'cyan', '其他': 'default',
 };
 
+interface PayInstallment {
+  key: string;
+  amount: number;         // 本次付款金额
+  payDate: string;        // 付款日期
+  bankAccount: string;    // 付款银行账户名称
+  remark: string;
+  image: string;          // 付款凭证图片（base64）
+  operator: string;       // 操作人
+  createdAt: string;
+}
+
 interface PayableRec {
   key: string;
   payDate: string;        // 应付日期
@@ -37,6 +49,7 @@ interface PayableRec {
   paidDate: string;       // 最近付款日期
   bankAccount: string;    // 关联收款银行账户名称
   payImage?: string;      // 付款凭证图片（base64）
+  payRecords?: PayInstallment[]; // 历次付款记录明细
   remark: string;
   createdAt: string;
 }
@@ -113,18 +126,28 @@ const OtherPayablesPanel: React.FC = () => {
   const [searchCat, setSearchCat] = useState('');
   const [searchStatus, setSearchStatus] = useState('');
   const [previewImage, setPreviewImage] = useState('');
+  const [payDetailVisible, setPayDetailVisible] = useState(false);
+  const [payDetailRec, setPayDetailRec] = useState<PayableRec | null>(null);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
 
   const load = useCallback(() => {
     try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
-    try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]')); } catch { setBankAccounts([]); }
+    // 本地缓存优先；缓存为空回源服务器数据库并回填缓存
+    setBankAccounts(readLocalBankAccounts(owner));
+    loadBankAccountsAsync(owner).then(list => setBankAccounts(list)).catch(() => { /* ignore */ });
   }, [storageKey, owner]);
   useEffect(() => { load(); }, [load]);
 
-  const bankOptions = useMemo(() => bankAccounts.map((a: any) => ({
-    value: a.name,
-    label: `${a.name}${a.bankName ? `（${a.bankName}）` : ''}`,
-  })), [bankAccounts]);
+  // 银行账户下拉：公司名称 + 账号后4位 + 开户银行 + 账户类型
+  const bankOptions = useMemo(() => bankAccounts.map((a: any) => {
+    const acct = String(a.bankAccountNo || '').replace(/\s/g, '');
+    const last4 = acct ? acct.slice(-4) : '';
+    const parts = [a.name || a.shortName || ''];
+    if (last4) parts.push(`尾号${last4}`);
+    if (a.bankName) parts.push(a.bankName);
+    if (a.accountType) parts.push(a.accountType);
+    return { value: a.name, label: parts.join(' | ') };
+  }), [bankAccounts]);
 
   // 应付款收款/付款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
   const writePayLink = (opts: {
@@ -258,11 +281,22 @@ const OtherPayablesPanel: React.FC = () => {
       if (amt > outstanding + 1e-9) { message.warning(`付款金额不能超过未付余额 ¥${outstanding.toFixed(2)}`); return; }
       const payDate = values.payDate ? dayjs(values.payDate).format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
       const evtTs = Date.now();
+      const inst: PayInstallment = {
+        key: `pi-${evtTs}`,
+        amount: amt,
+        payDate,
+        bankAccount: values.bankAccount || '',
+        remark: values.remark || '',
+        image: payImage || '',
+        operator: getDisplayName(),
+        createdAt: new Date().toLocaleString('zh-CN'),
+      };
       save(records.map(r => r.key === payTarget.key ? {
         ...r,
         paidAmount: Math.round(((Number(r.paidAmount) || 0) + amt) * 100) / 100,
         paidDate: payDate,
         payImage: payImage || r.payImage,
+        payRecords: [...(r.payRecords || []), inst],
         remark: values.remark ? `${r.remark ? r.remark + '；' : ''}${payDate} 付款 ¥${amt.toFixed(2)}${values.remark ? '（' + values.remark + '）' : ''}` : r.remark,
       } : r));
       // 选择了付款银行账户时联动：银行付出明细 + 自动记账
@@ -312,7 +346,20 @@ const OtherPayablesPanel: React.FC = () => {
       const overdue = statusOf(r) !== '已支付' && dayjs(v).isBefore(dayjs(), 'day');
       return <Text style={{ color: overdue ? '#ff4d4f' : undefined }}>{v}{overdue ? '（逾期）' : ''}</Text>;
     } },
-    { title: '已付金额', dataIndex: 'paidAmount', key: 'paidAmount', width: 120, align: 'right', render: v => v ? <Text style={{ color: '#52c41a' }}>¥{fmt(v)}</Text> : '—' },
+    { title: '已付金额', dataIndex: 'paidAmount', key: 'paidAmount', width: 150, align: 'right', render: (v: number, r: PayableRec) => {
+      if (!v) return '—';
+      // 历次付款明细；存量无 payRecords 时以已付总额合成单条兼容展示
+      const recs: PayInstallment[] = (r.payRecords && r.payRecords.length)
+        ? r.payRecords
+        : [{ key: `legacy-${r.key}`, amount: v, payDate: r.paidDate || '', bankAccount: r.bankAccount || '', remark: '', image: r.payImage || '', operator: '', createdAt: '' }];
+      return (
+        <Space size={4}>
+          <Text style={{ color: '#52c41a' }}>¥{fmt(v)}</Text>
+          <Button type="link" size="small" style={{ padding: 0, fontSize: 12, height: 'auto' }}
+            onClick={() => { setPayDetailRec({ ...r, payRecords: recs }); setPayDetailVisible(true); }}>明细</Button>
+        </Space>
+      );
+    } },
     { title: '未付余额', key: 'outstanding', width: 120, align: 'right', render: (_v, r) => {
       const o = (Number(r.amount) || 0) - (Number(r.paidAmount) || 0);
       return <Text strong style={{ color: o > 0 ? '#ff4d4f' : '#8c8c8c' }}>¥{fmt(o)}</Text>;
@@ -328,13 +375,14 @@ const OtherPayablesPanel: React.FC = () => {
           style={{ width: 36, height: 36, objectFit: 'cover', borderRadius: 4, cursor: 'pointer', border: '1px solid #eee', verticalAlign: 'middle' }} />
       ) : '—'
     ) },
-    { title: '操作', key: 'action', width: 140, align: 'center', render: (_v, r) => {
-      const paid = statusOf(r) === '已支付';
+    { title: '操作', key: 'action', width: 150, align: 'center', render: (_v, r) => {
+      const st = statusOf(r);
+      const paid = st === '已支付';
       return (
         <Space size={2} wrap>
           {!paid && (
             <Button type="link" size="small" icon={<DollarOutlined />} style={{ color: '#fa8c16' }}
-              onClick={() => { setPayTarget(r); payForm.resetFields(); payForm.setFieldsValue({ amount: (Number(r.amount) || 0) - (Number(r.paidAmount) || 0), payDate: dayjs(), bankAccount: r.bankAccount || undefined }); setPayImage(r.payImage || ''); setModalVisible(false); }}>付款</Button>
+              onClick={() => { setPayTarget(r); payForm.resetFields(); payForm.setFieldsValue({ amount: (Number(r.amount) || 0) - (Number(r.paidAmount) || 0), payDate: dayjs(), bankAccount: r.bankAccount || undefined }); setPayImage(r.payImage || ''); setModalVisible(false); }}>{st === '部分支付' ? '新增付款' : '付款'}</Button>
           )}
           {/* 已支付状态：编辑按键移除 */}
           {!paid && (
@@ -443,7 +491,7 @@ const OtherPayablesPanel: React.FC = () => {
             <Input placeholder="如：某供应商/某员工/某单位" />
           </Form.Item>
           <Form.Item name="bankAccount" label="收款银行账户">
-            <Select allowClear showSearch optionFilterProp="label" placeholder="选择资金到账的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch optionFilterProp="label" popupMatchSelectWidth={false} placeholder="选择资金到账的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
@@ -493,7 +541,7 @@ const OtherPayablesPanel: React.FC = () => {
             <Input placeholder="选填，将追加到记录备注" />
           </Form.Item>
           <Form.Item name="bankAccount" label="付款银行账户">
-            <Select allowClear showSearch optionFilterProp="label" placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch optionFilterProp="label" popupMatchSelectWidth={false} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Form.Item label="付款凭证图片">
             <Space align="start">
@@ -530,6 +578,33 @@ const OtherPayablesPanel: React.FC = () => {
               onChange={e => { const f = e.target.files?.[0]; if (f) handleImageFile(f); e.target.value = ''; }} />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 付款记录明细弹窗（历次付款，含凭证图片可点击预览） */}
+      <Modal
+        title={<span style={{ color: PRIMARY }}><DollarOutlined style={{ marginRight: 8 }} />付款记录明细 — {payDetailRec?.counterparty || ''}</span>}
+        open={payDetailVisible}
+        onCancel={() => setPayDetailVisible(false)}
+        footer={[<Button key="close" onClick={() => setPayDetailVisible(false)}>关闭</Button>]}
+        width={780}
+      >
+        <Table<PayInstallment>
+          size="small" bordered rowKey="key"
+          dataSource={payDetailRec?.payRecords || []}
+          pagination={false}
+          locale={{ emptyText: '暂无付款记录' }}
+          columns={[
+            { title: '付款日期', dataIndex: 'payDate', key: 'payDate', width: 110, align: 'center', render: (v: string) => v || '—' },
+            { title: '付款金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right', render: (v: number) => <Text strong style={{ color: '#52c41a' }}>¥{fmt(v)}</Text> },
+            { title: '付款银行账户', dataIndex: 'bankAccount', key: 'bankAccount', width: 160, render: (v: string) => v || '—' },
+            { title: '操作人', dataIndex: 'operator', key: 'operator', width: 100, render: (v: string) => v || '—' },
+            { title: '备注', dataIndex: 'remark', key: 'remark', ellipsis: true, render: (v: string) => v || '—' },
+            { title: '凭证图片', dataIndex: 'image', key: 'image', width: 80, align: 'center', render: (v: string) => (
+              v ? <img src={v} alt="付款凭证" onClick={() => setPreviewImage(v)}
+                style={{ width: 36, height: 36, objectFit: 'cover', borderRadius: 4, cursor: 'pointer', border: '1px solid #eee', verticalAlign: 'middle' }} /> : '—'
+            ) },
+          ]}
+        />
       </Modal>
 
       {/* 付款凭证图片预览 */}

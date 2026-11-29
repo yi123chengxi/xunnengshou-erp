@@ -35,6 +35,7 @@ import EnterpriseCertModal, { CertBadge, fetchCertStatus, fetchCertBatch } from 
 import FieldConfigModal from '../components/FieldConfigModal';
 import type { CertInfo } from '../components/EnterpriseCertModal';
 import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archiveActiveForParty, pruneArchivedBound, unarchiveParty, migrateTombsToArchive } from '../utils/customerArchive';
 import type { CustomerArchiveEntry } from '../utils/customerArchive';
 import { flushCooperationUpload } from '../utils/cooperationApi';
@@ -2257,12 +2258,17 @@ const CustomerInfo: React.FC = () => {
     showCustomerDetail(record);
   };
 
+  // 收款银行账户数据源：本地缓存优先，缓存为空回源服务器数据库并回填（避免未开过银行账户页时下拉为空）
+  const [bankAcctList, setBankAcctList] = useState<any[]>(() => readLocalBankAccounts(getDataOwner()));
+  const refreshBankAccounts = useCallback(() => {
+    loadBankAccountsAsync(getDataOwner()).then(list => setBankAcctList(list)).catch(() => { /* ignore */ });
+  }, []);
+  useEffect(() => { refreshBankAccounts(); }, [refreshBankAccounts]);
+
   // 收款账户下拉选项（财务管理-银行账户列表）：账户名称（有账户简称时默认显示简称）+ 银行账号后4位 + 开户银行 + 账户类型；
   // 不显示账户余额（收款登记只需识别账户，余额属资金敏感信息不在下拉暴露）
   const getBankAccountOptions = () => {
-    let banks: any[] = [];
-    try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]'); } catch { /* ignore */ }
-    return banks.map((b: any) => {
+    return bankAcctList.map((b: any) => {
       const name = String(b.shortName || '').trim() || b.name || b.accountName || b.id || '';
       const last4 = b.bankAccountNo ? String(b.bankAccountNo).slice(-4) : '';
       return {
@@ -2696,7 +2702,7 @@ const CustomerInfo: React.FC = () => {
             编辑
           </Button>
           <Button type="link" size="small" icon={<DollarOutlined />} style={{ color: '#52c41a' }}
-            onClick={() => { setReceiptCustomer(record); setReceiptAmount(null); setReceiptBankKey(''); setReceiptInboxRows([]); setReceiptModalVisible(true); void loadReceiptInbox(record); }}>
+            onClick={() => { setReceiptCustomer(record); setReceiptAmount(null); setReceiptBankKey(''); setReceiptInboxRows([]); setReceiptModalVisible(true); refreshBankAccounts(); void loadReceiptInbox(record); }}>
             新增收款
           </Button>
           <Button type="link" size="small" onClick={() => navigate(`/customer/price-strategy?customer=${encodeURIComponent(record.id)}`)}>
