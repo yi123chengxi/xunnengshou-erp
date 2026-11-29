@@ -38,6 +38,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import KeepAliveOutlet from '../components/KeepAliveOutlet';
+import PageLoading from '../components/PageLoading';
 import { menuVisible, menuKeyFromPath, usePermTick, getPreviewUser, setPreviewUser } from '../utils/perm';
 import { validatePassword } from '../utils/passwordPolicy';
 import { Result as AntResult } from 'antd';
@@ -2190,7 +2191,11 @@ const MainLayout: React.FC = () => {
               if (deniedKey && !menuVisible('supplier', deniedKey)) {
                 return <AntResult status="403" title="403" subTitle={`无权访问该页面（${deniedKey}），请联系管理员分配权限`} style={{ paddingTop: 48 }} />;
               }
-              return <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} context={{ activeModule, activeChild, currentModule }} />;
+              return (
+                <React.Suspense fallback={<PageLoading />}>
+                  <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} context={{ activeModule, activeChild, currentModule }} />
+                </React.Suspense>
+              );
             })()}
           </div>
         </Content>

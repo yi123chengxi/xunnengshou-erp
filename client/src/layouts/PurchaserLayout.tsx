@@ -28,6 +28,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import KeepAliveOutlet from '../components/KeepAliveOutlet';
+import PageLoading from '../components/PageLoading';
 import ServiceOrdersModal from '../components/ServiceOrdersModal';
 import WxBindModal, { fetchWxBound } from '../components/WxBindModal';
 import EnterpriseCertModal, { CertBadge, fetchCertStatus, getChangeLockMessage } from '../components/EnterpriseCertModal';
@@ -1359,7 +1360,11 @@ const PurchaserLayout: React.FC = () => {
               if (deniedKey && !menuVisible('purchaser', deniedKey)) {
                 return <AntResult status="403" title="403" subTitle={`无权访问该页面（${deniedKey}），请联系管理员分配权限`} style={{ paddingTop: 48 }} />;
               }
-              return <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} />;
+              return (
+                <React.Suspense fallback={<PageLoading />}>
+                  <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} />
+                </React.Suspense>
+              );
             })()}
           </div>
         </Content>

@@ -7,6 +7,7 @@ import {
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
+import PageLoading from '../components/PageLoading';
 import { getDevIdentity, getSubRole } from '../utils/devStore';
 import { menuVisible, menuKeyFromPath, usePermTick } from '../utils/perm';
 import { Result as AntResult } from 'antd';
@@ -173,7 +174,7 @@ const DevLayout: React.FC = () => {
             if (deniedKey && !menuVisible('dev', deniedKey)) {
               return <AntResult status="403" title="403" subTitle={`无权访问该页面（${deniedKey}），请联系主开发者分配权限`} style={{ paddingTop: 48 }} />;
             }
-            return <Outlet />;
+            return <React.Suspense fallback={<PageLoading />}><Outlet /></React.Suspense>;
           })()}
         </Content>
       </Layout>

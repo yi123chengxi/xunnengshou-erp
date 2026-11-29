@@ -1,8 +1,17 @@
 import React from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { Skeleton, message } from 'antd';
-import { pullAllDatasets, pullPermDatasets, isPermSyncKey, isTodoNotifyKey, shouldWarnOffline } from './utils/serverSync';
+import {
+  pullBootstrapDatasets,
+  pullDatasetsForKeys,
+  pullDatasetsForPath,
+  pullPermDatasets,
+  isPermSyncKey,
+  isTodoNotifyKey,
+  shouldWarnOffline,
+} from './utils/serverSync';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
+import { isKeyInPathScope } from './utils/syncScope';
 import { syncOwnerFromToken } from './utils/dataOwner';
 import { startNewVersionWatch } from './utils/newVersionWatch';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from './config/presetPrintTemplates';
@@ -102,29 +111,29 @@ const seedAllPresets = () => {
 };
 
 // 跨浏览器同步闸门：
-// 1) 启动/登录瞬间先拉取服务器较新数据再渲染页面（超时 2.5s 自动放行）；
-// 2) 登录状态下每 30s 后台轮询拉取，多浏览器同时在线时自动更新（不阻塞 UI）。
+// 1) 先用本地缓存立即渲染页面，只后台拉取账号/权限等启动必需数据；
+// 2) 其他业务数据按当前路由加载，避免打开简易账簿也下载商品和订单大表。
 const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [ready, setReady] = React.useState(false);
+  const [bootstrapDone, setBootstrapDone] = React.useState(false);
   const location = useLocation();
   const startedRef = React.useRef(false);
   const sweepStartedRef = React.useRef(false);
   const intervalRef = React.useRef<any>(null);
+  const routeRef = React.useRef(location.pathname);
+  routeRef.current = location.pathname;
 
   const gatedPull = React.useCallback(() => {
-    setReady(false);
-    // 归属账号必须先校正完再放行渲染：刷新启动窗口 serverConfirmedOwner(内存) 被清零、
-    // /auth/me 尚未返回，若 2.5s 兜底抢在校正之前放行，页面会按“退化成本人用户名”的错桶键
-    // 读取——报销/订单列表为空，校正后又“出现”，跨刷新表现为数据反复出现/消失。
-    // syncOwnerFromToken 内部对 /auth/me 有 1.5s 超时，故这段等待是有界的，不会长时间卡“加载中”。
-    let ownerSettled = false;
-    const timer = setTimeout(() => { if (ownerSettled) { setReady(true); seedAllPresets(); } }, 2500);
-    // 先用令牌/服务端校正数据归属账号（子账号归主账号）再拉取，保证拉的是企业主桶
-    syncOwnerFromToken()
+    // getSessionOwner 启动时会优先使用上次服务端确认值，其次 JWT owner，
+    // 因此可以先渲染缓存；随后再做 /auth/me 校正和后台同步。
+    setReady(true);
+    void syncOwnerFromToken()
       .catch(() => '')
-      .then(() => { ownerSettled = true; })
-      .then(() => pullAllDatasets())
-      .finally(() => { clearTimeout(timer); setReady(true); seedAllPresets(); });
+      .then(() => pullBootstrapDatasets())
+      .finally(() => {
+        seedAllPresets();
+        setBootstrapDone(true);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -135,30 +144,45 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     if (logged) {
       if (!startedRef.current) { startedRef.current = true; gatedPull(); }
       if (!intervalRef.current) {
-        intervalRef.current = setInterval(() => { void pullAllDatasets(); }, 60000); // 60秒轮询，降低竞争
+        intervalRef.current = setInterval(() => {
+          void pullDatasetsForPath(routeRef.current);
+        }, 60000);
       }
       // 服务端为主全键对账：登录拉取完成后的空闲期对本机全部同步键逐个与服务端裁决，
       // 采纳服务端副本并广播重载使已挂载页面收敛；离线时全局提示一次（每会话仅扫一轮）
       if (!sweepStartedRef.current) {
         sweepStartedRef.current = true;
-        setTimeout(() => {
+        const scheduleIdle = () => setTimeout(() => {
           void reconcileAllLocalDatasets(() => {
             if (shouldWarnOffline()) message.warning('无法连接服务器：各页面当前展示本地缓存数据，网络恢复后将自动回到服务端权威数据');
-          }).then(n => {
+          }, key => isKeyInPathScope(key, routeRef.current)).then(n => {
             if (n > 0) { try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ } }
           }).catch(() => { /* 对账失败保持本机副本 */ });
-        }, 4000);
+        }, 15000);
+        const requestIdle = (window as any).requestIdleCallback;
+        if (requestIdle) requestIdle(scheduleIdle, { timeout: 30000 });
+        else scheduleIdle();
       }
       // 登录后初始化聊天 WebSocket
       connectChatWS();
     } else {
       startedRef.current = false;
+      setBootstrapDone(false);
       if (intervalRef.current) { clearInterval(intervalRef.current); intervalRef.current = null; }
       // 退出登录时断开聊天 WebSocket
       disconnectChatWS();
       setReady(true);
     }
-  }, [location, gatedPull]);
+  }, [location.pathname, gatedPull]);
+
+  // 页面已经显示后再拉当前路由的数据；大表下载不再阻塞首屏。
+  React.useEffect(() => {
+    if (!ready || !bootstrapDone) return;
+    const logged = !!localStorage.getItem('username') || localStorage.getItem('devLoggedIn') === 'true';
+    if (!logged) return;
+    const timer = setTimeout(() => { void pullDatasetsForPath(location.pathname); }, 120);
+    return () => clearTimeout(timer);
+  }, [location.pathname, ready, bootstrapDone]);
 
   // 浏览器切回前台/标签页获得焦点时拉取服务端最新数据，
   // 但添加 30 秒冷却期，避免频繁拉取导致本地新数据被服务端旧数据覆盖
@@ -169,7 +193,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       const now = Date.now();
       if (now - lastPullTs < 30000) return; // 30秒冷却
       lastPullTs = now;
-      void pullAllDatasets();
+      void pullDatasetsForPath(routeRef.current);
     };
     const onVisibility = () => { if (document.visibilityState === 'visible') onWake(); };
     document.addEventListener('visibilitychange', onVisibility);
@@ -208,7 +232,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         timer = null;
         // 权限键走轻量增量；待办键走整表增量，落地后自动派发 sync-data-updated，
         // 保活页列表与布局层待办弹窗复检随即跟上
-        void (isPerm ? pullPermDatasets() : pullAllDatasets());
+        void (isPerm ? pullPermDatasets() : pullDatasetsForKeys([key]));
       }, 600);
     };
     window.addEventListener(REMOTE_UPDATE_EVENT, onRemoteUpdate);
