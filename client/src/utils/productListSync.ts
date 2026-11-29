@@ -51,18 +51,11 @@ const countRows = (json: string | null | undefined): number => {
 };
 
 /**
- * 立即上传并在失败时退避重试（最多 3 次）。
- * 每次都失败也不算丢数据：待上传队列里仍持有这份最新值，由后台补传链路继续送。
+ * 立即上传一次。失败后由持久化上传队列统一补传，
+ * 避免页面层和队列层同时重试，造成同一大表反复上传。
  */
-export async function uploadDatasetNow(key: string, json: string, attempts = 3): Promise<boolean> {
-  const delays = [800, 2500];
-  for (let i = 0; i < attempts; i++) {
-    try {
-      if (await flushDatasetUploadAsync(key, json)) return true;
-    } catch { /* 网络异常按失败处理，继续重试 */ }
-    if (i < attempts - 1) await new Promise<void>((r) => setTimeout(r, delays[i] || 3000));
-  }
-  return false;
+export async function uploadDatasetNow(key: string, json: string): Promise<boolean> {
+  try { return await flushDatasetUploadAsync(key, json); } catch { return false; }
 }
 
 /**

@@ -2,7 +2,7 @@
  * 跨浏览器数据同步（客户端）：
  * - 服务端（SQLite）是唯一可信数据源，localStorage / IndexedDB 仅作为本地缓存；
  * - 写入钩子：localStorage 业务数据变更后防抖上传到服务端；
- * - 启动拉取：登录后先从服务端拉取全量数据覆盖本地缓存；
+ * - 启动拉取：登录后先拉账号/权限等启动数据，业务大表按当前路由加载；
  *   本地有但服务端没有的数据自动上传（首次迁移）；
  * - 服务端不可用时全部静默降级为纯本地模式，不影响现有功能。
  */
@@ -18,6 +18,8 @@ import { getSessionOwner, authoritativeTenantMembers, mergeStrandedTenantDataset
 import { repairOrderBucket } from './orderRepair';
 import { queuePut, queueDelete, queueAll } from './uploadQueue';
 import { takeRemovedIds, peekRemovedIds, declareShrink, tombstoneIds, removedIdSet, rowIdentities, rowPrimaryId, pruneTombstonesByRows, recordTombstones } from './shrinkRegistry';
+import { DatasetUploadCoordinator, UploadOutcome } from './datasetUploadCoordinator';
+import { isBootstrapSyncKey, isKeyInPathScope } from './syncScope';
 export { declareShrink } from './shrinkRegistry';
 
 // 需要同步的业务数据 key 前缀/精确名
@@ -413,9 +415,17 @@ function dropTombstonedJson(key: string, json: string): string {
   } catch { return json; }
 }
 
-async function doUpload(key: string, json: string, ts?: number, baseTs?: number, removedIdsOverride?: string[]): Promise<boolean> {
-  if (isEmptyOwnerKey(key)) return false;
-  if (!(await serverAvailable())) return false;
+async function doUploadDetailed(
+  key: string,
+  json: string,
+  ts?: number,
+  baseTs?: number,
+  removedIdsOverride?: string[],
+  allowCrossTenant = false,
+): Promise<UploadOutcome> {
+  if (isEmptyOwnerKey(key)) return { ok: false, status: 400, permanent: true };
+  if (!allowCrossTenant && !canUploadKey(key)) return { ok: false, status: 403, permanent: true };
+  if (!(await serverAvailable())) return { ok: false, status: -1, permanent: false };
   // 队列补传时使用入队那一刻的申报快照，避免与后续新写入的申报串味
   const consumed = removedIdsOverride || takeRemovedIds(key) || [];
   const removedIds = collectUploadRemovals(key, json, consumed);
@@ -431,17 +441,54 @@ async function doUpload(key: string, json: string, ts?: number, baseTs?: number,
       const data = await res.json().catch(() => null);
       if (data && typeof data.newTs === 'number') knownTs.set(key, data.newTs);
       collectRegisteredRejections(key, data);
-      return true;
+      return { ok: true, status: res.status, permanent: false };
     }
     // 未确认落库：把本次消费掉的删除申报放回登记表，下次重传仍能合法删除被删行
     if (consumed.length && !removedIdsOverride) declareShrink(key, consumed);
     if (res.status === 401) handleSyncAuthRequired();
-    return false;
+    warnUploadFailure(key, res.status);
+    return {
+      ok: false,
+      status: res.status,
+      permanent: res.status === 400 || res.status === 401 || res.status === 403,
+    };
   } catch {
     serverState = { ok: false, at: Date.now() };
     if (consumed.length && !removedIdsOverride) declareShrink(key, consumed);
-    return false;
+    warnUploadFailure(key, -1);
+    return { ok: false, status: -1, permanent: false };
   }
+}
+
+async function doUpload(key: string, json: string, ts?: number, baseTs?: number, removedIdsOverride?: string[]): Promise<boolean> {
+  return (await doUploadDetailed(key, json, ts, baseTs, removedIdsOverride)).ok;
+}
+
+const uploadCoordinator = new DatasetUploadCoordinator();
+
+function uploadAccountSignature(): string {
+  try {
+    return `${getSessionOwner()}|${localStorage.getItem('username') || ''}|${localStorage.getItem('token') || ''}`;
+  } catch {
+    return '';
+  }
+}
+
+function coordinatedUpload(
+  key: string,
+  value: string,
+  ts: number,
+  baseTs?: number,
+  removedIdsOverride?: string[],
+  allowCrossTenant = false,
+): Promise<UploadOutcome> {
+  return uploadCoordinator.request(
+    key,
+    value,
+    ts,
+    uploadAccountSignature(),
+    (latest, latestTs) => doUploadDetailed(key, latest, latestTs, baseTs, removedIdsOverride, allowCrossTenant),
+  );
 }
 
 /** 把一次写入登记进持久化待上传队列（同键只保留最新一份） */
@@ -471,10 +518,13 @@ export async function flushUploadQueue(force = false): Promise<number> {
       // 避免把别人的数据写进当前账号（单向下发键除外：它们本来就要写进对方账号）
       if (!canUploadKey(it.key)) continue;
       if (!force && it.nextAt > now) continue;
-      const ok = await doUpload(it.key, it.value, it.ts, knownTs.get(it.key) ?? 0, it.removedIds);
-      if (ok) {
+      const outcome = await coordinatedUpload(it.key, it.value, it.ts, knownTs.get(it.key) ?? 0, it.removedIds);
+      if (outcome.ok) {
         queueDelete(it.key, it.ts);
         done++;
+      } else if (outcome.permanent) {
+        // 403/400 等权限或协议错误不会因等待而恢复；删除队列项，避免每次联网继续轰炸服务端。
+        queueDelete(it.key, it.ts);
       } else {
         const attempt = (it.attempt || 0) + 1;
         const delay = Math.min(60000, 2000 * Math.pow(2, Math.min(attempt, 5)));
@@ -584,13 +634,17 @@ export function scheduleDatasetUpload(key: string, value: string): void {
     clearTimeout(exist.timer);
     exist.timer = setTimeout(() => {
       pending.delete(key);
-      void doUpload(key, exist.value, exist.ts, baseTs).then(ok => { if (ok) queueDelete(key, exist.ts); });
+      void coordinatedUpload(key, exist.value, exist.ts, baseTs).then(outcome => {
+        if (outcome.ok || outcome.permanent) queueDelete(key, exist.ts);
+      });
     }, 800);
   } else {
     const entry = { value, ts, timer: null as any };
     entry.timer = setTimeout(() => {
       pending.delete(key);
-      void doUpload(key, entry.value, entry.ts, baseTs).then(ok => { if (ok) queueDelete(key, entry.ts); });
+      void coordinatedUpload(key, entry.value, entry.ts, baseTs).then(outcome => {
+        if (outcome.ok || outcome.permanent) queueDelete(key, entry.ts);
+      });
     }, 800);
     pending.set(key, entry);
   }
@@ -603,7 +657,9 @@ export function flushDatasetUpload(key: string, value: string): void {
   if (e) { clearTimeout(e.timer); pending.delete(key); }
   const ts = Date.now();
   enqueueUpload(key, value, ts);
-  void doUpload(key, value, ts).then(ok => { if (ok) queueDelete(key, ts); });
+  void coordinatedUpload(key, value, ts).then(outcome => {
+    if (outcome.ok || outcome.permanent) queueDelete(key, ts);
+  });
 }
 
 /** 立即上传并等待完成（关键数据保存后确保服务端已落库） */
@@ -614,33 +670,9 @@ export async function flushDatasetUploadAsync(key: string, value: string): Promi
   // 先入队：离线/超时也保证这次保存在下次联网时自动补传，不再“返回 false 就等于丢数据”
   const uploadTs = Date.now();
   enqueueUpload(key, value, uploadTs);
-  if (!(await serverAvailable())) return false;
-  const consumed = takeRemovedIds(key) || [];
-  const removedIds = collectUploadRemovals(key, value, consumed);
-  try {
-    // 超时 15s：同 doUpload，覆盖 DB 故障期服务端写兜底的 MySQL 等待耗时
-    const res = await fetchWithTimeout(`${API_BASE}/sync/dataset`, {
-      method: 'PUT',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      // 与防抖上传同语义：携带本次合法删除申报，否则立即上传会吞掉 removedIds 导致被删行被服务端并集复活
-      body: JSON.stringify({ key, json: value, updatedAt: uploadTs, baseTs: knownTs.get(key) ?? 0, ...(removedIds && removedIds.length ? { removedIds } : {}) }),
-    }, 15000);
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data && typeof data.newTs === 'number') knownTs.set(key, data.newTs);
-      collectRegisteredRejections(key, data);
-      queueDelete(key, uploadTs);
-      return true;
-    }
-    if (consumed.length) declareShrink(key, consumed);
-    warnUploadFailure(key, res.status);
-    if (res.status === 401) handleSyncAuthRequired();
-    return false;
-  } catch {
-    if (consumed.length) declareShrink(key, consumed);
-    warnUploadFailure(key, -1);
-    return false;
-  }
+  const outcome = await coordinatedUpload(key, value, uploadTs, knownTs.get(key) ?? 0);
+  if (outcome.ok || outcome.permanent) queueDelete(key, uploadTs);
+  return outcome.ok;
 }
 
 /** 从服务端恢复指定 key 的数据到 localStorage（当本地数据丢失时调用） */
@@ -797,9 +829,9 @@ export async function uploadWithUnionMerge(key: string, json: string): Promise<b
   const ts = Date.now();
   enqueueUpload(key, json, ts);   // 离线/超时也能在下次联网时补传
   try {
-    const ok = await doUpload(key, json, ts, 0);
-    if (ok) queueDelete(key, ts);
-    return ok;
+    const outcome = await coordinatedUpload(key, json, ts, 0, undefined, true);
+    if (outcome.ok || outcome.permanent) queueDelete(key, ts);
+    return outcome.ok;
   } catch { return false; }
 }
 
@@ -957,7 +989,7 @@ export function reconcileSessionIdentity(): boolean {
  * 保证「点击查询」立即看到本机与他端新增/修改的数据，无需手动刷新浏览器 */
 export const reloadAfterPull = (reload: () => void): void => {
   try { reload(); } catch { /* ignore */ }
-  void pullAllDatasets()
+  void pullDatasetsForPath(typeof window !== 'undefined' ? window.location.pathname : '/')
     .then(() => { try { reload(); } catch { /* ignore */ } })
     .catch(() => { /* ignore */ });
 };
@@ -1089,8 +1121,15 @@ function scheduleSyncMaintenance(): void {
   }, 3000);
 }
 
-export async function pullAllDatasets(): Promise<number> {
-  scheduleSyncMaintenance();
+export interface PullDatasetOptions {
+  keyFilter?: (key: string) => boolean;
+  maintenance?: boolean;
+  runRepairs?: boolean;
+  uploadMissing?: boolean;
+}
+
+export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise<number> {
+  if (options.maintenance !== false) scheduleSyncMaintenance();
   if (!(await serverAvailable())) return 0;
   let meta: Record<string, number> = {};
   try {
@@ -1120,7 +1159,13 @@ export async function pullAllDatasets(): Promise<number> {
   // —— 阶段0：批量读本地版本（单次 IndexedDB 事务）并逐键判定是否需要拉取 ——
   // 旧实现每键 await localTimestamp（各一次独立 IndexedDB 事务），数百键在主线程串行空转秒级；
   // 批量后版本读取成本降为一次事务
-  const pullKeys = Object.keys(meta).filter(k => isSyncKey(k) && isKeyForCurrentAccount(k) && !isEmptyOwnerKey(k) && !isUploadOnlyKey(k));
+  const pullKeys = Object.keys(meta).filter(k => (
+    isSyncKey(k)
+    && isKeyForCurrentAccount(k)
+    && !isEmptyOwnerKey(k)
+    && !isUploadOnlyKey(k)
+    && (!options.keyFilter || options.keyFilter(k))
+  ));
   const localTsMap = new Map<string, number>();
   {
     const baseTs = new Map<string, number>();
@@ -1418,57 +1463,126 @@ export async function pullAllDatasets(): Promise<number> {
 
   // 注册表本轮更新（如服务端刚完成隶属串联）→ 立即以新隶属跑一次错桶归并：
   // 会话启动 +3s 的维护跑可能早于本次拉取完成、只看到旧隶属而错过收敛窗口
-  if (registryPulled) void repairStrandedOwnerBuckets(meta).catch(() => { /* ignore */ });
+  if (registryPulled && options.runRepairs !== false) {
+    void repairStrandedOwnerBuckets(meta).catch(() => { /* ignore */ });
+  }
 
   // 拉取完成后再次闭环对账：服务端拉下的镜像若与本地其他镜像状态分叉，立即对齐
-  try { reconcileCooperationPairs(); } catch { /* ignore */ }
+  if (options.runRepairs !== false) {
+    try { reconcileCooperationPairs(); } catch { /* ignore */ }
+  }
 
   // 拉取后再执行名称/对账终态自愈：服务端旧快照刚覆盖本地，必须立即回写最新公司名与
   // 墓碑回写断言，否则「打开显示新名、点击查询后回到旧名」且供应商侧收不到对账结果
   let postFixed = 0;
-  try { repairPurchaserSupplierNames(); } catch { /* ignore */ }
-  try { postFixed += repairCounterpartyNames().length; } catch { /* ignore */ }
-  try { if (healReconTerminalLinks()) postFixed++; } catch { /* ignore */ }
+  if (options.runRepairs !== false) {
+    try { repairPurchaserSupplierNames(); } catch { /* ignore */ }
+    try { postFixed += repairCounterpartyNames().length; } catch { /* ignore */ }
+    try { if (healReconTerminalLinks()) postFixed++; } catch { /* ignore */ }
+  }
   // 删除墓碑剪枝：mergeRegisteredUsers 只增不减，本地陈旧副本里的已删账号行
   // 必须凭服务端墓碑剪掉，否则负责人下拉等成员候选仍能看到它，下次上传还会复活它
-  try { postFixed += await pruneTombstonedUsers(meta); } catch { /* ignore */ }
+  if (registryPulled || options.runRepairs !== false) {
+    try { postFixed += await pruneTombstonedUsers(meta); } catch { /* ignore */ }
+  }
   if (postFixed > 0) applied++;
 
   // 第二步：本地有但服务端没有的数据集 → 自动上传（首次迁移，仅限当前账号）
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
-      if (!isKeyForCurrentAccount(key)) continue;
-      if (meta[key]) continue; // 服务端已有，跳过
-      const json = localStorage.getItem(key);
-      if (!json || json === '[]' || json === '""') continue;
-      // 携带本地数据的真实写入时间戳，避免旧数据以“最新”时间戳覆盖服务端
-      let localTs = 0;
-      try { localTs = Number(localStorage.getItem(`${key}_ts`) || 0) || 0; } catch { /* ignore */ }
-      await doUpload(key, json, localTs || Date.now());
-    }
-  } catch { /* 首次迁移失败不影响启动 */ }
+  if (options.uploadMissing !== false) {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
+        if (!isKeyForCurrentAccount(key)) continue;
+        if (options.keyFilter && !options.keyFilter(key)) continue;
+        if (meta[key]) continue; // 服务端已有，跳过
+        const json = localStorage.getItem(key);
+        if (!json || json === '[]' || json === '""') continue;
+        // 携带本地数据的真实写入时间戳，避免旧数据以“最新”时间戳覆盖服务端
+        let localTs = 0;
+        try { localTs = Number(localStorage.getItem(`${key}_ts`) || 0) || 0; } catch { /* ignore */ }
+        await doUpload(key, json, localTs || Date.now());
+      }
+    } catch { /* 首次迁移失败不影响启动 */ }
+  }
 
   // 第二步补充：主存已迁移到 IndexedDB 的大表（localStorage 里可能已无缓存）也要补上传，
   // 否则升级前存在本机、又不再编辑的清单永远同步不到其他电脑
-  try {
-    const idbKeys = await listDatasetKeys();
-    for (const key of idbKeys) {
-      if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
-      if (!isKeyForCurrentAccount(key)) continue;
-      if (meta[key]) continue; // 服务端已有，跳过
-      const idb = await loadDataset(key);
-      if (!idb || !idb.json || idb.json === '[]' || idb.json === '""') continue;
-      await doUpload(key, idb.json, idb.updatedAt || Date.now());
-    }
-  } catch { /* ignore */ }
+  if (options.uploadMissing !== false) {
+    try {
+      const idbKeys = await listDatasetKeys();
+      for (const key of idbKeys) {
+        if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
+        if (!isKeyForCurrentAccount(key)) continue;
+        if (options.keyFilter && !options.keyFilter(key)) continue;
+        if (meta[key]) continue; // 服务端已有，跳过
+        const idb = await loadDataset(key);
+        if (!idb || !idb.json || idb.json === '[]' || idb.json === '""') continue;
+        await doUpload(key, idb.json, idb.updatedAt || Date.now());
+      }
+    } catch { /* ignore */ }
+  }
 
   if (applied > 0) {
     // 通知已挂载页面重新读取本地存储，实现多浏览器在线时自动刷新
     try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ }
   }
   return applied;
+}
+
+let bootstrapPullInFlight: Promise<number> | null = null;
+const routePullInFlight = new Map<string, Promise<number>>();
+const keySetPullInFlight = new Map<string, Promise<number>>();
+
+/** 启动必需数据：账号、权限、菜单、通知和少量计费状态。 */
+export function pullBootstrapDatasets(): Promise<number> {
+  if (bootstrapPullInFlight) return bootstrapPullInFlight;
+  const task = pullAllDatasets({
+    keyFilter: isBootstrapSyncKey,
+    maintenance: false,
+    runRepairs: false,
+    uploadMissing: false,
+  }).finally(() => {
+    if (bootstrapPullInFlight === task) bootstrapPullInFlight = null;
+  });
+  bootstrapPullInFlight = task;
+  return task;
+}
+
+/** 当前页面需要的数据：在页面已经显示后后台执行。 */
+export function pullDatasetsForPath(path: string): Promise<number> {
+  const scopePath = String(path || '/').split('?')[0].split('#')[0];
+  const existing = routePullInFlight.get(scopePath);
+  if (existing) return existing;
+  const task = pullAllDatasets({
+    keyFilter: key => isKeyInPathScope(key, scopePath),
+    maintenance: false,
+    runRepairs: false,
+    uploadMissing: false,
+  }).finally(() => {
+    if (routePullInFlight.get(scopePath) === task) routePullInFlight.delete(scopePath);
+  });
+  routePullInFlight.set(scopePath, task);
+  return task;
+}
+
+/** 精确拉取少量键，供 WebSocket 待办/权限通知使用，避免每来一个消息就全站同步。 */
+export function pullDatasetsForKeys(keys: string[]): Promise<number> {
+  const wanted = new Set(keys.filter(Boolean));
+  if (wanted.size === 0) return Promise.resolve(0);
+  const signature = Array.from(wanted).sort().join('\u0000');
+  const existing = keySetPullInFlight.get(signature);
+  if (existing) return existing;
+  const task = pullAllDatasets({
+    keyFilter: key => wanted.has(key),
+    maintenance: false,
+    runRepairs: false,
+    uploadMissing: false,
+  }).finally(() => {
+    if (keySetPullInFlight.get(signature) === task) keySetPullInFlight.delete(signature);
+  });
+  keySetPullInFlight.set(signature, task);
+  return task;
 }
 
 /**

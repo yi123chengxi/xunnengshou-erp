@@ -129,12 +129,15 @@ export function shouldSkipServerFirst(key: string): boolean {
  * 使独立页面（财务/人事/开发者后台/平台页等）无需逐页接线即获得服务端为主语义；
  * 返回采纳服务端副本的键数，调用方据此广播重载事件。
  */
-export async function reconcileAllLocalDatasets(onOffline?: () => void): Promise<number> {
+export async function reconcileAllLocalDatasets(
+  onOffline?: () => void,
+  keyFilter?: (key: string) => boolean,
+): Promise<number> {
   const keys: string[] = [];
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && !shouldSkipServerFirst(k)) keys.push(k);
+      if (k && !shouldSkipServerFirst(k) && (!keyFilter || keyFilter(k))) keys.push(k);
     }
   } catch { return 0; }
   let adopted = 0;
