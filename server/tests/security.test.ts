@@ -3,29 +3,22 @@
  *
  * 运行： npm test  （= node -r ./tests/env.js -r ts-node/register/transpile-only tests/security.test.ts）
  * 方案： Node 内置 test runner + node:http（agent:false，Supertest 等价方案，零新增依赖）；临时 SQLite（env.js 设 DB_PATH）。
- * 装置： 复刻 app.ts 的中间件/路由挂载，起真实 Express 于随机端口，种子账号落 registered_users 表 + registeredUsers 数据集。
+ * 装置： 直接导入真实 app.ts 应用实例，起真实 Express 于随机端口；种子账号落 registered_users 表 + registeredUsers 数据集。
  *
- * 覆盖规格 18 项：匿名注册提权、子账号越权改密、跨账号增删、settings/dev_/roles_ 键 ACL、聊天跨租户、
+ * 覆盖规格 21 项：匿名注册提权、用户名下划线准入、子账号越权改密、跨账号增删、settings/dev_/roles_ 键 ACL、聊天跨租户、
  * 遗留接口下线、企业认证越权、私有图片、打印鉴权/跨租户投递/URL 白名单、pending 合作不授权、伪造邀约、
- * 令牌吊销（禁用/改密）、XSS CSP、合法流程回归。
+ * 令牌吊销（禁用/改密）、数据集停用态拒绝登录、XSS CSP、readiness 数据库探针、合法流程回归。
  */
 import { test, before, after } from 'node:test';
 import http from 'node:http';
 import assert from 'node:assert';
-import express from 'express';
 import type { AddressInfo } from 'node:net';
 import bcrypt from 'bcryptjs';
 
+import app from '../src/app';
 import { store } from '../src/database/store';
 import { upsertCoopApp } from '../src/database/cooperation-store';
 import { makeConvId } from '../src/ws/chat-store';
-import authRoutes from '../src/routes/auth.routes';
-import syncRoutes from '../src/routes/sync.routes';
-import chatRoutes from '../src/routes/chat.routes';
-import printRoutes from '../src/routes/print.routes';
-import imageRoutes from '../src/routes/image.routes';
-import enterpriseRoutes from '../src/routes/enterprise.routes';
-import cooperationRoutes from '../src/routes/cooperation.routes';
 
 // ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
 const PW = 'TestPass123';
@@ -35,40 +28,14 @@ const B = 'bobmain01';       // 主账号 B
 const C = 'carolmain';       // 无关主账号 C
 const D = 'daveowner';       // 用于「禁用后旧令牌失效」
 const E = 'eveowner1';       // 用于「改密后旧令牌失效」
+const DISABLED_DATASET_ONLY = 'disabledjson1';
+const DISABLED_MIXED = 'disabledmix1';
 const NO_A = 'NOA0001', NO_B = 'NOB0002';
 const PNG_1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 let base = '';
 let server: any;
 let tokA = '', tokASub = '', tokB = '', tokC = '', tokDev = '';
-
-
-function buildApp() {
-  const app = express();
-  app.set('trust proxy', 1);
-  // 与 app.ts 同口径的请求体解析器分级（T16）：专用路径先于全局命中
-  app.use('/api/print/render', express.json({ limit: '2mb' }));
-  app.use('/api/images', express.json({ limit: '24mb' }));
-  app.use(express.json({ limit: '20mb' }));
-  app.use(express.urlencoded({ extended: true }));
-  app.use('/api/auth', authRoutes);
-  app.use('/api/sync', syncRoutes);
-  app.use('/api/chat', chatRoutes);
-  app.use('/api/print', printRoutes);
-  app.use('/api/images', imageRoutes);
-  app.use('/api/enterprise', enterpriseRoutes);
-  app.use('/api/cooperation', cooperationRoutes);
-  // P0 任务6：遗留 MySQL 业务接口统一下线（scenario 8）
-  const legacyGone = (label: string) => (_req: any, res: any) =>
-    res.status(410).json({ code: 410, message: `接口 ${label} 已永久下线` });
-  app.use('/api/customers', legacyGone('/api/customers'));
-  app.use('/api/suppliers', legacyGone('/api/suppliers'));
-  app.use('/api/finance/receivable', legacyGone('/api/finance/receivable'));
-  app.use('/api/finance/payable', legacyGone('/api/finance/payable'));
-  app.use((err: any, _req: any, res: any, _next: any) =>
-    res.status(err.status || 500).json({ code: err.status || 500, message: err.message }));
-  return app;
-}
 
 // HTTP 助手：用 node:http + agent:false + Connection:close，每请求即关连接，
 // 避免 fetch/undici 的 keep-alive 连接池挂留句柄阻止测试进程自然退出。
@@ -115,7 +82,7 @@ async function login(username: string, password = PW): Promise<string> {
 before(async () => {
   const hash = await bcrypt.hash(PW, 10);
   // registered_users 表：登录凭据 + status（active）
-  for (const u of [A, A_SUB, B, C, D, E]) {
+  for (const u of [A, A_SUB, B, C, D, E, DISABLED_MIXED]) {
     await store.insertUser({
       username: u, password: hash, role: 'user', company_name: u, contact_person: u,
       phone: '', email: '', register_date: '2026-01-01', status: 'active',
@@ -129,6 +96,8 @@ before(async () => {
     { username: C, passwordHash: hash, role: 'purchaser', companyName: 'C公司', companyNo: 'NOC0003', status: 'active' },
     { username: D, passwordHash: hash, role: 'factory', companyName: 'D公司', companyNo: 'NOD0004', status: 'active' },
     { username: E, passwordHash: hash, role: 'factory', companyName: 'E公司', companyNo: 'NOE0005', status: 'active' },
+    { username: DISABLED_DATASET_ONLY, passwordHash: hash, role: 'factory', companyName: '停用公司', companyNo: 'NOD0006', accountStatus: 'disabled' },
+    { username: DISABLED_MIXED, passwordHash: hash, role: 'factory', companyName: '混合停用公司', companyNo: 'NOD0007', accountStatus: 'disabled' },
   ]), '', Date.now());
   // A-B 会话种子（参与方仅 A、B）
   await store.chatInsert({
@@ -136,7 +105,6 @@ before(async () => {
     content: 'hello', msg_type: 'text', conv_subject: '', created_at: Date.now(),
   });
 
-  const app = buildApp();
   server = app.listen(0);
   await new Promise<void>((res) => server.once('listening', res));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -175,6 +143,29 @@ test('1. 匿名注册 role=dev 失败（清洗 + 登录角色兜底）', async (
   const lr = await POST('/api/auth/login', { username: hacker, password: 'HackPass123' });
   assert.equal(lr.status, 200);
   assert.notEqual(lr.json.data.user.role, 'dev', '登录角色兜底：绝不产出 dev');
+});
+
+test('1b. 新租户账号禁止用户名包含下划线（数据集与开发者建号入口）', async () => {
+  const unsafe = 'shop_owner1';
+  const w = await putDataset('registeredUsers', [
+    { username: unsafe, password: 'HackPass123', role: 'factory', companyName: '串桶测试公司', companyNo: 'NOBAD001' },
+  ]);
+  assert.equal(w.status, 200, '写入请求本身可返回 200，但危险行必须被准入层拒绝');
+  const back = await GET('/api/sync/dataset?key=registeredUsers');
+  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
+  assert.equal(
+    (Array.isArray(rows) ? rows : []).some((u: any) => u?.username === unsafe),
+    false,
+    '含下划线的数据集账号不得创建'
+  );
+
+  const created = await POST('/api/sync/users', {
+    username: unsafe,
+    password: 'HackPass123',
+    role: 'factory',
+  }, tokDev);
+  assert.equal(created.status, 400, '开发者建号入口也必须拒绝下划线');
+  assert.match(String(created.json?.error || ''), /下划线/);
 });
 
 test('2. 匿名注册 isSubAccount/parentAccount 失败', async () => {
@@ -351,6 +342,13 @@ test('16. 禁用账号 / 改密后旧 JWT 失效（401）', async () => {
   assert.equal((await POST('/api/auth/login', { username: E, password: 'BrandNewPass1' })).status, 200, '新密码应可登录');
 });
 
+test('16b. 仅存在于数据集的停用账号不能通过密码登录（403）', async () => {
+  const r = await POST('/api/auth/login', { username: DISABLED_DATASET_ONLY, password: PW });
+  assert.equal(r.status, 403, '数据集 accountStatus=disabled 必须阻止密码登录');
+  const mixed = await POST('/api/auth/login', { username: DISABLED_MIXED, password: PW });
+  assert.equal(mixed.status, 403, '账号表 active 但数据集 disabled 时也必须拒绝登录');
+});
+
 // ============ 合法流程回归 ============
 
 test('18. 合法登录/本人数据写/打印渲染/聊天收发 仍可用', async () => {
@@ -380,4 +378,12 @@ test('18. 合法登录/本人数据写/打印渲染/聊天收发 仍可用', asy
     const del = await DEL(`/api/images/${uploadedImageId}`, tokA);
     assert.equal(del.status, 200, '本人删除图片应成功');
   }
+});
+
+test('19. /api/ready 执行真实数据库探针', async () => {
+  const r = await GET('/api/ready');
+  assert.equal(r.status, 200, `数据库可用时 readiness 应为 200：${JSON.stringify(r.json)}`);
+  assert.equal(r.json.status, 'ready');
+  assert.equal(r.json.db, process.env.DB_DRIVER || 'sqlite');
+  assert.equal(typeof r.json.writeBehindPending, 'number');
 });

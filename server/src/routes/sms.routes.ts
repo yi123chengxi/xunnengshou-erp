@@ -14,7 +14,7 @@ import { createHash, randomBytes } from 'crypto';
 import { isSmsConfigured, sendSmsCode } from '../services/aliyunSms';
 import { businessDateDash } from '../utils/businessDate';
 import { store } from '../database/store';
-import { issueToken } from './auth.routes';
+import { issueToken, isCredentialAccountDisabled } from './auth.routes';
 
 const router = Router();
 
@@ -221,7 +221,7 @@ router.post('/login', async (req: Request, res: Response) => {
       u = picked;
     }
     codeStore.delete(phone);
-    if (u.accountStatus === 'disabled' || u.status === '禁用') { res.json({ code: 403, message: '该账号已被禁用，请联系管理员' }); return; }
+    if (await isCredentialAccountDisabled(String(u.username))) { res.json({ code: 403, message: '该账号已被禁用，请联系管理员' }); return; }
     // 短信验证码已证明手机号归属：直接签发 JWT，供 /api/sync 鉴权使用
     let token = '';
     try { token = await issueToken(String(u.username), String(u.role || 'supplier')); } catch { /* 签发失败不阻断登录，前端会回退本地模式 */ }

@@ -88,6 +88,7 @@ const isNeverShrinkKey = (key: string): boolean => NEVER_SHRINK_PREFIXES.some(p 
 const CROSS_TENANT_DRAIN_GUARDED = ['pageData_sales_order-manage_'];
 // 跨端删除收敛账本：删除事实持久化到服务端，杜绝未删除端并集回传复活已删行（详见 services/deleteLedger）
 import { applyNeverShrinkLedgerToSaved, ledgerIdsOf, filterLedgerRowsJson } from '../services/deleteLedger';
+import { validateTenantUsername } from '../utils/tenantUsername';
 // 带「已处理」墓碑语义的跨租户键（采购商已付款待登记收件箱）：采购商追加行、供应商打 handled 墓碑，
 // 供应商端已处理的行不得被采购商端的陈旧副本（离线期间缓存的 handled=false）复活。
 const STICKY_HANDLED_PREFIXES = ['supplier_receipt_inbox_'];
@@ -771,6 +772,11 @@ router.post('/users', requireSyncAuth, requireDev, async (req: Request, res: Res
   try {
     const { username, password, role, company_name, contact_person, phone, email, register_date, status } = req.body;
     if (!username || !password) { res.status(400).json({ error: 'username and password required' }); return; }
+    const usernameCheck = validateTenantUsername(username);
+    if (!usernameCheck.ok) {
+      res.status(400).json({ error: usernameCheck.message });
+      return;
+    }
     const changes = await store.insertUser({
       username, password: await hashPassword(String(password)), role: role || 'user', company_name: company_name || '', contact_person: contact_person || '',
       phone: phone || '', email: email || '', register_date: register_date || businessDateDash(), status: status || 'active',

@@ -24,6 +24,9 @@ function intLimit(v: any, max: number): number {
 }
 
 export const mysqlDriver: StoreDriver = {
+  async ping() {
+    await q('SELECT 1 AS ok');
+  },
   // ---- 数据集 ----
   async getDataset(key) {
     const rows = await q('SELECT dataset_key, dataset_json, updated_at, owner FROM dataset_store WHERE dataset_key = ?', [key]);

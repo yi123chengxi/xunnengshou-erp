@@ -8,10 +8,11 @@ import { runCleanupFromDB } from './tasks/cleanup.task';
 import { ensureUsageBackfill } from './services/storageUsage';
 import { initAuthVersions } from './services/authVersions';
 import { STORE_DRIVER, store, storeBase } from './database/store';
-import { startWriteBehindReplay } from './database/writeBehind';
+import { startWriteBehindReplay, wbAll } from './database/writeBehind';
 import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
 import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware/syncGuard';
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
+import { auditUnsafeLegacyTenantUsernames } from './services/tenantUsernameAudit';
 
 // 路由导入
 // P0 任务6：遗留 MySQL 业务 CRUD 路由（customer/supplier/product/material/order/production/
@@ -131,6 +132,27 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// readiness：必须确认数据库可查询，部署与负载均衡应探测此端点。
+// liveness（/api/health）只表示进程仍能响应，不能代表依赖正常。
+app.get('/api/ready', async (_req, res) => {
+  try {
+    await store.ping();
+    res.json({
+      status: 'ready',
+      db: STORE_DRIVER,
+      writeBehindPending: wbAll().length,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    res.status(503).json({
+      status: 'not_ready',
+      db: STORE_DRIVER,
+      message: err?.message || '数据库不可用',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
 // 过期用户数据清理：仅保留定时任务触发（每日凌晨），不再暴露 HTTP 入口——
 // 该操作为事务性删库（账号+订单+账单），曾匿名可调属 P0 风险面
 
@@ -143,70 +165,143 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   });
 });
 
-// 启动服务（HTTP server 同时承载 REST API + WebSocket）
-const server = http.createServer(app);
-initPrintWebSocket(server);
-initChatWebSocket(server);
+// HTTP 服务生命周期。应用实例与监听进程分离，使集成测试可直接使用真实 app，
+// 不再复制 app.ts 的路由和中间件顺序。
+let runtimeServer: http.Server | null = null;
+let shuttingDown = false;
 
-server.listen(PORT, async () => {
-  console.log(`🚀 工厂管理系统服务已启动: http://localhost:${PORT}`);
-  console.log(`✅ 数据库已就绪（驱动：${STORE_DRIVER}）`);
-  // P2 任务14：令牌版本表启动即加载（越早越好，避免已吊销账号在加载窗口内因版本未知而误判）+ 60s 定时刷新
-  initAuthVersions();
-  // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
-  // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
-  setTimeout(() => warmMetaCache(), 2000);
-  // 写兜底回放：DB 故障期间落磁盘的数据集在 DB 恢复后自动写回 MySQL（启动 15s 首跑、每 5 分钟一轮）
-  startWriteBehindReplay(storeBase);
-  // 存储用量计数器背填：仅首次升级（计数器表为空）时全量聚合一次，后续走增量
-  void ensureUsageBackfill().catch(() => { /* ignore */ });
-  // 安全迁移：存量明文密码升级为 bcrypt（registered_users 表 + registeredUsers 数据集）
+function shutdown(signal: NodeJS.Signals): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] 收到 ${signal}，停止接收新请求...`);
+  const forceTimer = setTimeout(() => {
+    console.error('[shutdown] 15 秒内未完成，强制退出');
+    process.exit(1);
+  }, 15_000);
+  forceTimer.unref?.();
+
+  const server = runtimeServer;
+  if (!server) {
+    clearTimeout(forceTimer);
+    process.exit(0);
+    return;
+  }
+
+  // Node 18+：10 秒后强制关闭剩余 keep-alive/长连接；WebSocket 仍由 15 秒硬超时兜底。
+  const stopTimer = setTimeout(() => {
+    (server as any).closeAllConnections?.();
+    (server as any).closeIdleConnections?.();
+  }, 10_000);
+  stopTimer.unref?.();
+
+  server.close((err) => {
+    clearTimeout(forceTimer);
+    clearTimeout(stopTimer);
+    if (err) {
+      console.error('[shutdown] 关闭失败:', err.message);
+      process.exit(1);
+      return;
+    }
+    console.log('[shutdown] 已安全退出');
+    process.exit(0);
+  });
+}
+
+export function startServer(): http.Server {
+  if (runtimeServer) return runtimeServer;
+
+  const server = http.createServer(app);
+  runtimeServer = server;
+  initPrintWebSocket(server);
+  initChatWebSocket(server);
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  server.once('error', () => {
+    runtimeServer = null;
+  });
+
+  // 启动前先做真实数据库探针，避免进程已在监听、依赖却不可用。
   void (async () => {
     try {
-      const upgraded = await upgradePlaintextUserTable(store);
-      if (upgraded > 0) console.log(`[security] registered_users 明文密码已升级为 bcrypt：${upgraded} 个账号`);
-      const rec = await store.getDataset('registeredUsers');
-      if (rec) {
-        const hashed = await hashRegisteredUsersJson(rec.dataset_json, rec.dataset_json);
-        if (hashed !== rec.dataset_json) {
-          await store.forceUpsertDataset('registeredUsers', hashed, '', rec.updated_at);
-          console.log('[security] registeredUsers 数据集明文密码已升级为 bcrypt 哈希');
+      await store.ping();
+    } catch (err: any) {
+      runtimeServer = null;
+      console.error('[startup] 数据库不可用，拒绝启动:', err?.message || err);
+      process.exit(1);
+      return;
+    }
+
+    server.listen(PORT, async () => {
+    console.log(`🚀 工厂管理系统服务已启动: http://localhost:${PORT}`);
+    console.log(`✅ 数据库已就绪（驱动：${STORE_DRIVER}）`);
+    // P2 任务14：令牌版本表启动即加载（越早越好，避免已吊销账号在加载窗口内因版本未知而误判）+ 60s 定时刷新
+    initAuthVersions();
+    // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
+    // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
+    setTimeout(() => warmMetaCache(), 2000);
+    // 写兜底回放：DB 故障期间落磁盘的数据集在 DB 恢复后自动写回 MySQL（启动 15s 首跑、每 5 分钟一轮）
+    startWriteBehindReplay(storeBase);
+    // 存储用量计数器背填：仅首次升级（计数器表为空）时全量聚合一次，后续走增量
+    void ensureUsageBackfill().catch(() => { /* ignore */ });
+    // 新账号已禁止下划线；启动时点名历史账号，便于上线前完成人工更名和数据迁移。
+    void auditUnsafeLegacyTenantUsernames().catch(err => {
+      console.error('[security] 历史租户账号审计失败:', err?.message || err);
+    });
+    // 安全迁移：存量明文密码升级为 bcrypt（registered_users 表 + registeredUsers 数据集）
+    void (async () => {
+      try {
+        const upgraded = await upgradePlaintextUserTable(store);
+        if (upgraded > 0) console.log(`[security] registered_users 明文密码已升级为 bcrypt：${upgraded} 个账号`);
+        const rec = await store.getDataset('registeredUsers');
+        if (rec) {
+          const hashed = await hashRegisteredUsersJson(rec.dataset_json, rec.dataset_json);
+          if (hashed !== rec.dataset_json) {
+            await store.forceUpsertDataset('registeredUsers', hashed, '', rec.updated_at);
+            console.log('[security] registeredUsers 数据集明文密码已升级为 bcrypt 哈希');
+          }
         }
+      } catch (err: any) {
+        console.error('[security] 密码哈希迁移失败:', err?.message || err);
       }
-    } catch (err: any) {
-      console.error('[security] 密码哈希迁移失败:', err?.message || err);
-    }
+    })();
+    // 错桶迁移：子账号被当成主账号时写进个人桶的订单/账单等，启动时并入主账号桶（幂等，DB 不可写则下次重试）
+    void migrateStrandedOwnerDatasets().then((n) => { if (n > 0) console.log(`[rebucket] 启动错桶迁移完成：${n} 个数据集已归并`); }).catch(() => { /* ignore */ });
+    // 商机市场旧键一次性迁移：market_publish_orders 存量存活记录迁入独立库 market_listings（幂等）
+    void migrateLegacyMarketKey().catch(() => { /* ignore */ });
+    // 运行期周期迁移：隶属关系运行期变化（在线串联/改绑）后无需等重启即可收敛
+    startStrandedMigrationLoop();
+    // 企业认证 30 天巡检日任务（当日已跑自动跳过）
+    try { startEnterprisePatrol(); } catch { /* ignore */ }
+    console.log('🖨️  打印 WebSocket 服务已就绪: ws://localhost:' + PORT + '/ws/print');
+    console.log('💬 聊天 WebSocket 服务已就绪: ws://localhost:' + PORT + '/ws/chat');
+
+    // 启动时立即执行一次过期数据清理
+    setTimeout(async () => {
+      console.log('🧹 执行过期用户数据清理（启动时）...');
+      try {
+        await runCleanupFromDB();
+      } catch (err: any) {
+        console.error('清理任务执行失败:', err.message);
+      }
+    }, 5000);
+
+    // 每24小时自动执行一次过期数据清理
+    setInterval(async () => {
+      console.log('🧹 执行定时过期用户数据清理...');
+      try {
+        await runCleanupFromDB();
+      } catch (err: any) {
+        console.error('定时清理任务执行失败:', err.message);
+      }
+    }, 24 * 60 * 60 * 1000);
+    });
   })();
-  // 错桶迁移：子账号被当成主账号时写进个人桶的订单/账单等，启动时并入主账号桶（幂等，DB 不可写则下次重试）
-  void migrateStrandedOwnerDatasets().then((n) => { if (n > 0) console.log(`[rebucket] 启动错桶迁移完成：${n} 个数据集已归并`); }).catch(() => { /* ignore */ });
-  // 商机市场旧键一次性迁移：market_publish_orders 存量存活记录迁入独立库 market_listings（幂等）
-  void migrateLegacyMarketKey().catch(() => { /* ignore */ });
-  // 运行期周期迁移：隶属关系运行期变化（在线串联/改绑）后无需等重启即可收敛
-  startStrandedMigrationLoop();
-  // 企业认证 30 天巡检日任务（当日已跑自动跳过）
-  try { startEnterprisePatrol(); } catch { /* ignore */ }
-  console.log('🖨️  打印 WebSocket 服务已就绪: ws://localhost:' + PORT + '/ws/print');
-  console.log('💬 聊天 WebSocket 服务已就绪: ws://localhost:' + PORT + '/ws/chat');
 
-  // 启动时立即执行一次过期数据清理
-  setTimeout(async () => {
-    console.log('🧹 执行过期用户数据清理（启动时）...');
-    try {
-      await runCleanupFromDB();
-    } catch (err: any) {
-      console.error('清理任务执行失败:', err.message);
-    }
-  }, 5000);
+  return server;
+}
 
-  // 每24小时自动执行一次过期数据清理
-  setInterval(async () => {
-    console.log('🧹 执行定时过期用户数据清理...');
-    try {
-      await runCleanupFromDB();
-    } catch (err: any) {
-      console.error('定时清理任务执行失败:', err.message);
-    }
-  }, 24 * 60 * 60 * 1000);
-});
+if (require.main === module) {
+  startServer();
+}
 
 export default app;

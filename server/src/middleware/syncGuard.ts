@@ -13,6 +13,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { getTokenVersionSync } from '../services/authVersions';
+import { validateTenantUsername } from '../utils/tenantUsername';
 
 export interface SyncUser {
   username: string;
@@ -472,8 +473,8 @@ export function guardRegisteredUsersWrite(
 }
 
 /**
- * 注册表新建行准入校验（服务端权威去重 + 用户名长度下限 + 公司编号唯一）：
- * 1) 服务端无同 username 的新行：用户名少于 MIN_USERNAME_LEN 位一律拒绝（注册/子账号/导入同口径）；
+ * 注册表新建行准入校验（服务端权威去重 + 用户名规则 + 公司编号唯一）：
+ * 1) 服务端无同 username 的新行：用户名必须为 8-20 位字母数字且不能包含下划线；
  * 2) 服务端已有同 username 且本次携带不同 _createTs 的创建标记：视为重复创建（含跨租户撞名），
  *    拒绝该行参与合并——否则后创建一方会覆盖先创建一方的密码与资料，表现为「新子账号登不上」；
  * 3) 新行的 companyNo 已被别的账号占用（存量或本批已采纳行）：拒绝创建。公司编号是跨公司
@@ -481,7 +482,6 @@ export function guardRegisteredUsersWrite(
  *    恰好同名是合法场景），编号绝不允许。子账号不携 companyNo，不受此校验影响。
  * 同一创建事件的重传（_createTs 相同）与改密/编辑（无新 _createTs）不受影响。
  */
-export const MIN_USERNAME_LEN = 8;
 export function filterRegisteredUsersCreations(
   incomingJson: string,
   existingJson: string | null
@@ -507,8 +507,12 @@ export function filterRegisteredUsersCreations(
       const name = String(u.username);
       const old = oldByName.get(name);
       if (!old) {
-        if (name.length < MIN_USERNAME_LEN) {
-          rejected.push({ username: name, reason: `用户名不足 ${MIN_USERNAME_LEN} 位，服务端已拒绝创建` });
+        const usernameCheck = validateTenantUsername(name);
+        if (!usernameCheck.ok) {
+          rejected.push({
+            username: name,
+            reason: `${usernameCheck.message}（服务端已拒绝创建）`,
+          });
           return false;
         }
         const no = String(u.companyNo || '').trim();

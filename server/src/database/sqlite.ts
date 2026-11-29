@@ -268,6 +268,7 @@ try {
 // ============ 预编译语句 ============
 
 // dataset_store
+export const stmtPing: Statement = db.prepare('SELECT 1 AS ok');
 export const stmtGetDataset: Statement = db.prepare('SELECT dataset_key, dataset_json, updated_at FROM dataset_store WHERE dataset_key = ?');
 export const stmtGetAllMeta: Statement = db.prepare('SELECT dataset_key, updated_at FROM dataset_store');
 export const stmtUpsertDataset: Statement = db.prepare(`

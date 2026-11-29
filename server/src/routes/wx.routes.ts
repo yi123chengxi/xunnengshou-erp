@@ -5,7 +5,8 @@ import { store } from '../database/store';
 import { filterLedgerRows } from '../services/deleteLedger';
 import { listMolds } from '../database/mold-store';
 import { listBoundPurchasers } from '../database/cooperation-store';
-import { verifyJWT, verifyCredentials, issueToken, JWTPayload } from './auth.routes';
+import { verifyJWT, verifyCredentials, issueToken, isCredentialAccountDisabled, JWTPayload } from './auth.routes';
+import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { getTokenVersion, bumpTokenVersion } from '../services/authVersions';
@@ -89,7 +90,7 @@ async function roleOf(username: string): Promise<string> {
     const users = await readRows('registeredUsers');
     const hit = users.find((u: any) => u && u.username === username);
     if (hit && hit.role) {
-      let role = String(hit.role);
+      let role = sanitizeDatasetRole(hit.role);
       if (role === 'supplier,purchaser' || role === 'purchaser,supplier') role = 'both';
       return role;
     }
@@ -199,6 +200,7 @@ async function consumeSelectTicket(ticket: string, username: string) {
   selectTickets.delete(key);
   if (!t || t.exp < Date.now() || !t.usernames.includes(String(username || ''))) return null;
   const un = String(username);
+  if (await isCredentialAccountDisabled(un)) return { disabled: true as const };
   const [role, owner, name] = await Promise.all([roleOf(un), ownerOf(un), displayNameOf(un)]);
   return { token: await issueWxToken(un, role, owner, t.ident), user: { username: un, role, owner, name } };
 }
@@ -232,13 +234,18 @@ async function loginOutcome(openid: string, unionid?: string) {
   const { ident, changed } = resolveIdent(bs, openid, unionid);
   if (changed) await writeBindStore(bs);
   const users = usersOfIdent(bs, ident);
-  if (users.length === 1) {
-    const un = users[0];
+  const disabled = await Promise.all(users.map(un => isCredentialAccountDisabled(String(un))));
+  const activeUsers = users.filter((_un, i) => !disabled[i]);
+  if (users.length > 0 && activeUsers.length === 0) {
+    return { bound: false, disabled: true };
+  }
+  if (activeUsers.length === 1) {
+    const un = activeUsers[0];
     const [role, owner, name] = await Promise.all([roleOf(un), ownerOf(un), displayNameOf(un)]);
     return { bound: true, token: await issueWxToken(un, role, owner, ident), user: { username: un, role, owner, name } };
   }
-  if (users.length > 1) {
-    return { bound: false, needSelect: true, ticket: issueSelectTicket(ident, users), list: await accountBriefs(users) };
+  if (activeUsers.length > 1) {
+    return { bound: false, needSelect: true, ticket: issueSelectTicket(ident, activeUsers), list: await accountBriefs(activeUsers) };
   }
   const bindToken = jwt.sign({ ident, openid: ident, typ: 'wx-bind' }, JWT_SECRET, { expiresIn: '10m' } as jwt.SignOptions);
   return { bound: false, bindToken };
@@ -399,7 +406,12 @@ router.post('/login', async (req: Request, res: Response) => {
       res.status(401).json({ code: 401, message: `微信登录失败(${sess.errcode || ''} ${sess.errmsg || ''})` });
       return;
     }
-    res.json({ code: 200, data: await loginOutcome(sess.openid, sess.unionid) });
+    const outcome = await loginOutcome(sess.openid, sess.unionid);
+    if ((outcome as any).disabled) {
+      res.status(403).json({ code: 403, message: '该账号已被禁用，请联系管理员' });
+      return;
+    }
+    res.json({ code: 200, data: outcome });
   } catch (err: any) {
     console.error('[wx] login error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
@@ -411,6 +423,7 @@ const selectHandler = async (req: Request, res: Response) => {
   try {
     const out = await consumeSelectTicket(req.body.ticket, req.body.username);
     if (!out) { res.status(400).json({ code: 400, message: '选择凭证无效或已过期，请重新扫码登录' }); return; }
+    if ('disabled' in out) { res.status(403).json({ code: 403, message: '该账号已被禁用，请联系管理员' }); return; }
     res.json({ code: 200, data: { bound: true, ...out } });
   } catch (err: any) {
     console.error('[wx] select error:', err.message);
@@ -497,7 +510,7 @@ router.get('/web/qr/callback', async (req: Request, res: Response) => {
     entry.status = 'done';
     entry.result = outcome;
     entry.exp = Date.now() + 60000;
-    html('扫码成功，请在页面继续');
+    html((outcome as any).disabled ? '该账号已被禁用，请联系管理员' : '扫码成功，请在页面继续');
   } catch (err: any) {
     console.error('[wx] web qr callback error:', err.message);
     html('登录失败，请重试');

@@ -12,6 +12,8 @@ import { wbGet, wbPut, wbTombstone, wbAll, wbRemove, wbNoteWriteFailCircuit, wbN
 export interface DatasetRow { dataset_key: string; dataset_json: string; updated_at: number; owner?: string }
 
 export interface StoreDriver {
+  /** 数据库连通性探针：只执行最小查询，不读取业务数据。 */
+  ping(): Promise<void>;
   // ---- 数据集（业务 JSON 总仓） ----
   getDataset(key: string): Promise<DatasetRow | undefined>;
   getAllMeta(): Promise<{ dataset_key: string; updated_at: number }[]>;

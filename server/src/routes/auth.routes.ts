@@ -158,9 +158,62 @@ export async function issueToken(username: string, role?: string): Promise<strin
 }
 
 // ============ 凭据三源校验（mock → registered_users → registeredUsers 数据集）============
-/** 所有凭据入口（网页登录 / 短信登录 / 微信小程序绑定）共用；校验顺序不可调整，
- *  口径与网页登录严格一致：明文直接比对、不校验 status（数据集 status 为中文审核态） */
+/** 所有凭据入口（网页登录 / 短信登录 / 微信小程序绑定）共用；校验顺序不可调整。
+ *  数据集停用态会明确拒绝；status 中的中文审核态不等同于账号停用。 */
 export interface CredentialUser { username: string; role: string; name: string; company_name: string }
+
+interface DatasetCredentialUser {
+  username?: string;
+  password?: string;
+  passwordHash?: string;
+  role?: string;
+  status?: string;
+  accountStatus?: string;
+  contactPerson?: string;
+  companyName?: string;
+  displayName?: string;
+}
+
+async function findDatasetCredentialUser(username: string): Promise<DatasetCredentialUser | null> {
+  const rec = await store.getDataset('registeredUsers');
+  if (!rec) return null;
+  const users = JSON.parse(rec.dataset_json || '[]');
+  if (!Array.isArray(users)) return null;
+  return users.find((u: any) => u && u.username === username) || null;
+}
+
+/** 数据集停用态在历史上存在 accountStatus/status 两种字段，任一处明确停用都必须拒绝登录。 */
+function isDisabledDatasetUser(user: DatasetCredentialUser | null): boolean {
+  if (!user) return false;
+  const states = [user.accountStatus, user.status]
+    .map(v => String(v == null ? '' : v).trim().toLowerCase())
+    .filter(Boolean);
+  return states.some(v => v === 'disabled' || v === '禁用' || v === '离职');
+}
+
+async function datasetPasswordMatches(user: DatasetCredentialUser | null, password: string): Promise<boolean> {
+  if (!user) return false;
+  const storedHash = typeof user.passwordHash === 'string' ? user.passwordHash : '';
+  const storedPlain = typeof user.password === 'string' ? user.password : '';
+  if (storedHash && /^\$2[aby]\$/.test(storedHash)) return bcrypt.compare(password, storedHash);
+  if (storedHash) return storedHash === password;
+  if (storedPlain) return storedPlain === password;
+  return false;
+}
+
+/** 登录与绑定入口统一使用的停用态判断：数据库任一处停用或数据集明确停用均拒绝。 */
+export async function isCredentialAccountDisabled(username: string): Promise<boolean> {
+  try {
+    const dbUser = await store.getUser(username) as { status?: string } | undefined;
+    if (dbUser && String(dbUser.status || '') !== 'active') return true;
+  } catch { /* 继续检查数据集；数据库整体故障由请求链路的错误处理兜底 */ }
+  try {
+    return isDisabledDatasetUser(await findDatasetCredentialUser(username));
+  } catch {
+    return false;
+  }
+}
+
 export async function verifyCredentials(
   username: string,
   password: string,
@@ -185,6 +238,15 @@ export async function verifyCredentials(
       passwordValid = dbUser.password === password;
     }
     if (!passwordValid) return { ok: false, status: 401, message: '用户名或密码错误' };
+    // 账号表与数据集双源迁移尚未完成。只要数据集副本明确标为停用，就拒绝登录，
+    // 防止管理员在一处停用后，账号仍从另一处状态继续使用。
+    try {
+      const datasetUser = await findDatasetCredentialUser(username);
+      if (isDisabledDatasetUser(datasetUser)) {
+        auditAuth('login_blocked_disabled', username, username, 'dataset_status_disabled');
+        return { ok: false, status: 403, message: '该账号已被禁用' };
+      }
+    } catch { /* 数据集暂不可读不阻断现有的数据库账号登录 */ }
     return {
       ok: true,
       user: {
@@ -198,35 +260,26 @@ export async function verifyCredentials(
 
   // 3. Web 端注册账号（全局同步数据集 registeredUsers）：兼容 bcrypt 哈希与历史明文两种存储
   try {
-    const rec = await store.getDataset('registeredUsers');
-    if (rec) {
-      const users: any[] = JSON.parse(rec.dataset_json || '[]');
-      const hit = Array.isArray(users) ? users.find((u: any) => u && u.username === username) : null;
-      if (hit) {
-        const storedHash = typeof hit.passwordHash === 'string' ? hit.passwordHash : '';
-        const storedPlain = typeof hit.password === 'string' ? hit.password : '';
-        let ok = false;
-        if (storedHash && /^\$2[aby]\$/.test(storedHash)) {
-          ok = await bcrypt.compare(String(password || ''), storedHash);
-        } else if (storedHash) {
-          ok = storedHash === String(password || '');
-        } else if (storedPlain) {
-          ok = storedPlain === String(password || '');
-        }
-        if (!ok) return { ok: false, status: 401, message: '用户名或密码错误' };
-        // P0 任务1：数据集来源的角色一律经服务端归一，dev/admin/未知角色永不产出（即使存在历史脏行也无法登录为开发者）
-        let role = sanitizeDatasetRole(hit.role);
-        if (role === 'supplier,purchaser' || role === 'purchaser,supplier') role = 'both';
-        return {
-          ok: true,
-          user: {
-            username: hit.username,
-            role,
-            name: hit.contactPerson || hit.companyName || hit.displayName || hit.username,
-            company_name: hit.companyName || '',
-          },
-        };
+    const hit = await findDatasetCredentialUser(username);
+    if (hit) {
+      const ok = await datasetPasswordMatches(hit, password);
+      if (!ok) return { ok: false, status: 401, message: '用户名或密码错误' };
+      if (isDisabledDatasetUser(hit)) {
+        auditAuth('login_blocked_disabled', username, username, 'dataset_status_disabled');
+        return { ok: false, status: 403, message: '该账号已被禁用' };
       }
+      // P0 任务1：数据集来源的角色一律经服务端归一，dev/admin/未知角色永不产出（即使存在历史脏行也无法登录为开发者）
+      let role = sanitizeDatasetRole(hit.role);
+      if (role === 'supplier,purchaser' || role === 'purchaser,supplier') role = 'both';
+      return {
+        ok: true,
+        user: {
+          username: String(hit.username),
+          role,
+          name: hit.contactPerson || hit.companyName || hit.displayName || String(hit.username),
+          company_name: hit.companyName || '',
+        },
+      };
     }
   } catch (e: any) {
     console.error('[auth] registeredUsers 数据集读取失败:', e.message);

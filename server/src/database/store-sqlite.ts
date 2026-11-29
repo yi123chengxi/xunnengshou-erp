@@ -5,6 +5,9 @@ import * as s from './sqlite';
 import { StoreDriver } from './store';
 
 export const sqliteDriver: StoreDriver = {
+  async ping() {
+    s.stmtPing.get();
+  },
   // ---- 数据集 ----
   async getDataset(key) {
     return s.stmtGetDataset.get(key) as any;
