@@ -91,8 +91,10 @@ const Login = () => {
         </View>
       )}
       {/* 取消入口放在分支外，保证「一键登录态」与「账号绑定态」两种界面都有可用出口 */}
+      {/* 字号走 rpx 字符串而非裸数字：裸数字在 weapp 按真实 px 渲染（约为 rpx 口径两倍）且不随窗口缩放，
+          窄屏会折成两行；原 28 真实px ≈ 56rpx，缩小 30% 取 40rpx，并显式 nowrap 保证单行 */}
       <View
-        style={{ marginTop: 28, textAlign: 'center', fontSize: 28, color: '#595959', padding: '16px 24px' }}
+        style={{ marginTop: 28, textAlign: 'center', fontSize: '40rpx', whiteSpace: 'nowrap', color: '#595959', padding: '16px 24px' }}
         onClick={skipLogin}
       >
         暂不登录，先随便看看
