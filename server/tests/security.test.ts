@@ -5,7 +5,7 @@
  * 方案： Node 内置 test runner + node:http（agent:false，Supertest 等价方案，零新增依赖）；临时 SQLite（env.js 设 DB_PATH）。
  * 装置： 直接导入真实 app.ts 应用实例，起真实 Express 于随机端口；种子账号落 registered_users 表 + registeredUsers 数据集。
  *
- * 覆盖规格 21 项：匿名注册提权、用户名下划线准入、子账号越权改密、跨账号增删、settings/dev_/roles_ 键 ACL、聊天跨租户、
+ * 覆盖规格 22 项：匿名注册提权、用户名下划线准入、子账号越权改密、跨账号增删、settings/dev_/roles_ 键 ACL、聊天跨租户、
  * 遗留接口下线、企业认证越权、私有图片、打印鉴权/跨租户投递/URL 白名单、pending 合作不授权、伪造邀约、
  * 令牌吊销（禁用/改密）、数据集停用态拒绝登录、XSS CSP、readiness 数据库探针、合法流程回归。
  */
@@ -386,4 +386,202 @@ test('19. /api/ready 执行真实数据库探针', async () => {
   assert.equal(r.json.status, 'ready');
   assert.equal(r.json.db, process.env.DB_DRIVER || 'sqlite');
   assert.equal(typeof r.json.writeBehindPending, 'number');
+});
+
+test('20. 仓库导入数据源使用记录级接口并可迁移旧 JSON', async () => {
+  await store.forceUpsertDataset(
+    `ws_orderLabel_${A}`,
+    JSON.stringify([
+      { key: 'ol-legacy', orderNo: 'LEGACY-1', label: '旧数据', styleNo: 'S1', quantity: 3, material: 'PU', createdAt: '2026-01-01', creator: A },
+    ]),
+    A,
+    Date.now() - 1000,
+  );
+
+  const anonymous = await GET('/api/warehouse/order-labels');
+  assert.equal(anonymous.status, 401, '未登录不能读取仓库导入数据源');
+
+  const migrated = await GET('/api/warehouse/order-labels', tokA);
+  assert.equal(migrated.status, 200);
+  assert.equal(migrated.json.data.list.some((row: any) => row.key === 'ol-legacy'), true, '旧 JSON 应迁移到记录级真表');
+
+  const batch = await POST('/api/warehouse/order-labels/batch', {
+    upserts: [
+      { key: 'ol-new', orderNo: 'NEW-1', label: '新数据', styleNo: 'S2', quantity: 5, material: 'EVA', createdAt: '2026-01-02', creator: A },
+    ],
+    deletes: ['ol-legacy'],
+  }, tokA);
+  assert.equal(batch.status, 200);
+
+  const after = await GET('/api/warehouse/order-labels', tokA);
+  assert.equal(after.json.data.list.some((row: any) => row.key === 'ol-new'), true);
+  assert.equal(after.json.data.list.some((row: any) => row.key === 'ol-legacy'), false);
+});
+
+test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写被冻结', async () => {
+  const key = `pageData_basic-data_product-list_${A}`;
+  await store.forceUpsertDataset(
+    key,
+    JSON.stringify([
+      { key: 'prod-a', productCode: 'P-A', shortName: '商品A', actualStock: 1 },
+      { key: 'prod-b', productCode: 'P-B', shortName: '商品B', actualStock: 2 },
+    ]),
+    A,
+    Date.now(),
+  );
+
+  const seeded = await GET('/api/bizdata/products/snapshot', tokA);
+  assert.equal(seeded.status, 200);
+  assert.deepEqual(seeded.json.data.list.map((row: any) => row.key), ['prod-a', 'prod-b']);
+
+  const batchBody = {
+    owner: A,
+    updatedAt: Date.now() + 10,
+    upserts: [
+      { key: 'prod-a', productCode: 'P-A', shortName: '商品A-修改', actualStock: 3 },
+      { key: 'prod-c', productCode: 'P-C', shortName: '商品C', actualStock: 4 },
+    ],
+    deletes: ['prod-b'],
+    positions: { 'prod-a': 0, 'prod-c': 1 },
+    order: ['prod-a', 'prod-c'],
+  };
+  const first = await POST('/api/bizdata/products/batch', batchBody, tokA);
+  const retry = await POST('/api/bizdata/products/batch', batchBody, tokA);
+  assert.equal(first.status, 200);
+  assert.equal(retry.status, 200);
+
+  const after = await GET('/api/bizdata/products/snapshot', tokA);
+  assert.deepEqual(after.json.data.list.map((row: any) => row.key), ['prod-a', 'prod-c']);
+  assert.equal(after.json.data.list.find((row: any) => row.key === 'prod-a')?.shortName, '商品A-修改');
+
+  const deltaWrite = await POST('/api/bizdata/products/batch', {
+    owner: A,
+    updatedAt: Date.now() + 20,
+    upserts: [{ key: 'prod-d', productCode: 'P-D', shortName: '商品D', actualStock: 5 }],
+    deletes: ['prod-c'],
+    positions: { 'prod-d': 1 },
+    order: ['prod-a', 'prod-d'],
+  }, tokA);
+  assert.equal(deltaWrite.status, 200);
+  const delta = await GET(
+    `/api/bizdata/products/snapshot?since=${encodeURIComponent(String(after.json.data.updatedAt))}`,
+    tokA,
+  );
+  assert.equal(delta.status, 200);
+  assert.equal(delta.json.data.list.some((row: any) => row.key === 'prod-d'), true);
+  assert.equal(delta.json.data.deletes.includes('prod-c'), true);
+  assert.ok(delta.json.data.updatedAt > after.json.data.updatedAt);
+
+  const beforeConcurrent = delta.json.data.updatedAt;
+  await Promise.all(Array.from({ length: 6 }, (_, i) => POST('/api/bizdata/products/batch', {
+    owner: A,
+    updatedAt: Date.now(),
+    upserts: [{ key: `prod-concurrent-${i}`, productCode: `P-C-${i}`, shortName: `并发商品${i}` }],
+  }, tokA)));
+  const concurrentDelta = await GET(
+    `/api/bizdata/products/snapshot?since=${encodeURIComponent(String(beforeConcurrent))}`,
+    tokA,
+  );
+  assert.equal(
+    concurrentDelta.json.data.list.filter((row: any) => String(row.key).startsWith('prod-concurrent-')).length,
+    6,
+    '并发写入的同一毫秒请求也必须全部出现在增量游标中',
+  );
+
+  const oldWrite = await putDataset(key, [{ key: 'stale', productCode: 'STALE' }], tokA);
+  assert.equal(oldWrite.status, 200);
+  assert.equal(oldWrite.json.ignored, 'migrated-to-authoritative-api');
+  const still = await GET('/api/bizdata/products/snapshot', tokA);
+  assert.equal(still.json.data.list.some((row: any) => row.key === 'stale'), false);
+  const oldRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  assert.equal(oldRead.status, 200);
+  const oldRows = JSON.parse(oldRead.json.json || '[]');
+  assert.equal(oldRows.some((row: any) => row.key === 'prod-b'), false);
+  assert.equal(oldRows.some((row: any) => row.key === 'prod-c'), false);
+  assert.equal(oldRows.some((row: any) => row.key === 'prod-d'), true);
+  assert.equal(oldRows.find((row: any) => row.key === 'prod-a')?.shortName, '商品A-修改');
+});
+
+test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', async () => {
+  const orderKey = `pageData_sales-order-manage_${B}`;
+  const order = {
+    key: 'order-from-a',
+    id: 'order-from-a',
+    orderNo: 'SO-A-1',
+    purchaserUsername: A,
+    pushRef: `order-from-a@${A}`,
+    totalAmount: 100,
+  };
+  const ownPush = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now(),
+    upserts: [order],
+    positions: { [order.key]: 0 },
+    order: [order.key],
+  }, tokA);
+  assert.equal(ownPush.status, 200, '已合作采购商应能向供应商桶推送带来源凭证的订单');
+
+  const unrelated = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 1,
+    upserts: [{ key: 'fake-order', id: 'fake-order', orderNo: 'FAKE-1', totalAmount: 1 }],
+  }, tokC);
+  assert.equal(unrelated.status, 200);
+  assert.equal(unrelated.json.data.written, 0, '无本人来源凭证的跨租户订单不得落库');
+  assert.ok(unrelated.json.data.rejected.length > 0, '无来源凭证的跨租户订单应被逐行拒绝');
+
+  const overwrite = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 3,
+    upserts: [{
+      ...order,
+      purchaserUsername: C,
+      pushRef: `${order.key}@${C}`,
+      totalAmount: 999999,
+    }],
+  }, tokC);
+  assert.equal(overwrite.status, 200);
+  assert.equal(overwrite.json.data.written, 0, '外来租户伪造凭证也不能覆盖已有他人订单');
+
+  const marketOrder = {
+    key: 'market-order-c',
+    id: 'market-order-c',
+    orderNo: 'SO-C-1',
+    purchaserUsername: C,
+    pushRef: `market-order-c@${C}`,
+    orderSource: '成品市场',
+    totalAmount: 20,
+  };
+  const marketPush = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 2,
+    upserts: [marketOrder],
+  }, tokC);
+  assert.equal(marketPush.status, 200);
+  assert.equal(marketPush.json.data.written, 1, '成品市场买家无长期合作时仍可推送带本人凭证的订单');
+
+  const bOrders = await GET(`/api/bizdata/orders/snapshot?owner=${encodeURIComponent(B)}`, tokB);
+  assert.equal(bOrders.status, 200);
+  assert.equal(bOrders.json.data.list.some((row: any) => row.key === order.key), true);
+  assert.equal(bOrders.json.data.list.some((row: any) => row.key === 'fake-order'), false);
+  assert.equal(bOrders.json.data.list.some((row: any) => row.key === marketOrder.key), true);
+
+  const bill = {
+    key: 'bill-from-a',
+    id: 'bill-from-a',
+    purchaserUsername: A,
+    supplierUsername: B,
+    totalAmount: 88,
+  };
+  const billPush = await POST('/api/bizdata/bills/batch', {
+    owner: B,
+    updatedAt: Date.now(),
+    upserts: [bill],
+  }, tokA);
+  assert.equal(billPush.status, 200, '已合作方应能写带自身凭证的账单记录');
+
+  const oldOrderKeyRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokB);
+  assert.ok(oldOrderKeyRead.status === 404 || oldOrderKeyRead.status === 200, '旧读接口保留用于迁移/回滚');
+  const unrelatedRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokC);
+  assert.equal(unrelatedRead.status, 403, '旧读接口也必须阻止无合作关系的跨租户订单读取');
 });

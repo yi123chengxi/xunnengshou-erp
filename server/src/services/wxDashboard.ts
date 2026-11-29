@@ -7,9 +7,12 @@
  */
 import { store } from '../database/store';
 import { filterLedgerRows } from './deleteLedger';
+import { readBusinessRecordsForLegacyKey } from './business-records';
 
 async function readRows(key: string): Promise<any[]> {
   try {
+    const recordRows = await readBusinessRecordsForLegacyKey(key);
+    if (recordRows !== null) return recordRows;
     const row = await store.getDataset(key);
     const parsed = row ? JSON.parse(row.dataset_json || '[]') : [];
     const rows = Array.isArray(parsed) ? parsed : [];

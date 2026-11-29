@@ -1,6 +1,6 @@
 /**
  * 商机市场服务层：独立库（market_listings）之上的业务语义
- * - 列表装饰：成品卡片库存实时 join 发布方商品列表（pageData_basic-data_product-list_<owner>），
+ * - 列表装饰：成品卡片库存实时 join 发布方记录表 product_records，
  *   并按「库存同步设置」白名单决定查看方能否看到实际库存（未授权一律剥离库存字段）；
  * - 旧键迁移：market_publish_orders 存量存活记录一次性迁入独立库（幂等，墓碑不迁）；
  * - 报价合并：按报价方去重覆盖（与 Web/小程序同口径）。
@@ -11,6 +11,7 @@ import {
   listAllListings, getListing, upsertListing, deleteListing,
   getInvSyncViewers, setInvSyncViewers,
 } from '../database/market-store';
+import { allBusinessRecordList } from './business-records';
 
 const LEGACY_KEY = 'market_publish_orders';
 const MIGRATED_FLAG = 'market_listings_migrated_v1';
@@ -39,10 +40,7 @@ export { getInvSyncViewers, setInvSyncViewers };
 /** 读取发布方商品列表（服务端 dataset_store 私有键，客户端跨账号读不到，只能在这里 join） */
 async function productsOf(owner: string): Promise<any[]> {
   try {
-    const row = await store.getDataset(`pageData_basic-data_product-list_${owner}`);
-    if (!row) return [];
-    const parsed = JSON.parse(row.dataset_json || '[]');
-    return Array.isArray(parsed) ? parsed : [];
+    return await allBusinessRecordList('products', owner);
   } catch {
     return [];
   }

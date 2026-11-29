@@ -3,6 +3,10 @@ import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
 import { store } from '../database/store';
 import { filterLedgerRows } from '../services/deleteLedger';
+import {
+  readBusinessRecordsForLegacyKey,
+  replaceBusinessRecordsFromLegacyRows,
+} from '../services/business-records';
 import { listMolds } from '../database/mold-store';
 import { listBoundPurchasers } from '../database/cooperation-store';
 import { verifyJWT, verifyCredentials, issueToken, isCredentialAccountDisabled, JWTPayload } from './auth.routes';
@@ -45,6 +49,8 @@ const router = Router();
 // ============ 工具 ============
 async function readRows(key: string): Promise<any[]> {
   try {
+    const recordRows = await readBusinessRecordsForLegacyKey(key);
+    if (recordRows !== null) return recordRows;
     const row = await store.getDataset(key);
     if (!row) return [];
     const parsed = JSON.parse(row.dataset_json || '[]');
@@ -68,6 +74,7 @@ async function readMap(key: string): Promise<Record<string, any>> {
 }
 
 async function writeRows(key: string, rows: any[], owner: string): Promise<void> {
+  if (await replaceBusinessRecordsFromLegacyRows(key, rows)) return;
   await store.forceUpsertDataset(key, JSON.stringify(rows), owner, Date.now());
 }
 

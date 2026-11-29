@@ -282,6 +282,60 @@ db.exec(`
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, rec_key)
   );
+
+  -- 仓库统计「导入数据源」权威真表：替代 ws_orderLabel_<owner> 整表 JSON
+  CREATE TABLE IF NOT EXISTS warehouse_order_labels (
+    owner TEXT NOT NULL,
+    rec_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, rec_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_wh_order_label_owner_time
+    ON warehouse_order_labels(owner, updated_at);
+
+  -- 商品 / 销售订单 / 账单：记录级权威真表（替代三份 pageData_* 整表 JSON）
+  CREATE TABLE IF NOT EXISTS product_records (
+    owner TEXT NOT NULL,
+    rec_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    sort_order REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, rec_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_product_records_owner_list
+    ON product_records(owner, deleted, sort_order, rec_key);
+  CREATE INDEX IF NOT EXISTS idx_product_records_owner_version
+    ON product_records(owner, updated_at);
+
+  CREATE TABLE IF NOT EXISTS sales_order_records (
+    owner TEXT NOT NULL,
+    rec_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    sort_order REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, rec_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_sales_order_records_owner_list
+    ON sales_order_records(owner, deleted, sort_order, rec_key);
+  CREATE INDEX IF NOT EXISTS idx_sales_order_records_owner_version
+    ON sales_order_records(owner, updated_at);
+
+  CREATE TABLE IF NOT EXISTS bill_records (
+    owner TEXT NOT NULL,
+    rec_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    sort_order REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, rec_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_bill_records_owner_list
+    ON bill_records(owner, deleted, sort_order, rec_key);
+  CREATE INDEX IF NOT EXISTS idx_bill_records_owner_version
+    ON bill_records(owner, updated_at);
 `);
 
 // 兼容旧库：企业认证表增量列（法人身份证号 / 最近刷脸 CertifyId / 最近变更认证时间）
@@ -687,5 +741,20 @@ export const stmtCustSummaryUpsert: Statement = db.prepare(`
   ON CONFLICT(owner, rec_key) DO UPDATE SET record_json = excluded.record_json, updated_at = excluded.updated_at
 `);
 export const stmtCustSummaryDelete: Statement = db.prepare('DELETE FROM customer_pay_summary WHERE owner = ? AND rec_key = ?');
+
+// ============ 仓库导入数据源权威真表（warehouse_order_labels） ============
+export const stmtWhOrderLabelList: Statement = db.prepare(
+  'SELECT owner, rec_key, record_json, updated_at FROM warehouse_order_labels WHERE owner = ? ORDER BY updated_at ASC'
+);
+export const stmtWhOrderLabelKeys: Statement = db.prepare(
+  'SELECT rec_key FROM warehouse_order_labels WHERE owner = ?'
+);
+export const stmtWhOrderLabelUpsert: Statement = db.prepare(`
+  INSERT INTO warehouse_order_labels (owner, rec_key, record_json, updated_at) VALUES (?, ?, ?, ?)
+  ON CONFLICT(owner, rec_key) DO UPDATE SET record_json = excluded.record_json, updated_at = excluded.updated_at
+`);
+export const stmtWhOrderLabelDelete: Statement = db.prepare(
+  'DELETE FROM warehouse_order_labels WHERE owner = ? AND rec_key = ?'
+);
 
 export default db;

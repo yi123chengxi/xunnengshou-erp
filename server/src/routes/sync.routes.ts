@@ -22,6 +22,12 @@ import { bumpTokenVersion, bumpChangedRegisteredUsers } from '../services/authVe
 import { refreshTenantIdentities } from '../services/tenantIdentity';
 import { businessDateDash } from '../utils/businessDate';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
+import {
+  ensureBusinessRecordsMigrated,
+  parseLegacyBusinessDatasetKey,
+  readBusinessRecordsForLegacyKey,
+  businessRecordVersion,
+} from '../services/business-records';
 
 const router = Router();
 router.use(express.json({ limit: '20mb' })); // P2 任务16：普通 API 请求体 20m，与全局解析器及 Nginx client_max_body_size 一致（原 60mb 已废）
@@ -98,7 +104,14 @@ const isStickyHandledKey = (key: string): boolean => STICKY_HANDLED_PREFIXES.som
 // 当前客户端已退出对它们的写入（serverSync EXCLUDE_PREFIXES），服务端同步封写堵住绕过真表
 // 握手门禁的后门（否则任意登录者仍可经 /api/sync 直写他人合作镜像/客户档案）；
 // 读保留（真表一次性迁移与旧只读镜像消费端仍在用）。返回 saved+ignored 使旧客户端不进重试死循环。
-const FROZEN_SYNC_WRITE_PREFIXES = ['purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications', 'customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'];
+const FROZEN_SYNC_WRITE_PREFIXES = [
+  'purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications', 'customers_', 'customer_archive_',
+  'credit_adjustments_', 'customer_pay_summary_',
+  // 仓库导入数据源已迁移记录级真表；旧客户端整键写返回 ignored，避免覆盖新真表源数据。
+  'ws_orderLabel_',
+  // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表，旧整 JSON 写入永久封禁。
+  'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
+];
 // 跨租户写握手门禁：这些财务协作键的合法跨租户写必伴随合作关系（供应商推账单给采购商、
 // 对账回写、开票申请/回写、付款推送收件箱），随机登录者向他人桶注入账单/明细/开票行被拦。
 // 注：payment_requests_ 不纳入——品牌授权申请（BrandApplyPage 公开链接）会跨租户写品牌方的
@@ -309,6 +322,26 @@ router.get('/dataset', async (req: Request, res: Response) => {
     if (!key) { res.status(400).json({ error: 'missing key' }); return; }
     const user = currentSyncUser(req);
     if (!isKeyAllowed(key, user, 'read')) { denyKey(res, user, key, '读取'); return; }
+    const businessTarget = parseLegacyBusinessDatasetKey(key);
+    if (businessTarget) {
+      if (user && user.role !== 'dev') {
+        const idx = await companyIndex();
+        const actorRoot = rootOfAccount(idx, user.username) || user.owner || user.username;
+        const targetRoot = rootOfAccount(idx, businessTarget.owner) || businessTarget.owner;
+        if (actorRoot !== targetRoot && !(await hasCooperationRelation(actorRoot, targetRoot, idx))) {
+          denyKey(res, user, key, '读取');
+          return;
+        }
+      }
+      await ensureBusinessRecordsMigrated(businessTarget.kind, businessTarget.owner);
+      const rows = await readBusinessRecordsForLegacyKey(key);
+      res.json({
+        key,
+        json: JSON.stringify(rows || []),
+        updatedAt: await businessRecordVersion(businessTarget.kind, businessTarget.owner),
+      });
+      return;
+    }
     const row = await store.getDataset(key);
     if (!row) { res.status(404).json({ error: 'not found' }); return; }
     // 账号数据集读取脱敏：不下发任何密码凭据

@@ -1,0 +1,242 @@
+import { Router, Request, Response } from 'express';
+import { verifyJWT } from './auth.routes';
+import { marketOwnerOf } from '../services/market-listings';
+import { companyIndex, rootOfAccount, hasCooperationRelation } from './cooperation.routes';
+import {
+  isBusinessRecordKind,
+  BusinessRecordKind,
+  upsertBusinessRecordsBulk,
+  deleteBusinessRecordsBulk,
+  getBusinessRecord,
+} from '../database/business-record-store';
+import {
+  businessRecordSnapshot,
+  businessRecordChanges,
+  ensureBusinessRecordsMigrated,
+  normalizeBusinessRows,
+  recordReferencesRoot,
+  businessRecordBelongsToActor,
+  reorderBusinessRecords,
+  reserveBusinessRecordVersion,
+} from '../services/business-records';
+
+const router = Router();
+router.use(verifyJWT);
+
+const actorOf = (req: Request): string => String((req as any).user?.username || '');
+const roleOf = (req: Request): string => String((req as any).user?.role || '');
+
+function kindOf(req: Request): BusinessRecordKind | null {
+  const kind = String(req.params.kind || '');
+  return isBusinessRecordKind(kind) ? kind : null;
+}
+
+async function canReadTarget(
+  req: Request,
+  kind: BusinessRecordKind,
+  targetOwner: string,
+  actorOwner: string,
+): Promise<boolean> {
+  if (roleOf(req) === 'dev' || targetOwner === actorOwner) return true;
+  try {
+    const idx = await companyIndex();
+    const actorRoot = rootOfAccount(idx, actorOf(req)) || actorOwner;
+    const targetRoot = rootOfAccount(idx, targetOwner) || targetOwner;
+    return actorRoot !== targetRoot && await hasCooperationRelation(actorRoot, targetRoot, idx);
+  } catch {
+    return false;
+  }
+}
+
+async function canWriteTarget(
+  req: Request,
+  kind: BusinessRecordKind,
+  targetOwner: string,
+  actorOwner: string,
+): Promise<boolean> {
+  if (roleOf(req) === 'dev' || targetOwner === actorOwner) return true;
+  // 商品清单只允许本租户写；账单跨租户协作要求有效合作关系。
+  if (kind === 'products') return false;
+  // 采购商/市场买家可能尚未建立长期合作，但每条订单必须携带本人 pushRef
+  // 或采购商凭证；逐行校验在下方 batch handler 内完成。
+  if (kind === 'orders') return true;
+  try {
+    const idx = await companyIndex();
+    const actorRoot = rootOfAccount(idx, actorOf(req)) || actorOwner;
+    const targetRoot = rootOfAccount(idx, targetOwner) || targetOwner;
+    return actorRoot !== targetRoot && await hasCooperationRelation(actorRoot, targetRoot, idx);
+  } catch {
+    return false;
+  }
+}
+
+/** GET /api/bizdata/:kind/snapshot?owner=&limit=&offset= */
+router.get('/:kind/snapshot', async (req: Request, res: Response) => {
+  try {
+    const kind = kindOf(req);
+    if (!kind) { res.status(404).json({ code: 404, message: '未知业务数据类型' }); return; }
+    const actor = actorOf(req);
+    const actorOwner = await marketOwnerOf(actor);
+    if (!actorOwner) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+    const requestedOwner = String(req.query.owner || actorOwner);
+    const targetOwner = await marketOwnerOf(requestedOwner);
+    if (!(await canReadTarget(req, kind, targetOwner, actorOwner))) {
+      res.status(403).json({ code: 403, message: '无权读取该租户记录' });
+      return;
+    }
+    const since = Number(req.query.since);
+    const data = Number.isFinite(since) && req.query.since !== undefined
+      ? await businessRecordChanges(kind, targetOwner, since, {
+          limit: Number(req.query.limit) || 20000,
+          offset: Number(req.query.offset) || 0,
+        })
+      : await businessRecordSnapshot(kind, targetOwner, {
+          limit: Number(req.query.limit) || 20000,
+          offset: Number(req.query.offset) || 0,
+        });
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    console.error(`[bizdata] ${req.params.kind} snapshot error:`, err?.message || err);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/**
+ * POST /api/bizdata/:kind/batch
+ * body: { owner, updatedAt, upserts, deletes, order? }
+ * upserts 中的记录按 key/id 幂等；deletes 写墓碑；order 为发生结构变化时的有序 key 列表。
+ */
+router.post('/:kind/batch', async (req: Request, res: Response) => {
+  try {
+    const kind = kindOf(req);
+    if (!kind) { res.status(404).json({ code: 404, message: '未知业务数据类型' }); return; }
+    const actor = actorOf(req);
+    const actorOwner = await marketOwnerOf(actor);
+    if (!actorOwner) { res.status(401).json({ code: 401, message: '未认证' }); return; }
+    const requestedOwner = String(req.body?.owner || actorOwner);
+    const targetOwner = await marketOwnerOf(requestedOwner);
+    if (!(await canWriteTarget(req, kind, targetOwner, actorOwner))) {
+      res.status(403).json({ code: 403, message: '无权写入该租户记录' });
+      return;
+    }
+    // 首次写入前也先完成旧 JSON 迁移，避免“新表已有新行”导致旧行被误判为已迁移。
+    await ensureBusinessRecordsMigrated(kind, targetOwner);
+
+    const rawUpserts = Array.isArray(req.body?.upserts) ? req.body.upserts.slice(0, 2000) : [];
+    const normalized = normalizeBusinessRows(kind, rawUpserts);
+    const deletes: string[] = Array.isArray(req.body?.deletes)
+      ? Array.from(new Set<string>(
+          req.body.deletes.map((key: any) => String(key || '').trim()).filter(Boolean),
+        )).slice(0, 2000)
+      : [];
+    const requestedTs = Number(req.body?.updatedAt);
+    const requestedVersion = Number.isFinite(requestedTs) && requestedTs > 0
+      ? Math.min(Math.floor(requestedTs), Date.now() + 5 * 60_000)
+      : 0;
+    const updatedAt = await reserveBusinessRecordVersion(
+      kind,
+      targetOwner,
+      normalized.length + deletes.length + 1,
+      requestedVersion,
+    );
+    const rejected: Array<{ key: string; reason: string }> = [];
+    const positions = req.body?.positions && typeof req.body.positions === 'object'
+      ? req.body.positions as Record<string, unknown>
+      : {};
+    const crossTenant = targetOwner !== actorOwner && roleOf(req) !== 'dev';
+    let idx: any = null;
+    const rootOf = (username: string): string => {
+      if (!idx) return username;
+      return rootOfAccount(idx, username) || username;
+    };
+    if (crossTenant) idx = await companyIndex();
+    const actorRoot = crossTenant ? rootOf(actor) : actorOwner;
+
+    const authorizedWrites: Array<{
+      recKey: string;
+      recordJson: string;
+      updatedAt: number;
+      sortOrder: number;
+    }> = [];
+    for (const row of normalized) {
+      if (crossTenant) {
+        const pointsToActor = recordReferencesRoot(kind, row.record, actorRoot, rootOf);
+        const existingRow = await getBusinessRecord(kind, targetOwner, row.key);
+        let existingPointsToActor = false;
+        if (existingRow && !existingRow.deleted) {
+          try {
+            existingPointsToActor = recordReferencesRoot(
+              kind,
+              JSON.parse(existingRow.record_json),
+              actorRoot,
+              rootOf,
+            );
+          } catch { /* 坏行按无权处理 */ }
+        }
+        const allowed = existingRow ? existingPointsToActor : pointsToActor;
+        if (!allowed) {
+          rejected.push({ key: row.key, reason: '记录凭证未指向当前租户' });
+          continue;
+        }
+      }
+      const position = Number(positions[row.key]);
+      authorizedWrites.push({
+        recKey: row.key,
+        recordJson: JSON.stringify(row.record),
+        updatedAt: updatedAt + authorizedWrites.length,
+        sortOrder: Number.isFinite(position) ? position : updatedAt + authorizedWrites.length,
+      });
+    }
+    await upsertBusinessRecordsBulk(kind, targetOwner, authorizedWrites);
+    const written = authorizedWrites.length;
+
+    const authorizedDeletes: Array<{ recKey: string; updatedAt: number }> = [];
+    for (const key of deletes) {
+      if (crossTenant) {
+        const deletable = kind === 'orders' && await businessRecordBelongsToActor(
+          kind,
+          targetOwner,
+          key,
+          actorRoot,
+          rootOf,
+        );
+        if (!deletable) {
+          rejected.push({ key, reason: '跨租户记录只能由创建方删除' });
+          continue;
+        }
+      }
+      authorizedDeletes.push({
+        recKey: key,
+        updatedAt: updatedAt + written + authorizedDeletes.length,
+      });
+    }
+    await deleteBusinessRecordsBulk(kind, targetOwner, authorizedDeletes);
+    const deleted = authorizedDeletes.length;
+
+    const order: string[] = Array.isArray(req.body?.order)
+      ? Array.from(new Set<string>(
+          req.body.order.map((key: any) => String(key || '').trim()).filter(Boolean),
+        ))
+      : [];
+    // 跨租户请求只允许写带本人凭证的记录；列表重排会影响对方整桶，跨租户一律忽略。
+    if (order.length > 0 && !crossTenant) {
+      await reorderBusinessRecords(kind, targetOwner, order, updatedAt + written + deleted + 1);
+    }
+
+    res.json({
+      code: 200,
+      data: {
+        written,
+        deleted,
+        reordered: crossTenant ? 0 : order.length,
+        rejected,
+        updatedAt: updatedAt + written + deleted,
+      },
+    });
+  } catch (err: any) {
+    console.error(`[bizdata] ${req.params.kind} batch error:`, err?.message || err);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+export default router;

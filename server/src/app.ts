@@ -36,6 +36,8 @@ import moldRoutes from './routes/mold.routes';
 import newstyleRoutes from './routes/newstyle.routes';
 import cooperationRoutes from './routes/cooperation.routes';
 import customerDataRoutes from './routes/customerData.routes';
+import warehouseRoutes from './routes/warehouse.routes';
+import businessRecordRoutes from './routes/businessRecords.routes';
 import { migrateLegacyMarketKey } from './services/market-listings';
 import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
@@ -89,6 +91,8 @@ app.use('/api/newstyle', rateLimit({ name: 'newstyle', windowMs: 60_000, max: 30
 app.use('/api/cooperation', rateLimit({ name: 'cooperation', windowMs: 60_000, max: 600, message: '合作请求过于频繁，请稍后再试' }));
 // 客户数据权威真表：快照读 + 授权写入，低频业务按常规额度
 app.use('/api/customer', rateLimit({ name: 'customer', windowMs: 60_000, max: 600, message: '客户数据请求过于频繁，请稍后再试' }));
+app.use('/api/warehouse', rateLimit({ name: 'warehouse', windowMs: 60_000, max: 600, message: '仓库数据请求过于频繁，请稍后再试' }));
+app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900, message: '商品、订单或账单数据请求过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/wx', wxRoutes);
@@ -127,6 +131,8 @@ app.use('/api/molds', moldRoutes);
 app.use('/api/newstyle', newstyleRoutes);
 app.use('/api/cooperation', cooperationRoutes);
 app.use('/api/customer', customerDataRoutes);
+app.use('/api/warehouse', warehouseRoutes);
+app.use('/api/bizdata', businessRecordRoutes);
 
 // 健康检查
 app.get('/api/health', (_req, res) => {
