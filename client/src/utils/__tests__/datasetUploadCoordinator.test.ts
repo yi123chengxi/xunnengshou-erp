@@ -1,4 +1,4 @@
-import { DatasetUploadCoordinator, UploadOutcome } from '../datasetUploadCoordinator';
+import { DatasetUploadCoordinator, UploadConcurrencyGate, UploadOutcome } from '../datasetUploadCoordinator';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -58,5 +58,37 @@ describe('DatasetUploadCoordinator', () => {
 
     expect((await coordinator.request('published_credit_x', 'B', 3, 'user-b', denied)).ok).toBe(false);
     expect(count).toBe(2);
+  });
+});
+
+describe('UploadConcurrencyGate', () => {
+  it('不同 key 同时提交时全局最多运行两个上传', async () => {
+    const gate = new UploadConcurrencyGate(2);
+    let active = 0;
+    let peak = 0;
+    const task = (release: Promise<void>) => gate.run(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await release;
+      active--;
+      return ok;
+    });
+    const a = deferred<void>();
+    const b = deferred<void>();
+    const c = deferred<void>();
+    const p1 = task(a.promise);
+    const p2 = task(b.promise);
+    const p3 = task(c.promise);
+    await Promise.resolve();
+    expect(peak).toBe(2);
+    a.resolve();
+    await p1;
+    await Promise.resolve();
+    expect(peak).toBe(2);
+    b.resolve();
+    await p2;
+    c.resolve();
+    await p3;
+    expect(peak).toBe(2);
   });
 });

@@ -14,11 +14,11 @@ import { reconcileCooperationPairs } from './cooperationReconcile';
 import { migrateLegacyReconRecords } from './reconStore';
 import { repairCounterpartyNames } from './nameSync';
 import { healReconTerminalLinks } from './reconHeal';
-import { getSessionOwner, authoritativeTenantMembers, mergeStrandedTenantDataset } from './dataOwner';
+import { getSessionOwner, getSessionUsername, authoritativeTenantMembers, mergeStrandedTenantDataset, tenantMembersOf } from './dataOwner';
 import { repairOrderBucket } from './orderRepair';
 import { queuePut, queueDelete, queueAll } from './uploadQueue';
 import { takeRemovedIds, peekRemovedIds, declareShrink, tombstoneIds, removedIdSet, rowIdentities, rowPrimaryId, pruneTombstonesByRows, recordTombstones } from './shrinkRegistry';
-import { DatasetUploadCoordinator, UploadOutcome } from './datasetUploadCoordinator';
+import { DatasetUploadCoordinator, UploadConcurrencyGate, UploadOutcome } from './datasetUploadCoordinator';
 import { isBootstrapSyncKey, isKeyInPathScope } from './syncScope';
 export { declareShrink } from './shrinkRegistry';
 
@@ -249,6 +249,13 @@ function isKeyForCurrentAccount(key: string): boolean {
  */
 const CROSS_TENANT_PUSH_PREFIXES = ['supplier_receipt_inbox_'];
 function canUploadKey(key: string): boolean {
+  if (key.startsWith('user_perm_overrides_')) {
+    const target = key.slice('user_perm_overrides_'.length);
+    const me = getSessionUsername();
+    const owner = currentOwner();
+    if (!target || target === me || target === owner) return true;
+    return tenantMembersOf(owner).includes(target);
+  }
   if (isKeyForCurrentAccount(key)) return true;
   return CROSS_TENANT_PUSH_PREFIXES.some(p => key.startsWith(p));
 }
@@ -424,7 +431,15 @@ async function doUploadDetailed(
   allowCrossTenant = false,
 ): Promise<UploadOutcome> {
   if (isEmptyOwnerKey(key)) return { ok: false, status: 400, permanent: true };
-  if (!allowCrossTenant && !canUploadKey(key)) return { ok: false, status: 403, permanent: true };
+  if (!allowCrossTenant && !canUploadKey(key)) {
+    return {
+      ok: false,
+      status: 403,
+      // 权限覆写可能因注册表尚未同步暂时无法判定租户成员，保留一次后台重试；
+      // 其他跨租户键则直接永久拒绝，绝不发网络请求。
+      permanent: !key.startsWith('user_perm_overrides_'),
+    };
+  }
   if (!(await serverAvailable())) return { ok: false, status: -1, permanent: false };
   // 队列补传时使用入队那一刻的申报快照，避免与后续新写入的申报串味
   const consumed = removedIdsOverride || takeRemovedIds(key) || [];
@@ -465,6 +480,7 @@ async function doUpload(key: string, json: string, ts?: number, baseTs?: number,
 }
 
 const uploadCoordinator = new DatasetUploadCoordinator();
+const uploadGate = new UploadConcurrencyGate(2);
 
 function uploadAccountSignature(): string {
   try {
@@ -487,7 +503,9 @@ function coordinatedUpload(
     value,
     ts,
     uploadAccountSignature(),
-    (latest, latestTs) => doUploadDetailed(key, latest, latestTs, baseTs, removedIdsOverride, allowCrossTenant),
+    (latest, latestTs) => uploadGate.run(
+      () => doUploadDetailed(key, latest, latestTs, baseTs, removedIdsOverride, allowCrossTenant),
+    ),
   );
 }
 
@@ -757,22 +775,32 @@ export function noteServerVersion(key: string, ts: number): void {
   knownTs.set(key, Number(ts));
 }
 
-export async function fetchServerDataset(key: string, timeoutMs = 5000): Promise<{ json: string; updatedAt: number } | null> {
-  if (!(await serverAvailable())) return null;
-  try {
-    const res = await fetchWithTimeout(`${API_BASE}/sync/dataset?key=${encodeURIComponent(key)}`, { headers: authHeaders() }, timeoutMs);
-    if (res.status === 401) { handleSyncAuthRequired(); return null; }
-    if (!res.ok) return null;
-    const data = await res.json();
-    // 跨端删除收敛：服务端删除账本随 GET 下发 removedIds，本端同步写持久墓碑——
-    // 否则未执行删除的端会把「他端已删行」当本地独有新增行并回服务端复活
-    if (data && typeof data.json === 'string' && isNeverShrinkKey(key) && Array.isArray(data.removedIds) && data.removedIds.length) {
-      try { recordTombstones(key, data.removedIds.map((x: any) => String(x)).filter(Boolean)); } catch { /* ignore */ }
+const datasetFetchInFlight = new Map<string, Promise<{ json: string; updatedAt: number } | null>>();
+
+export function fetchServerDataset(key: string, timeoutMs = 5000): Promise<{ json: string; updatedAt: number } | null> {
+  const existing = datasetFetchInFlight.get(key);
+  if (existing) return existing;
+  const task = (async () => {
+    if (!(await serverAvailable())) return null;
+    try {
+      const res = await fetchWithTimeout(`${API_BASE}/sync/dataset?key=${encodeURIComponent(key)}`, { headers: authHeaders() }, timeoutMs);
+      if (res.status === 401) { handleSyncAuthRequired(); return null; }
+      if (!res.ok) return null;
+      const data = await res.json();
+      // 跨端删除收敛：服务端删除账本随 GET 下发 removedIds，本端同步写持久墓碑——
+      // 否则未执行删除的端会把「他端已删行」当本地独有新增行并回服务端复活
+      if (data && typeof data.json === 'string' && isNeverShrinkKey(key) && Array.isArray(data.removedIds) && data.removedIds.length) {
+        try { recordTombstones(key, data.removedIds.map((x: any) => String(x)).filter(Boolean)); } catch { /* ignore */ }
+      }
+      return data && typeof data.json === 'string' ? { json: data.json, updatedAt: Number(data.updatedAt) || 0 } : null;
+    } catch {
+      return null;
     }
-    return data && typeof data.json === 'string' ? { json: data.json, updatedAt: Number(data.updatedAt) || 0 } : null;
-  } catch {
-    return null;
-  }
+  })().finally(() => {
+    if (datasetFetchInFlight.get(key) === task) datasetFetchInFlight.delete(key);
+  });
+  datasetFetchInFlight.set(key, task);
+  return task;
 }
 
 /** 拉服务端数据集清单（key→updatedAt，已按读权限过滤）：供墓碑/错桶等探针提前跳过
@@ -1537,8 +1565,9 @@ const keySetPullInFlight = new Map<string, Promise<number>>();
 /** 启动必需数据：账号、权限、菜单、通知和少量计费状态。 */
 export function pullBootstrapDatasets(): Promise<number> {
   if (bootstrapPullInFlight) return bootstrapPullInFlight;
+  const identity = { username: getSessionUsername(), owner: getSessionOwner() };
   const task = pullAllDatasets({
-    keyFilter: isBootstrapSyncKey,
+    keyFilter: key => isBootstrapSyncKey(key, identity),
     maintenance: false,
     runRepairs: false,
     uploadMissing: false,
@@ -1554,8 +1583,9 @@ export function pullDatasetsForPath(path: string): Promise<number> {
   const scopePath = String(path || '/').split('?')[0].split('#')[0];
   const existing = routePullInFlight.get(scopePath);
   if (existing) return existing;
+  const identity = { username: getSessionUsername(), owner: getSessionOwner() };
   const task = pullAllDatasets({
-    keyFilter: key => isKeyInPathScope(key, scopePath),
+    keyFilter: key => isKeyInPathScope(key, scopePath, identity),
     maintenance: false,
     runRepairs: false,
     uploadMissing: false,

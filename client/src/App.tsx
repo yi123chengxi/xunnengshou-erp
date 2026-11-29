@@ -12,7 +12,7 @@ import {
 } from './utils/serverSync';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
 import { isKeyInPathScope } from './utils/syncScope';
-import { syncOwnerFromToken } from './utils/dataOwner';
+import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
 import { startNewVersionWatch } from './utils/newVersionWatch';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from './config/presetPrintTemplates';
 import { connectChatWS, disconnectChatWS, REMOTE_UPDATE_EVENT } from './utils/chatSocket';
@@ -155,7 +155,10 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         const scheduleIdle = () => setTimeout(() => {
           void reconcileAllLocalDatasets(() => {
             if (shouldWarnOffline()) message.warning('无法连接服务器：各页面当前展示本地缓存数据，网络恢复后将自动回到服务端权威数据');
-          }, key => isKeyInPathScope(key, routeRef.current)).then(n => {
+          }, key => isKeyInPathScope(key, routeRef.current, {
+            username: getSessionUsername(),
+            owner: getSessionOwner(),
+          })).then(n => {
             if (n > 0) { try { window.dispatchEvent(new Event('sync-data-updated')); } catch { /* ignore */ } }
           }).catch(() => { /* 对账失败保持本机副本 */ });
         }, 15000);

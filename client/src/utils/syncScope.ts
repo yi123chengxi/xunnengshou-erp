@@ -19,7 +19,6 @@ const BOOTSTRAP_PREFIXES = [
   'role_permsettings_',
   'preset_role_overrides_',
   'preset_acct_deny_rev_',
-  'user_perm_overrides_',
   'notification_settings_',
   'user_notice_',
 ];
@@ -229,8 +228,22 @@ function merged(base: string[], extra: string[] = []): string[] {
   return Array.from(new Set([...base, ...UI_CONFIG_PREFIXES, ...extra]));
 }
 
-export function isBootstrapSyncKey(key: string): boolean {
-  return BOOTSTRAP_EXACT.has(key) || startsWithAny(key, BOOTSTRAP_PREFIXES);
+export interface SyncScopeIdentity {
+  username?: string;
+  owner?: string;
+}
+
+function isOwnPermissionOverride(key: string, identity?: SyncScopeIdentity): boolean {
+  if (!key.startsWith('user_perm_overrides_')) return false;
+  if (!identity) return false;
+  const target = key.slice('user_perm_overrides_'.length);
+  return !!target && (target === identity.username || target === identity.owner);
+}
+
+export function isBootstrapSyncKey(key: string, identity?: SyncScopeIdentity): boolean {
+  return BOOTSTRAP_EXACT.has(key)
+    || startsWithAny(key, BOOTSTRAP_PREFIXES)
+    || isOwnPermissionOverride(key, identity);
 }
 
 export function syncScopeForPath(rawPath: string): string[] {
@@ -321,6 +334,13 @@ export function syncScopeForPath(rawPath: string): string[] {
   }
 }
 
-export function isKeyInPathScope(key: string, rawPath: string): boolean {
-  return isBootstrapSyncKey(key) || startsWithAny(key, syncScopeForPath(rawPath));
+export function isKeyInPathScope(key: string, rawPath: string, identity?: SyncScopeIdentity): boolean {
+  if (isBootstrapSyncKey(key, identity)) return true;
+  const inScope = startsWithAny(key, syncScopeForPath(rawPath));
+  if (!inScope) return false;
+  // 权限覆写只允许设置页按服务端校验范围批量加载；普通业务页只加载本人/主账号自己的覆写。
+  if (key.startsWith('user_perm_overrides_')) {
+    return /^\/(?:purchaser\/|factory\/)?settings(\/|$)/.test(rawPath.split('?')[0]) || isOwnPermissionOverride(key, identity);
+  }
+  return true;
 }

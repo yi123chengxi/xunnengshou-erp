@@ -8,6 +8,7 @@
 import tagPresetDefault from './preset_tag_default.json';
 import tagPreset90x50 from './preset_tag_90x50.json';
 import pickingPresetA4 from './preset_picking_a4.json';
+import { getOriginalSetItem } from '../utils/storageQuota';
 
 export interface PresetPrintTemplate {
   id: string;
@@ -53,12 +54,12 @@ export function seedPresetPrintTemplates(type: string): void {
       if (!hasId && !hasName) {
         list = [...list, { id: preset.id, name: preset.name }];
         changed = true;
-        if (!localStorage.getItem(dataKey)) localStorage.setItem(dataKey, JSON.stringify(preset.data));
+        if (!localStorage.getItem(dataKey)) getOriginalSetItem()(dataKey, JSON.stringify(preset.data));
       } else if (hasId) {
         const raw = localStorage.getItem(dataKey);
         if (!raw) {
           // 条目在而数据丢失（清缓存/换浏览器）：补回内置数据
-          localStorage.setItem(dataKey, JSON.stringify(preset.data));
+          getOriginalSetItem()(dataKey, JSON.stringify(preset.data));
         } else {
           // 系统预设安全升级：仅当租户从未手动保存（savedAt 仍为内置签名）时替换为新版预设；
           // 已保存过的实例一律视为用户数据，只补不覆写
@@ -68,11 +69,12 @@ export function seedPresetPrintTemplates(type: string): void {
             const newRev = Number((preset.data as any)?.presetRev) || 1;
             const sig = String(cur?.savedAt || '');
             const untouched = curRev < newRev && (sig === String(cur?.presetSavedAt || '') || LEGACY_PRESET_SAVED_AT.includes(sig));
-            if (untouched) localStorage.setItem(dataKey, JSON.stringify(preset.data));
+            if (untouched) getOriginalSetItem()(dataKey, JSON.stringify(preset.data));
           } catch { /* ignore */ }
         }
       }
     });
-    if (changed) localStorage.setItem(listKey, JSON.stringify(list));
+    // 种子数据由客户端代码提供，不属于用户修改，禁止触发跨端 PUT 写入风暴。
+    if (changed) getOriginalSetItem()(listKey, JSON.stringify(list));
   } catch { /* 忽略本地写入失败 */ }
 }

@@ -160,3 +160,24 @@ export class DatasetUploadCoordinator {
     })();
   }
 }
+
+/** 全局上传并发闸门：不同 key 也限制同时写入数量，避免大量小 PUT 把数据库锁等拖到十几秒。 */
+export class UploadConcurrencyGate {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly limit = 2) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>(resolve => this.queue.push(resolve));
+    }
+    this.active++;
+    try {
+      return await task();
+    } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+}

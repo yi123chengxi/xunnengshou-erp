@@ -9,6 +9,13 @@ describe('syncScope', () => {
     expect(isBootstrapSyncKey('brandauth_apps_main001')).toBe(false);
   });
 
+  it('启动只加载本人和主账号的权限覆写，不拉其他成员覆写', () => {
+    const identity = { username: 'sub001', owner: 'main001' };
+    expect(isBootstrapSyncKey('user_perm_overrides_sub001', identity)).toBe(true);
+    expect(isBootstrapSyncKey('user_perm_overrides_main001', identity)).toBe(true);
+    expect(isBootstrapSyncKey('user_perm_overrides_other001', identity)).toBe(false);
+  });
+
   it('简易账簿不加载商品、订单、品牌和人事大表', () => {
     const path = '/finance/simple-ledger';
     expect(isKeyInPathScope('daily_bookkeeping_main001', path)).toBe(true);
@@ -17,6 +24,8 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(false);
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
     expect(isKeyInPathScope('hr_employee_profiles_main001', path)).toBe(false);
+    expect(isKeyInPathScope('user_perm_overrides_main001', path, { username: 'main001', owner: 'main001' })).toBe(true);
+    expect(isKeyInPathScope('user_perm_overrides_other001', path, { username: 'main001', owner: 'main001' })).toBe(false);
   });
 
   it('商品页只加载商品相关大表', () => {
@@ -42,5 +51,12 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('inventory_outbound_main001', path)).toBe(true);
     expect(isKeyInPathScope('ws_stock_main001', path)).toBe(true);
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
+  });
+
+  it('设置页仍可加载服务端允许的成员权限覆写', () => {
+    expect(isKeyInPathScope('user_perm_overrides_sub001', '/settings/account-manage', {
+      username: 'main001',
+      owner: 'main001',
+    })).toBe(true);
   });
 });
