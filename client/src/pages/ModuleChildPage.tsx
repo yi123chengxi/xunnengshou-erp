@@ -953,6 +953,22 @@ const rowIdSnapshot = (rows: any[]): Set<string> => {
  */
 const isRowIn = (row: any, ids: Set<string>): boolean => rowIdentities(row).some((id) => ids.has(id));
 
+type BankAccountSearchState = {
+  name: string;
+  shortName: string;
+  bankAccountNo: string;
+  balanceMin: string;
+  balanceMax: string;
+};
+
+const BANK_ACCOUNT_SEARCH_EMPTY: BankAccountSearchState = {
+  name: '', shortName: '', bankAccountNo: '', balanceMin: '', balanceMax: '',
+};
+
+const BANK_ACCOUNT_SORTABLE_FIELDS = new Set([
+  'name', 'shortName', 'bankName', 'branchName', 'bankAccountNo', 'accountType', 'balance', 'status', 'openDate', 'person',
+]);
+
 const ModuleChildPage: React.FC = () => {
   const { wrapColumns: wrapBankDetailCols } = useResizableColumns<any>('colWidths_bankDetail');
   // 银行流水表格：列宽拖拽自由调整（持久化）
@@ -992,6 +1008,9 @@ const ModuleChildPage: React.FC = () => {
   const [dynamicFilterValues, setDynamicFilterValues] = useState<Record<string, any>>({});
   // 银行账户开户银行筛选
   const [bankNameFilter, setBankNameFilter] = useState<string>('');
+  // 银行账户分字段搜索及余额区间（点击查询后生效）
+  const [bankAccountSearch, setBankAccountSearch] = useState<BankAccountSearchState>(BANK_ACCOUNT_SEARCH_EMPTY);
+  const [appliedBankAccountSearch, setAppliedBankAccountSearch] = useState<BankAccountSearchState>(BANK_ACCOUNT_SEARCH_EMPTY);
   // 已应用的筛选条件（点击查询后才生效）
   const [appliedSearchText, setAppliedSearchText] = useState('');
   const [appliedStatusFilter, setAppliedStatusFilter] = useState<string>('');
@@ -6576,6 +6595,19 @@ const ModuleChildPage: React.FC = () => {
         if (item.status === 'completed' && !poShowCompleted) return false;
         if (item.auditStatus && item.auditStatus.includes('驳回')) return false;
       }
+      // 银行账户：账户名称、简称、银行账号逐字段模糊匹配，并支持账户余额闭区间筛选
+      if (pageConfig?.title === '银行账户') {
+        const f = appliedBankAccountSearch;
+        const includes = (value: any, keyword: string) => !keyword.trim() || String(value || '').toLowerCase().includes(keyword.trim().toLowerCase());
+        if (!includes(item.name, f.name)) return false;
+        if (!includes(item.shortName, f.shortName)) return false;
+        if (!includes(item.bankAccountNo, f.bankAccountNo)) return false;
+        const balance = Number(item.balance) || 0;
+        const min = f.balanceMin.trim() === '' ? null : Number(f.balanceMin);
+        const max = f.balanceMax.trim() === '' ? null : Number(f.balanceMax);
+        if (min !== null && Number.isFinite(min) && balance < min) return false;
+        if (max !== null && Number.isFinite(max) && balance > max) return false;
+      }
 
       if (hasConfiguredFilters) {
         // 使用配置的筛选器
@@ -6843,7 +6875,7 @@ const ModuleChildPage: React.FC = () => {
       return list.slice().sort((a, b) => ts(b) - ts(a) || String(b.createTime || '').localeCompare(String(a.createTime || '')));
     }
     return list;
-  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick]);
+  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBankAccountSearch, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick]);
 
   // 订单管理：客户名称/负责人点击选择弹窗候选（订单数据源已有值去重，支持关键字过滤）
   const orderFieldPickOptions = useMemo(() => {
@@ -9322,10 +9354,12 @@ const ModuleChildPage: React.FC = () => {
     setDateRange(null);
     setDynamicFilterValues({});
     setBankNameFilter('');
+    setBankAccountSearch(BANK_ACCOUNT_SEARCH_EMPTY);
     setAppliedSearchText('');
     setAppliedStatusFilter('');
     setAppliedDynamicFilters({});
     setAppliedBankNameFilter('');
+    setAppliedBankAccountSearch(BANK_ACCOUNT_SEARCH_EMPTY);
     setJgSearch({});
     setJgApplied({});
     setBillProductCodes([]);
@@ -9380,6 +9414,7 @@ const ModuleChildPage: React.FC = () => {
     setAppliedStatusFilter(statusFilter);
     setAppliedDynamicFilters({ ...dynamicFilterValues });
     setAppliedBankNameFilter(bankNameFilter);
+    setAppliedBankAccountSearch({ ...bankAccountSearch });
     setAppliedBillProductCodes([...billProductCodes]);
     setAppliedBillStyleCodes([...billStyleCodes]);
     setAppliedOrderCodes([...orderPickCodes]);
@@ -9387,7 +9422,7 @@ const ModuleChildPage: React.FC = () => {
     setAppliedOrderAddr({ ...orderAddr });
     setJgApplied(Object.fromEntries(Object.entries(jgSearch).map(([k, v]) => [k, splitJgValues(v)])));
     message.success(`查询完成`);
-  }, [searchText, statusFilter, dynamicFilterValues, bankNameFilter, billProductCodes, billStyleCodes, orderPickCodes, orderPickStyles, orderAddr, jgSearch, sharedDataKey, moduleKey, childKey, buildBillDetailRows, unionMissingFromServer]);
+  }, [searchText, statusFilter, dynamicFilterValues, bankNameFilter, bankAccountSearch, billProductCodes, billStyleCodes, orderPickCodes, orderPickStyles, orderAddr, jgSearch, sharedDataKey, moduleKey, childKey, buildBillDetailRows, unionMissingFromServer]);
 
   // 导出
   const handleExport = useCallback(() => {
@@ -10044,9 +10079,28 @@ const ModuleChildPage: React.FC = () => {
           updatedAt: now.toISOString().slice(0, 10),
           ...values,
         };
-        setDataSource(prev => [newRecord, ...prev]);
-        setEditVisible(false);
-        message.success('新增成功');
+        const saveBankAccount = () => {
+          setDataSource(prev => [newRecord, ...prev]);
+          setEditVisible(false);
+          message.success('新增成功');
+        };
+        const normalizeBankNo = (value: any) => String(value || '').replace(/\s+/g, '').trim();
+        const bankNo = normalizeBankNo(values.bankAccountNo);
+        const duplicate = bankNo
+          ? dataSource.find((item: any) => normalizeBankNo(item.bankAccountNo) === bankNo)
+          : undefined;
+        if (duplicate) {
+          Modal.confirm({
+            title: '银行账号已存在',
+            icon: <ExclamationCircleOutlined style={{ color: '#faad14' }} />,
+            content: `银行账号「${bankNo}」已存在于账户「${duplicate.name || duplicate.shortName || '未命名账户'}」中，是否继续保存？`,
+            okText: '继续保存',
+            cancelText: '取消',
+            onOk: saveBankAccount,
+          });
+          return;
+        }
+        saveBankAccount();
         return;
       }
       // 唯一性检查：商品编码、国标码（排除自身）
@@ -11909,7 +11963,7 @@ const handleBatchAttrsConfirm = () => {
     if (record.branchName) fields.push({ label: '支行名称', key: 'branchName', value: record.branchName });
     if (record.bankAccountNo) fields.push({ label: '银行账号', key: 'bankAccountNo', value: record.bankAccountNo });
     if (record.accountType) fields.push({ label: '账户类型', key: 'accountType', value: record.accountType });
-    if (record.balance !== undefined && record.balance !== '') fields.push({ label: '账户余额', key: 'balance', value: <Text style={{ fontFamily: 'monospace', color: '#52c41a', fontWeight: 600 }}>{`¥${Number(record.balance).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`}</Text> });
+    if (record.balance !== undefined && record.balance !== '') fields.push({ label: '账户余额', key: 'balance', value: <Text style={{ fontFamily: 'monospace', color: '#000', fontWeight: 700 }}>{`¥${Number(record.balance).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`}</Text> });
     if (record.openDate) fields.push({ label: '开户日期', key: 'openDate', value: record.openDate });
     if (record.shortName) fields.push({ label: '账户简称', key: 'shortName', value: record.shortName });
     // 银行账户：查看详情展示全部字段（U盾密码/取款密码明文可复制，开户许可证图片点击放大）
@@ -12004,7 +12058,23 @@ const handleBatchAttrsConfirm = () => {
         );
       }
       if (col.fixed) baseCol.fixed = col.fixed;
-      if (col.sorter) baseCol.sorter = (a: any, b: any) => (Number(a[col.dataIndex]) || 0) - (Number(b[col.dataIndex]) || 0);
+      if (pageConfig?.title === '银行账户' && BANK_ACCOUNT_SORTABLE_FIELDS.has(String(col.dataIndex))) {
+        baseCol.sorter = (a: any, b: any) => {
+          const av = a[col.dataIndex];
+          const bv = b[col.dataIndex];
+          if (col.dataIndex === 'balance') return (Number(av) || 0) - (Number(bv) || 0);
+          const aEmpty = av === undefined || av === null || av === '';
+          const bEmpty = bv === undefined || bv === null || bv === '';
+          if (aEmpty && bEmpty) return 0;
+          if (aEmpty) return 1;
+          if (bEmpty) return -1;
+          return String(av).localeCompare(String(bv), 'zh-CN', { numeric: true });
+        };
+        baseCol.sortDirections = ['ascend', 'descend'];
+        baseCol.showSorterTooltip = { title: '点击排序' };
+      } else if (col.sorter) {
+        baseCol.sorter = (a: any, b: any) => (Number(a[col.dataIndex]) || 0) - (Number(b[col.dataIndex]) || 0);
+      }
       // 产品列表：可配货库存 = 实际库存数 - 订单占用数（实时计算）
       if (isProductList && col.dataIndex === 'allocatableStock') {
         baseCol.render = (_: any, record: any) => {
@@ -13075,10 +13145,10 @@ const handleBatchAttrsConfirm = () => {
             onClick={(e) => { e.stopPropagation(); setPreviewImgSrc(v); }} />
         ) : <span style={{ color: '#bbb' }}>—</span>;
       }
-      // 银行账户：账户余额绿色显示
+      // 银行账户：账户余额黑色加粗显示
       if (pageConfig?.title === '银行账户' && col.dataIndex === 'balance') {
         baseCol.render = (val: number) => (
-          <Text style={{ fontFamily: 'monospace', color: '#52c41a', fontWeight: 600 }}>
+          <Text style={{ fontFamily: 'monospace', color: '#000', fontWeight: 700 }}>
             ¥{val?.toLocaleString?.('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}
           </Text>
         );
@@ -15303,7 +15373,82 @@ const handleBatchAttrsConfirm = () => {
         {/* 账单明细/采购申请单/银行账户/加工订单/财务审核/基础数据分字段搜索页：紧凑尺寸 + 缩小行高，保证按键同单行显示 */}
         <ConfigProvider componentSize={pageConfig?.title === '账单明细' || pageConfig?.title === '采购申请单' || pageConfig?.title === '银行账户' || pageConfig?.title === '加工订单' || pageConfig?.title === '财务审核' || isFieldSplitFilter ? 'small' : 'middle'}>
         <Row gutter={pageConfig?.title === '账单明细' || pageConfig?.title === '采购申请单' || pageConfig?.title === '银行账户' || pageConfig?.title === '加工订单' || pageConfig?.title === '财务审核' || isFieldSplitFilter ? [8, 8] : [16, 12]} align="middle">
-          {pageConfig?.title === '加工订单' ? (
+          {pageConfig?.title === '银行账户' ? (
+            <Col xs={24}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <Input
+                  prefix={<SearchOutlined style={{ color: '#b0bec5' }} />}
+                  placeholder="账户名称"
+                  value={bankAccountSearch.name}
+                  onChange={e => setBankAccountSearch(prev => ({ ...prev, name: e.target.value }))}
+                  onPressEnter={handleSearch}
+                  allowClear
+                  style={{ width: 128 }}
+                />
+                <Input
+                  placeholder="账户简称"
+                  value={bankAccountSearch.shortName}
+                  onChange={e => setBankAccountSearch(prev => ({ ...prev, shortName: e.target.value }))}
+                  onPressEnter={handleSearch}
+                  allowClear
+                  style={{ width: 108 }}
+                />
+                <Select
+                  placeholder="开户银行"
+                  value={bankNameFilter || undefined}
+                  onChange={val => setBankNameFilter(val || '')}
+                  allowClear
+                  showSearch
+                  style={{ width: 128 }}
+                  options={uniqueBankNames}
+                  filterOption={(input, option) =>
+                    String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
+                  }
+                />
+                <Input
+                  placeholder="银行账号"
+                  value={bankAccountSearch.bankAccountNo}
+                  onChange={e => setBankAccountSearch(prev => ({ ...prev, bankAccountNo: e.target.value }))}
+                  onPressEnter={handleSearch}
+                  allowClear
+                  style={{ width: 150 }}
+                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }} title="账户余额区间，留空一侧表示不限">
+                  <InputNumber
+                    controls={false}
+                    placeholder="余额从"
+                    value={bankAccountSearch.balanceMin === '' ? null : Number(bankAccountSearch.balanceMin)}
+                    onChange={v => setBankAccountSearch(prev => ({ ...prev, balanceMin: v === null ? '' : String(v) }))}
+                    onPressEnter={handleSearch}
+                    style={{ width: 88 }}
+                  />
+                  <span style={{ color: '#bfbfbf' }}>~</span>
+                  <InputNumber
+                    controls={false}
+                    placeholder="余额到"
+                    value={bankAccountSearch.balanceMax === '' ? null : Number(bankAccountSearch.balanceMax)}
+                    onChange={v => setBankAccountSearch(prev => ({ ...prev, balanceMax: v === null ? '' : String(v) }))}
+                    onPressEnter={handleSearch}
+                    style={{ width: 88 }}
+                  />
+                </div>
+                <Select
+                  placeholder="账户状态"
+                  value={statusFilter || undefined}
+                  onChange={val => setStatusFilter(val || '')}
+                  allowClear
+                  style={{ width: 100 }}
+                  options={[
+                    { label: '正常', value: '正常' },
+                    { label: '冻结', value: '冻结' },
+                    { label: '异常', value: '异常' },
+                  ]}
+                />
+                <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
+                <Button type="primary" icon={<FilterOutlined />} onClick={handleSearch}>查询</Button>
+              </div>
+            </Col>
+          ) : pageConfig?.title === '加工订单' ? (
             // 加工订单：六字段分字段搜索（回车弹窗多值输入）
             <>
               {JG_SEARCH_FIELDS.map(f => (
@@ -15537,23 +15682,6 @@ const handleBatchAttrsConfirm = () => {
               </Checkbox>
             </Col>
           )}
-          {/* 银行账户页面：开户银行筛选下拉 */}
-          {pageConfig?.title === '银行账户' && (
-            <Col xs={12} sm={8} md={5}>
-              <Select
-                placeholder="开户银行"
-                value={bankNameFilter || undefined}
-                onChange={val => setBankNameFilter(val || '')}
-                allowClear
-                showSearch
-                style={{ width: '100%' }}
-                options={uniqueBankNames}
-                filterOption={(input, option) =>
-                  String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
-                }
-              />
-            </Col>
-          )}
           {/* 打单拣货：分字段搜索（客户/标签/款式/编码弹窗选择 + 地址三级联动 + 创建时间日期范围） */}
           {pageConfig?.title === '打单拣货' && (
             <Col xs={24}>
@@ -15650,23 +15778,27 @@ const handleBatchAttrsConfirm = () => {
           {/* 重置/查询 + 操作按键组：合并为同一列，左对齐，显示不完时换行 */}
           <Col xs={24} sm={24} md={isFieldSplitFilter || pageConfig?.title === '打单拣货' || pageConfig?.title === '银行账户' ? 24 : pageConfig?.title === '账单明细' ? 12 : pageConfig?.title === '采购申请单' ? 13 : pageConfig?.title === '财务审核' ? 12 : 14}>
             <Space wrap style={{ justifyContent: 'flex-start' }}>
-              {/* 打单拣货/生产订单：重置清空分字段搜索 */}
-              {(pageConfig?.title === '打单拣货' || pageConfig?.title === '生产订单') ? (
-                <Button icon={<ReloadOutlined />} onClick={() => {
-                  if (pageConfig?.title === '生产订单') { setPoFieldFilters({}); setPoAppliedFilters({}); setPoStatusQuick(''); }
-                  else { setPickFieldFilters({}); setPickAppliedFilters({}); setPickTimeRange(null); setPickTimeRangeApplied(null); }
-                }}>重置</Button>
-              ) : (
-                <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
-              )}
-              {/* 打单拣货/生产订单：查询应用分字段搜索 */}
-              {(pageConfig?.title === '打单拣货' || pageConfig?.title === '生产订单') ? (
-                <Button type="primary" icon={<FilterOutlined />} onClick={() => {
-                  if (pageConfig?.title === '生产订单') setPoAppliedFilters({ ...poFieldFilters });
-                  else { setPickAppliedFilters({ ...pickFieldFilters }); setPickTimeRangeApplied(pickTimeRange); }
-                }}>查询</Button>
-              ) : (
-                <Button type="primary" icon={<FilterOutlined />} onClick={handleSearch}>查询</Button>
+              {pageConfig?.title !== '银行账户' && (
+                <>
+                  {/* 打单拣货/生产订单：重置清空分字段搜索 */}
+                  {(pageConfig?.title === '打单拣货' || pageConfig?.title === '生产订单') ? (
+                    <Button icon={<ReloadOutlined />} onClick={() => {
+                      if (pageConfig?.title === '生产订单') { setPoFieldFilters({}); setPoAppliedFilters({}); setPoStatusQuick(''); }
+                      else { setPickFieldFilters({}); setPickAppliedFilters({}); setPickTimeRange(null); setPickTimeRangeApplied(null); }
+                    }}>重置</Button>
+                  ) : (
+                    <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
+                  )}
+                  {/* 打单拣货/生产订单：查询应用分字段搜索 */}
+                  {(pageConfig?.title === '打单拣货' || pageConfig?.title === '生产订单') ? (
+                    <Button type="primary" icon={<FilterOutlined />} onClick={() => {
+                      if (pageConfig?.title === '生产订单') setPoAppliedFilters({ ...poFieldFilters });
+                      else { setPickAppliedFilters({ ...pickFieldFilters }); setPickTimeRangeApplied(pickTimeRange); }
+                    }}>查询</Button>
+                  ) : (
+                    <Button type="primary" icon={<FilterOutlined />} onClick={handleSearch}>查询</Button>
+                  )}
+                </>
               )}
               {/* 银行账户：导出/新增置于显示字段左边，靠左对齐 */}
               {pageConfig?.title === '银行账户' && bankActiveTab === 'list' && (
@@ -16031,7 +16163,7 @@ const handleBatchAttrsConfirm = () => {
               if (i === 1) {
                 cells.push(<Table.Summary.Cell key={i} index={i}><Text strong>账户余额合计</Text></Table.Summary.Cell>);
               } else if (balIdx >= 0 && i === balIdx + 1) {
-                cells.push(<Table.Summary.Cell key={i} index={i}><Text strong style={{ color: '#52c41a' }}>¥{total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text></Table.Summary.Cell>);
+                cells.push(<Table.Summary.Cell key={i} index={i}><Text strong style={{ color: '#000', fontWeight: 700 }}>¥{total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text></Table.Summary.Cell>);
               } else {
                 cells.push(<Table.Summary.Cell key={i} index={i} />);
               }

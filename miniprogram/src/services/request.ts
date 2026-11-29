@@ -44,21 +44,30 @@ export async function request<T = any>(
   } catch {
     throw new Error('网络异常，请检查网络后重试')
   }
-  if (res.statusCode === 401) {
-    clearSession()
-    // 跳登录页一律用 navigateTo 而非 redirectTo：redirectTo 会把当前页从栈里替掉，
-    // 登录页变成栈底唯一页面、左上角返回箭头不出现，等于把用户锁死在登录页（微信登录规范明令禁止）
-    if (!isGuestMode()) {
-      const pages = Taro.getCurrentPages()
-      const cur = pages[pages.length - 1]
-      if (!cur || cur.route !== 'pages/login/index') {
-        Taro.navigateTo({ url: '/pages/login/index' })
-          .catch(() => Taro.redirectTo({ url: '/pages/login/index' }))
-      }
-    }
-    throw new Error('登录已过期，请重新登录')
-  }
   const body = (res.data || {}) as ApiResp<T>
+  if (res.statusCode === 401) {
+    // 401 一律透传服务端真实原因（如微信 invalid appsecret、令牌版本失效），
+    // 不能一刀切显示「登录已过期」——那会把配置错误/服务端故障伪装成用户会话问题，
+    // 排查时完全看不到真实错误码
+    const reason = body?.message || (body as any)?.error || ''
+    // 免登录接口（取令牌入口）自身的 401 不是「会话过期」，清会话没意义，
+    // 反而会把刚拿到的绑定态抹掉；仅对需要令牌的接口清会话+跳登录页
+    if (!AUTH_FREE_PATHS.includes(path)) {
+      clearSession()
+      // 跳登录页一律用 navigateTo 而非 redirectTo：redirectTo 会把当前页从栈里替掉，
+      // 登录页变成栈底唯一页面、左上角返回箭头不出现，等于把用户锁死在登录页（微信登录规范明令禁止）
+      if (!isGuestMode()) {
+        const pages = Taro.getCurrentPages()
+        const cur = pages[pages.length - 1]
+        if (!cur || cur.route !== 'pages/login/index') {
+          Taro.navigateTo({ url: '/pages/login/index' })
+            .catch(() => Taro.redirectTo({ url: '/pages/login/index' }))
+        }
+      }
+      throw new Error(reason ? `登录已过期：${reason}` : '登录已过期，请重新登录')
+    }
+    throw new Error(reason || '登录失败')
+  }
   if (res.statusCode === 404 && path.startsWith('/wx/') && isPreviewMode()) {
     // 布局预览兜底：只读接口静默回落空态供验收布局；
     // 写接口必须显式报错——否则假成功会让用户误以为数据已落库（实测：仓库统计新增在未部署时被静默丢弃）

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, DatePicker,
-  Row, Col, Select, Tag, Statistic, Empty, Image, Tabs, Badge, Popconfirm, Tooltip,
+  Row, Col, Select, Tag, Statistic, Empty, Image, Tabs, Badge, Popconfirm, Tooltip, Progress,
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, CloseOutlined,
@@ -9,6 +9,7 @@ import {
   FileTextOutlined, SearchOutlined, MergeCellsOutlined,
   ClockCircleOutlined, CheckCircleOutlined, ExclamationCircleOutlined,
   DownloadOutlined, EyeOutlined, PrinterOutlined, WalletOutlined, SettingOutlined, RedoOutlined,
+  BarChartOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -23,6 +24,8 @@ import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
+const EChartsLite = React.lazy(() => import('../components/EChartsLite'));
+const chartMoney = (value: number) => Math.abs(value) >= 10000 ? `${(value / 10000).toFixed(1)}万` : String(Math.round(value));
 
 // 记账凭证表格单元格样式
 const voucherTdHead: React.CSSProperties = {
@@ -125,6 +128,7 @@ interface ReimbursementRecord {
   payBankName?: string;
   payScreenshots?: string[];  // 支付截图
   payBatchKey?: string;       // 关联支付批次
+  payOperator?: string;       // 支付操作人
   payRemark?: string;
   // 来源信息
   source?: string;            // 来源标识：'daily_book' 表示日常记账自动生成
@@ -249,6 +253,7 @@ const ReimbursementPage: React.FC = () => {
   // 每页条数受控状态（修复 showSizeChanger 无效）
   const [pageSizeMy, setPageSizeMy] = useState(15);
   const [pageSizeReview, setPageSizeReview] = useState(15);
+  const [pageSizePaid, setPageSizePaid] = useState(15);
   // 表格体滚动高度（动态测量，使横向滚动条固定在窗口底部）
   const [tableScrollY, setTableScrollY] = useState<number | string>('calc(100vh - 360px)');
   const tableWrapRef = useRef<HTMLDivElement>(null);
@@ -592,6 +597,157 @@ const ReimbursementPage: React.FC = () => {
       .sort((a, b) => (a.applicantName || '').localeCompare(b.applicantName || '')),
     [records, searchApplied]);
 
+  // 已报销清单：展示企业内全部完成支付的报销，按支付日期倒序排列
+  const paidRecords = useMemo(() =>
+    records.filter(r => r.status === 'paid')
+      .filter(r => {
+        if (searchApplied && !`${r.reimbursementNo}${r.title}${r.category}${r.applicantName}${r.description}${r.financeReviewer || ''}${r.payOperator || ''}`.toLowerCase().includes(searchApplied.toLowerCase())) return false;
+        if (dateRangeApplied) {
+          const d = r.payDate || r.applyDate || '';
+          if (d < dateRangeApplied[0] || d > dateRangeApplied[1]) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => `${b.payDate || ''}${b.updatedAt || ''}`.localeCompare(`${a.payDate || ''}${a.updatedAt || ''}`)),
+    [records, searchApplied, dateRangeApplied]);
+
+  // 支付人：新数据直接读取单据字段；历史数据依次从支付批次、原记账凭证的“出纳”回填
+  const resolvePayOperator = useCallback((r: ReimbursementRecord): string => {
+    if (r.payOperator) return r.payOperator;
+    const batch = payments.find(p => p.key === r.payBatchKey || (p.recordKeys || []).includes(r.key));
+    if (batch?.operator) return batch.operator;
+    try {
+      const books: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${getDataOwner()}`) || '[]');
+      return books.find((b: any) => b.key === `bk-reim-${r.key}`)?.cashier || '';
+    } catch {
+      return '';
+    }
+  }, [payments]);
+
+  // 报销统计分析：与顶部搜索及“申请日期”范围联动，排除已取消单据计算业务金额。
+  const reimbursementAnalytics = useMemo(() => {
+    const rows = records.filter(r => {
+      const haystack = `${r.reimbursementNo}${r.title}${r.category}${r.description}${r.applicantName}${r.department || ''}${r.financeReviewer || ''}${resolvePayOperator(r)}`;
+      if (searchApplied && !haystack.toLowerCase().includes(searchApplied.toLowerCase())) return false;
+      if (dateRangeApplied) {
+        const d = r.applyDate || '';
+        if (d < dateRangeApplied[0] || d > dateRangeApplied[1]) return false;
+      }
+      return true;
+    });
+    const validRows = rows.filter(r => r.status !== 'cancelled');
+    const paidRows = validRows.filter(r => r.status === 'paid');
+    const pendingPayRows = validRows.filter(r => r.status === 'approved' || r.status === 'pending_payment');
+    const pendingReviewRows = validRows.filter(r => r.status === 'pending_review');
+    const rejectedRows = validRows.filter(r => r.status === 'rejected');
+    const decidedRows = validRows.filter(r => ['approved', 'pending_payment', 'paid', 'rejected'].includes(r.status));
+    const approvedRows = decidedRows.filter(r => r.status !== 'rejected');
+    const sumAmount = (list: ReimbursementRecord[]) => list.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    const totalAmount = sumAmount(validRows);
+    const paidAmount = sumAmount(paidRows);
+    const pendingPayAmount = sumAmount(pendingPayRows);
+    const pendingReviewAmount = sumAmount(pendingReviewRows);
+    const rejectedAmount = sumAmount(rejectedRows);
+    const avgAmount = validRows.length ? totalAmount / validRows.length : 0;
+    const approvalRate = decidedRows.length ? approvedRows.length / decidedRows.length * 100 : 0;
+    const payDays = paidRows
+      .map(r => {
+        const apply = dayjs(r.applyDate);
+        const paid = dayjs(r.payDate);
+        return apply.isValid() && paid.isValid() ? paid.startOf('day').diff(apply.startOf('day'), 'day') : NaN;
+      })
+      .filter(v => Number.isFinite(v) && v >= 0);
+    const avgPayDays = payDays.length ? payDays.reduce((sum, v) => sum + v, 0) / payDays.length : 0;
+
+    type GroupStat = { name: string; count: number; amount: number; paidAmount: number; pendingAmount: number; rejectedCount: number };
+    const groupBy = (getKey: (r: ReimbursementRecord) => string): GroupStat[] => {
+      const map = new Map<string, GroupStat>();
+      validRows.forEach(r => {
+        const name = String(getKey(r) || '').trim() || '未分类';
+        const item = map.get(name) || { name, count: 0, amount: 0, paidAmount: 0, pendingAmount: 0, rejectedCount: 0 };
+        item.count += 1;
+        item.amount += Number(r.amount) || 0;
+        if (r.status === 'paid') item.paidAmount += Number(r.amount) || 0;
+        if (r.status === 'approved' || r.status === 'pending_payment') item.pendingAmount += Number(r.amount) || 0;
+        if (r.status === 'rejected') item.rejectedCount += 1;
+        map.set(name, item);
+      });
+      return Array.from(map.values()).sort((a, b) => b.amount - a.amount);
+    };
+
+    const categories = groupBy(r => r.category);
+    const departments = groupBy(r => resolveDept(r));
+    const applicants = groupBy(r => r.applicantName || r.applicant);
+    const reviewers = groupBy(r => r.financeReviewer || '')
+      .filter(r => r.name !== '未分类')
+      .map(r => ({ ...r, reviewCount: r.count, reviewAmount: r.amount }))
+      .sort((a, b) => b.reviewCount - a.reviewCount || b.reviewAmount - a.reviewAmount);
+    const payerMap = new Map<string, { name: string; count: number; amount: number }>();
+    paidRows.forEach(r => {
+      const name = resolvePayOperator(r) || '未记录';
+      const item = payerMap.get(name) || { name, count: 0, amount: 0 };
+      item.count += 1;
+      item.amount += Number(r.amount) || 0;
+      payerMap.set(name, item);
+    });
+    const payers = Array.from(payerMap.values()).sort((a, b) => b.amount - a.amount);
+
+    const monthMap = new Map<string, { key: string; applyCount: number; applyAmount: number; paidCount: number; paidAmount: number }>();
+    const ensureMonth = (key: string) => {
+      if (!monthMap.has(key)) monthMap.set(key, { key, applyCount: 0, applyAmount: 0, paidCount: 0, paidAmount: 0 });
+      return monthMap.get(key)!;
+    };
+    validRows.forEach(r => {
+      const applyDate = dayjs(r.applyDate);
+      if (!applyDate.isValid()) return;
+      const item = ensureMonth(applyDate.format('YYYY-MM'));
+      item.applyCount += 1;
+      item.applyAmount += Number(r.amount) || 0;
+      const paidDate = dayjs(r.payDate);
+      if (r.status === 'paid' && paidDate.isValid()) item.paidAmount += Number(r.amount) || 0;
+    });
+    paidRows.forEach(r => {
+      const paidDate = dayjs(r.payDate);
+      if (!paidDate.isValid()) return;
+      ensureMonth(paidDate.format('YYYY-MM')).paidCount += 1;
+    });
+    const monthly = Array.from(monthMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+
+    const statusOrder = ['pending_review', 'approved', 'pending_payment', 'paid', 'rejected', 'cancelled'];
+    const statuses = statusOrder.map(status => {
+      const list = rows.filter(r => r.status === status);
+      return {
+        status,
+        label: STATUS_MAP[status]?.text || status,
+        color: STATUS_MAP[status]?.color || 'default',
+        count: list.length,
+        amount: sumAmount(list),
+      };
+    });
+
+    return {
+      rows,
+      validRows,
+      paidRows,
+      totalAmount,
+      paidAmount,
+      pendingPayAmount,
+      pendingReviewAmount,
+      rejectedAmount,
+      avgAmount,
+      approvalRate,
+      avgPayDays,
+      categories,
+      departments,
+      applicants,
+      reviewers,
+      payers,
+      monthly,
+      statuses,
+      cancellationCount: rows.length - validRows.length,
+    };
+  }, [records, searchApplied, dateRangeApplied, resolveDept, resolvePayOperator]);
+
   // 汇总
   const stats = useMemo(() => {
     const myPending = records.filter(r => r.applicant === currentUser && r.status === 'pending_review').length;
@@ -775,6 +931,7 @@ const ReimbursementPage: React.FC = () => {
       payBankAccount: bank.name || bank.shortName || '',
       payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
       payScreenshots: [...payScreenshots],
+      payOperator: getDisplayName(),
       payRemark: payRemark.trim(),
       updatedAt: now,
     } : r));
@@ -868,6 +1025,7 @@ const ReimbursementPage: React.FC = () => {
         payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
         payScreenshots: [...batchScreenshots],
         payBatchKey: batchKey,
+        payOperator: batch.operator,
         payRemark: batchRemark.trim() || `合并支付 ${selectedRecs.length} 笔`,
         updatedAt: now,
       };
@@ -1145,6 +1303,32 @@ const ReimbursementPage: React.FC = () => {
     ) },
   ];
 
+  const paidColumns: ColumnsType<ReimbursementRecord> = [
+    { title: '序号', key: 'rowIndex', width: 50, align: 'center', render: (_v, _r, idx) => idx + 1 },
+    { title: '报销编号', dataIndex: 'reimbursementNo', key: 'reimbursementNo', width: 140, align: 'center', render: (v: string) => v ? <span style={{ fontFamily: 'monospace', fontSize: 12, color: '#1677ff' }}>{v}</span> : '—' },
+    { title: '支付日期', dataIndex: 'payDate', key: 'payDate', width: 100, align: 'center', render: (v: string) => v || '—' },
+    { title: '申请日期', dataIndex: 'applyDate', key: 'applyDate', width: 100, align: 'center' },
+    { title: '部门', dataIndex: 'department', key: 'department', width: 80, align: 'center', render: (_v: string, r: ReimbursementRecord) => {
+      const dept = resolveDept(r);
+      return dept ? <Tag color="blue">{dept}</Tag> : '—';
+    } },
+    { title: '申请人', dataIndex: 'applicantName', key: 'applicantName', width: 80, align: 'center' },
+    { title: '报销标题', dataIndex: 'title', key: 'title', width: 150, ellipsis: true, render: (v: string) => <Text strong>{v}</Text> },
+    { title: '费用分类', dataIndex: 'category', key: 'category', width: 85, align: 'center', render: (v: string) => <Tag>{v}</Tag> },
+    { title: '金额', dataIndex: 'amount', key: 'amount', width: 100, align: 'right', render: amountRender },
+    { title: '收款账户', key: 'recvAccount', width: 150, render: (_v: any, r: ReimbursementRecord) => recvAccountRender(r) },
+    { title: '审核操作人', dataIndex: 'financeReviewer', key: 'financeReviewer', width: 100, align: 'center', render: (v: string) => v || '—' },
+    { title: '支付操作人', key: 'payOperator', width: 100, align: 'center', render: (_v: any, r: ReimbursementRecord) => resolvePayOperator(r) || '—' },
+    { title: '支付账户', dataIndex: 'payBankAccount', key: 'payBankAccount', width: 160, render: (v: string, r: ReimbursementRecord) => (
+      v ? <div style={{ wordBreak: 'break-all' }}><div style={{ fontWeight: 500, fontSize: 12 }}>{v}</div><div style={{ fontSize: 11, color: '#888' }}>{r.payBankName}</div></div> : '—'
+    ) },
+    { title: '支付凭证', dataIndex: 'payScreenshots', key: 'payScreenshots', width: 100, align: 'center', render: (imgs: string[]) => receiptRender(imgs || []) },
+    { title: '费用说明', dataIndex: 'description', key: 'description', width: 160, ellipsis: true, render: (v: string) => v || '—' },
+    { title: '操作', key: 'action', width: 80, align: 'center', fixed: 'right', render: (_v, r: ReimbursementRecord) => (
+      <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => { setVoucherRecord(r); setVoucherVisible(true); }}>凭证</Button>
+    ) },
+  ];
+
   // 合并支付按申请人分组
   const applicantGroups = useMemo(() => {
     const groups: Record<string, ReimbursementRecord[]> = {};
@@ -1154,6 +1338,107 @@ const ReimbursementPage: React.FC = () => {
     });
     return groups;
   }, [paymentRecords]);
+
+  const analyticsMonthlyOption = useMemo(() => ({
+    color: [PRIMARY, '#13c2c2'],
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      valueFormatter: (value: number) => `¥${Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`,
+    },
+    legend: { top: 0, right: 8, data: ['申请金额', '已支付金额'] },
+    grid: { left: 54, right: 24, top: 42, bottom: 30 },
+    xAxis: { type: 'category', data: reimbursementAnalytics.monthly.map(m => m.key), axisTick: { alignWithLabel: true } },
+    yAxis: { type: 'value', axisLabel: { formatter: (value: number) => chartMoney(value) } },
+    series: [
+      {
+        name: '申请金额',
+        type: 'bar',
+        data: reimbursementAnalytics.monthly.map(m => m.applyAmount),
+        barMaxWidth: 38,
+        itemStyle: { borderRadius: [4, 4, 0, 0] },
+      },
+      {
+        name: '已支付金额',
+        type: 'line',
+        smooth: true,
+        symbolSize: 7,
+        data: reimbursementAnalytics.monthly.map(m => m.paidAmount),
+        lineStyle: { width: 3 },
+        areaStyle: { opacity: 0.08 },
+      },
+    ],
+  }), [reimbursementAnalytics.monthly]);
+
+  const analyticsCategoryOption = useMemo(() => ({
+    color: ['#1e4a7e', '#1677ff', '#13c2c2', '#52c41a', '#faad14', '#fa8c16', '#eb2f96', '#722ed1', '#8c8c8c'],
+    tooltip: {
+      trigger: 'item',
+      formatter: (params: any) => `${params.name}<br/>¥${Number(params.value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}（${params.percent}%）`,
+    },
+    legend: { type: 'scroll', bottom: 0, left: 'center', itemWidth: 10, itemHeight: 10 },
+    series: [{
+      name: '费用分类',
+      type: 'pie',
+      radius: ['34%', '63%'],
+      center: ['50%', '43%'],
+      avoidLabelOverlap: true,
+      itemStyle: { borderColor: '#fff', borderWidth: 2, borderRadius: 4 },
+      label: { show: false },
+      emphasis: { label: { show: true, fontSize: 13, fontWeight: 600, formatter: '{b}\n{d}%' } },
+      data: reimbursementAnalytics.categories.map(c => ({ name: c.name, value: c.amount })),
+    }],
+  }), [reimbursementAnalytics.categories]);
+
+  const analyticsDepartmentOption = useMemo(() => {
+    const data = reimbursementAnalytics.departments.slice(0, 10);
+    return {
+      color: ['#597ef7'],
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        valueFormatter: (value: number) => `¥${Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`,
+      },
+      grid: { left: 92, right: 28, top: 14, bottom: 24 },
+      xAxis: { type: 'value', axisLabel: { formatter: (value: number) => chartMoney(value) } },
+      yAxis: { type: 'category', inverse: true, data: data.map(d => d.name) },
+      series: [{
+        name: '申请金额',
+        type: 'bar',
+        data: data.map(d => d.amount),
+        barMaxWidth: 24,
+        itemStyle: { borderRadius: [0, 4, 4, 0] },
+        label: { show: true, position: 'right', formatter: (p: any) => `¥${chartMoney(Number(p.value || 0))}` },
+      }],
+    };
+  }, [reimbursementAnalytics.departments]);
+
+  const amountCell = (value: number) => (
+    <span style={{ fontFamily: 'monospace', color: PRIMARY, fontWeight: 600 }}>
+      ¥{Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}
+    </span>
+  );
+
+  const analyticsApplicantColumns: ColumnsType<any> = [
+    { title: '申请人', dataIndex: 'name', key: 'name', render: (v: string) => <Text strong>{v}</Text> },
+    { title: '笔数', dataIndex: 'count', key: 'count', width: 70, align: 'center' },
+    { title: '申请金额', dataIndex: 'amount', key: 'amount', align: 'right', render: amountCell },
+    { title: '已支付', dataIndex: 'paidAmount', key: 'paidAmount', align: 'right', render: amountCell },
+    { title: '待支付', dataIndex: 'pendingAmount', key: 'pendingAmount', align: 'right', render: amountCell },
+  ];
+
+  const analyticsReviewerColumns: ColumnsType<any> = [
+    { title: '审核操作人', dataIndex: 'name', key: 'name', render: (v: string) => <Text strong>{v}</Text> },
+    { title: '审核笔数', dataIndex: 'reviewCount', key: 'reviewCount', width: 90, align: 'center' },
+    { title: '审核金额', dataIndex: 'reviewAmount', key: 'reviewAmount', align: 'right', render: amountCell },
+    { title: '驳回笔数', dataIndex: 'rejectedCount', key: 'rejectedCount', width: 90, align: 'center', render: (v: number) => v ? <Tag color="red">{v}</Tag> : '—' },
+  ];
+
+  const analyticsPayerColumns: ColumnsType<any> = [
+    { title: '支付操作人', dataIndex: 'name', key: 'name', render: (v: string) => <Text strong>{v}</Text> },
+    { title: '支付笔数', dataIndex: 'count', key: 'count', width: 100, align: 'center' },
+    { title: '支付金额', dataIndex: 'amount', key: 'amount', align: 'right', render: amountCell },
+  ];
 
   return (
     <div ref={tableWrapRef} style={{ padding: 16, height: '100%', overflowY: 'auto', overflowX: 'hidden' }}>
@@ -1371,6 +1656,215 @@ const ReimbursementPage: React.FC = () => {
                     </>
                   ) : (
                     <Empty description="您不是该模块的负责人，无法操作此页面" />
+                  )}
+                </div>
+              ),
+            },
+            {
+              key: 'paid',
+              label: <span><CheckCircleOutlined /> 已报销清单</span>,
+              children: (
+                <div>
+                  <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Text type="secondary">全部已完成支付的报销记录，可查看审核人、支付人及支付凭证。</Text>
+                    <Space size={16}>
+                      <Text>共 <Text strong>{paidRecords.length}</Text> 笔</Text>
+                      <Text>合计 <Text strong style={{ color: PRIMARY, fontFamily: 'monospace' }}>
+                        ¥{paidRecords.reduce((s, r) => s + r.amount, 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}
+                      </Text></Text>
+                    </Space>
+                  </div>
+                  <Table
+                    bordered
+                    size="small"
+                    rowKey="key"
+                    scroll={{ x: 1740, y: tableScrollY }}
+                    dataSource={paidRecords}
+                    columns={paidColumns}
+                    pagination={{ pageSize: pageSizePaid, showSizeChanger: true, showTotal: t => `共 ${t} 条`, onShowSizeChange: (_c, s) => setPageSizePaid(s) }}
+                    locale={{ emptyText: <Empty description="暂无已完成支付的报销" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+                  />
+                </div>
+              ),
+            },
+            {
+              key: 'analytics',
+              label: <span><BarChartOutlined /> 报销统计分析</span>,
+              children: (
+                <div>
+                  <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div>
+                      <Text strong style={{ fontSize: 16 }}>报销数据看板</Text>
+                      <div style={{ marginTop: 2, fontSize: 12, color: '#8c8c8c' }}>
+                        统计范围与上方搜索条件一致，日期筛选按“申请日期”计算；已取消单据不计入金额分析。
+                      </div>
+                    </div>
+                    <Tag color="blue">筛选命中 {reimbursementAnalytics.rows.length} 笔</Tag>
+                  </div>
+
+                  {reimbursementAnalytics.rows.length === 0 ? (
+                    <Empty description="当前筛选条件下暂无报销数据" />
+                  ) : (
+                    <>
+                      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+                        <Col xs={24} sm={12} xl={6}>
+                          <Card size="small" style={{ background: '#f0f5ff', borderColor: '#adc6ff' }}>
+                            <Statistic title="有效报销笔数" value={reimbursementAnalytics.validRows.length} suffix="笔"
+                              valueStyle={{ color: PRIMARY, fontSize: 24 }} />
+                            <div style={{ marginTop: 4, fontSize: 12, color: '#8c8c8c' }}>
+                              另有 {reimbursementAnalytics.cancellationCount} 笔已取消
+                            </div>
+                          </Card>
+                        </Col>
+                        <Col xs={24} sm={12} xl={6}>
+                          <Card size="small" style={{ background: '#f6ffed', borderColor: '#b7eb8f' }}>
+                            <Statistic title="申请报销总额" value={reimbursementAnalytics.totalAmount} precision={2}
+                              prefix="¥" valueStyle={{ color: '#389e0d', fontSize: 24 }} />
+                            <div style={{ marginTop: 4, fontSize: 12, color: '#8c8c8c' }}>不含已取消申请</div>
+                          </Card>
+                        </Col>
+                        <Col xs={24} sm={12} xl={6}>
+                          <Card size="small" style={{ background: '#f0f5ff', borderColor: '#91caff' }}>
+                            <Statistic title="已完成支付金额" value={reimbursementAnalytics.paidAmount} precision={2}
+                              prefix="¥" valueStyle={{ color: '#1677ff', fontSize: 24 }} />
+                            <div style={{ marginTop: 4, fontSize: 12, color: '#8c8c8c' }}>
+                              {reimbursementAnalytics.paidRows.length} 笔 · 支付率 {reimbursementAnalytics.totalAmount ? (reimbursementAnalytics.paidAmount / reimbursementAnalytics.totalAmount * 100).toFixed(1) : '0.0'}%
+                            </div>
+                          </Card>
+                        </Col>
+                        <Col xs={24} sm={12} xl={6}>
+                          <Card size="small" style={{ background: '#fffbe6', borderColor: '#ffe58f' }}>
+                            <Statistic title="待支付金额" value={reimbursementAnalytics.pendingPayAmount} precision={2}
+                              prefix="¥" valueStyle={{ color: '#d48806', fontSize: 24 }} />
+                            <div style={{ marginTop: 4, fontSize: 12, color: '#8c8c8c' }}>
+                              待审核金额 ¥{reimbursementAnalytics.pendingReviewAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}
+                            </div>
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      <Card size="small" style={{ marginBottom: 12 }}>
+                        <Row gutter={[16, 12]}>
+                          <Col xs={12} xl={6}>
+                            <Statistic title="平均单笔金额" value={reimbursementAnalytics.avgAmount} precision={2} prefix="¥"
+                              valueStyle={{ fontSize: 20, color: PRIMARY }} />
+                          </Col>
+                          <Col xs={12} xl={6}>
+                            <Statistic title="审核通过率" value={reimbursementAnalytics.approvalRate} precision={1} suffix="%"
+                              valueStyle={{ fontSize: 20, color: '#52c41a' }} />
+                          </Col>
+                          <Col xs={12} xl={6}>
+                            <Statistic title="平均支付周期" value={reimbursementAnalytics.avgPayDays} precision={1} suffix="天"
+                              valueStyle={{ fontSize: 20, color: '#1677ff' }} />
+                          </Col>
+                          <Col xs={12} xl={6}>
+                            <Statistic title="驳回金额" value={reimbursementAnalytics.rejectedAmount} precision={2} prefix="¥"
+                              valueStyle={{ fontSize: 20, color: '#ff4d4f' }} />
+                          </Col>
+                        </Row>
+                      </Card>
+
+                      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+                        <Col xs={24} xl={16}>
+                          <Card size="small" title="月度报销趋势" extra={<Text type="secondary" style={{ fontSize: 12 }}>按申请月份统计</Text>}>
+                            <React.Suspense fallback={<div style={{ height: 320 }} />}>
+                              <EChartsLite option={analyticsMonthlyOption} style={{ height: 320 }} />
+                            </React.Suspense>
+                          </Card>
+                        </Col>
+                        <Col xs={24} xl={8}>
+                          <Card size="small" title="费用分类占比">
+                            {reimbursementAnalytics.categories.length > 0 ? (
+                              <React.Suspense fallback={<div style={{ height: 320 }} />}>
+                                <EChartsLite option={analyticsCategoryOption} style={{ height: 320 }} />
+                              </React.Suspense>
+                            ) : <Empty description="暂无分类数据" />}
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+                        <Col xs={24} xl={12}>
+                          <Card size="small" title="部门报销金额排行" extra={<Text type="secondary" style={{ fontSize: 12 }}>前 10 个部门</Text>}>
+                            {reimbursementAnalytics.departments.length > 0 ? (
+                              <React.Suspense fallback={<div style={{ height: 300 }} />}>
+                                <EChartsLite option={analyticsDepartmentOption} style={{ height: 300 }} />
+                              </React.Suspense>
+                            ) : <Empty description="暂无部门数据" />}
+                          </Card>
+                        </Col>
+                        <Col xs={24} xl={12}>
+                          <Card size="small" title="流程状态分布">
+                            <div style={{ height: 300, overflowY: 'auto', paddingRight: 4 }}>
+                              {reimbursementAnalytics.statuses.map(item => {
+                                const percent = reimbursementAnalytics.rows.length ? item.count / reimbursementAnalytics.rows.length * 100 : 0;
+                                const strokeColor = item.status === 'paid' ? '#52c41a'
+                                  : item.status === 'rejected' ? '#ff4d4f'
+                                    : item.status === 'pending_review' ? '#faad14'
+                                      : item.status === 'cancelled' ? '#bfbfbf'
+                                        : '#1677ff';
+                                return (
+                                  <div key={item.status} style={{ marginBottom: 14 }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                                      <Space size={8}>
+                                        <Tag color={item.color}>{item.label}</Tag>
+                                        <Text strong>{item.count} 笔</Text>
+                                      </Space>
+                                      <Text type="secondary" style={{ fontSize: 12 }}>
+                                        ¥{item.amount.toLocaleString('zh-CN', { minimumFractionDigits: 2 })} · {percent.toFixed(1)}%
+                                      </Text>
+                                    </div>
+                                    <Progress percent={percent} showInfo={false} strokeColor={strokeColor} size="small" />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </Card>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={[12, 12]}>
+                        <Col xs={24} xl={8}>
+                          <Card size="small" title="申请人报销排行">
+                            <Table
+                              size="small"
+                              rowKey="name"
+                              scroll={{ x: 520 }}
+                              dataSource={reimbursementAnalytics.applicants.slice(0, 8)}
+                              columns={analyticsApplicantColumns}
+                              pagination={false}
+                              locale={{ emptyText: <Empty description="暂无申请人数据" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={24} xl={8}>
+                          <Card size="small" title="审核操作工作量">
+                            <Table
+                              size="small"
+                              rowKey="name"
+                              scroll={{ x: 480 }}
+                              dataSource={reimbursementAnalytics.reviewers.slice(0, 8)}
+                              columns={analyticsReviewerColumns}
+                              pagination={false}
+                              locale={{ emptyText: <Empty description="暂无审核人数据" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+                            />
+                          </Card>
+                        </Col>
+                        <Col xs={24} xl={8}>
+                          <Card size="small" title="支付操作工作量">
+                            <Table
+                              size="small"
+                              rowKey="name"
+                              scroll={{ x: 420 }}
+                              dataSource={reimbursementAnalytics.payers.slice(0, 8)}
+                              columns={analyticsPayerColumns}
+                              pagination={false}
+                              locale={{ emptyText: <Empty description="暂无支付人数据" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
+                            />
+                          </Card>
+                        </Col>
+                      </Row>
+                    </>
                   )}
                 </div>
               ),
@@ -1840,7 +2334,7 @@ const ReimbursementPage: React.FC = () => {
               <div class="footer">
                 <div><div class="stamp">制单人：${escapeHtml(getDisplayName())}</div></div>
                 <div><div class="stamp">审核人：${escapeHtml(r.financeReviewer || '—')}</div></div>
-                <div><div class="stamp">出纳：${r.status === 'paid' ? escapeHtml(getDisplayName()) : '—'}</div></div>
+                <div><div class="stamp">支付操作人：${r.status === 'paid' ? escapeHtml(resolvePayOperator(r) || '—') : '—'}</div></div>
               </div>
             </body></html>`);
             w.document.close();
@@ -1961,8 +2455,8 @@ const ReimbursementPage: React.FC = () => {
                   <div style={{ fontWeight: 600, color: PRIMARY }}>{r.financeReviewer || '—'}</div>
                 </div>
                 <div style={{ borderTop: '1px solid #d9d9d9', paddingTop: 8, minWidth: 120 }}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>出纳</Text>
-                  <div style={{ fontWeight: 600, color: PRIMARY }}>{r.status === 'paid' ? getDisplayName() : '—'}</div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>支付操作人</Text>
+                  <div style={{ fontWeight: 600, color: PRIMARY }}>{r.status === 'paid' ? resolvePayOperator(r) || '—' : '—'}</div>
                 </div>
               </div>
             </div>

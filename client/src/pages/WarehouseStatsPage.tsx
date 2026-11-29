@@ -21,6 +21,11 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { saveDataset, loadDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
+import {
+  hydrateWarehouseOrderLabels,
+  queueWarehouseOrderLabelSave,
+  WarehouseOrderLabelRecord,
+} from '../utils/warehouseOrderLabelApi';
 
 // 表格贴底样式注入
 const STICKY_BOTTOM_STYLE = `
@@ -97,7 +102,27 @@ const writeOL = (owner: string, list: OrderLabelRecord[]): void => {
   if (json.length < 2000000) {
     try { localStorage.setItem(_olKey(owner), json); } catch { /* localStorage 超限忽略，IndexedDB 已保存 */ }
   }
+  queueWarehouseOrderLabelSave(owner, list as WarehouseOrderLabelRecord[]);
   window.dispatchEvent(new Event('ol-changed'));
+};
+
+const hydrateOL = async (owner: string): Promise<OrderLabelRecord[]> => {
+  try {
+    const list = await hydrateWarehouseOrderLabels(owner) as OrderLabelRecord[];
+    _olCache = { owner, list };
+    window.dispatchEvent(new Event('ol-changed'));
+    return list;
+  } catch {
+    const mirror = await loadDataset(_olKey(owner)).catch(() => undefined);
+    if (mirror?.json) {
+      try {
+        const list = JSON.parse(mirror.json) as OrderLabelRecord[];
+        _olCache = { owner, list };
+        return list;
+      } catch { /* ignore */ }
+    }
+    return readOLSync(owner);
+  }
 };
 const genKey = (p: string) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const todayIso = () => dayjs().format('YYYY-MM-DD');
@@ -287,16 +312,10 @@ const StockTab: React.FC = () => {
   }, [packGroups]);
 
   const handleBatchUpdate = async (type: 'packer' | 'foreignTeam' | 'wages' | 'material' | 'compare' | 'urgentDedup' | 'all') => {
-    // 每次强制从 IndexedDB 加载最新导入数据源（解决缓存过时 + localStorage 超限场景）
+    // 每次从服务端记录级真表加载最新导入数据源
     let olList: OrderLabelRecord[] = [];
     try {
-      const ds = await loadDataset(_olKey(owner));
-      if (ds?.json) {
-        try {
-          const list = JSON.parse(ds.json) as OrderLabelRecord[];
-          if (list.length > 0) { _olCache = { owner, list }; olList = list; }
-        } catch { /* ignore */ }
-      }
+      olList = await hydrateOL(owner);
     } catch { /* ignore */ }
     if (!olList.length) olList = readOLSync(owner);
     if (type === 'compare') {
@@ -1063,16 +1082,10 @@ const UrgentTab: React.FC = () => {
   const teamRateMap = useMemo(() => { const m: Record<string, number> = {}; wageRates.forEach(w => { if (w.teamRate) m[w.material] = w.teamRate; }); return m; }, [wageRates]);
   const groupMap = useMemo(() => { const m: Record<string, PackGroup> = {}; packGroups.forEach(g => { if (g.inspector) m[g.inspector] = g; }); return m; }, [packGroups]);
   const handleBatchUpdate = async (type: 'packer' | 'foreignTeam' | 'wages' | 'material' | 'compare' | 'urgentDedup' | 'all') => {
-    // 每次强制从 IndexedDB 加载最新导入数据源
+    // 每次从服务端记录级真表加载最新导入数据源
     let olList: OrderLabelRecord[] = [];
     try {
-      const ds = await loadDataset(_olKey(owner));
-      if (ds?.json) {
-        try {
-          const list = JSON.parse(ds.json) as OrderLabelRecord[];
-          if (list.length > 0) { _olCache = { owner, list }; olList = list; }
-        } catch { /* ignore */ }
-      }
+      olList = await hydrateOL(owner);
     } catch { /* ignore */ }
     if (!olList.length) olList = readOLSync(owner);
     const keys = selectAllFiltered ? filtered.map(r => r.key) : selectedRowKeys;
@@ -1785,16 +1798,9 @@ const OrderLabelTab: React.FC = () => {
   const owner = getDataOwner(); const sk = SK(owner);
   const { wrapColumns: wrapOLCols } = useResizableColumns<any>(`colWidths_ws_ol_${owner}`);
   const [records, setRecords] = useState<OrderLabelRecord[]>(() => readOLSync(owner));
-  // 从 IndexedDB 加载最新数据（解决 localStorage 5MB 限制）
+  // 从服务端记录级真表加载最新数据（旧 JSON 会在首次请求时自动迁移）
   useEffect(() => {
-    loadDataset(_olKey(owner)).then(ds => {
-      if (ds?.json) {
-        try {
-          const list = JSON.parse(ds.json) as OrderLabelRecord[];
-          if (list.length > 0) { _olCache = { owner, list }; setRecords(list); window.dispatchEvent(new Event('ol-changed')); }
-        } catch { /* ignore */ }
-      }
-    });
+    void hydrateOL(owner).then(setRecords);
   }, [owner]);
   const [visible, setVisible] = useState(false); const [editing, setEditing] = useState<OrderLabelRecord | null>(null); const [form] = Form.useForm();
   // 搜索字段拆分
@@ -1947,7 +1953,7 @@ const OrderLabelTab: React.FC = () => {
   };
   // 查询按钮处理
   const handleQuery = () => {
-    reloadAfterPull(() => setRecords(readOLSync(owner))); // 查询时自动刷新表单数据（本地+服务端拉取）
+    void hydrateOL(owner).then(setRecords);
     setAppliedOrderNo(searchOrderNo.trim());
     setAppliedLabel(searchLabel.trim());
     setAppliedStyleNo(searchStyleNo.trim());
@@ -2055,7 +2061,7 @@ const OrderLabelTab: React.FC = () => {
           <Button icon={<FileExcelOutlined />} onClick={handleExport}>导出Excel</Button>
         </Tooltip>
         <Tooltip title="重新从存储中加载最新数据">
-          <Button icon={<ReloadOutlined />} onClick={() => { loadDataset(_olKey(owner)).then(ds => { if (ds?.json) { try { const list = JSON.parse(ds.json) as OrderLabelRecord[]; _olCache = { owner, list }; setRecords(list); message.success(`已刷新，共 ${list.length} 条`); } catch { setRecords(readOLSync(owner)); } } else { setRecords(readOLSync(owner)); } }); }}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={() => { void hydrateOL(owner).then(list => { setRecords(list); message.success(`已刷新，共 ${list.length} 条`); }); }}>刷新</Button>
         </Tooltip>
         {(selectAllFiltered || selectedRowKeys.length > 0) && (
           <Popconfirm title={`确定删除选中的 ${selectAllFiltered ? filtered.length : selectedRowKeys.length} 条记录吗？`} onConfirm={handleBatchDelete} okText="删除" cancelText="取消">
@@ -2648,6 +2654,9 @@ const WarehouseStatsPage: React.FC = () => {
       return raw?.editManagers || [];
     } catch { return []; }
   });
+  useEffect(() => {
+    void hydrateOL(owner);
+  }, [owner]);
   const [managersVisible, setManagersVisible] = useState(false);
   const [draftView, setDraftView] = useState<string[]>([]);
   const [draftEdit, setDraftEdit] = useState<string[]>([]);
