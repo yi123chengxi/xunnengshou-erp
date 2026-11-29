@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, InputNumber, DatePicker, Space, Tag, message, Row, Col, Statistic, Tooltip, Alert, Divider, Select,
 } from 'antd';
@@ -241,6 +241,45 @@ const SalaryPage: React.FC = () => {
     const netTotal = monthRecords.reduce((s, r) => s + r.netPay, 0);
     return { grossTotal, deductTotal, netTotal, count: monthRecords.length };
   }, [monthRecords]);
+
+  // 表体内部滚动 + 右下角分页：内容区(Content)为固定高度 overflow:hidden，
+  // 表体不定高就会被裁掉、分页也会被顶出可视区，故按卡片真实底边实测可用高度
+  const tableCardRef = useRef<HTMLDivElement>(null);
+  const [tableScrollY, setTableScrollY] = useState(360);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+
+  // 切月份后回到第一页，避免停在不存在的页码上显示空表
+  useEffect(() => { setPage(1); }, [monthStr]);
+
+  useEffect(() => {
+    const measure = () => {
+      const card = tableCardRef.current;
+      if (!card) return;
+      const cardRect = card.getBoundingClientRect();
+      // 固定表头底边恒定，不受行数影响；测不到时回退卡片顶边 + 表头估高
+      const thead = card.querySelector('.ant-table-thead') as HTMLElement | null;
+      const bodyTop = thead ? thead.getBoundingClientRect().bottom : cardRect.top + 48;
+      // 分页器实测高度（未渲染时按默认 32）+ 上下外边距与横向滚动条预留
+      const pag = card.querySelector('.ant-pagination') as HTMLElement | null;
+      const reserve = (pag ? pag.getBoundingClientRect().height : 32) + 36;
+      const next = Math.max(120, Math.round(cardRect.bottom - bodyTop - reserve));
+      setTableScrollY(prev => (Math.abs(prev - next) > 1 ? next : prev));
+    };
+    measure();
+    const timer = window.setTimeout(measure, 120);
+    window.addEventListener('resize', measure);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => measure());
+      ro.observe(document.body);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('resize', measure);
+      ro?.disconnect();
+    };
+  }, [pageSize]);
 
   // 加载员工档案（用于显示银行信息）
   const profiles = useMemo((): EmployeeProfile[] => {
@@ -530,8 +569,8 @@ const SalaryPage: React.FC = () => {
   ], []);
 
   return (
-    <div>
-      <div style={{ background: `linear-gradient(135deg, ${PRIMARY} 0%, #2d5a8e 100%)`, color: '#fff', padding: '20px 28px', borderRadius: 12, marginBottom: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+      <div style={{ background: `linear-gradient(135deg, ${PRIMARY} 0%, #2d5a8e 100%)`, color: '#fff', padding: '20px 28px', borderRadius: 12, marginBottom: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
         <div>
           <div style={{ fontSize: 18, fontWeight: 600 }}><DollarOutlined style={{ marginRight: 8 }} />工资计算</div>
           <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)', marginTop: 4 }}>联动考勤数据自动计算工资</div>
@@ -544,7 +583,7 @@ const SalaryPage: React.FC = () => {
       </div>
 
       {/* 月份选择 + 统计 */}
-      <Card bodyStyle={{ padding: '12px 16px' }} style={{ marginBottom: 16 }}>
+      <Card bodyStyle={{ padding: '12px 16px' }} style={{ marginBottom: 16, flexShrink: 0 }}>
         <Row align="middle" gutter={16}>
           <Col>
             <Space>
@@ -566,17 +605,27 @@ const SalaryPage: React.FC = () => {
         </Row>
       </Card>
 
-      <Card bodyStyle={{ padding: 0 }}>
-        <Table<SalaryRecord>
-          columns={columns}
-          dataSource={monthRecords}
-          rowKey="key"
-          pagination={false}
-          bordered
-          size="middle"
-          scroll={{ x: 1500 }}
-        />
-      </Card>
+      <div ref={tableCardRef} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+        <Card bodyStyle={{ padding: 0 }} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+          <Table<SalaryRecord>
+            columns={columns}
+            dataSource={monthRecords}
+            rowKey="key"
+            bordered
+            size="middle"
+            scroll={{ x: 1500, y: tableScrollY }}
+            pagination={{
+              current: page,
+              pageSize,
+              showSizeChanger: true,
+              pageSizeOptions: ['10', '20', '50', '100'],
+              showTotal: (total, range) => `第 ${range[0]}-${range[1]} 条 / 共 ${total} 条`,
+              position: ['bottomRight'],
+              onChange: (p, ps) => { setPage(p); setPageSize(ps); },
+            }}
+          />
+        </Card>
+      </div>
 
       {/* 扣款规则设置弹窗 */}
       <Modal title="考勤扣款规则设置" open={rulesVisible} onOk={saveRules} onCancel={() => setRulesVisible(false)} okText="保存" cancelText="取消" width={600}>
