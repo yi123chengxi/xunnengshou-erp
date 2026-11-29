@@ -65,6 +65,11 @@ jobs:
           npm ci
           npm run build
 
+      - name: 服务端安全回归测试
+        run: |
+          cd server
+          npm test
+
       - name: 安装前端依赖
         # 必须先装依赖：门禁要用的 tsc 与 react-scripts 均来自 client/node_modules，
         # 全新 runner 上无 node_modules 时 npx 会拉到同名废弃占位包并非法退出
@@ -124,6 +129,18 @@ jobs:
         if: steps.build_fe.outcome == 'failure'
         run: exit 1
 
+      - name: 安装并构建微信小程序
+        run: |
+          cd miniprogram
+          npm ci
+          npm run build:weapp
+
+      - name: 安装并构建打印客户端
+        run: |
+          cd print-client
+          npm ci
+          npm run build
+
       - name: 打包部署物
         run: |
           rm -rf pkg
@@ -159,12 +176,6 @@ jobs:
           path: factory-deploy.tar.gz
           retention-days: 7
 
-      - name: 部署 SSH 公钥到服务器
-        if: ${{ env.SERVER_HOST != '' && env.SERVER_PASSWORD != '' }}
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
-          sshpass -p "$SERVER_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${SERVER_HOST} "mkdir -p ~/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMk0RUL8zD0PN3pcUPAXRMETNreo/8nS1ZukI169ZmSv administrator@WIN-05FCNDG4A1L' >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
-      
       - name: 部署到阿里云 ECS
         if: ${{ env.SERVER_HOST != '' && env.SERVER_PASSWORD != '' }}
         run: |

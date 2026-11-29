@@ -2,6 +2,8 @@
 
 一套面向中小型制造企业的生产管理系统，涵盖产品管理、销售订单、采购、生产、库存、财务等核心业务流程。
 
+架构边界、数据源约束和后续迁移顺序见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
 ## 技术栈
 
 ### 前端（client）
@@ -15,7 +17,7 @@
 ### 后端（server）
 - Node.js + Express
 - TypeScript
-- SQLite（better-sqlite3）
+- SQLite（better-sqlite3，默认/单机部署）或 MySQL（集中式部署）
 - JWT 身份认证
 - WebSocket（ws）
 - 阿里云短信服务
@@ -26,11 +28,16 @@
 - 自动更新（electron-updater）
 - 热敏标签打印
 
+### 微信小程序（miniprogram）
+- Taro 4 + React + TypeScript
+- 与 Web 端共用服务端账号、权限和业务接口
+
 ## 项目结构
 
 ```
 ├── client/          # 前端 React 应用
 ├── server/          # 后端 Express 服务
+├── miniprogram/     # 微信小程序
 ├── print-client/    # Electron 打印客户端
 └── README.md
 ```
@@ -38,13 +45,13 @@
 ## 本地开发
 
 ### 环境要求
-- Node.js >= 16
+- Node.js 20.x（CI 与部署脚本使用该版本）
 - npm 或 yarn
 
 ### 启动前端
 ```bash
 cd client
-npm install
+npm ci
 npm start
 ```
 访问 http://localhost:3000
@@ -52,7 +59,7 @@ npm start
 ### 启动后端
 ```bash
 cd server
-npm install
+npm ci
 cp .env.example .env  # 复制并修改环境变量
 npm run dev
 ```
@@ -61,7 +68,7 @@ npm run dev
 ### 启动打印客户端
 ```bash
 cd print-client
-npm install
+npm ci
 npm start
 ```
 
@@ -105,9 +112,13 @@ cd factory-management
 #### 3. 配置后端
 ```bash
 cd server
-sudo npm install --production
+sudo npm ci
 sudo cp .env.example .env
 sudo nano .env  # 修改为实际配置
+
+# 构建完成后再裁剪，避免 devDependencies 中的 TypeScript 被提前删除
+sudo npm run build
+sudo npm prune --omit=dev
 ```
 
 **关键配置项**：
@@ -118,7 +129,7 @@ sudo nano .env  # 修改为实际配置
 #### 4. 构建前端
 ```bash
 cd ../client
-sudo npm install
+sudo npm ci
 sudo npm run build
 ```
 
@@ -213,19 +224,37 @@ chmod +x deploy.sh
 sudo ./deploy.sh
 ```
 
-## 后期迁移（SQLite → MySQL）
+## 数据库驱动
 
-当用户规模增长到 50+ 人时，可考虑迁移到 MySQL：
+服务端通过 `DB_DRIVER` 选择数据库：
 
-1. **安装 MySQL**：`sudo apt install mysql-server`
-2. **修改配置**：`server/.env` 中启用 MySQL 配置
-3. **数据迁移**：使用 `server/src/database/migrate.ts` 脚本
-4. **预计工期**：7-9 天（前端零改动）
+- `DB_DRIVER=sqlite`：默认模式，数据库文件为 `server/data/factory.db`；
+- `DB_DRIVER=mysql`：使用 `DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME`。
+
+不要在未执行数据迁移和恢复演练的情况下直接切换生产驱动。SQLite 与 MySQL 应使用同一套表结构和同一份业务验证数据。
 
 ## 常见问题
 
 ### Q: 如何备份数据？
-A: SQLite 数据库文件位于 `server/data/factory.db`，定期备份此文件即可。
+A: 使用 `server/scripts/backup-runtime.js`。SQLite 模式会调用在线备份 API，MySQL 模式使用 `mysqldump`，同时备份上传文件、写兜底目录和上一版运行代码/前端构建。
+
+```bash
+cd server
+node scripts/backup-runtime.js \
+  --app-dir "$(pwd)" \
+  --output "/var/backups/factory-management/$(date +%Y%m%d-%H%M%S)"
+```
+
+`server-update.sh` 会在发布前自动执行该备份；备份失败会中止发布。备份目录中不保存 `.env`，生产凭据应使用独立密钥管理系统。
+
+部署依赖安装失败、Nginx 重载失败、readiness/liveness 自检失败时，脚本会从 `previous-release.tar.gz` 自动恢复上一版代码、前端构建和旧 `node_modules`。数据库备份用于数据恢复，不会自动覆盖线上数据库；如代码已回滚但数据探针仍失败，应按 `manifest.json` 检查数据库和依赖服务。
+
+### Q: 健康检查应该看哪个接口？
+
+- `/api/health`：liveness，只表示 Node 进程能响应；
+- `/api/ready`：readiness，会执行真实数据库查询，数据库不可用时返回 HTTP 503。
+
+部署、负载均衡和外部监控应使用 `/api/ready`，不要只看 `/api/health`。
 
 ### Q: 如何查看日志？
 A: `pm2 logs` 查看实时日志，`pm2 logs --lines 100` 查看最近 100 行。

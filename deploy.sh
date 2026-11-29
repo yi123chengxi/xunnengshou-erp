@@ -144,8 +144,8 @@ setup_backend() {
     log_info "配置后端服务..."
     cd "$APP_DIR/server"
     
-    # 安装依赖
-    sudo -u $SUDO_USER npm install --production
+    # 构建 TypeScript 需要 devDependencies；构建完成后再裁剪为生产依赖。
+    sudo -u $SUDO_USER npm ci
     
     # 配置环境变量
     if [ ! -f .env ]; then
@@ -158,6 +158,7 @@ setup_backend() {
     log_info "编译 TypeScript..."
     cd "$APP_DIR/server"
     sudo -u $SUDO_USER npm run build
+    sudo -u $SUDO_USER npm prune --omit=dev
     
     log_info "后端配置完成"
 }
@@ -170,7 +171,7 @@ setup_frontend() {
     cd "$APP_DIR/client"
     
     # 安装依赖
-    sudo -u $SUDO_USER npm install
+    sudo -u $SUDO_USER npm ci
     
     # 构建生产版本
     sudo -u $SUDO_USER npm run build
