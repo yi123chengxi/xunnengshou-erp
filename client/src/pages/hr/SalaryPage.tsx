@@ -7,6 +7,7 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { getPfx } from '../../utils/devStore';
 import { loadResignations, paidDaysInMonth, isUnpaidDay } from './resignationStore';
+import { loadAddedSet } from './addedEmployeesStore';
 import { useDatasetSyncReload, applyIfChanged } from '../../utils/useDatasetSyncReload';
 
 const PRIMARY = '#1e4a7e';
@@ -327,12 +328,13 @@ const SalaryPage: React.FC = () => {
   const handleGenerate = useCallback(() => {
     // 离职/复职记录：工资截断口径——离职日期当天仍计薪，(离职, 复职) 开区间不计薪
     const resignations = loadResignations();
+    const addedSet = loadAddedSet();
     const accounts = (() => {
       try {
         const raw = localStorage.getItem(getAccountsKey());
-        // 与考勤打卡/补卡/统计同口径：全部在职账号（含主账号）均作为员工参与工资计算；
+        // 与考勤打卡/补卡/统计同口径：仅已添加到员工档案的账号（含管理员主账号）参与工资计算；
         // 已离职（停用）账号若当月仍有计薪天（离职日在当月内）也参与，离职次月起自动排除
-        if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) return arr.filter((a: any) => a.status === 'normal' || paidDaysInMonth(resignations, a.username, monthStr) > 0); }
+        if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) return arr.filter((a: any) => addedSet.has(a.username) && (a.status === 'normal' || paidDaysInMonth(resignations, a.username, monthStr) > 0)); }
       } catch { /* ignore */ }
       return [];
     })();
@@ -366,7 +368,7 @@ const SalaryPage: React.FC = () => {
       return [];
     })();
 
-    if (accounts.length === 0) { message.warning('暂无在职员工，请先在账号管理中添加账号'); return; }
+    if (accounts.length === 0) { message.warning('暂无可计算工资的员工，请先在员工档案中点击“添加员工”'); return; }
 
     // 查找员工所属班次
     const findShiftForEmployee = (username: string, userGroup: string) => {

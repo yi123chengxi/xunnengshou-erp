@@ -8,6 +8,7 @@ import dayjs from 'dayjs';
 import {
   ResignationRecord, loadResignations, saveResignations, applyDueResignations, setAccountStatus, resignStateOf, RESIGN_REASONS,
 } from './resignationStore';
+import { loadAddedSet, addEmployees } from './addedEmployeesStore';
 import { useDatasetSyncReload, applyIfChanged } from '../../utils/useDatasetSyncReload';
 
 const PRIMARY = '#1e4a7e';
@@ -198,6 +199,9 @@ const EmployeePage: React.FC = () => {
   const [resignVisible, setResignVisible] = useState(false);
   const [resignTarget, setResignTarget] = useState<EmployeeView | null>(null);
   const [resignForm] = Form.useForm();
+  // 添加员工弹窗：候选为账号表中尚未添加的账号，多选后加入员工档案
+  const [addVisible, setAddVisible] = useState(false);
+  const [addSelected, setAddSelected] = useState<string[]>([]);
 
   // 同步落地/窗口重新可见时重读：员工列表由 accounts_ 实时映射，档案/离职/字段配置
   // 都是从落盘读一次就固定；不刷新的话另一端刚建的账号/补充的档案看不到，
@@ -242,24 +246,42 @@ const EmployeePage: React.FC = () => {
   }, []);
 
   // 动态组装员工列表：accounts（基础信息）+ profiles（HR信息）
+  // 仅展示「已添加」的账号（含被添加的管理员主账号）；未添加的账号不在员工档案中显示
   const employees: EmployeeView[] = useMemo(() => {
     const accounts = loadAccounts();
-    const subAccounts = accounts.filter((a: any) => a.accountType === '子账号');
-    return subAccounts.map((a: any) => {
-      const profile = profiles.find(p => p.username === a.username);
-      return {
-        username: a.username,
-        id: a.id || '-',
-        name: a.displayName || a.username,
-        department: a.group || '-',
-        role: roleMap[a.role] || a.role || '-',
-        hireDate: a.date || '-',
-        accountStatus: a.status || 'normal',
-        employeeStatus: a.status === 'disabled' ? '离职' as const : '在职' as const,
-        profile,
-      };
-    });
+    const addedSet = loadAddedSet();
+    return accounts
+      .filter((a: any) => a.username && addedSet.has(a.username))
+      .map((a: any) => {
+        const profile = profiles.find(p => p.username === a.username);
+        return {
+          username: a.username,
+          id: a.id || '-',
+          name: a.displayName || a.username,
+          department: a.group || '-',
+          role: roleMap[a.role] || a.role || (a.accountType === '主账号' ? '管理员' : '-'),
+          hireDate: a.date || '-',
+          accountStatus: a.status || 'normal',
+          employeeStatus: a.status === 'disabled' ? '离职' as const : '在职' as const,
+          profile,
+        };
+      });
   }, [profiles, refreshKey]);
+
+  // 「添加员工」弹窗候选：账号表中尚未添加到员工档案的账号（含管理员主账号）
+  const addCandidates = useMemo(() => {
+    const accounts = loadAccounts();
+    const addedSet = loadAddedSet();
+    return accounts
+      .filter((a: any) => a.username && !addedSet.has(a.username))
+      .map((a: any) => ({
+        username: a.username,
+        name: a.displayName || a.username,
+        id: a.id || '-',
+        accountType: a.accountType === '主账号' ? '管理员' : '子账号',
+        status: a.status === 'disabled' ? '离职' : '在职',
+      }));
+  }, [refreshKey]);
 
   useEffect(() => {
     localStorage.setItem(getProfilesKey(), JSON.stringify(profiles));
@@ -285,7 +307,7 @@ const EmployeePage: React.FC = () => {
       employees.forEach(e => {
         const old = snap[e.username];
         if (!old) {
-          entries.push(mk(e.username, e.name, e.id, [{ field: '员工', old: '—', new: '新增员工（账号管理新建子账号）' }]));
+          entries.push(mk(e.username, e.name, e.id, [{ field: '员工', old: '—', new: '新增员工（已添加到员工档案）' }]));
           return;
         }
         const changes = ACCOUNT_FIELD_LABELS
@@ -378,6 +400,22 @@ const EmployeePage: React.FC = () => {
         : `已发起离职：将于 ${resignDate} 自动停用 ${resignTarget.name} 的账号`);
     }).catch(() => { /* 校验失败 */ });
   }, [resignForm, resignTarget]);
+
+  // 打开「添加员工」弹窗
+  const openAddModal = useCallback(() => {
+    setAddSelected([]);
+    setAddVisible(true);
+  }, []);
+
+  // 确认添加：将选中账号并入已添加集合（变更日志由快照 effect 自动记录“新增员工”）
+  const handleAddConfirm = useCallback(() => {
+    if (!addSelected.length) { message.warning('请至少选择一个账号'); return; }
+    addEmployees(addSelected);
+    setAddVisible(false);
+    setAddSelected([]);
+    setRefreshKey(k => k + 1);
+    message.success(`已添加 ${addSelected.length} 名员工到员工档案`);
+  }, [addSelected]);
 
   const handleEditProfile = useCallback((emp: EmployeeView) => {
     setEditingUsername(emp.username);
@@ -549,7 +587,7 @@ const EmployeePage: React.FC = () => {
           <div style={{ fontSize: 18, fontWeight: 600 }}><TeamOutlined style={{ marginRight: 8 }} />员工档案</div>
           <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)', marginTop: 4 }}>员工数据来自账号管理，状态自动同步</div>
         </div>
-        <Tag icon={<InfoCircleOutlined />} color="processing" style={{ padding: '4px 12px', fontSize: 12 }}>新增员工请到「系统设置 → 账号管理」新建子账号</Tag>
+        <Tag icon={<InfoCircleOutlined />} color="processing" style={{ padding: '4px 12px', fontSize: 12 }}>点击「添加员工」从账号列表选择加入（含管理员账号）</Tag>
       </div>
 
       <Row gutter={16} style={{ marginBottom: 16 }}>
@@ -561,6 +599,7 @@ const EmployeePage: React.FC = () => {
 
       <Card bodyStyle={{ padding: '12px 16px' }} style={{ marginBottom: 16 }}>
         <Space wrap>
+          <Button type="primary" icon={<UserOutlined />} onClick={openAddModal}>添加员工</Button>
           <Input.Search placeholder="搜索姓名/工号/账号" allowClear style={{ width: 220 }} onSearch={v => setSearchText(v)} onChange={e => { if (!e.target.value) setSearchText(''); }} />
           <Button icon={<SettingOutlined />} onClick={() => setFieldConfigVisible(true)}>字段显示设置</Button>
           <Button icon={<FileTextOutlined />} onClick={() => openChangeLog()}>变更日志</Button>
@@ -575,7 +614,7 @@ const EmployeePage: React.FC = () => {
           pagination={{ pageSize: 15, showTotal: t => `共 ${t} 条` }}
           bordered
           size="middle"
-          scroll={{ x: 1960 }}
+          scroll={{ x: 1960, y: 'calc(100vh - 540px)' }}
         />
       </Card>
 
@@ -805,6 +844,35 @@ const EmployeePage: React.FC = () => {
             <DatePicker style={{ width: '100%' }} />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 添加员工弹窗：从账号管理账号列表（含管理员）多选加入员工档案 */}
+      <Modal
+        title="添加员工"
+        open={addVisible}
+        onOk={handleAddConfirm}
+        onCancel={() => setAddVisible(false)}
+        okText="添加" cancelText="取消" width={640}
+        okButtonProps={{ disabled: !addSelected.length }}
+      >
+        <div style={{ color: '#888', fontSize: 12, marginBottom: 12 }}>从账号管理的账号列表中选择要加入员工档案的账号（含管理员账号）；已添加的账号不再重复列出。</div>
+        <Table<any>
+          size="small" bordered rowKey="username"
+          dataSource={addCandidates}
+          pagination={{ pageSize: 8, showTotal: t => `共 ${t} 个可添加账号` }}
+          locale={{ emptyText: '暂无可添加的账号（所有账号均已添加）' }}
+          rowSelection={{ selectedRowKeys: addSelected, onChange: keys => setAddSelected(keys as string[]) }}
+          scroll={{ y: 320 }}
+          columns={[
+            { title: '工号', dataIndex: 'id', key: 'id', width: 100, align: 'center' },
+            { title: '姓名', dataIndex: 'name', key: 'name', width: 130, align: 'center',
+              render: (v: string, r: any) => <span><UserOutlined style={{ marginRight: 6, color: PRIMARY }} />{v}{r.accountType === '管理员' && <Tag color="gold" style={{ marginLeft: 6 }}>管理员</Tag>}</span> },
+            { title: '账号', dataIndex: 'username', key: 'username', width: 150, align: 'center', render: (v: string) => <span style={{ color: '#888', fontSize: 12 }}>{v}</span> },
+            { title: '类型', dataIndex: 'accountType', key: 'accountType', width: 90, align: 'center' },
+            { title: '状态', dataIndex: 'status', key: 'status', width: 80, align: 'center',
+              render: (v: string) => <Tag color={v === '在职' ? 'green' : 'red'}>{v}</Tag> },
+          ]}
+        />
       </Modal>
     </div>
   );
