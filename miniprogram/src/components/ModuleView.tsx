@@ -19,6 +19,7 @@ import CustomersView from './CustomersView'
 import ReconView from './ReconView'
 import MarketView from './MarketView'
 import PickingView from './PickingView'
+import InventoryCheckView from './InventoryCheckView'
 
 // 扫码入口视图：扫码后回调把关键字交给库存查询子菜单
 const ScanLauncher = ({ onScanned }: { onScanned: (code: string) => void }) => {
@@ -129,6 +130,7 @@ const ModuleView = ({
       case 'orders': return <OrdersEmbed tick={tick} />
       case 'inventory':
       case 'products': return <InventoryEmbed tick={tick} initialQ={scanQ} />
+      case 'check': return <InventoryCheckView tick={tick} />
       case 'scan': return <ScanLauncher onScanned={code => { setScanQ(code); setChild('inventory') }} />
       case 'attendance': return <AttendanceView tick={tick} />
       case 'leave': return <LeaveView tick={tick} />

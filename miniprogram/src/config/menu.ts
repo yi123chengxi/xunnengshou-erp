@@ -40,6 +40,7 @@ export const MODULES: MenuModule[] = [
     key: 'warehouse', title: '仓库管理', icon: '📦',
     children: [
       { key: 'inventory', title: '库存查询' },
+      { key: 'check', title: '库存盘点' },
       { key: 'scan', title: '扫码查货' },
     ],
   },
@@ -103,7 +104,7 @@ export const CHILD_ICONS: Record<string, string> = {
   orders: '📋', 'print-picking': '🖨️', production: '🏭', purchase: '📥',
   'production-order': '🏭', 'processing-order': '⚙️', 'purchase-requisition': '📥',
   'workflow-templates': '🧭', 'production-schedule': '📅',
-  inventory: '📦', scan: scanCameraOrangeIcon,
+  inventory: '📦', check: '📋', scan: scanCameraOrangeIcon,
   finished: '🛒', semi: '📤', mold: '🧰',
   progress: '📈', 'shop-management': '🏪', opportunity: '🛒', 'warehouse-stats': '📊', manage: '🏅',
   attendance: '⏰', staff: '🧑‍💼', leave: '📝',

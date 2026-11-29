@@ -10,7 +10,8 @@ import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { getTokenVersion, bumpTokenVersion } from '../services/authVersions';
-import { businessDateDash, businessDateTime, businessDateCompact } from '../utils/businessDate';
+import { getTenantIdentity } from '../services/tenantIdentity';
+import { businessDateDash, businessDateTime, businessDateTimeSec, businessDateCompact } from '../utils/businessDate';
 import { makeConvId, getHistory as chatHistory, saveMessage as chatSaveMessage, markConvRead as chatMarkRead, getConversations as chatConvs, getUnreadCount as chatUnread } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
@@ -182,8 +183,18 @@ async function accountBriefs(usernames: string[]): Promise<{ username: string; n
 /** 微信登录令牌：与网页 signToken 同构 {username, role, owner, tv} + wxIdent（绑定管理查看/解绑用） */
 async function issueWxToken(username: string, role: string, owner: string, wxIdent: string): Promise<string> {
   // P2 任务14：微信令牌也必须携带当前令牌版本，否则账号一旦吐销过（版本>0）微信登录会被误拒
-const tv = await getTokenVersion(username);
-  return jwt.sign({ username, role, owner, wxIdent, tv }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' } as jwt.SignOptions);
+  const [tv, identity] = await Promise.all([
+    getTokenVersion(username),
+    getTenantIdentity(username).catch(() => null),
+  ]);
+  return jwt.sign({
+    username,
+    role,
+    owner: identity?.rootUsername || owner,
+    wxIdent,
+    tv,
+    ...(identity ? { sub: identity.userId, tid: identity.tenantId, mid: identity.membershipId } : {}),
+  }, JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' } as jwt.SignOptions);
 }
 
 /** 选择公司票据（内存 5 分钟）：多绑定扫码登录后选定账号再凭票发令牌 */
@@ -1117,6 +1128,182 @@ router.get('/inventory', verifyJWT, async (req: Request, res: Response) => {
     res.json({ code: 200, data: { list, total: hit.length } });
   } catch (err: any) {
     console.error('[wx] inventory error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/check-products?q= —— 库存盘点选品：下发本租户商品列表（含款式/商品编码/实际库存），
+ *  供小程序「新增盘点」弹窗按款式编码或商品编码勾选。带 q 时按编码/简称/款号模糊过滤，
+ *  无 q 时下发全部成品（排除 SEMI- 半成品脏数据，与 Web 盘点选品同口径）。 */
+router.get('/check-products', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const rows = await readRows(`pageData_basic-data_product-list_${owner}`);
+    // 只保留成品（与 Web 盘点弹窗默认成品页签同口径）；无款号/无编码的脏行不参与盘点
+    const finished = rows.filter((r: any) => r && r.productCode &&
+      !(String(r.productCode).startsWith('SEMI-')) && (String(r.productType || '') === '成品' || !r.productType));
+    const hit = q
+      ? finished.filter((r: any) => `${r.productCode || ''}${r.shortName || ''}${r.name || ''}${r.styleCode || ''}`.toLowerCase().includes(q))
+      : finished;
+    // 按款式编码聚合：每个款式给出其下全部商品编码，供「按款式选择自动带出所有编码」用
+    const styleMap = new Map<string, any[]>();
+    hit.forEach((r: any) => {
+      const sc = String(r.styleCode || '').trim();
+      if (!sc) return;
+      if (!styleMap.has(sc)) styleMap.set(sc, []);
+      styleMap.get(sc)!.push(r);
+    });
+    const styles = Array.from(styleMap.entries())
+      .map(([styleCode, items]) => ({ styleCode, count: items.length, name: String(items[0]?.shortName || items[0]?.name || '') }))
+      .sort((a, b) => a.styleCode.localeCompare(b.styleCode));
+    // 上限 1000 条：盘点选品为全量成品清单，超过时前端搜索仍需带 q 缩小范围；
+    // 款式聚合基于全量 hit，不受截断影响（保证按款式选择能带出该款式全部编码）
+    const list = hit.slice(0, 1000).map((r: any) => ({
+      key: String(r.key || ''),
+      productCode: String(r.productCode || ''),
+      shortName: String(r.shortName || r.name || ''),
+      styleCode: String(r.styleCode || ''),
+      unit: String(r.unit || ''),
+      spec: String(r.spec || ''),
+      stock: Number(r.actualStock ?? r.stock) || 0,
+    }));
+    res.json({ code: 200, data: { list, styles, total: hit.length } });
+  } catch (err: any) {
+    console.error('[wx] check-products error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** POST /api/wx/inventory-check —— 库存盘点确认生效
+ *  契约（与 Web「库存盘点」handleConfirmAdd 同源，但只提交修改过的商品编码）：
+ *  - items 只包含盘点数量与系统库存不一致的行；未修改的编码后端直接忽略，不 generation 盘点明细
+ *  - 生效时：盘点数量覆盖商品列表 actualStock + 写库存变化日志 stock_change_log + 存盘点单 inventory_check
+ *  - 三个键均在 serverSync 白名单，Web 端下次同步按「服务端行优先」收敛，双方看到同一份库存真值 */
+router.post('/inventory-check', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const operator = await displayNameOf(user.username);
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const remark = String(req.body?.remark || '').trim();
+    if (!rawItems.length) {
+      res.status(400).json({ code: 400, message: '没有需要盘点的商品（数量未修改）' });
+      return;
+    }
+
+    const prodKey = `pageData_basic-data_product-list_${owner}`;
+    const logKey = `stock_change_log_${owner}`;
+    const checkKey = `inventory_check_${owner}`;
+    const [products, logs, checks] = await Promise.all([readRows(prodKey), readRows(logKey), readRows(checkKey)]);
+    const now = businessDateTimeSec();
+
+    // 盘点单号：PD-YYMMDD-序号（与 Web generateDocNo('PD') 同前缀）
+    const stamp = businessDateCompact(new Date()).slice(2);
+    let seq = 0;
+    checks.forEach((s: any) => {
+      const no = String(s?.docNo || '');
+      if (no.startsWith(`PD-${stamp}`)) {
+        const tail = no.slice(`PD-${stamp}`.length).replace(/\D/g, '');
+        if (tail) seq = Math.max(seq, parseInt(tail, 10));
+      }
+    });
+    const docNo = `PD-${stamp}${String(seq + 1).padStart(3, '0')}`;
+
+    const recItems: any[] = [];
+    const newLogs: any[] = [];
+    for (const it of rawItems) {
+      const code = String(it?.productCode || '').trim();
+      if (!code) continue;
+      const checkQty = Number(it?.checkQty);
+      if (!Number.isFinite(checkQty) || checkQty < 0) continue;
+      const idx = products.findIndex((p: any) => String(p?.productCode || '') === code);
+      if (idx < 0) continue; // 商品不在本租户列表，跳过（防越权写他人编码）
+      const before = Number(products[idx].actualStock ?? products[idx].stock) || 0;
+      // 只提交修改过的编码：数量相同直接跳过，不生成明细、不写日志、不覆盖库存
+      if (checkQty === before) continue;
+      const diff = checkQty - before;
+      products[idx] = { ...products[idx], actualStock: checkQty };
+      recItems.push({
+        productCode: code,
+        productName: String(it?.productName || products[idx].shortName || products[idx].name || code),
+        unit: String(it?.unit || products[idx].unit || ''),
+        spec: String(it?.spec || products[idx].spec || ''),
+        systemStock: before,
+        checkQty,
+        diff,
+        remark: String(it?.remark || ''),
+      });
+      newLogs.unshift({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        productCode: code,
+        productName: String(products[idx].shortName || products[idx].name || code),
+        type: '盘点',
+        changeQty: diff,
+        beforeStock: before,
+        afterStock: checkQty,
+        relatedDocNo: docNo,
+        operator,
+        createTime: now,
+        remark: `库存盘点 ${docNo}`,
+      });
+    }
+
+    if (!recItems.length) {
+      res.status(400).json({ code: 400, message: '提交的盘点数量与系统库存一致，无生效项' });
+      return;
+    }
+
+    const rec = {
+      key: docNo,
+      docNo,
+      items: recItems,
+      operator,
+      createTime: now,
+      status: '已生效',
+      confirmTime: now,
+      remark,
+      source: '小程序',
+    };
+    await Promise.all([
+      writeRows(prodKey, products, owner),
+      writeRows(logKey, [...newLogs, ...logs], owner),
+      writeRows(checkKey, [rec, ...checks], owner),
+    ]);
+    res.json({ code: 200, data: { saved: true, docNo, count: recItems.length } });
+  } catch (err: any) {
+    console.error('[wx] inventory-check error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/inventory-checks —— 盘点单列表（读同步白名单键 inventory_check_<owner>，与 Web 库存盘点同源，服务端权威） */
+router.get('/inventory-checks', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const rows = await readRows(`inventory_check_${owner}`);
+    const list = rows.map((r: any) => ({
+      key: String(r.key || r.docNo || ''),
+      docNo: String(r.docNo || ''),
+      operator: String(r.operator || ''),
+      createTime: String(r.createTime || ''),
+      confirmTime: String(r.confirmTime || ''),
+      status: String(r.status || ''),
+      remark: String(r.remark || ''),
+      source: String(r.source || ''),
+      items: Array.isArray(r.items) ? r.items.map((it: any) => ({
+        productCode: String(it?.productCode || ''),
+        productName: String(it?.productName || ''),
+        systemStock: Number(it?.systemStock) || 0,
+        checkQty: Number(it?.checkQty) || 0,
+        diff: Number(it?.diff) || 0,
+      })) : [],
+    }));
+    res.json({ code: 200, data: { list } });
+  } catch (err: any) {
+    console.error('[wx] inventory-checks error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
   }
 });

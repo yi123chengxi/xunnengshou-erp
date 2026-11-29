@@ -116,6 +116,30 @@ export const createReimbursement = (body: { title: string; category: string; amo
 export const getInventory = (q: string) =>
   request<{ list: any[]; total: number }>(`/wx/inventory?q=${encodeURIComponent(q)}`)
 
+/** 库存盘点选品：下发本租户成品列表 + 按款式编码聚合（含款式下商品数），供新增盘点弹窗按款式/按编码勾选 */
+export interface CheckProduct {
+  key: string
+  productCode: string
+  shortName: string
+  styleCode: string
+  unit: string
+  spec: string
+  stock: number
+}
+export interface CheckStyle { styleCode: string; count: number; name: string }
+export const getCheckProducts = (q = '') =>
+  request<{ list: CheckProduct[]; styles: CheckStyle[]; total: number }>(`/wx/check-products?q=${encodeURIComponent(q)}`)
+
+/** 库存盘点确认：只提交修改过的商品编码（数量与系统库存一致的行后端自动忽略），生效后覆盖实际库存并写日志 */
+export const submitInventoryCheck = (body: {
+  items: { productCode: string; productName?: string; unit?: string; spec?: string; checkQty: number }[];
+  remark?: string;
+}) => request<{ saved: boolean; docNo: string; count: number }>('/wx/inventory-check', { method: 'POST', data: body })
+
+/** 盘点单列表（服务端读同步白名单键 inventory_check_<owner>，与网页端同源） */
+export const getInventoryChecks = () =>
+  request<{ list: any[] }>('/wx/inventory-checks')
+
 /** 商品成本明细（服务端 /wx/product-cost 与 Web「物料明细」同口径：半成品/原材料/工艺/生产费用 + 合计） */
 export const getProductCost = (key: string) =>
   request<{ semi: any[]; raw: any[]; proc: any[]; fees: any[]; totalCost: number; hasBom: boolean }>(`/wx/product-cost/${encodeURIComponent(key)}`)
