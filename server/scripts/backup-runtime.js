@@ -29,6 +29,17 @@ function argValue(name, fallback = '') {
   return idx >= 0 && process.argv[idx + 1] ? process.argv[idx + 1] : fallback;
 }
 
+// 优先使用显式指定或供应商自带路径：宝塔面板机器的 MySQL 客户端常位于
+// /www/server/mysql/bin，并不在默认 PATH 里。
+function resolveBinary(name, envKey, candidates) {
+  const explicit = String(process.env[envKey] || '').trim();
+  if (explicit) return explicit;
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return name;
+}
+
 function run(cmd, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
@@ -36,7 +47,9 @@ function run(cmd, args, options = {}) {
     let stderr = '';
     child.stdout?.on('data', (chunk) => { stdout += String(chunk); });
     child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
-    child.on('error', reject);
+    child.on('error', (err) => {
+      reject(new Error(`无法执行 ${cmd}：${err && err.message ? err.message : err}`));
+    });
     child.on('close', (code) => {
       if (code === 0) resolve({ stdout, stderr });
       else reject(new Error(`${cmd} 退出码 ${code}: ${stderr.trim() || stdout.trim()}`));
@@ -135,9 +148,17 @@ async function main() {
     manifest.database = { kind: 'sqlite', file: 'factory.db', bytes: fs.statSync(backupPath).size };
   } else if (driver === 'mysql') {
     const target = path.join(outputDir, 'mysql.sql');
+    const dumpBin = resolveBinary('mysqldump', 'MYSQLDUMP_BIN', [
+      '/www/server/mysql/bin/mysqldump',
+      '/usr/local/mysql/bin/mysqldump',
+      '/usr/bin/mysqldump',
+    ]);
     const args = [
       '--single-transaction',
       '--quick',
+      // 不带 --no-tablespaces 时 mysqldump 会额外导出 tablespace 元数据，需要 PROCESS 权限；
+      // 业务账号通常只有库级权限，会在导出末尾报权限错误导致整个备份失败。
+      '--no-tablespaces',
       '--default-character-set=utf8mb4',
       `--host=${String(process.env.DB_HOST || '127.0.0.1')}`,
       `--port=${String(process.env.DB_PORT || '3306')}`,
@@ -146,7 +167,7 @@ async function main() {
       String(process.env.DB_NAME || ''),
     ];
     if (!process.env.DB_NAME) throw new Error('MySQL 备份缺少 DB_NAME');
-    await run('mysqldump', args, {
+    await run(dumpBin, args, {
       env: { ...process.env, MYSQL_PWD: String(process.env.DB_PASSWORD || '') },
     });
     manifest.database = { kind: 'mysql', file: 'mysql.sql', bytes: fs.statSync(target).size };
