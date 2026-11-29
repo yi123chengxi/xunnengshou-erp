@@ -8,6 +8,8 @@ import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getTokenVersion, getTokenVersionSync } from '../services/authVersions';
+import { getTenantIdentity } from '../services/tenantIdentity';
+import type { TenantIdentity } from '../database/store';
 
 dotenv.config();
 
@@ -24,6 +26,12 @@ export interface JWTPayload {
   role: string;
   /** 数据归属账号：子账号为主账号，主账号为自己（/api/sync 的租户校验用） */
   owner?: string;
+  /** 正式身份模型中的稳定用户 ID。旧 Token 无此字段，迁移期继续兼容。 */
+  sub?: string;
+  /** 正式租户 ID；新接口以此作为数据隔离边界。 */
+  tid?: string;
+  /** 当前用户在该租户中的成员关系 ID。 */
+  mid?: string;
   /** P2 任务14：令牌版本号，与账号当前 tokenVersion 不符即失效（改密/停用/强制下线后旧令牌作废） */
   tv?: number;
   iat?: number;
@@ -130,8 +138,20 @@ export function auditAuth(action: string, actor: string, target: string, detail 
 }
 
 // ============ 签发 JWT ============
-function signToken(username: string, role: string, owner?: string, tv = 0): string {
-  return jwt.sign({ username, role, owner: owner || username, tv }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
+function signToken(
+  username: string,
+  role: string,
+  owner?: string,
+  tv = 0,
+  identity: TenantIdentity | null = null,
+): string {
+  return jwt.sign({
+    username,
+    role,
+    owner: identity?.rootUsername || owner || username,
+    tv,
+    ...(identity ? { sub: identity.userId, tid: identity.tenantId, mid: identity.membershipId } : {}),
+  }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
 }
 
 /** 解析数据归属账号：子账号沿 parentAccount 链追溯到真正的主账号。
@@ -154,7 +174,12 @@ export async function issueToken(username: string, role?: string): Promise<strin
       finalRole = String(dbUser?.role || 'supplier');
     } catch { finalRole = 'supplier'; }
   }
-  return signToken(username, finalRole, await resolveOwner(username), await getTokenVersion(username));
+  const [owner, tv, identity] = await Promise.all([
+    resolveOwner(username),
+    getTokenVersion(username),
+    getTenantIdentity(username).catch(() => null),
+  ]);
+  return signToken(username, finalRole, owner, tv, identity);
 }
 
 // ============ 凭据三源校验（mock → registered_users → registeredUsers 数据集）============
@@ -378,7 +403,12 @@ router.post('/login', async (req: Request, res: Response) => {
       return;
     }
     const u = result.user;
-    const token = signToken(u.username, u.role, await resolveOwner(u.username), await getTokenVersion(u.username));
+    const [owner, tv, identity] = await Promise.all([
+      resolveOwner(u.username),
+      getTokenVersion(u.username),
+      getTenantIdentity(u.username).catch(() => null),
+    ]);
+    const token = signToken(u.username, u.role, owner, tv, identity);
     res.json({ code: 200, data: { token, user: u }, message: '登录成功' });
     return;
   } catch (err: any) {
@@ -396,8 +426,26 @@ router.post('/login', async (req: Request, res: Response) => {
  */
 router.get('/me', verifyJWT, async (req: Request, res: Response) => {
   const user = (req as any).user as JWTPayload;
-  const owner = await resolveOwner(user.username);
-  res.json({ code: 0, data: { username: user.username, role: user.role, owner } });
+  const [fallbackOwner, identity] = await Promise.all([
+    resolveOwner(user.username),
+    getTenantIdentity(user.username).catch(() => null),
+  ]);
+  res.json({
+    code: 0,
+    data: {
+      username: user.username,
+      role: user.role,
+      owner: identity?.rootUsername || fallbackOwner,
+      ...(identity ? {
+        userId: identity.userId,
+        tenantId: identity.tenantId,
+        membershipId: identity.membershipId,
+        isOwner: identity.isOwner,
+        companyNo: identity.companyNo,
+        companyName: identity.tenantName,
+      } : {}),
+    },
+  });
 });
 
 export default router;

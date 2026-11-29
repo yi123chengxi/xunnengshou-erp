@@ -2,11 +2,41 @@
  * SQLite 驱动（默认/回滚驱动）：把 better-sqlite3 同步预编译语句包装为统一异步门面
  */
 import * as s from './sqlite';
-import { StoreDriver } from './store';
+import { StoreDriver, TenantIdentity } from './store';
+
+function mapTenantIdentity(row: any): TenantIdentity {
+  return {
+    tenantId: String(row.tenant_id || ''),
+    tenantName: String(row.tenant_name || ''),
+    companyNo: String(row.company_no || ''),
+    rootUsername: String(row.root_username || ''),
+    userId: String(row.user_id || ''),
+    membershipId: String(row.membership_id || ''),
+    username: String(row.username || ''),
+    role: String(row.role || ''),
+    isOwner: Number(row.is_owner) === 1,
+    status: String(row.status || 'active'),
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
 
 export const sqliteDriver: StoreDriver = {
   async ping() {
     s.stmtPing.get();
+  },
+  // ---- 正式租户身份 ----
+  async ensureTenantIdentitySchema() {
+    // 表在 sqlite.ts 模块加载时创建，这里是显式 no-op，保持双驱动接口一致。
+  },
+  async getTenantIdentity(username) {
+    const row = s.stmtGetTenantIdentity.get(username);
+    return row ? mapTenantIdentity(row) : undefined;
+  },
+  async listTenantIdentities() {
+    return (s.stmtListTenantIdentities.all() as any[]).map(mapTenantIdentity);
+  },
+  async upsertTenantIdentities(identities) {
+    s.writeTenantIdentities(identities);
   },
   // ---- 数据集 ----
   async getDataset(key) {

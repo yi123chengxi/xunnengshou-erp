@@ -4,7 +4,7 @@
  * datetime('now')→NOW()；LENGTH() 两者均为字节长度。租户隔离语义与 SQLite 驱动逐条对齐。
  */
 import pool from './init';
-import { StoreDriver } from './store';
+import { StoreDriver, TenantIdentity } from './store';
 
 async function q(sql: string, params: any[] = []): Promise<any[]> {
   const [rows] = await pool.execute(sql, params);
@@ -23,9 +23,151 @@ function intLimit(v: any, max: number): number {
   return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : 1;
 }
 
+function mapTenantIdentity(row: any): TenantIdentity {
+  return {
+    tenantId: String(row.tenant_id || ''),
+    tenantName: String(row.tenant_name || ''),
+    companyNo: String(row.company_no || ''),
+    rootUsername: String(row.root_username || ''),
+    userId: String(row.user_id || ''),
+    membershipId: String(row.membership_id || ''),
+    username: String(row.username || ''),
+    role: String(row.role || ''),
+    isOwner: Number(row.is_owner) === 1,
+    status: String(row.status || 'active'),
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+let tenantIdentitySchemaReady = false;
+let tenantIdentitySchemaInflight: Promise<void> | null = null;
+
 export const mysqlDriver: StoreDriver = {
   async ping() {
     await q('SELECT 1 AS ok');
+  },
+  // ---- 正式租户身份 ----
+  async ensureTenantIdentitySchema() {
+    if (tenantIdentitySchemaReady) return;
+    if (!tenantIdentitySchemaInflight) {
+      tenantIdentitySchemaInflight = (async () => {
+        await q(`
+          CREATE TABLE IF NOT EXISTS erp_tenants (
+            id VARCHAR(64) NOT NULL PRIMARY KEY,
+            root_username VARCHAR(191) NOT NULL UNIQUE,
+            company_no VARCHAR(64) NOT NULL DEFAULT '',
+            company_name VARCHAR(255) NOT NULL DEFAULT '',
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            INDEX idx_erp_tenants_company_no (company_no)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        `);
+        await q(`
+          CREATE TABLE IF NOT EXISTS erp_users (
+            id VARCHAR(64) NOT NULL PRIMARY KEY,
+            username VARCHAR(191) NOT NULL UNIQUE,
+            role VARCHAR(64) NOT NULL DEFAULT '',
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        `);
+        await q(`
+          CREATE TABLE IF NOT EXISTS erp_memberships (
+            id VARCHAR(64) NOT NULL PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            user_id VARCHAR(64) NOT NULL,
+            is_owner TINYINT NOT NULL DEFAULT 0,
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            UNIQUE KEY uk_erp_membership_tenant_user (tenant_id, user_id),
+            INDEX idx_erp_membership_tenant (tenant_id),
+            INDEX idx_erp_membership_user (user_id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        `);
+        tenantIdentitySchemaReady = true;
+      })();
+    }
+    try {
+      await tenantIdentitySchemaInflight;
+    } finally {
+      if (!tenantIdentitySchemaReady) tenantIdentitySchemaInflight = null;
+    }
+  },
+  async getTenantIdentity(username) {
+    await this.ensureTenantIdentitySchema();
+    const rows = await q(`
+      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.root_username,
+             u.id AS user_id, u.username, u.role, m.id AS membership_id, m.is_owner, m.status,
+             GREATEST(t.updated_at, u.updated_at, m.updated_at) AS updated_at
+      FROM erp_memberships m
+      INNER JOIN erp_users u ON u.id = m.user_id
+      INNER JOIN erp_tenants t ON t.id = m.tenant_id
+      WHERE u.username = ?
+      ORDER BY m.is_owner DESC, m.updated_at DESC
+      LIMIT 1
+    `, [username]);
+    return rows[0] ? mapTenantIdentity(rows[0]) : undefined;
+  },
+  async listTenantIdentities() {
+    await this.ensureTenantIdentitySchema();
+    const rows = await q(`
+      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.root_username,
+             u.id AS user_id, u.username, u.role, m.id AS membership_id, m.is_owner, m.status,
+             GREATEST(t.updated_at, u.updated_at, m.updated_at) AS updated_at
+      FROM erp_memberships m
+      INNER JOIN erp_users u ON u.id = m.user_id
+      INNER JOIN erp_tenants t ON t.id = m.tenant_id
+      ORDER BY t.id, m.is_owner DESC, u.username
+    `);
+    return rows.map(mapTenantIdentity);
+  },
+  async upsertTenantIdentities(identities) {
+    if (identities.length === 0) return;
+    await this.ensureTenantIdentitySchema();
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      for (const identity of identities) {
+        await conn.execute(
+          `INSERT INTO erp_tenants (id, root_username, company_no, company_name, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?)
+           ON DUPLICATE KEY UPDATE root_username = VALUES(root_username), company_no = VALUES(company_no),
+             company_name = VALUES(company_name), updated_at = VALUES(updated_at)`,
+          [identity.tenantId, identity.rootUsername, identity.companyNo, identity.tenantName, identity.updatedAt, identity.updatedAt],
+        );
+        await conn.execute(
+          `INSERT INTO erp_users (id, username, role, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE username = VALUES(username), role = VALUES(role),
+             status = VALUES(status), updated_at = VALUES(updated_at)`,
+          [identity.userId, identity.username, identity.role, identity.status, identity.updatedAt, identity.updatedAt],
+        );
+        await conn.execute(
+          `INSERT INTO erp_memberships (id, tenant_id, user_id, is_owner, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE tenant_id = VALUES(tenant_id), user_id = VALUES(user_id),
+             is_owner = VALUES(is_owner), status = VALUES(status), updated_at = VALUES(updated_at)`,
+          [
+            identity.membershipId,
+            identity.tenantId,
+            identity.userId,
+            identity.isOwner ? 1 : 0,
+            identity.status,
+            identity.updatedAt,
+            identity.updatedAt,
+          ],
+        );
+      }
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => undefined);
+      throw err;
+    } finally {
+      conn.release();
+    }
   },
   // ---- 数据集 ----
   async getDataset(key) {

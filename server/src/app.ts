@@ -13,6 +13,7 @@ import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
 import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware/syncGuard';
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
 import { auditUnsafeLegacyTenantUsernames } from './services/tenantUsernameAudit';
+import { startTenantIdentityRefresh } from './services/tenantIdentity';
 
 // 路由导入
 // P0 任务6：遗留 MySQL 业务 CRUD 路由（customer/supplier/product/material/order/production/
@@ -236,6 +237,8 @@ export function startServer(): http.Server {
     console.log(`✅ 数据库已就绪（驱动：${STORE_DRIVER}）`);
     // P2 任务14：令牌版本表启动即加载（越早越好，避免已吊销账号在加载窗口内因版本未知而误判）+ 60s 定时刷新
     initAuthVersions();
+    // 正式租户身份基础层：从旧账号双源回填 tenants/users/memberships，业务数据键暂不改动。
+    startTenantIdentityRefresh();
     // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
     // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
     setTimeout(() => warmMetaCache(), 2000);

@@ -6,6 +6,7 @@
 import Database, { Statement } from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
+import type { TenantIdentity } from './store';
 
 const DATA_DIR = path.join(__dirname, '../../data');
 // P2 任务17：DB_PATH 可由环境变量覆盖（集成测试指向临时 SQLite，避免污染真实 server/data/factory.db）；
@@ -60,6 +61,44 @@ db.exec(`
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now'))
   );
+
+  -- ============ 正式租户身份模型（兼容迁移基础层） ============
+  -- 旧 registeredUsers 仍保留为兼容读写源；下列三表负责提供稳定 ID 和成员关系，
+  -- 后续业务接口应使用 erp_* 派生出的 tenant_id，而不是继续解析键名末尾账号。
+  CREATE TABLE IF NOT EXISTS erp_tenants (
+    id TEXT PRIMARY KEY,
+    root_username TEXT NOT NULL UNIQUE,
+    company_no TEXT NOT NULL DEFAULT '',
+    company_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_erp_tenants_company_no ON erp_tenants(company_no);
+
+  CREATE TABLE IF NOT EXISTS erp_users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS erp_memberships (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(tenant_id, user_id),
+    FOREIGN KEY (tenant_id) REFERENCES erp_tenants(id),
+    FOREIGN KEY (user_id) REFERENCES erp_users(id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_erp_memberships_tenant ON erp_memberships(tenant_id);
+  CREATE INDEX IF NOT EXISTS idx_erp_memberships_user ON erp_memberships(user_id);
 
   -- 系统设置（键值对）
   CREATE TABLE IF NOT EXISTS system_settings (
@@ -324,6 +363,109 @@ export const stmtUpdateUser: Statement = db.prepare(`
   WHERE username = ?
 `);
 export const stmtDeleteUser: Statement = db.prepare('DELETE FROM registered_users WHERE username = ?');
+
+// ============ 正式租户身份模型 ============
+export const stmtGetTenantIdentity: Statement = db.prepare(`
+  SELECT
+    t.id AS tenant_id,
+    t.company_name AS tenant_name,
+    t.company_no,
+    t.root_username,
+    u.id AS user_id,
+    u.username,
+    u.role,
+    m.id AS membership_id,
+    m.is_owner,
+    m.status,
+    MAX(t.updated_at, u.updated_at, m.updated_at) AS updated_at
+  FROM erp_memberships m
+  INNER JOIN erp_users u ON u.id = m.user_id
+  INNER JOIN erp_tenants t ON t.id = m.tenant_id
+  WHERE u.username = ?
+  ORDER BY m.is_owner DESC, m.updated_at DESC
+  LIMIT 1
+`);
+export const stmtListTenantIdentities: Statement = db.prepare(`
+  SELECT
+    t.id AS tenant_id,
+    t.company_name AS tenant_name,
+    t.company_no,
+    t.root_username,
+    u.id AS user_id,
+    u.username,
+    u.role,
+    m.id AS membership_id,
+    m.is_owner,
+    m.status,
+    MAX(t.updated_at, u.updated_at, m.updated_at) AS updated_at
+  FROM erp_memberships m
+  INNER JOIN erp_users u ON u.id = m.user_id
+  INNER JOIN erp_tenants t ON t.id = m.tenant_id
+  ORDER BY t.id, m.is_owner DESC, u.username
+`);
+const stmtUpsertErpTenant: Statement = db.prepare(`
+  INSERT INTO erp_tenants (id, root_username, company_no, company_name, status, created_at, updated_at)
+  VALUES (?, ?, ?, ?, 'active', ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    root_username = excluded.root_username,
+    company_no = excluded.company_no,
+    company_name = excluded.company_name,
+    updated_at = excluded.updated_at
+`);
+const stmtUpsertErpUser: Statement = db.prepare(`
+  INSERT INTO erp_users (id, username, role, status, created_at, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    username = excluded.username,
+    role = excluded.role,
+    status = excluded.status,
+    updated_at = excluded.updated_at
+`);
+const stmtUpsertErpMembership: Statement = db.prepare(`
+  INSERT INTO erp_memberships (id, tenant_id, user_id, is_owner, status, created_at, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    tenant_id = excluded.tenant_id,
+    user_id = excluded.user_id,
+    is_owner = excluded.is_owner,
+    status = excluded.status,
+    updated_at = excluded.updated_at
+`);
+
+const writeTenantIdentityBatchTx = db.transaction((identities: TenantIdentity[]) => {
+  for (const identity of identities) {
+    stmtUpsertErpTenant.run(
+      identity.tenantId,
+      identity.rootUsername,
+      identity.companyNo,
+      identity.tenantName,
+      identity.updatedAt,
+      identity.updatedAt,
+    );
+    stmtUpsertErpUser.run(
+      identity.userId,
+      identity.username,
+      identity.role,
+      identity.status,
+      identity.updatedAt,
+      identity.updatedAt,
+    );
+    stmtUpsertErpMembership.run(
+      identity.membershipId,
+      identity.tenantId,
+      identity.userId,
+      identity.isOwner ? 1 : 0,
+      identity.status,
+      identity.updatedAt,
+      identity.updatedAt,
+    );
+  }
+});
+
+export function writeTenantIdentities(identities: TenantIdentity[]): void {
+  if (identities.length === 0) return;
+  writeTenantIdentityBatchTx(identities);
+}
 
 // system_settings
 export const stmtGetSetting: Statement = db.prepare('SELECT setting_value FROM system_settings WHERE setting_key = ?');

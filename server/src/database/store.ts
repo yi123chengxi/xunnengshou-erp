@@ -11,9 +11,37 @@ import { wbGet, wbPut, wbTombstone, wbAll, wbRemove, wbNoteWriteFailCircuit, wbN
 
 export interface DatasetRow { dataset_key: string; dataset_json: string; updated_at: number; owner?: string }
 
+/**
+ * 稳定租户身份。
+ *
+ * 这是从旧 registeredUsers / registered_users 双源迁移到正式租户模型的兼容基础层：
+ * - tenantId 标识公司/租户；
+ * - userId 标识登录账号；
+ * - membershipId 标识“某账号属于某租户”的关系；
+ * - rootUsername 仅作为迁移期内的旧数据兼容字段。
+ */
+export interface TenantIdentity {
+  tenantId: string;
+  tenantName: string;
+  companyNo: string;
+  rootUsername: string;
+  userId: string;
+  membershipId: string;
+  username: string;
+  role: string;
+  isOwner: boolean;
+  status: string;
+  updatedAt: number;
+}
+
 export interface StoreDriver {
   /** 数据库连通性探针：只执行最小查询，不读取业务数据。 */
   ping(): Promise<void>;
+  // ---- 租户身份（正式模型，兼容旧账号数据） ----
+  ensureTenantIdentitySchema(): Promise<void>;
+  getTenantIdentity(username: string): Promise<TenantIdentity | undefined>;
+  listTenantIdentities(): Promise<TenantIdentity[]>;
+  upsertTenantIdentities(identities: TenantIdentity[]): Promise<void>;
   // ---- 数据集（业务 JSON 总仓） ----
   getDataset(key: string): Promise<DatasetRow | undefined>;
   getAllMeta(): Promise<{ dataset_key: string; updated_at: number }[]>;

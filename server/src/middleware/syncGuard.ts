@@ -20,9 +20,16 @@ export interface SyncUser {
   role: string;
   /** 数据归属账号：子账号为主账号，主账号为自己 */
   owner: string;
+  /** 正式身份模型字段；旧 Token 可能没有这些声明，迁移期保持可选。 */
+  userId?: string;
+  tenantId?: string;
+  membershipId?: string;
 }
 
 export interface SyncJWTPayload extends SyncUser {
+  sub?: string;
+  tid?: string;
+  mid?: string;
   tv?: number;
   iat?: number;
   exp?: number;
@@ -42,7 +49,14 @@ export function readSyncUser(req: Request): SyncUser | null {
     if (!username) return null;
     // P2 任务14：令牌版本校验（与 verifyJWT 同口径）——账号改密/停用/强制下线后版本自增，旧令牌即失效
     if (getTokenVersionSync(username) !== Number(payload.tv ?? 0)) return null;
-    return { username, role: String(payload.role || ''), owner: String(payload.owner || username) };
+    return {
+      username,
+      role: String(payload.role || ''),
+      owner: String(payload.owner || username),
+      userId: String(payload.sub || '') || undefined,
+      tenantId: String(payload.tid || '') || undefined,
+      membershipId: String(payload.mid || '') || undefined,
+    };
   } catch {
     return null;
   }

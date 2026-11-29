@@ -19,6 +19,7 @@ import {
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { requireDev, requireExactSelfOrDev, requireTenantManagerOrDev, validatePasswordPolicy, verifyStoredPassword, auditAuth } from './auth.routes';
 import { bumpTokenVersion, bumpChangedRegisteredUsers } from '../services/authVersions';
+import { refreshTenantIdentities } from '../services/tenantIdentity';
 import { businessDateDash } from '../utils/businessDate';
 import { companyIndex, rootOfAccount, hasHandshake, hasCooperationRelation } from './cooperation.routes';
 
@@ -453,7 +454,17 @@ router.put('/dataset', async (req: Request, res: Response) => {
       }
     }
     // 权限/待办类数据集落库成功后通知该租户在线端立即拉取（响应正常结束才算保存成功）
-    res.on('finish', () => { if (res.statusCode < 400) { notifyPermDatasetChanged(key, user); notifyTodoDatasetChanged(key, user); } });
+    res.on('finish', () => {
+      if (res.statusCode < 400) {
+        notifyPermDatasetChanged(key, user);
+        notifyTodoDatasetChanged(key, user);
+        if (key === 'registeredUsers') {
+          void refreshTenantIdentities().catch((err: any) => {
+            console.warn('[tenantIdentity] registeredUsers 变更后同步失败:', err?.message || err);
+          });
+        }
+      }
+    });
     // 全局改名登记簿收口：company_renames 驱动各端按名称改写历史快照，伪造他人改名链可让
     // 所有按名称兜底的身份判定串号——写入仅保留 username 属于调用者本租户的行（开发者后台除外）
     if (key === 'company_renames' && user && user.role !== 'dev') {

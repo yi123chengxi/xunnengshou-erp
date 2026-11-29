@@ -7,7 +7,7 @@
     "dev": "ts-node-dev --respawn --transpile-only src/app.ts",
     "build": "tsc",
     "start": "node dist/app.js",
-    "test": "node -r ./tests/env.js -r ts-node/register/transpile-only tests/security.test.ts",
+    "test": "node -r ./tests/env.js -r ts-node/register/transpile-only tests/tenantIdentity.test.ts && node -r ./tests/env.js -r ts-node/register/transpile-only tests/security.test.ts",
     "db:init": "ts-node src/database/init.ts",
     "db:seed": "ts-node src/database/seed.ts"
   },
