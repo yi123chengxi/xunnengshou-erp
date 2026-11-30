@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, Select,
   Row, Col, Popconfirm, Tag, Image, Upload, DatePicker, Checkbox, Tooltip, notification,
@@ -15,7 +15,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, reloadAfterPull } from '../utils/serverSync';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
@@ -91,6 +91,7 @@ const BusinessLicensePage: React.FC = () => {
   const [activeTab, setActiveTab] = useState('license');
   const owner = useDataOwner();
   const storageKey = `business_license_${owner}`;
+  const reloadSeq = useRef(0);
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
   const [searchText, setSearchText] = useState('');
@@ -190,10 +191,23 @@ const BusinessLicensePage: React.FC = () => {
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
-    try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
+    const seq = ++reloadSeq.current;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      setRecords(Array.isArray(parsed) ? parsed : []);
+    } catch { setRecords([]); }
     try { setInvoiceRecords(JSON.parse(localStorage.getItem(`invoice_record_${owner}`) || '[]')); } catch { setInvoiceRecords([]); }
     try { setShops(JSON.parse(localStorage.getItem(`shop_info_${owner}`) || '[]')); } catch { setShops([]); }
     try { setAccountingCompanies(JSON.parse(localStorage.getItem(acStorageKey) || '[]')); } catch { setAccountingCompanies([]); }
+    // localStorage 只有约 5MB。营业执照含图片时可能无法写入缓存，但服务端副本已落到 IndexedDB。
+    // 页面必须从 IndexedDB 再读一次，否则会出现“Network 已返回 2MB 数据、页面仍显示 0 条”。
+    void readFreshDataset(storageKey).then(raw => {
+      if (seq !== reloadSeq.current || !raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setRecords(parsed);
+      } catch { /* 保留已显示结果 */ }
+    }).catch(() => { /* 保留已显示结果 */ });
   }, [storageKey, owner, acStorageKey]);
 
   // 查询按钮触发：只有点击查询后才应用筛选条件
