@@ -312,6 +312,7 @@ const AccountManage: React.FC = () => {
 
   // 分组管理
   const [groups, setGroups] = useState<GroupRecord[]>(loadGroups);
+  const [permRevision, setPermRevision] = useState(0);
   const [selectedGroup, setSelectedGroup] = useState<string>(''); // '' = 全部
   const [groupModalVisible, setGroupModalVisible] = useState(false);
   const [groupForm] = Form.useForm();
@@ -380,9 +381,14 @@ const AccountManage: React.FC = () => {
   // 编辑弹窗当前角色的预设菜单清单：传给 PermEditor 后，供应商菜单复选框按
   // 「角色预设 ∪ 独立权限」的实际生效值回显，取消勾选角色预设菜单时写显式 deny
   const editWatchedRoles: string[] = Form.useWatch('roles', editForm) || [];
+  const editWatchedGroup: string = Form.useWatch('group', editForm) || selectedRecord?.group || '';
   const editRolePresetKeys = useMemo(
     () => (editWatchedRoles.length ? getMergedPermissions(editWatchedRoles) : []),
     [editWatchedRoles]
+  );
+  const editGroupBaseValue = useMemo(
+    () => loadRolePermSettings()[`__group__${editWatchedGroup}`] || {},
+    [editWatchedGroup, groups, permRevision],
   );
 
   // 同步 ref 到 state
@@ -482,7 +488,13 @@ const AccountManage: React.FC = () => {
     const group = groups.find(g => g.name === groupName);
     const settings = loadRolePermSettings()[`__group__${groupName}`] || {};
     return effectiveGroupPermissions(group, settings);
-  }, [groups]);
+  }, [groups, permRevision]);
+
+  useEffect(() => {
+    const bump = () => setPermRevision(v => v + 1);
+    window.addEventListener('perm-changed', bump);
+    return () => window.removeEventListener('perm-changed', bump);
+  }, []);
 
   // 存量账号自愈：旧导入只保存了分组菜单点，缺少按钮/字段继承；
   // 进入页面后按当前分组完整权限重算，并把分组继承项单独记入 groupPermissions。
@@ -1952,7 +1964,8 @@ const AccountManage: React.FC = () => {
             </Text>
             <div style={{ padding: 12, background: '#fafafa', borderRadius: 8, border: '1px solid #d9d9d9' }}>
               <PermEditor scopes={['supplier', 'purchaser', 'factory']} value={overrideDraft} onChange={setOverrideDraft}
-                pageChecks={editPerms} onPageChecksChange={updateEditPerms} rolePresetKeys={editRolePresetKeys} />
+                pageChecks={editPerms} onPageChecksChange={updateEditPerms} rolePresetKeys={editRolePresetKeys}
+                inheritedValue={editGroupBaseValue} />
             </div>
           </div>
           <Form.Item name="group" label="所属部门">

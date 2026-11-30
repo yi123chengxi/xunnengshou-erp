@@ -37,6 +37,8 @@ interface Props {
    * 背景：legacy 层是并集语义（角色 ∪ customPermissions），仅从独立权限清单里删除
    * 根本删不掉角色预设的菜单，用户取消勾选后子账号照样能看到该菜单——又一个「改了没生效」。 */
   rolePresetKeys?: string[];
+  /** 上层（账号编辑时为所属分组）的三态权限；仅用于界面回显，不写入个人覆写。 */
+  inheritedValue?: Record<string, PermTri>;
 }
 
 const TriRadio: React.FC<{ value?: PermTri; onChange: (v: PermTri) => void }> = ({ value, onChange }) => (
@@ -54,7 +56,7 @@ const TriRadio: React.FC<{ value?: PermTri; onChange: (v: PermTri) => void }> = 
   />
 );
 
-const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPageChecksChange, menuCheckTri, rolePresetKeys }) => {
+const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPageChecksChange, menuCheckTri, rolePresetKeys, inheritedValue }) => {
   const [search, setSearch] = useState('');
   const allMenuKeys = useMemo(() => scopes.flatMap(s => menuKeysOf(s)), [scopes]);
   const [selMenu, setSelMenu] = useState<string>(allMenuKeys[0] || '');
@@ -64,6 +66,7 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
   // 采购商/加工厂菜单点默认放行，复选框映射三态覆写（取消勾选=写入 deny 隐藏，勾选=恢复继承）
   // 分组模式（menuCheckTri）：全平台菜单复选框直接映射三态（勾选=allow 拥有页面权限，取消=deny 隐藏）
   const showPageChecks = menuCheckTri || (pageChecks !== undefined && !!onPageChecksChange);
+  const effectiveTri = (key: string): PermTri => value[key] || inheritedValue?.[key] || 'inherit';
   const inRolePreset = (key: string): boolean => !!rolePresetKeys && rolePresetKeys.includes(key);
   const togglePage = (key: string, checked: boolean) => {
     const cur = new Set(pageChecks || []);
@@ -71,42 +74,67 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
     onPageChecksChange?.(Array.from(cur));
     // 取消勾选角色预设已覆盖的菜单：并集语义下光删独立权限无效，必须写显式 deny；
     // 重新勾选则清除 deny，回到继承链
-    if (rolePresetKeys && inRolePreset(key)) set(key, checked ? 'inherit' : 'deny');
+    if (checked) {
+      if (inheritedValue?.[key] === 'deny') set(key, 'allow');
+      else if ((rolePresetKeys && inRolePreset(key)) || inheritedValue?.[key] === 'allow' || value[key] === 'deny') {
+        set(key, 'inherit');
+      }
+    } else if ((rolePresetKeys && inRolePreset(key)) || inheritedValue?.[key] === 'allow' || value[key] === 'allow') {
+      set(key, 'deny');
+    }
   };
   const toggleGroupPages = (keys: string[], checked: boolean) => {
     const cur = new Set(pageChecks || []);
     keys.forEach(k => { if (checked) cur.add(k); else cur.delete(k); });
     onPageChecksChange?.(Array.from(cur));
-    if (rolePresetKeys) {
-      const affected = keys.filter(inRolePreset);
-      if (affected.length) batch(affected, checked ? 'inherit' : 'deny');
+    if (rolePresetKeys || inheritedValue) {
+      const next = { ...value };
+      keys.forEach(k => {
+        const inherited = inheritedValue?.[k];
+        if (checked) {
+          if (inherited === 'deny') next[k] = 'allow';
+          else if (inRolePreset(k) || inherited === 'allow' || value[k] === 'deny') delete next[k];
+        } else if (inRolePreset(k) || inherited === 'allow' || value[k] === 'allow') {
+          next[k] = 'deny';
+        }
+      });
+      onChange(next);
     }
   };
   const isPageChecked = (scope: PermScope, key: string): boolean => {
     if (menuCheckTri) return value[key] !== 'deny';
+    const inherited = inheritedValue?.[key];
     if (scope === 'supplier') {
       // 有角色预设清单时按实际生效值回显（否则用户看到“未勾选”但菜单仍可见）
-      const effective = rolePresetKeys
+      const effective = value[key] === 'allow' || (rolePresetKeys
         ? rolePresetKeys.includes(key) || (pageChecks || []).includes(key)
-        : (pageChecks || []).includes(key);
-      return effective && value[key] !== 'deny';
+        : (pageChecks || []).includes(key));
+      return effective && (value[key] || inherited || 'inherit') !== 'deny';
     }
-    return value[key] !== 'deny';
+    return effectiveTri(key) !== 'deny';
   };
   const togglePageByScope = (scope: PermScope, key: string, checked: boolean) => {
     if (menuCheckTri) { set(key, checked ? 'allow' : 'deny'); return; }
     if (scope === 'supplier') togglePage(key, checked);
-    else set(key, checked ? 'inherit' : 'deny');
+    else set(key, checked ? (inheritedValue?.[key] === 'allow' ? 'inherit' : 'allow') : 'deny');
   };
   const toggleGroupPagesByScope = (scope: PermScope, keys: string[], checked: boolean) => {
     if (menuCheckTri) { batch(keys, checked ? 'allow' : 'deny'); return; }
     if (scope === 'supplier') toggleGroupPages(keys, checked);
-    else batch(keys, checked ? 'inherit' : 'deny');
+    else {
+      const next = { ...value };
+      keys.forEach(k => {
+        if (!checked) next[k] = 'deny';
+        else if (inheritedValue?.[k] === 'allow') delete next[k];
+        else next[k] = 'allow';
+      });
+      onChange(next);
+    }
   };
 
   const set = (key: string, tri: PermTri) => {
     const next = { ...value };
-    if (tri === 'inherit') delete next[key];
+    if (tri === 'inherit' || tri === inheritedValue?.[key]) delete next[key];
     else next[key] = tri;
     onChange(next);
   };
@@ -216,7 +244,7 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
                   <Text strong style={{ fontSize: 13 }}>菜单进入权限：{menuLabelOf(scopeOf(activeMenu, scopes), activeMenu)}</Text>
                   <Text type="secondary" style={{ fontSize: 11 }}>禁止后该菜单隐藏且路由拦截</Text>
                 </Space>
-                <TriRadio value={value[activeMenu]} onChange={v => set(activeMenu, v)} />
+                <TriRadio value={effectiveTri(activeMenu)} onChange={v => set(activeMenu, v)} />
               </div>
               {/* 按键权限 */}
               <div style={{ marginBottom: 12 }}>
@@ -233,7 +261,7 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
                     {fnRows.map(r => (
                       <div key={r.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <Text style={{ fontSize: 13 }}>{FN_ACTION_LABEL[r.action as keyof typeof FN_ACTION_LABEL] || r.label}</Text>
-                        <TriRadio value={value[r.key]} onChange={v => set(r.key, v)} />
+                        <TriRadio value={effectiveTri(r.key)} onChange={v => set(r.key, v)} />
                       </div>
                     ))}
                   </div>
@@ -263,9 +291,9 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
                             <Text style={{ fontSize: 13 }} ellipsis={{ tooltip: dataIndex }}>{p.label.replace('·查看', '')}</Text>
                             <Space size={4}>
                               <Text type="secondary" style={{ fontSize: 11 }}>查看</Text>
-                              <TriRadio value={value[p.key]} onChange={v => set(p.key, v)} />
+                              <TriRadio value={effectiveTri(p.key)} onChange={v => set(p.key, v)} />
                               <Text type="secondary" style={{ fontSize: 11 }}>编辑</Text>
-                              <TriRadio value={value[editKey]} onChange={v => set(editKey, v)} />
+                              <TriRadio value={effectiveTri(editKey)} onChange={v => set(editKey, v)} />
                             </Space>
                           </div>
                         );
