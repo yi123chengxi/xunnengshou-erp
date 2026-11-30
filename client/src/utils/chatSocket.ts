@@ -384,13 +384,14 @@ const API_BASE = () => API_BASE_URL;
 
 async function authFetch(url: string, opts?: RequestInit): Promise<Response> {
   const username = resolveChatUsername();
+  const token = localStorage.getItem('token') || '';
+  const headers = new Headers(opts?.headers);
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (username) headers.set('X-Username', username);
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
   return fetch(url, {
     ...opts,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Username': username,
-      ...(opts?.headers || {}),
-    },
+    headers,
   });
 }
 

@@ -240,6 +240,59 @@ test('8. 遗留 MySQL 业务接口已下线（410）+ 他人私有客户键不�
   assert.equal(crossKey.status, 403, 'A 读 B 的 customers_ 必须 403');
 });
 
+test('8b. 营业执照仅本租户可访问，子账号新增不会抹掉主账号记录', async () => {
+  const key = `business_license_${A}`;
+  const mainRow = { key: 'bl-main-1', companyName: '主账号公司', taxpayerCode: 'MAIN001' };
+  const subRow = { key: 'bl-sub-1', companyName: '子账号公司', taxpayerCode: 'SUB001' };
+
+  const first = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([mainRow]),
+    updatedAt: Date.now(),
+  }, tokA);
+  assert.equal(first.status, 200, `主账号首次保存营业执照应成功：${JSON.stringify(first.json)}`);
+
+  // 子账号写入归属主账号的同一键；即使只携带自己新增的行，主账号记录也必须由服务端并集保留。
+  const subWrite = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([subRow]),
+    updatedAt: Date.now() + 1,
+    baseTs: first.json?.newTs,
+  }, tokASub);
+  assert.equal(subWrite.status, 200, `子账号保存营业执照应成功：${JSON.stringify(subWrite.json)}`);
+
+  const ownRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  assert.equal(ownRead.status, 200, '主账号应能读取本租户营业执照');
+  const savedRows = JSON.parse(ownRead.json?.json || '[]');
+  assert.equal(savedRows.length, 2, '子账号新增后，服务端应同时保留主账号和子账号的营业执照');
+  assert.ok(savedRows.some((row: any) => row.key === mainRow.key));
+  assert.ok(savedRows.some((row: any) => row.key === subRow.key));
+
+  // 兼容旧客户端：如果仍按子账号自己的后缀写入，服务端必须重定向到主账号桶。
+  const wrongBucketRow = { key: 'bl-legacy-1', companyName: '旧页面写入公司', taxpayerCode: 'OLD001' };
+  const redirected = await PUT(`/api/sync/dataset`, {
+    key: `business_license_${A_SUB}`,
+    json: JSON.stringify([wrongBucketRow]),
+    updatedAt: Date.now() + 2,
+  }, tokASub);
+  assert.equal(redirected.status, 200, `错桶写入应被服务端兼容：${JSON.stringify(redirected.json)}`);
+  assert.equal(redirected.json?.redirected, key, '子账号错桶应重定向到主账号营业执照键');
+
+  const afterRedirect = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const redirectedRows = JSON.parse(afterRedirect.json?.json || '[]');
+  assert.ok(redirectedRows.some((row: any) => row.key === wrongBucketRow.key), '旧页面写入的数据应自动并入主账号');
+
+  const crossRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokB);
+  assert.equal(crossRead.status, 403, '其他租户不得读取营业执照');
+  const crossWrite = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([{ key: 'bl-evil', companyName: '越权公司' }]),
+    force: true,
+    updatedAt: Date.now() + 2,
+  }, tokB);
+  assert.equal(crossWrite.status, 403, '其他租户不得修改营业执照');
+});
+
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
   const r = await POST('/api/enterprise/verify', {
     username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',

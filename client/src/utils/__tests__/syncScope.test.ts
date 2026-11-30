@@ -55,6 +55,14 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
   });
 
+  it('店铺管理营业执照页会同步营业执照和店铺数据', () => {
+    const path = '/ecommerce/shop-management';
+    expect(isKeyInPathScope('business_license_main001', path)).toBe(true);
+    expect(isKeyInPathScope('shop_info_main001', path)).toBe(true);
+    expect(isKeyInPathScope('sales_stats_main001', path)).toBe(true);
+    expect(isKeyInPathScope('platform_labor_pricing_main001', path)).toBe(true);
+  });
+
   it('设置页仍可加载服务端允许的成员权限覆写', () => {
     expect(isKeyInPathScope('user_perm_overrides_sub001', '/settings/account-manage', {
       username: 'main001',

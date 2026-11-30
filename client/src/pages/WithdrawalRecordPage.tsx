@@ -12,8 +12,10 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
+import { reloadAfterPull } from '../utils/serverSync';
 import { sendPushNotification, showNativeNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { showRechargeNotification } from '../utils/rechargeNotification';
 import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
@@ -21,6 +23,7 @@ import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyn
 import { saveDataset } from '../utils/dataStore';
 import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions } from '../utils/accountingBridge';
+import { getSessionOwner } from '../utils/dataOwner';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -111,19 +114,12 @@ interface RechargeRecord {
   updatedAt: string;
 }
 
-// ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 /** 根据用户名查找显示名称 */
 const getDisplayName = (username: string): string => {
   if (!username) return '—';
   // 优先从当前账号的子账号列表中查找（accounts_${owner}），确保匹配本账号下的用户
   try {
-    const owner = getDataOwner();
+    const owner = getSessionOwner();
     const accounts = JSON.parse(localStorage.getItem('accounts_' + owner) || '[]');
     const acc = accounts.find((a: any) => a.username === username);
     if (acc) return acc.displayName || acc.person || username;
@@ -149,10 +145,16 @@ const readList = <T = any>(raw: string | null): T[] => {
 
 // ===================== 主组件 =====================
 const WithdrawalRecordPage: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const storageKey = `withdrawal_record_${owner}`;
   const shopKey = `shop_info_${owner}`;
   const bankKey = `pageData_finance_bank-account_${owner}`;
+  const refreshKeys = useMemo(() => [
+    storageKey, shopKey, bankKey,
+    `recharge_record_${owner}`,
+    `withdrawal_task_status_${owner}`,
+    `shopmgr_managers_${owner}`,
+  ], [storageKey, shopKey, bankKey, owner]);
 
   const [records, setRecords] = useState<WithdrawalRecord[]>([]);
   const [shops, setShops] = useState<ShopInfo[]>([]);
@@ -1425,7 +1427,7 @@ const WithdrawalRecordPage: React.FC = () => {
               <Button type="primary" icon={<SearchOutlined />} onClick={handleWdSearchApply}>查询</Button>
               <Button icon={<ReloadOutlined />} onClick={handleWdSearchReset}>重置</Button>
               {totalAmount > 0 && <Tag color="green">合计 {fmt(totalAmount)}</Tag>}
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button icon={<ClearOutlined />} onClick={handleClearWithdrawTask}>清空</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增记录</Button>
               <Button icon={<SendOutlined />} onClick={() => {
@@ -1678,7 +1680,7 @@ const WithdrawalRecordPage: React.FC = () => {
             <Space>
               <Button type="primary" icon={<SearchOutlined />} onClick={handleRechSearchApply}>搜索</Button>
               <Button onClick={handleRechSearchReset}>重置</Button>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={() => { setApplyEditKey(null); setApplyShop(''); setApplyAmount(0); setApplyQrcode(''); setApplyFinancePerson(''); setApplyVisible(true); }}>申请充值</Button>
               <Button icon={<SettingOutlined />} onClick={() => setRechFieldConfigVisible(true)}>显示字段</Button>
             </Space>

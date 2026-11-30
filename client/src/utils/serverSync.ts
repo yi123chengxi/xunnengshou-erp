@@ -70,6 +70,10 @@ const SYNC_PREFIXES = [
   'market_settings_',          // 商机市场偏好
   'account_groups_',           // 薪资账号分组
   'business_license_',         // 营业执照信息
+  'accounting_companies_',     // 营业执照使用的代账公司名单
+  'sales_stats_',              // 店铺销售额统计
+  'sales_task_status_',        // 销售额统计任务状态
+  'platform_labor_pricing_',   // 月末盘点平台人工单价配置
   'month_end_return_',         // 月末退货统计（开发者后台跨账号读取）
   'month_end_ship_',           // 月末出货统计（开发者后台跨账号读取）
   'recharge_record_',          // 充值记录（开发者后台跨账号读取）
@@ -142,7 +146,12 @@ const SALVAGE_UNION_PREFIXES = ['purchaser_bills_', 'pageData_customer_bill-deta
 // 服务端「永不缩水」键（与 server/src/routes/sync.routes.ts 的 NEVER_SHRINK_PREFIXES 同构）：
 // 这些键的权威副本只增不减，拉取时不得整键覆盖本地——否则「本地新增但尚未上传成功」的行
 // 会被服务端旧版本抹掉（报销新增后过一会自动消失的另一半原因）。
-const NEVER_SHRINK_PREFIXES = ['purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_', 'accounts_', 'reimbursement_', 'pageData_finance_bank-account_'];
+const NEVER_SHRINK_PREFIXES = [
+  'purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_',
+  'accounts_', 'reimbursement_', 'pageData_finance_bank-account_',
+  // 营业执照由主账号和多个子账号共同维护；陈旧整表上传不得抹掉其他账号新增的行。
+  'business_license_', 'sales_stats_',
+];
 // 导出供页面在删除点申报 removedIds（永不缩水键的合法删除必须显式申报，否则被服务端并集复活）
 export const isNeverShrinkKey = (key: string): boolean => NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
 
@@ -157,10 +166,15 @@ export function isUploadOnlyKey(key: string): boolean {
   return UPLOAD_ONLY_PREFIXES.some(p => key.startsWith(p));
 }
 
-// 待办类数据集（与服务端 sync.routes 的 TODO_NOTIFY_PREFIXES 成对登记）：
-// 充值申请/盘点任务/提现记录写入后，服务端经聊天 WebSocket 广播 dataset_updated，
-// 在线端收到即做一次增量拉取，负责人端的待办弹窗不再等 30/60 秒轮询。
-const TODO_NOTIFY_PREFIXES = ['recharge_record_', 'month_end_check_', 'withdrawal_record_', 'withdrawal_task_status_'];
+// 租户内需要实时同步的数据集（与服务端 sync.routes 的 TODO_NOTIFY_PREFIXES 成对登记）：
+// 店铺管理、待办和充值记录写入后，服务端经 WebSocket 广播 dataset_updated，
+// 在线端收到即做一次增量拉取，不再等 30/60 秒轮询。
+const TODO_NOTIFY_PREFIXES = [
+  'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'withdrawal_record_', 'withdrawal_task_status_',
+  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
+  'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
+];
 
 export function isTodoNotifyKey(key: string): boolean {
   return TODO_NOTIFY_PREFIXES.some(p => key.startsWith(p));
@@ -372,7 +386,12 @@ function handleSyncAuthRequired(): void {
 /** 空 owner 污染键：owner 后缀键的后缀为空（如 pageData_sales_order-manage_）说明
  * 会话缺失时页面仍在读写存，上传它会把空 owner 副本污染到服务端并反过来
  * 误导后续拉取；此类键一律不上传、不参与拉取 */
-const OWNER_FAMILIES = ['pageData_', 'customers_', 'customerReceipts_', 'purchaser_suppliers_', 'purchaser_bills_', 'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_', 'accounts_'];
+const OWNER_FAMILIES = [
+  'pageData_', 'customers_', 'customerReceipts_', 'purchaser_suppliers_', 'purchaser_bills_',
+  'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_', 'accounts_',
+  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_', 'sales_stats_',
+  'month_end_check_', 'month_end_ship_', 'month_end_return_', 'withdrawal_record_',
+];
 export function isEmptyOwnerKey(key: string): boolean {
   return key.endsWith('_') && OWNER_FAMILIES.some(p => key.startsWith(p));
 }
@@ -1054,17 +1073,29 @@ export function reconcileSessionIdentity(): boolean {
  */
 /* 查询按键统一契约：先同步按本地存储重载（reload 由调用方提供），再异步拉取服务端最新后二次重载，
  * 保证「点击查询」立即看到本机与他端新增/修改的数据，无需手动刷新浏览器 */
-export const reloadAfterPull = (reload: () => void): void => {
+export const reloadAfterPull = (reload: () => void, forceKeys: string[] = []): Promise<number> => {
   try { reload(); } catch { /* ignore */ }
-  void pullDatasetsForPath(typeof window !== 'undefined' ? window.location.pathname : '/')
-    .then(() => { try { reload(); } catch { /* ignore */ } })
-    .catch(() => { /* ignore */ });
+  const pull = forceKeys.length > 0
+    ? pullDatasetsForKeys(forceKeys, { force: true })
+    : pullDatasetsForPath(typeof window !== 'undefined' ? window.location.pathname : '/');
+  return pull
+    .then(applied => {
+      try { reload(); } catch { /* ignore */ }
+      return applied;
+    })
+    .catch(() => 0);
 };
 
 let syncMaintenanceScheduled = false;
 /** 错桶修复键家族：子账号被当成主账号时写进个人桶的数据，主账号端不拉取这些键，
  * 必须显式回源服务端错桶键归并（本地错桶由 mergeStrandedTenantDataset 处理） */
-const STRANDED_REPAIR_FAMILIES = ['pageData_sales_order-manage_', 'pageData_customer_bill-detail_', 'sales_outbound_', 'reimbursement_', 'reimbursement_payments_'];
+const STRANDED_REPAIR_FAMILIES = [
+  'pageData_sales_order-manage_', 'pageData_customer_bill-detail_', 'sales_outbound_',
+  'reimbursement_', 'reimbursement_payments_',
+  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
+  'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'withdrawal_record_',
+];
 let strandedRepairRunning = false;
 
 /**
@@ -1193,6 +1224,8 @@ export interface PullDatasetOptions {
   maintenance?: boolean;
   runRepairs?: boolean;
   uploadMissing?: boolean;
+  /** 手动刷新时忽略 5 秒宽限期，强制向服务端确认指定范围内的最新版本。 */
+  force?: boolean;
 }
 
 export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise<number> {
@@ -1257,7 +1290,7 @@ export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise
     // 版本未变且本地非空基 ⇒ 内容必然等于上次合并结果，直接跳过拉取。
     // 旧实现全局键每轮无条件整键拉取：market_publish_orders(1.5MB)+registeredUsers(584KB)
     // 每次刷新/每 60s 轮询都重传一遍并在主线程 parse，是刷新与轮询卡顿的最大浪费
-    if (serverTs <= localTs + (global ? 0 : GRACE_PERIOD_MS)) {
+    if (!options.force && serverTs <= localTs + (global ? 0 : GRACE_PERIOD_MS)) {
       let hasLocalData = false;
       try {
         // 「有数据」以解析后的行数为准：本地存成 "[]" / 非数组同样视为空基，必须继续回拉服务端全量副本
@@ -1636,10 +1669,10 @@ export function pullDatasetsForPath(path: string): Promise<number> {
 }
 
 /** 精确拉取少量键，供 WebSocket 待办/权限通知使用，避免每来一个消息就全站同步。 */
-export function pullDatasetsForKeys(keys: string[]): Promise<number> {
+export function pullDatasetsForKeys(keys: string[], options: { force?: boolean } = {}): Promise<number> {
   const wanted = new Set(keys.filter(Boolean));
   if (wanted.size === 0) return Promise.resolve(0);
-  const signature = Array.from(wanted).sort().join('\u0000');
+  const signature = `${options.force ? 'force' : 'normal'}\u0001${Array.from(wanted).sort().join('\u0000')}`;
   const existing = keySetPullInFlight.get(signature);
   if (existing) return existing;
   const task = pullAllDatasets({
@@ -1647,6 +1680,7 @@ export function pullDatasetsForKeys(keys: string[]): Promise<number> {
     maintenance: false,
     runRepairs: false,
     uploadMissing: false,
+    force: options.force === true,
   }).finally(() => {
     if (keySetPullInFlight.get(signature) === task) keySetPullInFlight.delete(signature);
   });

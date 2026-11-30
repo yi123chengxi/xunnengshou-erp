@@ -9,9 +9,12 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
+import { reloadAfterPull } from '../utils/serverSync';
 import { updateInboxStatus, readInbox, upsertInboxEntry, normInvoiceStatus, resolveSupplier, resolveApplicantCompany } from '../utils/invoiceApply';
+import { getSessionOwner } from '../utils/dataOwner';
 import dayjs from 'dayjs';
 
 const { Text, Title } = Typography;
@@ -50,19 +53,12 @@ const INVOICE_TYPES = [
   { label: '进项票', value: '进项票', color: 'orange' },
 ];
 
-// ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 // 获取当前操作人显示名称（从账号管理读取姓名）
 const getCurrentUserDisplayName = (): string => {
   const username = localStorage.getItem('username') || '';
   try {
     // 优先从账号管理数据中查找
-    const owner = getDataOwner();
+    const owner = getSessionOwner();
     const accounts = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
     const account = accounts.find((a: any) => a.username === username);
     if (account?.displayName) return account.displayName;
@@ -83,7 +79,7 @@ const resolveDisplayName = (username: string): string => {
   if (!username) return '';
   try {
     // 优先从账号管理数据中查找
-    const owner = getDataOwner();
+    const owner = getSessionOwner();
     const accounts = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
     const account = accounts.find((a: any) => a.username === username);
     if (account?.displayName) return account.displayName;
@@ -101,8 +97,13 @@ const resolveDisplayName = (username: string): string => {
 
 // ===================== 主组件 =====================
 const InvoiceRecordPage: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const storageKey = `invoice_record_${owner}`;
+  const refreshKeys = useMemo(() => [
+    storageKey,
+    `business_license_${owner}`,
+    `purchaser_suppliers_${owner}`,
+  ], [storageKey, owner]);
 
   const [records, setRecords] = useState<InvoiceRecord[]>([]);
   // 字段拆分搜索（去重候选）
@@ -403,7 +404,7 @@ const InvoiceRecordPage: React.FC = () => {
               <FileTextOutlined style={{ fontSize: 22, color: PRIMARY }} />
               <Title level={4} style={{ margin: 0, color: PRIMARY }}>开票记录</Title>
               <Tag color="blue">{records.length} 条记录</Tag>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>新增</Button>
             </Space>
           </Col>

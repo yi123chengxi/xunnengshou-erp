@@ -11,6 +11,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import * as XLSX from 'xlsx-js-style';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
@@ -107,19 +108,19 @@ interface ShopInfo {
   createdAt: string;
 }
 
-// ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 // ===================== 主组件 =====================
 const ShopListPage: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const storageKey = `shop_info_${owner}`;
   const licenseKey = `business_license_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
+  const refreshKeys = useMemo(() => [
+    storageKey,
+    licenseKey,
+    platformKey,
+    `brandauth_own_${owner}`,
+    `brandauth_auth_brandledger_${owner}`,
+  ], [storageKey, licenseKey, platformKey, owner]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [companyNames, setCompanyNames] = useState<string[]>([]);
@@ -192,7 +193,7 @@ const ShopListPage: React.FC = () => {
   const [appliedSearch, setAppliedSearch] = useState({ shopName: '', shopNo: '', companyName: '', person: '', phone: '', platform: '' });
   const handleSearch = useCallback(() => {
     // 查询时自动刷新表单数据（本地+服务端拉取）
-    reloadAfterPull(reload);
+    reloadAfterPull(reload, refreshKeys);
     setAppliedSearch({
       shopName: searchShopName,
       shopNo: searchShopNo,
@@ -201,7 +202,7 @@ const ShopListPage: React.FC = () => {
       phone: searchPhone,
       platform: searchPlatform,
     });
-  }, [searchShopName, searchShopNo, searchCompanyName, searchPerson, searchPhone, searchPlatform, storageKey, licenseKey]);
+  }, [searchShopName, searchShopNo, searchCompanyName, searchPerson, searchPhone, searchPlatform, refreshKeys]);
   const handleReset = useCallback(() => {
     setSearchShopName(''); setSearchShopNo(''); setSearchCompanyName('');
     setSearchPerson(''); setSearchPhone(''); setSearchPlatform('');
@@ -686,7 +687,7 @@ const ShopListPage: React.FC = () => {
             options={allPlatforms.map(p => ({ value: p.name, label: p.name }))} />
           <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
           <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
-          <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
           {canFn('supplier', SHOP_MENU_KEY, 'import') && (
             <Button icon={<ImportOutlined />} onClick={() => { setImportData([]); setImportFileName(''); setImportMode('add'); setMatchField('shopName'); setImportVisible(true); }}>导入</Button>
           )}

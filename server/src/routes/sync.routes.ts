@@ -72,7 +72,14 @@ const isMergeAlwaysKey = (key: string): boolean => MERGE_ALWAYS_KEYS.includes(ke
 // 而这类非本账号键不参与本端启动拉取（isKeyForCurrentAccount 过滤），代写端持有的可能是一份陈旧快照；
 // 又因共享键对任何登录用户都下发 meta，陈旧副本会拿到「与服务端一致的 baseTs」→ 走整键替换分支 →
 // 对方刚新增的供应商/采购商卡片被陈旧副本擦掉、刚建立的合作被改回旧状态。表现为列表数量与状态来回跳动。
-const NEVER_SHRINK_PREFIXES = ['purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'reimbursement_', 'pageData_finance_bank-account_'];
+const NEVER_SHRINK_PREFIXES = [
+  'purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_',
+  'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'reimbursement_',
+  'pageData_finance_bank-account_',
+  // 营业执照由主账号和多个子账号共同维护；整份 JSON 上传只允许并集和显式删除，
+  // 防止一个陈旧页面覆盖掉其他账号刚新增的营业执照。
+  'business_license_', 'sales_stats_',
+];
 // reimbursement_ 前缀同时覆盖报销单 / 报销付款批次 / 报销负责人三个键。
 // 报销页只在挂载时从本地快照读一次，而 knownTs 每 60 秒被 /meta 轮询对齐到服务端最新版本——
 // 于是「打开后一直挂着的旧标签/另一台电脑」再点一次删除/审核/新增，就会带着这份陈旧列表走
@@ -204,10 +211,15 @@ function notifyPermDatasetChanged(key: string, user: SyncUser | null): void {
   try { notifyDatasetUpdated(targets, key); } catch { /* ignore */ }
 }
 
-// ============ 待办类数据集变更实时通知 ============
-// 充值申请/盘点任务/提现任务这类「等他人处理」的数据写入成功后，通知该租户全部在线端立即拉取：
-// 负责人端从「等满 30/60 秒轮询」变成秒级收到右下角弹窗，已完成的待办也能秒级自动撤下。
-const TODO_NOTIFY_PREFIXES = ['recharge_record_', 'month_end_check_', 'withdrawal_record_', 'withdrawal_task_status_'];
+// ============ 租户内数据集变更实时通知 ============
+// 店铺管理、待办和充值记录写入成功后，通知该租户全部在线端立即拉取：
+// 主账号与子账号之间从「等满 30/60 秒轮询」变成秒级看到彼此新增的数据。
+const TODO_NOTIFY_PREFIXES = [
+  'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'withdrawal_record_', 'withdrawal_task_status_',
+  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
+  'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
+];
 
 function todoNotifyTargets(key: string, user: SyncUser | null): string[] {
   if (!user) return [];

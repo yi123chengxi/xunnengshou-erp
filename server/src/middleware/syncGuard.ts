@@ -134,7 +134,10 @@ const STRICT_PRIVATE_PREFIXES = [
   'customer_archive_',
   // 提现任务状态（键末段为主账号）：发起后需同步到同租户负责人电脑弹出提醒
   'withdrawal_task_status_',
-  'shop_info_', 'shop_profit_', 'shopmgr_', 'inventory_check_', 'stock_change_log_', 'sales_outbound_',
+  'shop_info_', 'shop_profit_', 'shopmgr_',
+  'business_license_', 'accounting_companies_', 'sales_stats_', 'sales_task_status_',
+  'platform_labor_pricing_',
+  'inventory_check_', 'stock_change_log_', 'sales_outbound_',
   'customerReceipts_', 'supplier_payments_', 'warehouses_', 'hr_', 'newstyle_', 'custom_',
   'notification_settings_',
   // 图片空间索引（图片空间页面走 /api/images；此处防止经 /api/sync 直读他人图片清单）
@@ -732,6 +735,11 @@ const TENANT_OWNER_FAMILIES = [
   'pageData_', 'customers_', 'customerReceipts_', 'purchaser_suppliers_', 'purchaser_bills_',
   'sales_outbound_', 'reimbursement_', 'reimbursement_payments_', 'newstyle_progress_', 'newstyle_photo_',
   'newstyle_arrival_', 'newstyle_listing_', 'accounts_', 'account_groups_',
+  // 店铺管理的数组型数据集：历史页面若在 owner 校正前挂载，会把子账号误当主账号写入。
+  // 服务端启动迁移会把“子账号后缀桶”并回企业主账号桶，避免历史数据永久不可见。
+  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
+  'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'withdrawal_record_',
 ];
 
 /** 键属于租户规范家族时返回其 owner 后缀（可能为空串=污染键），否则返回 null */

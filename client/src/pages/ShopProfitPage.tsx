@@ -13,6 +13,7 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import * as XLSX from 'xlsx';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
@@ -128,12 +129,6 @@ interface ProfitRecord {
 }
 
 // ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 const fmt = (v: number | undefined | null) => {
   if (v === undefined || v === null || isNaN(v)) return '—';
   return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -178,7 +173,7 @@ import { scopeShops, canEditShopData } from '../utils/shopScope';
 
 // ===================== 主组件 =====================
 const ShopProfitPage: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const shopKey = `shop_info_${owner}`;
   const profitKey = `shop_profit_${owner}`;
   const checkKey = `month_end_check_${owner}`;
@@ -186,6 +181,10 @@ const ShopProfitPage: React.FC = () => {
   const withdrawKey = `withdrawal_record_${owner}`;
   const rechargeRecordKey = `recharge_record_${owner}`;
   const returnKey = `month_end_return_${owner}`;
+  const refreshKeys = useMemo(() => [
+    shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey,
+    `business_license_${owner}`,
+  ], [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, owner]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   // 营业执照列表（取公司增值税税率）
@@ -216,12 +215,12 @@ const ShopProfitPage: React.FC = () => {
   const [appliedSearchPerson, setAppliedSearchPerson] = useState<string>('');
   const [appliedSearchPlatform, setAppliedSearchPlatform] = useState<string>('');
   const handleSearch = useCallback(() => {
-    reloadAfterPull(reload); // 查询时自动刷新表单数据（本地+服务端拉取）
+    reloadAfterPull(reload, refreshKeys); // 查询时强制确认服务端最新数据
     setAppliedFilterShop(filterShop);
     setAppliedFilterMonth(filterMonth);
     setAppliedSearchPerson(searchPerson);
     setAppliedSearchPlatform(searchPlatform);
-  }, [filterShop, filterMonth, searchPerson, searchPlatform]);
+  }, [filterShop, filterMonth, searchPerson, searchPlatform, refreshKeys]);
   const handleReset = useCallback(() => {
     setFilterShop('');
     setFilterMonth('');
@@ -763,7 +762,7 @@ const ShopProfitPage: React.FC = () => {
                 options={PLATFORMS.map(p => ({ value: p, label: p }))} />
               <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
               <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
             </Space>
           </Col>
         </Row>

@@ -258,9 +258,18 @@ export const syncOwnerFromToken = async (): Promise<string> => {
     safeSet(OWNER_ROOT_KEY + me, fromServer);
   }
   if (owner) {
-    safeSet('isSubAccount', owner === me ? 'false' : 'true');
-    safeSet('parentAccount', owner === me ? '' : owner);
+    const previousSub = safeGet('isSubAccount');
+    const previousParent = safeGet('parentAccount');
+    const nextSub = owner === me ? 'false' : 'true';
+    const nextParent = owner === me ? '' : owner;
+    safeSet('isSubAccount', nextSub);
+    safeSet('parentAccount', nextParent);
     ownerCache = null; // 会话字段已校正：作废记忆化结果
+    if (previousSub !== nextSub || previousParent !== nextParent) {
+      // 已挂载页面据此重算存储键，避免页面在归属校正前挂载后一直读写子账号个人桶。
+      try { window.dispatchEvent(new Event('session-owner-changed')); } catch { /* ignore */ }
+      try { window.dispatchEvent(new Event('perm-changed')); } catch { /* ignore */ }
+    }
     return owner;
   }
   return getSessionOwner();

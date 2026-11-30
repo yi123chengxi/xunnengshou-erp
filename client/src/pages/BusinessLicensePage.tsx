@@ -12,10 +12,11 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, reloadAfterPull } from '../utils/serverSync';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
@@ -78,13 +79,6 @@ interface BusinessLicense {
   createdAt: string;
 }
 
-// ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 // ===================== 横向标签页配置 =====================
 const subTabs = [
   { key: 'license', label: '营业执照列表', icon: <ProfileOutlined /> },
@@ -95,7 +89,7 @@ const subTabs = [
 // ===================== 主组件 =====================
 const BusinessLicensePage: React.FC = () => {
   const [activeTab, setActiveTab] = useState('license');
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const storageKey = `business_license_${owner}`;
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
@@ -205,12 +199,21 @@ const BusinessLicensePage: React.FC = () => {
   // 查询按钮触发：只有点击查询后才应用筛选条件
   const [appliedSearchText, setAppliedSearchText] = useState('');
   const [appliedSearchAcCompany, setAppliedSearchAcCompany] = useState('');
+  const refreshKeys = useMemo(() => [
+    storageKey,
+    `invoice_record_${owner}`,
+    `invoice_apply_requests_${owner}`,
+    `invoice_apply_settings_${owner}`,
+    `shop_info_${owner}`,
+    `sales_stats_${owner}`,
+    acStorageKey,
+  ], [storageKey, owner, acStorageKey]);
   const handleSearch = useCallback(() => {
     // 重读存储：开票记录等在「开票记录」标签页的增改不会同步到本页状态，查询时强制刷新进项票/销项票合计；再拉服务端兼顾跨端新增
-    reloadAfterPull(reload);
+    reloadAfterPull(reload, refreshKeys);
     setAppliedSearchText(searchText);
     setAppliedSearchAcCompany(searchAcCompany);
-  }, [searchText, searchAcCompany, reload]);
+  }, [searchText, searchAcCompany, reload, refreshKeys]);
   const handleReset = useCallback(() => {
     setSearchText('');
     setSearchAcCompany('');
@@ -358,6 +361,16 @@ const BusinessLicensePage: React.FC = () => {
     localStorage.setItem(`salesFieldOrder_${owner}`, JSON.stringify(order));
     localStorage.setItem(`salesFieldVisibility_${owner}`, JSON.stringify(vis));
   };
+  // 加载销售额数据
+  const reloadSales = useCallback(() => {
+    try { setSalesRecords(JSON.parse(localStorage.getItem(salesKey) || '[]')); } catch { setSalesRecords([]); }
+  }, [salesKey]);
+  useEffect(() => { reloadSales(); }, [reloadSales]);
+  useEffect(() => {
+    const onSync = () => reloadSales();
+    window.addEventListener('sync-data-updated', onSync);
+    return () => window.removeEventListener('sync-data-updated', onSync);
+  }, [reloadSales]);
   // 搜索
   const [salesSearchShopName, setSalesSearchShopName] = useState('');
   const [salesSearchShopNo, setSalesSearchShopNo] = useState('');
@@ -366,20 +379,14 @@ const BusinessLicensePage: React.FC = () => {
   // 已应用的搜索条件
   const [salesAppliedSearch, setSalesAppliedSearch] = useState({ shopName: '', shopNo: '', companyName: '', month: '' });
   const handleSalesSearch = useCallback(() => {
-    reloadAfterPull(reload); // 查询时先本地重载再拉服务端
+    reloadAfterPull(reloadSales, [`sales_stats_${owner}`, `shop_info_${owner}`]); // 手动查询直接确认服务端最新销售额
     setSalesAppliedSearch({
       shopName: salesSearchShopName,
       shopNo: salesSearchShopNo,
       companyName: salesSearchCompanyName,
       month: salesSearchMonth,
     });
-  }, [salesSearchShopName, salesSearchShopNo, salesSearchCompanyName, salesSearchMonth]);
-
-  // 加载销售额数据
-  const reloadSales = useCallback(() => {
-    try { setSalesRecords(JSON.parse(localStorage.getItem(salesKey) || '[]')); } catch { setSalesRecords([]); }
-  }, [salesKey]);
-  useEffect(() => { reloadSales(); }, [reloadSales]);
+  }, [salesSearchShopName, salesSearchShopNo, salesSearchCompanyName, salesSearchMonth, owner, reloadSales]);
 
   const saveSalesRecords = (list: SalesRecord[]) => {
     const json = JSON.stringify(list);
@@ -448,6 +455,7 @@ const BusinessLicensePage: React.FC = () => {
   };
 
   const handleSalesDelete = (key: string) => {
+    declareShrink(salesKey, [key]);
     saveSalesRecords(salesRecords.filter(r => r.key !== key));
     message.success('记录已删除');
   };
@@ -893,6 +901,8 @@ const BusinessLicensePage: React.FC = () => {
   };
 
   const handleDelete = (key: string) => {
+    // 营业执照使用防止整表缩水的并集保存；删除必须显式申报，服务端才会移除目标行。
+    declareShrink(storageKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
   };
@@ -1157,7 +1167,7 @@ const BusinessLicensePage: React.FC = () => {
               })()}
               <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
               <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Upload accept=".xlsx,.xls,.csv" showUploadList={false} beforeUpload={handleImportLicenses}>
                 <Button icon={<UploadOutlined />}>导入</Button>
               </Upload>
@@ -1423,7 +1433,7 @@ const BusinessLicensePage: React.FC = () => {
               <Button type="primary" icon={<PlusOutlined />} onClick={openSalesAdd}>新增记录</Button>
               <Button icon={<SendOutlined />} onClick={() => { setSalesTaskSelected([]); setSalesTaskMonths([]); setSalesTaskVisible(true); }}>发起销售额统计任务</Button>
               <Button icon={<SettingOutlined />} onClick={() => setSalesFieldConfigVisible(true)}>显示字段</Button>
-              <Button icon={<ReloadOutlined />} onClick={reloadSales}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reloadSales, [`sales_stats_${owner}`, `shop_info_${owner}`])}>刷新</Button>
             </Space>
           </Col>
         </Row>

@@ -12,11 +12,13 @@ import * as XLSX from 'xlsx-js-style';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
+import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
+import { getSessionOwner } from '../utils/dataOwner';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -104,13 +106,6 @@ interface ReturnRecord {
   updatedAt: string;
 }
 
-// ===================== 工具函数 =====================
-const getDataOwner = (): string => {
-  const username = localStorage.getItem('username') || '';
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  return isSub ? (localStorage.getItem('parentAccount') || username) : username;
-};
-
 /** 根据用户名查找显示名称 */
 const getDisplayName = (username: string): string => {
   if (!username) return '—';
@@ -122,7 +117,7 @@ const getDisplayName = (username: string): string => {
   } catch { /* ignore */ }
   // 2. 从 accounts_ 查找
   try {
-    const owner = getDataOwner();
+    const owner = getSessionOwner();
     const accounts = JSON.parse(localStorage.getItem('accounts_' + owner) || '[]');
     const acc = accounts.find((a: any) => a.username === username);
     if (acc) return acc.displayName || acc.person || username;
@@ -141,11 +136,16 @@ import { showTaskNotify } from '../utils/taskNotify';
 
 // ===================== 主组件 =====================
 const MonthEndCheckPage: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const shopKey = `shop_info_${owner}`;
   const checkKey = `month_end_check_${owner}`;
   const shipKey = `month_end_ship_${owner}`;
   const returnKey = `month_end_return_${owner}`;
+  const refreshKeys = useMemo(() => [
+    shopKey, checkKey, shipKey, returnKey,
+    `shopmgr_managers_${owner}`,
+    `platform_labor_pricing_${owner}`,
+  ], [shopKey, checkKey, shipKey, returnKey, owner]);
 
   // 子标签页
   const [activeSubTab, setActiveSubTab] = useState<'summary' | 'ship' | 'return'>('summary');
@@ -181,6 +181,16 @@ const MonthEndCheckPage: React.FC = () => {
     setPlatformPricing(config);
     localStorage.setItem(pricingKey, JSON.stringify(config));
   };
+  useEffect(() => {
+    const reloadPricing = () => {
+      try {
+        const saved = localStorage.getItem(pricingKey);
+        setPlatformPricing(saved ? JSON.parse(saved) : { ...DEFAULT_PLATFORM_PRICING });
+      } catch { setPlatformPricing({ ...DEFAULT_PLATFORM_PRICING }); }
+    };
+    window.addEventListener('sync-data-updated', reloadPricing);
+    return () => window.removeEventListener('sync-data-updated', reloadPricing);
+  }, [pricingKey]);
 
   // 根据 shopId 获取平台
   const getShopPlatform = useCallback((shopId: string, shopName: string): string => {
@@ -482,7 +492,7 @@ const MonthEndCheckPage: React.FC = () => {
   const [retSearchActive, setRetSearchActive] = useState(false);
 
   const handleRetSearch = () => {
-    reloadAfterPull(reload); // 查询时先本地重载再拉服务端，跨端新增退货立即可见
+    reloadAfterPull(reload, refreshKeys); // 查询时强制确认服务端最新数据，跨端新增退货立即可见
     setRetAppliedShopName(retDraftShopName);
     setRetAppliedAfterSalesNo(retDraftAfterSalesNo);
     setRetAppliedOnlineOrderNo(retDraftOnlineOrderNo);
@@ -1220,7 +1230,7 @@ const MonthEndCheckPage: React.FC = () => {
                 onChange={v => setFilterMonth(v ? v.format('YYYY-MM') : '')} style={{ width: 130 }} />
               <Input.Search placeholder="搜索" value={searchText} onChange={e => setSearchText(e.target.value)}
                 allowClear style={{ width: 160 }} prefix={<SearchOutlined />} />
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增记录</Button>
               <Button icon={<SendOutlined />} onClick={() => { reload(); setTaskSelected([]); setTaskVisible(true); }}>发布盘点任务</Button>
               <Tag color="blue">{records.length} 条记录</Tag>
@@ -1399,12 +1409,12 @@ const MonthEndCheckPage: React.FC = () => {
           <div><Text style={{ fontSize: 12, color: '#888', display: 'block', marginBottom: 2 }}>店铺名称</Text><Input allowClear placeholder="店铺名称" value={shipSearchShopName} onChange={e => setShipSearchShopName(e.target.value)} style={{ width: 140 }} /></div>
           <div><Text style={{ fontSize: 12, color: '#888', display: 'block', marginBottom: 2 }}>月份</Text><DatePicker picker="month" value={shipSearchMonth ? dayjs(shipSearchMonth + '-01') : undefined} onChange={v => setShipSearchMonth(v ? v.format('YYYY-MM') : '')} style={{ width: 140 }} /></div>
           <Space>
-            <Button type="primary" icon={<SearchOutlined />} onClick={() => { reloadAfterPull(reload); setShipSearchActive(true); }}>查询</Button>
+            <Button type="primary" icon={<SearchOutlined />} onClick={() => { reloadAfterPull(reload, refreshKeys); setShipSearchActive(true); }}>查询</Button>
             <Button icon={<RollbackOutlined />} onClick={() => { setShipSearchShopName(''); setShipSearchMonth(''); setShipSearchActive(false); }}>重置</Button>
           </Space>
           <div style={{ borderLeft: '1px solid #f0f0f0', paddingLeft: 12, marginLeft: 'auto' }}>
             <Space wrap>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openShipCreate}>新增记录</Button>
               <Button icon={<ImportOutlined />} onClick={() => setShipImportVisible(true)}>导入</Button>
               <Popconfirm title="确认清空所有发货数据？" onConfirm={() => { saveShipRecords([]); message.success('已清空所有发货记录'); }} okText="确认" cancelText="取消">
@@ -1517,7 +1527,7 @@ const MonthEndCheckPage: React.FC = () => {
           </Space>
           <div style={{ borderLeft: '1px solid #f0f0f0', paddingLeft: 12, marginLeft: 'auto' }}>
             <Space wrap>
-              <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openRetCreate}>新增记录</Button>
               <Button icon={<ImportOutlined />} onClick={() => setRetImportVisible(true)}>导入</Button>
               <Button icon={<SettingOutlined />} onClick={() => { setTempFeePrice(returnFeeUnitPrice); setTempFeeMode(returnFeeCalcMode); setRetFeeModalVisible(true); }}>费用设置</Button>
