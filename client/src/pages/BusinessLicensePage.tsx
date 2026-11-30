@@ -7,7 +7,7 @@ import {
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, PictureOutlined,
   ProfileOutlined, FileTextOutlined, BankOutlined, SearchOutlined, SettingOutlined,
-  BarChartOutlined, ShopOutlined, QuestionCircleOutlined, ClearOutlined, SendOutlined,
+  BarChartOutlined, ShopOutlined, QuestionCircleOutlined, ClearOutlined, SendOutlined, UploadOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -20,6 +20,14 @@ import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { compressImageFile } from '../utils/imageCompress';
+import * as XLSX from 'xlsx';
+import {
+  businessLicenseImportField,
+  findBusinessLicenseDuplicate,
+  isFormulaWorksheetCell,
+  normalizeBusinessLicenseTaxpayer,
+  type BusinessLicenseImportField,
+} from '../utils/businessLicenseImport';
 
 // ===================== 销售额统计类型 =====================
 interface SalesRecord {
@@ -761,10 +769,24 @@ const BusinessLicensePage: React.FC = () => {
 
   const handleSave = () => {
     if (!formName.trim()) { message.warning('请输入公司名称'); return; }
+    const candidate = {
+      key: editingRecord?.key,
+      companyName: formName.trim(),
+      taxpayerCode: normalizeBusinessLicenseTaxpayer(formTaxpayerCode),
+    };
+    const duplicate = findBusinessLicenseDuplicate(records, candidate, editingRecord?.key || '');
+    if (duplicate) {
+      message.error(
+        duplicate.field === 'companyName'
+          ? `公司名称「${candidate.companyName}」已存在，不能重复保存`
+          : `纳税人识别码「${candidate.taxpayerCode}」已存在（公司：${duplicate.existing.companyName || '未填写'}），不能重复保存`,
+      );
+      return;
+    }
     const list = [...records];
     const data = {
-      companyName: formName.trim(),
-      taxpayerCode: formTaxpayerCode.trim(),
+      companyName: candidate.companyName,
+      taxpayerCode: candidate.taxpayerCode,
       legalPerson: formLegalPerson.trim(),
       companyType: formCompanyType,
       vatRate: formVatRate === null ? undefined : formVatRate,
@@ -789,6 +811,85 @@ const BusinessLicensePage: React.FC = () => {
     }
     setEditVisible(false);
     message.success(editingRecord ? '记录已更新' : '记录已添加');
+  };
+
+  const handleImportLicenses = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const wb = XLSX.read(new Uint8Array(reader.result as ArrayBuffer), { type: 'array', cellFormula: true });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        if (!ws) { message.warning('文件中没有可读取的工作表'); return; }
+        // raw=false 保留 Excel 中显示出来的文本，避免 18 位纳税人识别码被数字精度截断。
+        const matrix: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false });
+        const headerRow = Array.isArray(matrix[0]) ? matrix[0] : [];
+        const mappedColumns: Array<{ col: number; field: BusinessLicenseImportField }> = [];
+        let skippedDerivedColumns = 0;
+        headerRow.forEach((header, col) => {
+          const cell = ws[XLSX.utils.encode_cell({ r: 0, c: col })];
+          if (isFormulaWorksheetCell(cell)) { skippedDerivedColumns++; return; }
+          const field = businessLicenseImportField(String(header || ''));
+          if (field) mappedColumns.push({ col, field });
+          else if (String(header || '').trim()) skippedDerivedColumns++;
+        });
+        if (!mappedColumns.some(c => c.field === 'companyName')) {
+          message.error('导入文件缺少“公司名称”列');
+          return;
+        }
+
+        const existing = [...records];
+        const imported: BusinessLicense[] = [];
+        let duplicateRows = 0;
+        let missingRows = 0;
+        let formulaCellsSkipped = 0;
+        matrix.slice(1).forEach((row, rowIndex) => {
+          if (!Array.isArray(row) || row.every(v => String(v ?? '').trim() === '')) return;
+          const values: Partial<Record<BusinessLicenseImportField, any>> = {};
+          mappedColumns.forEach(({ col, field }) => {
+            const cell = ws[XLSX.utils.encode_cell({ r: rowIndex + 1, c: col })];
+            if (isFormulaWorksheetCell(cell)) {
+              // 公式字段由系统派生，不读取计算结果。
+              formulaCellsSkipped++;
+              return;
+            }
+            const value = row[col];
+            if (value !== undefined && value !== null && String(value).trim() !== '') values[field] = value;
+          });
+          const companyName = String(values.companyName || '').trim();
+          if (!companyName) { missingRows++; return; }
+          const taxpayerCode = normalizeBusinessLicenseTaxpayer(values.taxpayerCode);
+          const candidate = { companyName, taxpayerCode };
+          if (findBusinessLicenseDuplicate([...existing, ...imported], candidate)) {
+            duplicateRows++;
+            return;
+          }
+          const rawRate = String(values.vatRate ?? '').replace('%', '').trim();
+          const vatRate = rawRate === '' ? undefined : Number(rawRate);
+          imported.push({
+            key: `bl-${Date.now().toString(36)}-${rowIndex}-${Math.random().toString(36).slice(2, 6)}`,
+            companyName,
+            taxpayerCode,
+            legalPerson: String(values.legalPerson || '').trim(),
+            companyType: String(values.companyType || '').trim(),
+            vatRate: Number.isFinite(vatRate as number) ? Number(vatRate) : undefined,
+            accountingCompany: String(values.accountingCompany || '').trim(),
+            remark: String(values.remark || '').trim(),
+            image: '',
+            createdAt: new Date().toLocaleString('zh-CN'),
+          });
+        });
+
+        if (imported.length > 0) saveRecords([...records, ...imported]);
+        const summary = `导入完成：成功 ${imported.length} 条；重复 ${duplicateRows} 条；缺少公司名称 ${missingRows} 条；`
+          + `跳过公式单元格 ${formulaCellsSkipped} 个、派生字段列 ${skippedDerivedColumns} 个`;
+        if (imported.length > 0) message.success(summary);
+        else message.warning(summary);
+      } catch {
+        message.error('文件解析失败，请导入 Excel/CSV 文件');
+      }
+    };
+    reader.readAsArrayBuffer(file);
+    return false;
   };
 
   const handleDelete = (key: string) => {
@@ -1057,6 +1158,9 @@ const BusinessLicensePage: React.FC = () => {
               <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
               <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
               <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+              <Upload accept=".xlsx,.xls,.csv" showUploadList={false} beforeUpload={handleImportLicenses}>
+                <Button icon={<UploadOutlined />}>导入</Button>
+              </Upload>
               <Button icon={<SettingOutlined />} onClick={() => setFieldConfigVisible(true)}>显示字段</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>新增</Button>
             </Space>

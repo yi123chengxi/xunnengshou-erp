@@ -959,10 +959,11 @@ type BankAccountSearchState = {
   bankAccountNo: string;
   balanceMin: string;
   balanceMax: string;
+  reconcileResult: string;
 };
 
 const BANK_ACCOUNT_SEARCH_EMPTY: BankAccountSearchState = {
-  name: '', shortName: '', bankAccountNo: '', balanceMin: '', balanceMax: '',
+  name: '', shortName: '', bankAccountNo: '', balanceMin: '', balanceMax: '', reconcileResult: '',
 };
 
 const BANK_ACCOUNT_SORTABLE_FIELDS = new Set([
@@ -6607,6 +6608,12 @@ const ModuleChildPage: React.FC = () => {
         const max = f.balanceMax.trim() === '' ? null : Number(f.balanceMax);
         if (min !== null && Number.isFinite(min) && balance < min) return false;
         if (max !== null && Number.isFinite(max) && balance > max) return false;
+        if (f.reconcileResult) {
+          const monthStr = reconcileFilterMonth?.format('YYYY-MM') || '';
+          const hasReconciled = !!monthStr && !!reconcileResults[`${item.key}_${monthStr}`];
+          const currentResult = hasReconciled ? '已对账' : '未对账';
+          if (currentResult !== f.reconcileResult) return false;
+        }
       }
 
       if (hasConfiguredFilters) {
@@ -6875,7 +6882,7 @@ const ModuleChildPage: React.FC = () => {
       return list.slice().sort((a, b) => ts(b) - ts(a) || String(b.createTime || '').localeCompare(String(a.createTime || '')));
     }
     return list;
-  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBankAccountSearch, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick]);
+  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBankAccountSearch, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick, reconcileFilterMonth, reconcileResults]);
 
   // 订单管理：客户名称/负责人点击选择弹窗候选（订单数据源已有值去重，支持关键字过滤）
   const orderFieldPickOptions = useMemo(() => {
@@ -15442,6 +15449,17 @@ const handleBatchAttrsConfirm = () => {
                     { label: '正常', value: '正常' },
                     { label: '冻结', value: '冻结' },
                     { label: '异常', value: '异常' },
+                  ]}
+                />
+                <Select
+                  placeholder="对账结果"
+                  value={bankAccountSearch.reconcileResult || undefined}
+                  onChange={val => setBankAccountSearch(prev => ({ ...prev, reconcileResult: val || '' }))}
+                  allowClear
+                  style={{ width: 108 }}
+                  options={[
+                    { label: '已对账', value: '已对账' },
+                    { label: '未对账', value: '未对账' },
                   ]}
                 />
                 <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>

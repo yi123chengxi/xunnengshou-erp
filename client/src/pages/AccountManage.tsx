@@ -1190,6 +1190,13 @@ const AccountManage: React.FC = () => {
         saveUserPermOverrides(inputUsername, loadUserPermOverrides(copyFromRef.current));
         copyFromRef.current = '';
       }
+      // 本机账号与注册表已落盘，创建动作即成功。弹窗立即关闭，云端确认在后台继续；
+      // 云端若拒绝，下面仍会回滚本地账号并提示，不阻塞用户继续操作。
+      setAddVisible(false);
+      updateAddPerms([]);
+      addForm.resetFields();
+      message.success(`子账号「${values.displayName}」创建成功！初始密码为：${values.password}`);
+
       // 等待服务端确认：失败要明确告知「账号尚未上云、暂不能登录」，
       // 被拒（重名/不足8位）则回滚本地行，避免留下「本地有号、服务端无号」的登不上账号
       const jsonNow = localStorage.getItem('registeredUsers') || '[]';
@@ -1206,12 +1213,7 @@ const AccountManage: React.FC = () => {
       }
       if (!ok) {
         message.warning(`子账号「${values.displayName}」已在本机创建，但云端同步失败（服务器当前不可写）：同步成功前该账号无法登录，系统将自动重试`);
-      } else {
-        message.success(`子账号「${values.displayName}」创建成功！初始密码为：${values.password}`);
       }
-      setAddVisible(false);
-      updateAddPerms([]);
-      addForm.resetFields();
     }).catch(() => { /* 校验失败：表单行内提示并滚动到首个错误项 */ });
   }, [addForm, dataSource, commitRows]);
 
