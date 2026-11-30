@@ -47,6 +47,11 @@ import { loadUserPermOverrides, saveUserPermOverrides, clearUserPermOverrides, s
 import { withPresetGroups, menuAllowSeed, presetGroupNames, accountManageDenySeed, denyAccountManageInPresets } from '../utils/presetGroups';
 import type { PermTri } from '../config/permRegistry';
 import type { ColumnsType } from 'antd/es/table';
+import {
+  effectiveGroupPermissions,
+  mergeInheritedPermissions,
+  switchInheritedPermissions,
+} from '../utils/accountGroupPermissions';
 
 const { Title, Text, Paragraph } = Typography;
 const { Option } = Select;
@@ -112,6 +117,7 @@ interface AccountRecord {
   person: string;
   notificationBlocked?: boolean; // 屏蔽弹窗通知
   group?: string; // 所属部门（原“分组”）
+  groupPermissions?: string[]; // 最近一次从所属分组继承的完整权限快照
   phone?: string; // 手机号码（可用于登录；同号多账号时禁用手机号登录）
 }
 
@@ -155,6 +161,7 @@ interface ImportAccountRow {
   group: string;
   username: string;
   displayName: string;
+  phone: string;
   password: string;
   remark: string;
   error: string;
@@ -363,6 +370,7 @@ const AccountManage: React.FC = () => {
   // 权限数据（完全由组件状态管理，不依赖 Form
   const [editPerms, setEditPerms] = useState<string[]>([]);
   const editPermsRef = React.useRef<string[]>([]);
+  const editGroupPermsRef = React.useRef<string[]>([]);
   const [addPerms, setAddPerms] = useState<string[]>([]);
   const addPermsRef = React.useRef<string[]>([]);
   const addGroupPermsRef = React.useRef<string[]>([]); // 新建窗自动继承的部门权限快照（切换部门时替换赋
@@ -469,6 +477,34 @@ const AccountManage: React.FC = () => {
 
   // 预设分组名集合（与预设角色一一对应：不可改名/删除，列表上打「预设」标）
   const presetGroupSet = useMemo(() => new Set(presetGroupNames(getAllRoles())), []);
+  const permissionsOfGroup = useCallback((groupName: string): string[] => {
+    if (!groupName) return [];
+    const group = groups.find(g => g.name === groupName);
+    const settings = loadRolePermSettings()[`__group__${groupName}`] || {};
+    return effectiveGroupPermissions(group, settings);
+  }, [groups]);
+
+  // 存量账号自愈：旧导入只保存了分组菜单点，缺少按钮/字段继承；
+  // 进入页面后按当前分组完整权限重算，并把分组继承项单独记入 groupPermissions。
+  useEffect(() => {
+    let changed = false;
+    const next = dataSourceRef.current.map(item => {
+      const inherited = permissionsOfGroup(item.group || '');
+      const previous: string[] = Array.isArray(item.groupPermissions)
+        ? item.groupPermissions
+        : inherited;
+      const previousSet = new Set(previous);
+      const own = (item.customPermissions || []).filter(key => !previousSet.has(key));
+      const merged = mergeInheritedPermissions(own, inherited);
+      if (
+        JSON.stringify(merged) === JSON.stringify(item.customPermissions || [])
+        && JSON.stringify(inherited) === JSON.stringify(item.groupPermissions || [])
+      ) return item;
+      changed = true;
+      return { ...item, customPermissions: merged, groupPermissions: inherited };
+    });
+    if (changed) commitRows(next);
+  }, [permissionsOfGroup, commitRows]);
 
   // 跨浏览器同步：其他浏览器/其他电脑改了账号、分组或子账号权限 → 自动刷新列表
   // （仅在存储里确实有数据时重载，避免回退到初始演示数据）
@@ -662,11 +698,21 @@ const AccountManage: React.FC = () => {
     if (initPerms.length === 0 && record.roles && record.roles.length > 0) {
       initPerms = getMergedPermissions(record.roles);
     }
+    const currentGroupPerms = permissionsOfGroup(record.group || '');
+    const previousGroupPerms: string[] = Array.isArray(reg?.groupPermissions)
+      ? reg.groupPermissions
+      : (Array.isArray(record.groupPermissions) ? record.groupPermissions : currentGroupPerms);
+    const previousGroupSet = new Set(previousGroupPerms);
+    initPerms = mergeInheritedPermissions(
+      initPerms.filter(key => !previousGroupSet.has(key)),
+      currentGroupPerms,
+    );
+    editGroupPermsRef.current = currentGroupPerms;
     editForm.setFieldsValue({
       displayName: record.displayName,
       roles: record.roles || [],
       remark: record.remark,
-      phone: record.phone || '',
+      phone: record.phone || reg?.phone || '',
       // 必须回填所属部门：不回填时下拉为空，保存会把 group 写成 ''，
       // 子账号会静默退出分组，分组权限层（role_permsettings__group__）随之失效
       group: record.group || '',
@@ -675,7 +721,7 @@ const AccountManage: React.FC = () => {
     setOverrideDraft(loadUserPermOverrides(record.username));
 
     setEditVisible(true);
-  }, [editForm]);
+  }, [editForm, permissionsOfGroup]);
 
   const handleEditConfirm = useCallback(() => {
     editForm.validateFields().then(values => {
@@ -699,6 +745,7 @@ const AccountManage: React.FC = () => {
 
       const nextRoles: string[] = values.roles || [];
       const nextPerms: string[] = editPermsRef.current;
+      const nextGroupPerms: string[] = permissionsOfGroup(values.group || '');
       const nextRows = dataSourceRef.current.map(item =>
         item.key === selectedRecord.key
           ? {
@@ -708,6 +755,7 @@ const AccountManage: React.FC = () => {
               customPermissions: nextPerms,
               remark: values.remark || '',
               group: values.group || '',
+              groupPermissions: nextGroupPerms,
               phone: inputPhone,
             }
           : item
@@ -726,6 +774,7 @@ const AccountManage: React.FC = () => {
         if (idx >= 0) {
           regUsers[idx].roles = nextRoles;
           regUsers[idx].customPermissions = nextPerms;
+          regUsers[idx].groupPermissions = nextGroupPerms;
           regUsers[idx].phone = inputPhone;
           // 权限编辑版本戳：子账号设备合并层按 _permTs 采纳服务端新版权限（防停留在新增时快照）
           regUsers[idx]._permTs = Date.now();
@@ -764,7 +813,7 @@ const AccountManage: React.FC = () => {
       updateEditPerms([]);
       editForm.resetFields();
     }).catch(() => { /* 校验失败：表单行内提示并滚动到首个错误项 */ message.warning('保存已取消：请检查表单中标红的必填项后重试'); });
-  }, [editForm, selectedRecord, overrideDraft, commitRows]);
+  }, [editForm, selectedRecord, overrideDraft, commitRows, permissionsOfGroup]);
 
   // 删除账号
   const handleDelete = useCallback((record: AccountRecord) => {
@@ -997,10 +1046,10 @@ const AccountManage: React.FC = () => {
     addForm.resetFields();
     addForm.setFieldsValue({ group: record.group || '', remark: `复制自 ${record.displayName}` });
     updateAddPerms(record.customPermissions || []);
-    addGroupPermsRef.current = [];
+    addGroupPermsRef.current = permissionsOfGroup(record.group || '');
     setAddVisible(true);
     message.info(`已复制「${record.displayName}」的部门与独立权限，请为新账号填写用户名/姓名/密码`);
-  }, [addForm]);
+  }, [addForm, permissionsOfGroup]);
 
   const handleAddConfirm = useCallback(() => {
     addForm.validateFields().then(async values => {
@@ -1094,6 +1143,7 @@ const AccountManage: React.FC = () => {
         remark: values.remark || '',
         person: values.displayName,
         group: values.group || '',
+        groupPermissions: addGroupPermsRef.current,
         phone: inputPhone,
       };
       // 先同步落盘再写注册表：下面的复制建号分支会广播 perm-changed，本页 reload 若读到
@@ -1110,6 +1160,7 @@ const AccountManage: React.FC = () => {
         role: currentUserRole,
         roles: [], // 新建窗已移除「权限角色」：权限由分组预设承载（customPermissions 已含分组权限快照）
         customPermissions: addPermsRef.current,
+        groupPermissions: addGroupPermsRef.current,
         _permTs: Date.now(),
         _createTs: Date.now(), // 创建事件标记：服务端据此识别重复创建（含跨租户撞名）并拒绝后建方
         companyName: currentUser?.companyName || currentUsername,
@@ -1159,16 +1210,16 @@ const AccountManage: React.FC = () => {
   // 下载导入模板
   const handleImportTemplate = useCallback(() => {
     const ws = XLSX.utils.aoa_to_sheet([
-      ['所属分组', '用户名', '姓名*', '初始密码', '备注'],
-      ['销售部', 'zhangsan01', '张三', 'abc123456', '示例行可删除'],
+      ['所属分组', '用户名', '姓名*', '手机号码*', '初始密码', '备注'],
+      ['销售部', 'zhangsan01', '张三', '13800138000', 'abc123456', '示例行可删除'],
     ]);
-    ws['!cols'] = [{ wch: 14 }, { wch: 16 }, { wch: 12 }, { wch: 14 }, { wch: 20 }];
+    ws['!cols'] = [{ wch: 14 }, { wch: 16 }, { wch: 12 }, { wch: 16 }, { wch: 14 }, { wch: 20 }];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, '账号');
     XLSX.writeFile(wb, '账号导入模板.xlsx');
   }, []);
 
-  // 解析导入文件：所属分组/用户名/姓名必填；权限自动继承分组；首登须改密
+  // 解析导入文件：所属分组/用户名/姓名/手机号码必填；权限自动继承分组；首登须改密
   const handleImportFile = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -1187,9 +1238,10 @@ const AccountManage: React.FC = () => {
           const group = pick(r, ['所属分组', '所属分组', '分组', '所属部门']);
           const username = pick(r, ['用户名', '用户名', '账号']);
           const displayName = pick(r, ['姓名*', '姓名', '名称']);
+          const phone = pick(r, ['手机号码*', '手机号码', '手机号', '手机', '联系电话', '电话']);
           const password = pick(r, ['初始密码', '密码']) || 'Xns@2026init';
           const remark = pick(r, ['备注', '说明']);
-          const row: ImportAccountRow = { rowNo: i + 2, group, username, displayName, password, remark, error: '' };
+          const row: ImportAccountRow = { rowNo: i + 2, group, username, displayName, phone, password, remark, error: '' };
           if (!group) row.error = '缺少所属分组（必填）';
           else if (!groups.some(g => g.name === group)) row.error = `分组「{group}」不存在，请先在分组管理中创建`;
           if (!row.error) {
@@ -1203,10 +1255,12 @@ const AccountManage: React.FC = () => {
             else if (!row.error && registered.some((u: any) => String(u.username || '').toLowerCase() === username.toLowerCase())) row.error = '用户名已被注册';
           }
           if (!row.error && !displayName) row.error = '缺少姓名（必填）';
+          if (!row.error && !phone) row.error = '缺少手机号码（必填）';
+          if (!row.error && !/^1[3-9]\d{9}$/.test(phone)) row.error = '手机号码格式不正确（须为 11 位有效手机号）';
           if (!row.error && !validatePassword(password, { username }).ok) row.error = validatePassword(password, { username }).message;
           if (!row.error) seen.add(username.toLowerCase());
           return row;
-        }).filter(r => r.group || r.username || r.displayName || r.remark); // 忽略全空行
+        }).filter(r => r.group || r.username || r.displayName || r.phone || r.remark); // 忽略全空行
         if (!rows.length) { message.warning('未从文件中读取到有效账号行，请按模板填写'); return; }
         setImportRows(rows);
         setImportVisible(true);
@@ -1237,7 +1291,7 @@ const AccountManage: React.FC = () => {
     const newAccounts: AccountRecord[] = [];
     okRows.forEach(r => {
       maxId += 1;
-      const groupPerms = groups.find(g => g.name === r.group)?.permissions || [];
+      const groupPerms = permissionsOfGroup(r.group);
       newAccounts.push({
         // 行主键必须跨端唯一：用「列表长度/maxId」做 key 在多浏览器并发导入时会撞车，
         // 服务端并集合并按 key 去重会互相抹除（与新建子账号处同一口径）
@@ -1255,6 +1309,8 @@ const AccountManage: React.FC = () => {
         remark: r.remark || '账号导入',
         person: r.displayName,
         group: r.group,
+        groupPermissions: groupPerms,
+        phone: r.phone,
       });
       registeredUsers.push({
         username: r.username,
@@ -1262,12 +1318,13 @@ const AccountManage: React.FC = () => {
         role: currentUserRole,
         roles: [],
         customPermissions: groupPerms,
+        groupPermissions: groupPerms,
         // 版本戳：后续陈旧副本上传时服务端据此保留本次导入的权限/启用状态
         _permTs: Date.now(),
         companyName: currentUser?.companyName || currentUsername,
         contactPerson: r.displayName,
         email: '',
-        phone: '',
+        phone: r.phone,
         isSubAccount: true,
         parentAccount,
         _createTs: Date.now(), // 创建事件标记：服务端据此拒绝重复创建（含跨租户撞名）
@@ -1298,7 +1355,7 @@ const AccountManage: React.FC = () => {
         message.warning('导入账号已写入本机，但云端同步失败（服务器当前不可写）：同步成功前这些账号无法登录，系统将自动重试');
       }
     });
-  }, [importRows, groups, dataSource, commitRows]);
+  }, [importRows, groups, dataSource, commitRows, permissionsOfGroup]);
 
   // 服务端拒绝清单（后台队列补传被拒）→ 回滚本地行并提示，避免留下登不上的账号
   useEffect(() => {
@@ -1853,6 +1910,16 @@ const AccountManage: React.FC = () => {
                 }
               }
             }
+            if (changedValues.group !== undefined) {
+              const nextGroupPerms = permissionsOfGroup(changedValues.group || '');
+              const next = switchInheritedPermissions(
+                editPermsRef.current,
+                editGroupPermsRef.current,
+                nextGroupPerms,
+              );
+              editGroupPermsRef.current = nextGroupPerms;
+              updateEditPerms(next);
+            }
           }}
         >
           <Form.Item name="displayName" label={selectedRecord?.accountType === '主账号' ? '姓名（注册联系人，不可修改）' : '姓名'} rules={[{ required: true, message: '请输入姓名' }]}>
@@ -1928,7 +1995,7 @@ const AccountManage: React.FC = () => {
             if (changedValues.group !== undefined) {
               // 选择所属部门后自动继承部门权限（切换部门时移除上次自动继承的部门权限）
               const grpName: string = changedValues.group || '';
-              const newGroupPerms = groups.find(g => g.name === grpName)?.permissions || [];
+              const newGroupPerms = permissionsOfGroup(grpName);
               const prevSet = new Set(addGroupPermsRef.current);
               const kept = addPermsRef.current.filter(p => !prevSet.has(p));
               addGroupPermsRef.current = newGroupPerms;
@@ -2196,10 +2263,10 @@ const AccountManage: React.FC = () => {
         okText="确认导入"
         cancelText="取消"
         okButtonProps={{ disabled: !importRows.length || importRows.some(r => r.error) }}
-        width={880}
+        width={960}
       >
         <Alert type="info" showIcon style={{ marginBottom: 12 }}
-          message="所属分组、用户名、姓名为必填项；账号权限自动继承所属分组权限；导入账号首次登录必须修改密码"
+          message="所属分组、用户名、姓名、手机号码为必填项；账号权限自动继承所属分组权限；导入账号首次登录必须修改密码"
           description={groups.length ? undefined : '当前尚无分组，请先在分组管理中创建分组后再导入'}
         />
         <Table size="small" bordered rowKey="rowNo" pagination={false} scroll={{ y: 320 }}
@@ -2208,8 +2275,9 @@ const AccountManage: React.FC = () => {
             { title: '所属分组', dataIndex: 'group', key: 'group', width: 110, render: (v: string) => v || <Text type="danger">缺失</Text> },
             { title: '用户名', dataIndex: 'username', key: 'username', width: 140 },
             { title: '姓名*', dataIndex: 'displayName', key: 'displayName', width: 100 },
+            { title: '手机号码*', dataIndex: 'phone', key: 'phone', width: 130 },
             { title: '初始密码', key: 'password', width: 90, render: () => '••••••' },
-            { title: '继承权限数', key: 'permCount', width: 90, render: (_: any, r: ImportAccountRow) => r.error ? '-' : `${(groups.find(g => g.name === r.group)?.permissions || []).length} 项` },
+            { title: '继承权限数', key: 'permCount', width: 90, render: (_: any, r: ImportAccountRow) => r.error ? '-' : `${permissionsOfGroup(r.group).length} 项` },
             { title: '校验结果', key: 'error', render: (_: any, r: ImportAccountRow) => r.error ? <Text type="danger">{r.error}</Text> : <Tag color="green">通过</Tag> },
           ]}
           dataSource={importRows}
