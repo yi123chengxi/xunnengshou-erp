@@ -254,7 +254,7 @@ function isGlobalKey(key: string): boolean {
 }
 
 /** 仅同步当前账号自己的数据集 + 全局键（registeredUsers / market_*），避免拉取他人账号数据造成本地配额溢出/串号 */
-function isKeyForCurrentAccount(key: string): boolean {
+export function isSyncKeyForCurrentAccount(key: string): boolean {
   if (key.startsWith('dev_')) return true; // 开发者后台数据（子账号/客户分组/客户权限）为全局数据，跨浏览器同步
   // 本人垫付收款账户库按登录账号独立存储（receiving_accounts_<登录账号>）：
   // 子账号登录时键后缀是子账号名，而 currentOwner 是父账号，需显式放行本账号自己的库
@@ -281,7 +281,7 @@ function canUploadKey(key: string): boolean {
     if (!target || target === me || target === owner) return true;
     return tenantMembersOf(owner).includes(target);
   }
-  if (isKeyForCurrentAccount(key)) return true;
+  if (isSyncKeyForCurrentAccount(key)) return true;
   return CROSS_TENANT_PUSH_PREFIXES.some(p => key.startsWith(p));
 }
 
@@ -1261,7 +1261,7 @@ export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise
   // 批量后版本读取成本降为一次事务
   const pullKeys = Object.keys(meta).filter(k => (
     isSyncKey(k)
-    && isKeyForCurrentAccount(k)
+    && isSyncKeyForCurrentAccount(k)
     && !isEmptyOwnerKey(k)
     && !isUploadOnlyKey(k)
     && (!options.keyFilter || options.keyFilter(k))
@@ -1593,7 +1593,7 @@ export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
         if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
-        if (!isKeyForCurrentAccount(key)) continue;
+        if (!isSyncKeyForCurrentAccount(key)) continue;
         if (options.keyFilter && !options.keyFilter(key)) continue;
         if (meta[key]) continue; // 服务端已有，跳过
         const json = localStorage.getItem(key);
@@ -1613,7 +1613,7 @@ export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise
       const idbKeys = await listDatasetKeys();
       for (const key of idbKeys) {
         if (!key || !isSyncKey(key) || key.endsWith('_ts')) continue;
-        if (!isKeyForCurrentAccount(key)) continue;
+        if (!isSyncKeyForCurrentAccount(key)) continue;
         if (options.keyFilter && !options.keyFilter(key)) continue;
         if (meta[key]) continue; // 服务端已有，跳过
         const idb = await loadDataset(key);
@@ -1724,7 +1724,7 @@ export async function pullPermDatasets(): Promise<number> {
   try { applied += await pruneTombstonedUsers(meta); } catch { /* ignore */ }
   for (const key of Object.keys(meta)) {
     if (!isMyPermKey(key)) continue;
-    if (!isSyncKey(key) || !isKeyForCurrentAccount(key)) continue;
+    if (!isSyncKey(key) || !isSyncKeyForCurrentAccount(key)) continue;
     try {
       const serverTs = Number(meta[key]) || 0;
       const rec = await fetchServerDataset(key);

@@ -2,7 +2,7 @@
 // 历史缺陷：general_ledger_entries_ / general_ledger_closed_periods_ / ledger_summary_sources_ /
 // invoice_apply_settings_ / bank_reconciliation_ / installment_posted_ 曾漏入 SYNC_PREFIXES，
 // 这些键只存本机——在 A 电脑录入的会计账簿分录/开票设置，B 电脑登录同账号永远看不到。
-import { isSyncKey, isTodoNotifyKey } from '../serverSync';
+import { isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
 
 const FINANCE_KEYS = [
   'reimbursement_owner1', 'receiving_accounts_owner1',
@@ -15,6 +15,15 @@ const FINANCE_KEYS = [
 ];
 
 describe('财务域同步白名单', () => {
+  it('全键对账只处理当前账号自己的键，不主动读取同浏览器残留的其他账号缓存', () => {
+    localStorage.clear();
+    localStorage.setItem('username', 'owner1');
+    localStorage.setItem('isSubAccount', 'false');
+    expect(isSyncKeyForCurrentAccount('business_license_owner1')).toBe(true);
+    expect(isSyncKeyForCurrentAccount('business_license_owner2')).toBe(false);
+    expect(isSyncKeyForCurrentAccount('registeredUsers')).toBe(true);
+  });
+
   it('财务菜单全部存储键都纳入跨端同步白名单', () => {
     FINANCE_KEYS.forEach(k => expect(isSyncKey(k)).toBe(true));
   });

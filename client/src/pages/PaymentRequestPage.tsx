@@ -27,6 +27,18 @@ import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
 
+// 与银行账户列表保持一致：类型标签底色固定，便于出纳快速识别账户性质
+const bankAccountTypeColor = (accountType: string): string => {
+  if (accountType === '基本账户') return '#722ed1';
+  if (accountType === '一般账户') return '#52c41a';
+  if (accountType === '个人账户') return '#faad14';
+  if (accountType === '支付宝') return '#1677ff';
+  if (accountType === '微信') return '#52c41a';
+  return '';
+};
+
+const bankAccountTail = (bankAccountNo: unknown): string => String(bankAccountNo || '').replace(/\s+/g, '').slice(-4);
+
 // 支出主分类/子分类（与日常记账预设口径一致）
 const EXPENSE_MAIN = [
   { name: '销售费用', subs: ['采购支出', '差旅费', '运输费', '广告推广费'] },
@@ -118,6 +130,29 @@ const PaymentRequestPage: React.FC = () => {
   const [records, setRecords] = useState<PaymentRequestRec[]>([]);
   const [activeTab, setActiveTab] = useState('my');
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
+  const paymentBankOptions = useMemo(() => bankAccounts.map((bank: any) => {
+    const accountType = String(bank.accountType || '');
+    const tail = bankAccountTail(bank.bankAccountNo);
+    const typeColor = bankAccountTypeColor(accountType);
+    return {
+      value: bank.key,
+      searchText: `${bank.name || ''} ${tail} ${bank.bankName || ''} ${accountType}`.toLowerCase(),
+      label: (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+          <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>{bank.name || '未命名账户'}</span>
+          <span style={{ color: '#8c8c8c', fontFamily: 'monospace' }}>尾号{tail || '—'}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{bank.bankName || '—'}</span>
+          <Tag style={{
+            marginRight: 0,
+            flex: 'none',
+            ...(typeColor ? { background: typeColor, color: '#fff', border: 'none', fontWeight: 500 } : {}),
+          }}>
+            {accountType || '—'}
+          </Tag>
+        </span>
+      ),
+    };
+  }), [bankAccounts]);
 
   // 申请弹窗
   const [applyVisible, setApplyVisible] = useState(false);
@@ -1535,9 +1570,10 @@ const PaymentRequestPage: React.FC = () => {
             <div style={{ marginBottom: 12 }}>
               <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>选择付款账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
               <Select style={{ width: '100%' }} value={payBankKey || undefined} placeholder="选择付款银行账户"
-                showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
+                showSearch filterOption={(input, option) => String((option as any)?.searchText || '').toLowerCase().includes(input.toLowerCase())}
                 onChange={v => setPayBankKey(v)}
-                options={bankAccounts.map((b: any) => ({ label: `${b.name} - ${b.bankName || ''} ${b.balance !== undefined ? `(余额 ¥${Number(b.balance).toFixed(2)})` : ''}`, value: b.key }))} />
+                options={paymentBankOptions}
+                optionLabelProp="label" />
             </div>
             <div style={{ outline: 'none' }} tabIndex={0}
               onPaste={e => pasteImageTo(e, setPayShot)}>

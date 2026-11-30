@@ -14,7 +14,15 @@
  */
 import { saveDatasetAt, loadDataset, readFreshDataset } from './dataStore';
 import { cacheDataset } from './storageQuota';
-import { fetchServerDataset, serverAvailable, noteServerVersion, flushDatasetUploadAsync, isSyncKey, isNeverShrinkKey } from './serverSync';
+import {
+  fetchServerDataset,
+  serverAvailable,
+  noteServerVersion,
+  flushDatasetUploadAsync,
+  isSyncKey,
+  isSyncKeyForCurrentAccount,
+  isNeverShrinkKey,
+} from './serverSync';
 
 export type ServerFirstResult =
   /** 服务端不可达：调用方应提示离线缓存并继续用本机副本 */
@@ -137,7 +145,7 @@ export async function reconcileAllLocalDatasets(
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && !shouldSkipServerFirst(k) && (!keyFilter || keyFilter(k))) keys.push(k);
+      if (k && isSyncKeyForCurrentAccount(k) && !shouldSkipServerFirst(k) && (!keyFilter || keyFilter(k))) keys.push(k);
     }
   } catch { return 0; }
   let adopted = 0;
