@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import {
-  Card, Row, Col, Typography, Statistic, Table, Input, Select, Button,
+  Card, Row, Col, Typography, Table, Input, Select, Button,
   Space, Tag, message, Modal, Form, Drawer, Descriptions, Dropdown,
   Popconfirm, DatePicker, Badge, Tooltip, Checkbox, Divider, Upload, Alert,
 } from 'antd';
@@ -36,6 +36,7 @@ import {
   DownloadOutlined,
   MobileOutlined,
   DisconnectOutlined,
+  MoreOutlined,
 } from '@ant-design/icons';
 import { useParams, useNavigate } from 'react-router-dom';
 import { modules } from '../layouts/MainLayout';
@@ -386,22 +387,6 @@ const AccountManage: React.FC = () => {
     addPermsRef.current = perms;
     setAddPerms(perms);
   };
-
-  // 数据统计
-  const stats = useMemo(() => {
-    let todayLogs = 0;
-    try {
-      const today = new Date().toISOString().split('T')[0];
-      const logs: any[] = JSON.parse(localStorage.getItem('login_audit_log') || '[]');
-      todayLogs = logs.filter(l => l.time?.startsWith(today)).length;
-    } catch { /* ignore */ }
-    return {
-      totalAccounts: dataSource.length,
-      activeAccounts: dataSource.filter(a => a.status === 'normal').length,
-      subAccounts: dataSource.filter(a => a.accountType === '子账号').length,
-      todayLogs,
-    };
-  }, [dataSource]);
 
   // 数据变化时自动持久化到 localStorage
   // 内容相同不重复写入：写入钩子会上传服务端并广播，而拉取落地也会触发重载，
@@ -1466,6 +1451,70 @@ const AccountManage: React.FC = () => {
     { key: 'batch-delete', icon: <DeleteOutlined />, label: '批量删除', danger: true },
   ];
 
+  const handleAccountMoreAction = (record: AccountRecord, key: string) => {
+    switch (key) {
+      case 'view':
+        handleView(record);
+        break;
+      case 'preview':
+        setPreviewUser(record.username);
+        message.success(`已切换为「${record.displayName}」预览视角，页面顶部横幅可退出`);
+        break;
+      case 'reset-password':
+        handleResetPwd(record);
+        break;
+      case 'unbind-wx':
+        handleUnbindWx(record);
+        break;
+      case 'toggle-status':
+        Modal.confirm({
+          title: record.status === 'normal'
+            ? `确定要禁用「${record.displayName}」吗？`
+            : `确定要启用「${record.displayName}」吗？`,
+          okText: '确认',
+          cancelText: '取消',
+          okButtonProps: { danger: record.status === 'normal' },
+          onOk: () => handleToggleStatus(record),
+        });
+        break;
+      case 'delete':
+        Modal.confirm({
+          title: `确定要删除「${record.displayName}」吗？`,
+          content: '删除后数据不可恢复。',
+          okText: '确认删除',
+          okType: 'danger',
+          cancelText: '取消',
+          onOk: () => handleDelete(record),
+        });
+        break;
+    }
+  };
+
+  const accountMoreItems = (record: AccountRecord): any[] => {
+    const isMain = record.accountType === '主账号';
+    return [
+      { key: 'view', icon: <EyeOutlined />, label: '查看' },
+      ...(!isMain ? [{ key: 'preview', icon: <EyeOutlined />, label: '预览视角' }] : []),
+      { type: 'divider' as const },
+      { key: 'reset-password', icon: <KeyOutlined />, label: '重置密码' },
+      { key: 'unbind-wx', icon: <DisconnectOutlined />, label: '解除绑定' },
+      { type: 'divider' as const },
+      {
+        key: 'toggle-status',
+        icon: record.status === 'normal' ? <StopOutlined /> : <CheckCircleOutlined />,
+        label: record.status === 'normal' ? '禁用' : '启用',
+        danger: record.status === 'normal',
+        disabled: isMain,
+      },
+      ...(!isMain ? [{
+        key: 'delete',
+        icon: <DeleteOutlined />,
+        label: '删除',
+        danger: true,
+      }] : []),
+    ];
+  };
+
   // 表格列定义
   const columns: ColumnsType<AccountRecord> = [
     { title: '账号ID', dataIndex: 'id', key: 'id', width: 100 },
@@ -1531,46 +1580,19 @@ const AccountManage: React.FC = () => {
     },
     { title: '备注', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true },
     {
-      title: '操作', key: 'action', width: 260, fixed: 'right',
+      title: '操作', key: 'action', width: 170, fixed: 'right',
       render: (_, record) => (
-        <Space size="small" wrap>
-          <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleView(record)}>查看</Button>
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)}>编辑</Button>
-          {record.accountType !== '主账号' && (
-            <Button type="link" size="small" icon={<CopyOutlined />} onClick={() => handleCopy(record)}>复制</Button>
-          )}
-          {record.accountType !== '主账号' && (
-            <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => { setPreviewUser(record.username); message.success(`已切换为「{record.displayName}」预览视角，页面顶部横幅可退出`); }}>预览视角</Button>
-          )}
-          <Button type="link" size="small" icon={<KeyOutlined />} onClick={() => handleResetPwd(record)}>重置密码</Button>
-          <Button type="link" size="small" icon={<DisconnectOutlined />} onClick={() => handleUnbindWx(record)}>解除绑定</Button>
-          <Popconfirm
-            title={record.status === 'normal' ? `确定要禁用 ${record.displayName} 吗？` : `确定要启用 ${record.displayName} 吗？`}
-            onConfirm={() => handleToggleStatus(record)}
-            okText="确认"
-            cancelText="取消"
+        <Space size={2} wrap={false}>
+          <Button type="link" size="small" style={{ paddingInline: 4 }} icon={<EditOutlined />} onClick={() => handleEdit(record)}>编辑</Button>
+          <Button type="link" size="small" style={{ paddingInline: 4 }} icon={<CopyOutlined />} onClick={() => handleCopy(record)}>复制</Button>
+          <Dropdown
+            trigger={['click']}
+            menu={{ items: accountMoreItems(record), onClick: ({ key }) => handleAccountMoreAction(record, key) }}
           >
-            <Button
-              type="link"
-              size="small"
-              danger={record.status === 'normal'}
-              icon={record.status === 'normal' ? <StopOutlined /> : <CheckCircleOutlined />}
-            >
-              {record.status === 'normal' ? '禁用' : '启用'}
-            </Button>
-          </Popconfirm>
-          {record.accountType !== '主账号' && (
-            <Popconfirm
-              title={`确定要删除 ${record.displayName} 吗？`}
-              description="删除后数据不可恢复"
-              onConfirm={() => handleDelete(record)}
-              okText="确认删除"
-              okType="danger"
-              cancelText="取消"
-            >
-              <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
-            </Popconfirm>
-          )}
+            <Tooltip title="更多操作">
+              <Button type="text" size="small" style={{ paddingInline: 4 }} icon={<MoreOutlined />} />
+            </Tooltip>
+          </Dropdown>
         </Space>
       ),
     },
@@ -1589,7 +1611,7 @@ const AccountManage: React.FC = () => {
   }, [dataSource]);
 
   return (
-    <div style={{ display: 'flex', gap: 16 }}>
+    <div style={{ display: 'flex', gap: 16, height: '100%', minHeight: 0 }}>
       {/* ========== 左侧分组面板 ========== */}
       <Card
         style={{ width: 220, flexShrink: 0, height: 'fit-content' }}
@@ -1653,141 +1675,57 @@ const AccountManage: React.FC = () => {
       </Card>
 
       {/* ========== 右侧主内容区 ========== */}
-      <div style={{ flex: 1, minWidth: 0 }}>
-      {/* 页面头部 */}
-      <div style={{
-        background: `linear-gradient(135deg, ${PRIMARY} 0%, #2d5a8e 100%)`,
-        color: '#fff', padding: '20px 28px', borderRadius: 12, marginBottom: 20,
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <div style={{
-            width: 44, height: 44, borderRadius: 10,
-            background: 'rgba(255,255,255,0.15)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-          }}>
-            <SafetyCertificateOutlined style={{ fontSize: 22, color: '#fff' }} />
-          </div>
-          <div>
-            <Title level={4} style={{ color: '#fff', margin: 0, fontSize: 18 }}>账号管理</Title>
-            <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 12 }}>
-              管理系统账号，新建子账号并分配权限
-            </Text>
-          </div>
-        </div>
-        <Space>
-          <Button ghost icon={<ExportOutlined />} onClick={handleExport}>导出</Button>
-          <Button ghost icon={<DownloadOutlined />} onClick={handleImportTemplate}>导入模板</Button>
-          <Upload accept=".xlsx,.xls,.csv" showUploadList={false} beforeUpload={handleImportFile}>
-            <Button ghost icon={<UploadOutlined />}>导入账号</Button>
-          </Upload>
-          <Button type="primary" ghost icon={<UserAddOutlined />} onClick={handleAdd}>
-            新建子账号
-          </Button>
-        </Space>
-      </div>
-
-      {/* 统计卡片 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 20 }}>
-        <Col xs={24} sm={6}>
-          <Card bodyStyle={{ padding: '16px 20px' }}>
-            <Statistic
-              title="总账号数"
-              value={stats.totalAccounts}
-              prefix={<TeamOutlined style={{ fontSize: 20, color: PRIMARY }} />}
-              valueStyle={{ color: '#1a2b45', fontSize: 22 }}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={6}>
-          <Card bodyStyle={{ padding: '16px 20px' }}>
-            <Statistic
-              title="启用账号"
-              value={stats.activeAccounts}
-              prefix={<CheckCircleOutlined style={{ fontSize: 20, color: '#52c41a' }} />}
-              valueStyle={{ color: '#52c41a', fontSize: 22 }}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={6}>
-          <Card bodyStyle={{ padding: '16px 20px' }}>
-            <Statistic
-              title="子账号数"
-              value={stats.subAccounts}
-              prefix={<UserAddOutlined style={{ fontSize: 20, color: '#1890ff' }} />}
-              valueStyle={{ color: '#1890ff', fontSize: 22 }}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} sm={6}>
-          <Card bodyStyle={{ padding: '16px 20px' }}>
-            <Statistic
-              title="今日操作记录"
-              value={stats.todayLogs}
-              prefix={<SettingOutlined style={{ fontSize: 20, color: '#faad14' }} />}
-              suffix="条"
-              valueStyle={{ color: '#faad14', fontSize: 22 }}
-            />
-          </Card>
-        </Col>
-      </Row>
+      <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
 
       {/* 搜索筛选工具栏 */}
-      <Card style={{ marginBottom: 16 }} bodyStyle={{ padding: '16px 24px' }}>
-        <Row gutter={[16, 12]} align="middle">
-          <Col xs={24} sm={6}>
+      <Card style={{ marginBottom: 12 }} bodyStyle={{ padding: '12px 16px' }}>
+        <div style={{
+          display: 'flex', alignItems: 'center', gap: 8,
+          overflowX: 'auto', whiteSpace: 'nowrap', paddingBottom: 2,
+        }}>
+          <div style={{ flex: '0 0 150px' }}>
             <Input
               placeholder="搜索账号ID / 用户名 / 姓名"
               prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
               value={searchText}
               onChange={e => setSearchText(e.target.value)}
+              onPressEnter={handleSearch}
               allowClear
             />
-          </Col>
-          <Col xs={12} sm={4}>
-            <Select
-              placeholder="账号状态"
-              value={statusFilter || undefined}
-              onChange={v => setStatusFilter(v || '')}
-              allowClear
-              style={{ width: '100%' }}
-            >
-              <Option value="normal">正常</Option>
-              <Option value="disabled">禁用</Option>
-            </Select>
-          </Col>
-          <Col xs={12} sm={4}>
-            <Select
-              placeholder="角色筛选"
-              value={roleFilter || undefined}
-              onChange={v => setRoleFilter(v || '')}
-              allowClear
-              style={{ width: '100%' }}
-            >
-              {roleOptions.map(opt => (
-                <Option key={opt.value} value={opt.value}>{opt.label}</Option>
-              ))}
-            </Select>
-          </Col>
-          <Col xs={24} sm={4}>
-            <Space>
-              <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch}>查询</Button>
-              <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
-            </Space>
-          </Col>
-          <Col xs={0} sm={6} style={{ textAlign: 'right' }}>
-            <Space>
-              <Button icon={<SafetyCertificateOutlined />} onClick={handleViewLogs}>登录日志</Button>
-              <Dropdown menu={{ items: batchMenuItems, onClick: handleBatchAction }}>
-                <Button icon={<SettingOutlined />}>批量操作</Button>
-              </Dropdown>
-            </Space>
-          </Col>
-        </Row>
+          </div>
+          <Select placeholder="账号状态" value={statusFilter || undefined} onChange={v => setStatusFilter(v || '')} allowClear style={{ width: 120 }}>
+            <Option value="normal">正常</Option>
+            <Option value="disabled">禁用</Option>
+          </Select>
+          <Select placeholder="角色筛选" value={roleFilter || undefined} onChange={v => setRoleFilter(v || '')} allowClear style={{ width: 120 }}>
+            {roleOptions.map(opt => <Option key={opt.value} value={opt.value}>{opt.label}</Option>)}
+          </Select>
+          <Space size={6} wrap={false}>
+            <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch}>查询</Button>
+            <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
+          </Space>
+          <Space size={6} wrap={false}>
+            <Button icon={<ExportOutlined />} onClick={handleExport}>导出</Button>
+            <Button icon={<DownloadOutlined />} onClick={handleImportTemplate}>导入模板</Button>
+            <Upload accept=".xlsx,.xls,.csv" showUploadList={false} beforeUpload={handleImportFile}>
+              <Button icon={<UploadOutlined />}>导入账号</Button>
+            </Upload>
+            <Button type="primary" icon={<UserAddOutlined />} onClick={handleAdd}>新建子账号</Button>
+          </Space>
+          <Space size={6} wrap={false} style={{ marginLeft: 'auto' }}>
+            <Button icon={<SafetyCertificateOutlined />} onClick={handleViewLogs}>登录日志</Button>
+            <Dropdown menu={{ items: batchMenuItems, onClick: handleBatchAction }}>
+              <Button icon={<SettingOutlined />}>批量操作</Button>
+            </Dropdown>
+          </Space>
+        </div>
       </Card>
 
       {/* 数据表格 */}
-      <Card bodyStyle={{ padding: '0 24px 24px' }}>
+      <Card
+        style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        bodyStyle={{ padding: '0 16px 12px', flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
+      >
         <Table
           rowSelection={{
             selectedRowKeys,
@@ -1798,7 +1736,7 @@ const AccountManage: React.FC = () => {
           }}
           columns={columns}
           dataSource={filteredData}
-          scroll={{ x: 1400 }}
+          scroll={{ x: 1400, y: 'max(220px, calc(100vh - 360px))' }}
           size="middle"
           pagination={{
             showSizeChanger: true,

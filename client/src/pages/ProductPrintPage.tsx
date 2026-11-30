@@ -9,7 +9,7 @@ import QRCode from 'qrcode';
 import JsBarcode from 'jsbarcode';
 import {
   Card, Menu, Input, Select, Button, Checkbox, InputNumber, Image, Modal,
-  Table, Space, Typography, message, Popconfirm, Dropdown, Empty, Tag, Tooltip,
+  Table, Space, Typography, message, Popconfirm, Dropdown, Empty, Tag, Tooltip, Tabs,
 } from 'antd';
 import {
   PrinterOutlined, SettingOutlined, PlusOutlined, DeleteOutlined, SaveOutlined,
@@ -24,6 +24,11 @@ import { getCurrentUserDisplayName } from '../utils/billLog';
 import request from '../utils/request';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
 import { PrintTemplateEditor } from './ModuleChildPage';
+import {
+  emptyProductPrintPickFilters,
+  filterProductPrintPicker,
+} from '../utils/productPrintPicker';
+import type { ProductPrintPickFilters, ProductPrintPickTab } from '../utils/productPrintPicker';
 
 // 成品列标题→数据键映射：建议零售价/其它属性1等列标题字段自动关联商品列表记录
 const PRODUCT_LABEL_KEY: Record<string, string> = {};
@@ -205,6 +210,9 @@ const ProductPrintPage: React.FC = () => {
   const [fCodeMerge, setFCodeMerge] = useState('');
   const [fAux, setFAux] = useState(''); const [fSupCode2, setFSupCode2] = useState('');
   const [applied, setApplied] = useState<any>(null);
+  const [styleExpanded, setStyleExpanded] = useState(false);
+  const [styleHasMore, setStyleHasMore] = useState(false);
+  const styleOptionsRef = useRef<HTMLDivElement>(null);
   const [scanDirect, setScanDirect] = useState(false);
   const [selCode, setSelCode] = useState('');
   const [selColor, setSelColor] = useState(''); const [selSpec, setSelSpec] = useState('');
@@ -330,6 +338,25 @@ const ProductPrintPage: React.FC = () => {
   const colorOptions = useMemo(() => Array.from(new Set(filteredProducts.filter((p: any) => styleOfProduct(p) === activeStyle).map((p: any) => String(p.color || '').trim()).filter(Boolean))) as string[], [filteredProducts, activeStyle]);
   const activeColor = colorOptions.includes(selColor) ? selColor : '';
   const specOptions = useMemo(() => Array.from(new Set(filteredProducts.filter((p: any) => styleOfProduct(p) === activeStyle && (p.color || '') === activeColor).map((p: any) => String(p.spec || '').trim()))) as string[], [filteredProducts, activeStyle, activeColor]);
+  const styleListMaxHeight = 5 * 30 + 4 * 8;
+
+  useEffect(() => {
+    setStyleExpanded(false);
+  }, [styleOptions]);
+
+  useEffect(() => {
+    if (styleExpanded) return;
+    const measure = () => {
+      const el = styleOptionsRef.current;
+      if (el) setStyleHasMore(el.scrollHeight > styleListMaxHeight + 1);
+    };
+    const frame = window.requestAnimationFrame(measure);
+    window.addEventListener('resize', measure);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('resize', measure);
+    };
+  }, [styleOptions, styleExpanded, styleListMaxHeight]);
 
   // 单/多件订单商品数：未发货销售订单聚合
   const orderStats = useMemo(() => {
@@ -655,7 +682,9 @@ const ProductPrintPage: React.FC = () => {
   const [gridChecked, setGridChecked] = useState<string[]>([]);
   const [focusKey, setFocusKey] = useState('');
   const [pickVisible, setPickVisible] = useState(false);
-  const [pickKw, setPickKw] = useState('');
+  const [pickTab, setPickTab] = useState<ProductPrintPickTab>('finished');
+  const [pickFilters, setPickFilters] = useState<ProductPrintPickFilters>(emptyProductPrintPickFilters);
+  const [pickApplied, setPickApplied] = useState<ProductPrintPickFilters>(emptyProductPrintPickFilters);
   const [pickChecked, setPickChecked] = useState<string[]>([]);
   const [srcModal, setSrcModal] = useState<'' | 'purchase' | 'production' | 'file'>('');
   const [srcChecked, setSrcChecked] = useState<string[]>([]);
@@ -855,9 +884,25 @@ const ProductPrintPage: React.FC = () => {
   ];
 
   const pickOptions = useMemo(() => {
-    const q = pickKw.trim().toLowerCase();
-    return products.filter((p: any) => !q || (p.productCode || '').toLowerCase().includes(q) || (p.styleCode || '').toLowerCase().includes(q) || (p.shortName || p.name || '').toLowerCase().includes(q));
-  }, [products, pickKw]);
+    return filterProductPrintPicker(products, pickTab, pickApplied);
+  }, [products, pickTab, pickApplied]);
+
+  const openProductPicker = useCallback(() => {
+    setPickChecked([]);
+    setPickTab('finished');
+    setPickFilters(emptyProductPrintPickFilters());
+    setPickApplied(emptyProductPrintPickFilters());
+    setPickVisible(true);
+  }, []);
+
+  const applyPickSearch = useCallback(() => {
+    setPickApplied({ ...pickFilters });
+  }, [pickFilters]);
+
+  const clearPickSearch = useCallback(() => {
+    setPickFilters(emptyProductPrintPickFilters());
+    setPickApplied(emptyProductPrintPickFilters());
+  }, []);
 
   const tplOptions = (type: TplType) => loadTplList(type).map(t => ({ value: t.id, label: t.name }));
 
@@ -901,12 +946,25 @@ const ProductPrintPage: React.FC = () => {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 6 }}>
                     <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap', lineHeight: '26px', minWidth: 56 }}>款式编码</Text>
-                    <div style={{ flex: 1, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      {styleOptions.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>（请先搜索，选择款式编码）</Text>}
-                      {styleOptions.map(st => (
-                        <Tag key={st} color={selStyle === st ? 'blue' : undefined} style={{ cursor: 'pointer', margin: 0, fontSize: 13, padding: '3px 10px' }}
-                          onClick={() => { setSelStyle(st); setSelColor(''); setSelSpec(''); }}>{st}</Tag>
-                      ))}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div ref={styleOptionsRef} style={{
+                        display: 'flex', gap: 8, flexWrap: 'wrap', alignContent: 'flex-start',
+                        maxHeight: styleExpanded ? undefined : styleListMaxHeight, overflow: 'hidden',
+                      }}>
+                        {styleOptions.length === 0 && <Text type="secondary" style={{ fontSize: 12 }}>（请先搜索，选择款式编码）</Text>}
+                        {styleOptions.map(st => (
+                          <Tag key={st} color={selStyle === st ? 'blue' : undefined} style={{ cursor: 'pointer', margin: 0, fontSize: 13, padding: '3px 10px', height: 30 }}
+                            onClick={() => { setSelStyle(st); setSelColor(''); setSelSpec(''); }}>{st}</Tag>
+                        ))}
+                      </div>
+                      {(styleHasMore || styleExpanded) && (
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+                          <Button type="link" size="small" style={{ padding: '0 2px', height: 24 }}
+                            onClick={() => setStyleExpanded(v => !v)}>
+                            {styleExpanded ? '收起' : '更多'}
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   </div>
                   {activeStyle && (
@@ -1013,7 +1071,7 @@ const ProductPrintPage: React.FC = () => {
               <Button size="small" icon={<PlusOutlined />} onClick={() => { setSrcChecked([]); setSrcModal('purchase'); }}>选择采购单行导入</Button>
               <Button size="small" icon={<PlusOutlined />} onClick={() => { setSrcChecked([]); setSrcModal('production'); }}>选择生产订单明细导入</Button>
               <Button size="small" icon={<FileTextOutlined />} onClick={() => { setFileText(''); setSrcModal('file'); }}>粘贴文件内容导入</Button>
-              <Button size="small" icon={<PlusOutlined />} onClick={() => { setPickChecked([]); setPickKw(''); setPickVisible(true); }}>选择商品导入</Button>
+              <Button size="small" icon={<PlusOutlined />} onClick={openProductPicker}>选择商品导入</Button>
               <Dropdown menu={{ items: loadTplList('tag').map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, tag: key })); printGrid('tag', key); } }}>
                 <Button size="small" icon={<PrinterOutlined />}>打印商品吊牌预览</Button>
               </Dropdown>
@@ -1023,7 +1081,7 @@ const ProductPrintPage: React.FC = () => {
               <Dropdown menu={{ items: loadTplList('wash').map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, wash: key })); printGrid('wash', key); } }}>
                 <Button size="small" icon={<PrinterOutlined />}>打印商品水洗标预览</Button>
               </Dropdown>
-              <Button size="small" icon={<PlusOutlined />} onClick={() => { setPickChecked([]); setPickKw(''); setPickVisible(true); }}>添加商品</Button>
+              <Button size="small" icon={<PlusOutlined />} onClick={openProductPicker}>添加商品</Button>
               <Button size="small" type="primary" icon={<SaveOutlined />} onClick={() => { persistGrid(grid); message.success('已保存导入清单'); }}>保存</Button>
               <Button size="small" danger icon={<DeleteOutlined />} disabled={!gridChecked.length} onClick={() => { persistGrid(grid.filter(g => !gridChecked.includes(g.key))); setGridChecked([]); message.success('已删除勾选行'); }}>删除</Button>
               <Popconfirm title="确定清空全部导入行？" onConfirm={() => { persistGrid([]); setGridChecked([]); }}>
@@ -1133,20 +1191,53 @@ const ProductPrintPage: React.FC = () => {
       </Modal>
 
       {/* 商品选择弹窗（自由导入/添加商品） */}
-      <Modal title="选择商品" open={pickVisible} onCancel={() => setPickVisible(false)} width={720}
+      <Modal title="选择商品" open={pickVisible} onCancel={() => setPickVisible(false)} width={1080}
         onOk={() => {
           const rows = pickChecked.map(code => products.find((p: any) => p.productCode === code)).filter(Boolean).map((p: any) => rowFromProduct(p, 1));
           appendRows(rows);
           setPickVisible(false);
         }} okText="导入">
-        <Input size="small" placeholder="搜索商品编码/款式/名称" value={pickKw} onChange={e => setPickKw(e.target.value)} style={{ marginBottom: 8 }} />
-        <Table bordered size="small" dataSource={pickOptions.slice(0, 100)} rowKey="productCode" pagination={false} scroll={{ y: 360 }}
+        <Tabs
+          size="small"
+          activeKey={pickTab}
+          onChange={key => setPickTab(key as ProductPrintPickTab)}
+          items={[
+            { key: 'finished', label: '成品' },
+            { key: 'raw', label: '原材料' },
+          ]}
+        />
+        <div style={{
+          display: 'grid', gridTemplateColumns: 'repeat(3, minmax(180px, 1fr))',
+          gap: 8, marginBottom: 8,
+        }}>
+          <Input size="small" allowClear placeholder="商品编码" value={pickFilters.code}
+            onChange={e => setPickFilters(prev => ({ ...prev, code: e.target.value }))} onPressEnter={applyPickSearch} />
+          <Input size="small" allowClear placeholder="款式编码" value={pickFilters.style}
+            onChange={e => setPickFilters(prev => ({ ...prev, style: e.target.value }))} onPressEnter={applyPickSearch} />
+          <Input size="small" allowClear placeholder="商品名称" value={pickFilters.name}
+            onChange={e => setPickFilters(prev => ({ ...prev, name: e.target.value }))} onPressEnter={applyPickSearch} />
+          <Input size="small" allowClear placeholder="供应商" value={pickFilters.supplier}
+            onChange={e => setPickFilters(prev => ({ ...prev, supplier: e.target.value }))} onPressEnter={applyPickSearch} />
+          <Input size="small" allowClear placeholder="颜色" value={pickFilters.color}
+            onChange={e => setPickFilters(prev => ({ ...prev, color: e.target.value }))} onPressEnter={applyPickSearch} />
+          <Input size="small" allowClear placeholder="规格" value={pickFilters.spec}
+            onChange={e => setPickFilters(prev => ({ ...prev, spec: e.target.value }))} onPressEnter={applyPickSearch} />
+        </div>
+        <Space style={{ marginBottom: 8 }}>
+          <Button size="small" type="primary" icon={<SearchOutlined />} onClick={applyPickSearch}>查询</Button>
+          <Button size="small" onClick={clearPickSearch}>清空</Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>共 {pickOptions.length} 个商品</Text>
+        </Space>
+        <Table bordered size="small" dataSource={pickOptions.slice(0, 200)} rowKey="productCode" pagination={false} scroll={{ y: 360 }}
           rowSelection={{ selectedRowKeys: pickChecked, onChange: keys => setPickChecked(keys as string[]) }}
           columns={[
             { title: '商品编码', dataIndex: 'productCode', width: 150 },
             { title: '款式编码', dataIndex: 'styleCode', width: 110 },
-            { title: '商品简称', dataIndex: 'shortName', width: 130 },
-            { title: '颜色/规格', width: 120, render: (_: any, r: any) => `${r.color || ''}/${r.spec || ''}` },
+            { title: '商品名称', width: 140, render: (_: any, r: any) => r.shortName || r.name || r.productName || '' },
+            { title: '供应商', width: 150, render: (_: any, r: any) => r.supplierName || r.supplier || '' },
+            { title: '单位', dataIndex: 'unit', width: 70, align: 'center' },
+            { title: '颜色', dataIndex: 'color', width: 90 },
+            { title: '规格', dataIndex: 'spec', width: 90 },
           ]} />
       </Modal>
 
