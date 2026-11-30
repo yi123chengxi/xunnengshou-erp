@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import reconciliationService from '../../services/reconciliation.service';
 
 import { verifyJWT } from '../auth.routes';
+import { mysqlPageClause } from '../../database/mysqlPaging';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
@@ -66,8 +67,8 @@ router.get('/records', async (req: Request, res: Response) => {
        LEFT JOIN suppliers s ON rr.party_type = 'supplier' AND rr.party_id = s.id
        ${whereClause}
        ORDER BY rr.created_at DESC
-       LIMIT ? OFFSET ?`,
-      [...params, Number(pageSize), offset]
+       ${mysqlPageClause(pageSize, offset, 500)}`,
+      params
     );
 
     const [countRows]: any = await pool.execute(

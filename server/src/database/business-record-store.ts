@@ -8,6 +8,7 @@
 import { STORE_DRIVER } from './store';
 import sqliteDb from './sqlite';
 import pool from './init';
+import { mysqlPageClause } from './mysqlPaging';
 
 export type BusinessRecordKind = 'products' | 'orders' | 'bills';
 
@@ -106,8 +107,8 @@ export async function listBusinessRecords(
        FROM ${table}
        WHERE owner = ?${active}
        ORDER BY sort_order ASC, rec_key ASC
-       LIMIT ? OFFSET ?`,
-      [owner, limit, offset],
+       ${mysqlPageClause(limit, offset)}`,
+      [owner],
     ) as Promise<BusinessRecordRow[]>;
   }
   return sqliteStmt(
@@ -136,8 +137,8 @@ export async function listBusinessRecordsChangedSince(
        FROM ${table}
        WHERE owner = ? AND updated_at > ?
        ORDER BY updated_at ASC, rec_key ASC
-       LIMIT ? OFFSET ?`,
-      [owner, version, limit, offset],
+       ${mysqlPageClause(limit, offset)}`,
+      [owner, version],
     ) as Promise<BusinessRecordRow[]>;
   }
   return sqliteStmt(

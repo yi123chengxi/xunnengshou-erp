@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 
 import { verifyJWT } from '../auth.routes';
 import { businessDateCompact } from '../../utils/businessDate';
+import { mysqlPageClause } from '../../database/mysqlPaging';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
@@ -130,8 +131,8 @@ router.get('/received', async (req: Request, res: Response) => {
     const [rows]: any = await pool.execute(
       `SELECT pr.*, c.customer_name FROM payment_received pr
        JOIN customers c ON pr.customer_id = c.id
-       ${whereClause} ORDER BY pr.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(pageSize), offset]
+       ${whereClause} ORDER BY pr.created_at DESC ${mysqlPageClause(pageSize, offset, 500)}`,
+      params
     );
     const [countRows]: any = await pool.execute(
       `SELECT COUNT(*) as total FROM payment_received pr ${whereClause}`, params
@@ -157,8 +158,8 @@ router.get('/paid', async (req: Request, res: Response) => {
     const [rows]: any = await pool.execute(
       `SELECT pm.*, s.supplier_name FROM payment_made pm
        JOIN suppliers s ON pm.supplier_id = s.id
-       ${whereClause} ORDER BY pm.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(pageSize), offset]
+       ${whereClause} ORDER BY pm.created_at DESC ${mysqlPageClause(pageSize, offset, 500)}`,
+      params
     );
     const [countRows]: any = await pool.execute(
       `SELECT COUNT(*) as total FROM payment_made pm ${whereClause}`, params
@@ -184,8 +185,8 @@ router.get('/cashflow', async (req: Request, res: Response) => {
     const [rows]: any = await pool.execute(
       `SELECT cf.*, u.real_name as operator_name FROM cash_flow cf
        LEFT JOIN users u ON cf.operator_id = u.id
-       ${whereClause} ORDER BY cf.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(pageSize), offset]
+       ${whereClause} ORDER BY cf.created_at DESC ${mysqlPageClause(pageSize, offset, 500)}`,
+      params
     );
     const [countRows]: any = await pool.execute(
       `SELECT COUNT(*) as total FROM cash_flow cf ${whereClause}`, params

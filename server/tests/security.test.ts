@@ -19,6 +19,7 @@ import app from '../src/app';
 import { store } from '../src/database/store';
 import { upsertCoopApp } from '../src/database/cooperation-store';
 import { makeConvId } from '../src/ws/chat-store';
+import { mysqlPageClause } from '../src/database/mysqlPaging';
 
 // ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
 const PW = 'TestPass123';
@@ -553,6 +554,12 @@ test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写�
   assert.equal(oldRows.some((row: any) => row.key === 'prod-c'), false);
   assert.equal(oldRows.some((row: any) => row.key === 'prod-d'), true);
   assert.equal(oldRows.find((row: any) => row.key === 'prod-a')?.shortName, '商品A-修改');
+});
+
+test('21a. MySQL 记录级分页不使用 LIMIT/OFFSET 占位符', () => {
+  assert.equal(mysqlPageClause(20000, 0), 'LIMIT 20000 OFFSET 0');
+  assert.equal(mysqlPageClause('25', '-3'), 'LIMIT 25 OFFSET 0');
+  assert.equal(mysqlPageClause(Number.NaN, Number.POSITIVE_INFINITY), 'LIMIT 20000 OFFSET 0');
 });
 
 test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', async () => {

@@ -6,19 +6,20 @@ import {
 import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, DollarOutlined, PictureOutlined, SnippetsOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
+import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import {
+  appendReceivableReceipt,
+  nextReceivableReceiveLabel,
+  receivableReceiptsOf,
+  receivableReceivedTotal,
+  type ReceivableReceipt,
+} from '../utils/otherReceivableReceipts';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
-
-// 数据隔离（与全局 getDataOwner 口径一致：子账号使用主账号的 username）
-const getDataOwner = (): string => {
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  if (isSub) return localStorage.getItem('parentAccount') || localStorage.getItem('username') || '';
-  return localStorage.getItem('username') || '';
-};
 
 // 应收类别
 const RECV_CATEGORIES = ['押金/保证金', '预付款项', '员工借款', '外部应收款', '代垫款项', '其他'];
@@ -39,6 +40,7 @@ interface ReceivableRec {
   image?: string;         // 凭证图片（base64）
   remark: string;
   createdAt: string;
+  receipts?: ReceivableReceipt[]; // 逐笔收款明细
 }
 
 // 记账人显示名称（与全局口径一致：registeredUsers 三级回退）
@@ -60,14 +62,15 @@ const genBookVoucherNo = (books: any[], date: string): string => {
 };
 
 const statusOf = (r: ReceivableRec): '已收回' | '部分收回' | '待收回' => {
-  if ((Number(r.amount) || 0) > 0 && (Number(r.receivedAmount) || 0) >= (Number(r.amount) || 0)) return '已收回';
-  if ((Number(r.receivedAmount) || 0) > 0) return '部分收回';
+  const received = receivableReceivedTotal(r);
+  if ((Number(r.amount) || 0) > 0 && received >= (Number(r.amount) || 0)) return '已收回';
+  if (received > 0) return '部分收回';
   return '待收回';
 };
 
 // 简易账薄-其他应收款：应收款项登记/收款核销台账
 const OtherReceivablesPanel: React.FC = () => {
-  const owner = useMemo(() => getDataOwner(), []);
+  const owner = useDataOwner();
   const storageKey = `other_receivables_${owner}`;
 
   const [records, setRecords] = useState<ReceivableRec[]>([]);
@@ -80,23 +83,31 @@ const OtherReceivablesPanel: React.FC = () => {
   const [searchCat, setSearchCat] = useState('');
   const [searchStatus, setSearchStatus] = useState('');
   const [previewImage, setPreviewImage] = useState('');
+  const [receiptDetailTarget, setReceiptDetailTarget] = useState<ReceivableRec | null>(null);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   const [imageData, setImageData] = useState<string>('');
+  const [receiveImageData, setReceiveImageData] = useState<string>('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const receiveFileRef = useRef<HTMLInputElement>(null);
 
   // 图片上传（点击选文件，统一经 imageCompress 压缩一次）
-  const handleImageFile = async (file: File | Blob) => {
+  const handleImageFile = async (
+    file: File | Blob,
+    setter: React.Dispatch<React.SetStateAction<string>> = setImageData,
+  ) => {
     if (!file.type.startsWith('image/')) { message.warning('只能上传图片文件'); return; }
     if (file.size > 5 * 1024 * 1024) { message.warning('图片不能超过 5MB'); return; }
     try {
       const dataUrl = await compressImageFile(file);
-      setImageData(dataUrl);
+      setter(dataUrl);
       message.success('图片已上传');
     } catch { message.warning('图片读取失败'); }
   };
 
   // 粘贴剪切板按键：读取剪切板中的图片
-  const handlePasteClipboard = async () => {
+  const handlePasteClipboard = async (
+    setter: React.Dispatch<React.SetStateAction<string>> = setImageData,
+  ) => {
     try {
       const items: any[] = await (navigator as any).clipboard.read();
       for (const it of items) {
@@ -104,7 +115,7 @@ const OtherReceivablesPanel: React.FC = () => {
         if (type) {
           const blob = await it.getType(type);
           const dataUrl = await compressImageFile(blob);
-          setImageData(dataUrl);
+          setter(dataUrl);
           message.success('已粘贴剪切板图片');
           return;
         }
@@ -192,11 +203,17 @@ const OtherReceivablesPanel: React.FC = () => {
       const values = await form.validateFields();
       const now = new Date().toLocaleString('zh-CN');
       if (editing) {
+        const nextAmount = Number(values.amount) || 0;
+        const alreadyReceived = receivableReceivedTotal(editing);
+        if (nextAmount + 1e-9 < alreadyReceived) {
+          message.error(`应收金额不能低于累计已收金额 ¥${alreadyReceived.toFixed(2)}`);
+          return;
+        }
         save(records.map(r => r.key === editing.key ? {
           ...r,
           recvDate: values.recvDate ? dayjs(values.recvDate).format('YYYY-MM-DD') : r.recvDate,
           counterparty: values.counterparty, category: values.category,
-          amount: Number(values.amount) || 0,
+          amount: nextAmount,
           dueDate: values.dueDate ? dayjs(values.dueDate).format('YYYY-MM-DD') : '',
           bankAccount: values.bankAccount || '',
           image: imageData,
@@ -254,19 +271,31 @@ const OtherReceivablesPanel: React.FC = () => {
     if (!receiveTarget) return;
     try {
       const values = await receiveForm.validateFields();
-      const amt = Number(values.amount) || 0;
+      const amt = Math.round((Number(values.amount) || 0) * 100) / 100;
       if (amt <= 0) { message.warning('请输入大于0的收款金额'); return; }
-      const outstanding = (Number(receiveTarget.amount) || 0) - (Number(receiveTarget.receivedAmount) || 0);
+      const outstanding = (Number(receiveTarget.amount) || 0) - receivableReceivedTotal(receiveTarget);
       if (amt > outstanding + 1e-9) { message.warning(`收款金额不能超过未收余额 ¥${outstanding.toFixed(2)}`); return; }
       const recvDate = values.recvDate ? dayjs(values.recvDate).format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
       const evtTs = Date.now();
-      save(records.map(r => r.key === receiveTarget.key ? {
-        ...r,
-        receivedAmount: Math.round(((Number(r.receivedAmount) || 0) + amt) * 100) / 100,
-        receivedDate: recvDate,
-        bankAccount: values.bankAccount || r.bankAccount,
-        remark: values.remark ? `${r.remark ? r.remark + '；' : ''}${recvDate} 收款 ¥${amt.toFixed(2)}${values.remark ? '（' + values.remark + '）' : ''}` : r.remark,
-      } : r));
+      const receipt: ReceivableReceipt = {
+        key: `receipt-${receiveTarget.key}-${evtTs}`,
+        date: recvDate,
+        amount: amt,
+        bankAccount: values.bankAccount || receiveTarget.bankAccount || '',
+        remark: String(values.remark || '').trim(),
+        image: receiveImageData,
+        createdAt: new Date().toLocaleString('zh-CN'),
+      };
+      save(records.map(r => {
+        if (r.key !== receiveTarget.key) return r;
+        const withReceipt = appendReceivableReceipt(r, receipt);
+        return {
+          ...withReceipt,
+          remark: values.remark
+            ? `${r.remark ? r.remark + '；' : ''}${recvDate} 收款 ¥${amt.toFixed(2)}（${values.remark}）`
+            : r.remark,
+        };
+      }));
       // 联动：所选银行账户写到账明细 + 自动记账
       writeReceiveLink({
         bookKey: `bk-orecr-${receiveTarget.key}-${evtTs}`,
@@ -279,6 +308,7 @@ const OtherReceivablesPanel: React.FC = () => {
       });
       message.success(`已登记收款 ¥${amt.toFixed(2)}`);
       setReceiveTarget(null);
+      setReceiveImageData('');
     } catch { /* validation failed */ }
   };
 
@@ -295,7 +325,7 @@ const OtherReceivablesPanel: React.FC = () => {
 
   const totals = useMemo(() => {
     const amt = records.reduce((s, r) => s + (Number(r.amount) || 0), 0);
-    const recv = records.reduce((s, r) => s + (Number(r.receivedAmount) || 0), 0);
+    const recv = records.reduce((s, r) => s + receivableReceivedTotal(r), 0);
     return { amt, recv, outstanding: amt - recv };
   }, [records]);
 
@@ -312,9 +342,18 @@ const OtherReceivablesPanel: React.FC = () => {
       const overdue = statusOf(r) !== '已收回' && dayjs(v).isBefore(dayjs(), 'day');
       return <Text style={{ color: overdue ? '#ff4d4f' : undefined }}>{v}{overdue ? '（逾期）' : ''}</Text>;
     } },
-    { title: '已收金额', dataIndex: 'receivedAmount', key: 'receivedAmount', width: 120, align: 'right', render: v => v ? <Text style={{ color: '#52c41a' }}>¥{fmt(v)}</Text> : '—' },
+    { title: '已收金额', key: 'receivedAmount', width: 155, align: 'right', render: (_v, r) => {
+      const received = receivableReceivedTotal(r);
+      if (!received) return '—';
+      return (
+        <Space size={2}>
+          <Text style={{ color: '#52c41a' }}>¥{fmt(received)}</Text>
+          <Button type="link" size="small" onClick={() => setReceiptDetailTarget(r)}>明细</Button>
+        </Space>
+      );
+    } },
     { title: '未收余额', key: 'outstanding', width: 120, align: 'right', render: (_v, r) => {
-      const o = (Number(r.amount) || 0) - (Number(r.receivedAmount) || 0);
+      const o = (Number(r.amount) || 0) - receivableReceivedTotal(r);
       return <Text strong style={{ color: o > 0 ? '#ff4d4f' : '#8c8c8c' }}>¥{fmt(o)}</Text>;
     } },
     { title: '状态', key: 'status', width: 90, align: 'center', render: (_v, r) => {
@@ -330,11 +369,22 @@ const OtherReceivablesPanel: React.FC = () => {
     ) },
     { title: '操作', key: 'action', width: 140, align: 'center', render: (_v, r) => {
       const collected = statusOf(r) === '已收回';
+      const partiallyCollected = !collected && receivableReceivedTotal(r) > 0;
       return (
         <Space size={2} wrap>
           {!collected && (
             <Button type="link" size="small" icon={<DollarOutlined />} style={{ color: '#52c41a' }}
-              onClick={() => { setReceiveTarget(r); receiveForm.resetFields(); receiveForm.setFieldsValue({ amount: (Number(r.amount) || 0) - (Number(r.receivedAmount) || 0), recvDate: dayjs(), bankAccount: r.bankAccount || undefined }); setModalVisible(false); }}>收款</Button>
+              onClick={() => {
+                setReceiveTarget(r);
+                receiveForm.resetFields();
+                receiveForm.setFieldsValue({
+                  amount: (Number(r.amount) || 0) - receivableReceivedTotal(r),
+                  recvDate: dayjs(),
+                  bankAccount: r.bankAccount || undefined,
+                });
+                setReceiveImageData('');
+                setModalVisible(false);
+              }}>{partiallyCollected ? nextReceivableReceiveLabel(r) : '收款'}</Button>
           )}
           {/* 已收回状态：编辑按键移除 */}
           {!collected && (
@@ -404,7 +454,7 @@ const OtherReceivablesPanel: React.FC = () => {
         summary={() => {
           if (display.length === 0) return null;
           const amt = display.reduce((s, r) => s + (Number(r.amount) || 0), 0);
-          const recv = display.reduce((s, r) => s + (Number(r.receivedAmount) || 0), 0);
+          const recv = display.reduce((s, r) => s + receivableReceivedTotal(r), 0);
           return (
             <Table.Summary.Row style={{ background: '#fafafa' }}>
               <Table.Summary.Cell index={0} colSpan={4} align="right"><Text strong>合计</Text></Table.Summary.Cell>
@@ -487,7 +537,7 @@ const OtherReceivablesPanel: React.FC = () => {
                     点击上传
                     （可Ctrl+V）
                   </div>
-                  <Button icon={<SnippetsOutlined />} onClick={handlePasteClipboard}>粘贴剪切板</Button>
+                  <Button icon={<SnippetsOutlined />} onClick={() => void handlePasteClipboard()}>粘贴剪切板</Button>
                 </>
               )}
             </Space>
@@ -502,12 +552,12 @@ const OtherReceivablesPanel: React.FC = () => {
         title={<span style={{ color: '#52c41a' }}><DollarOutlined style={{ marginRight: 8 }} />收款登记 — {receiveTarget?.counterparty || ''}</span>}
         open={!!receiveTarget}
         onOk={handleReceive}
-        onCancel={() => setReceiveTarget(null)}
-        okText="确认收款" cancelText="取消" width={440} destroyOnClose
+        onCancel={() => { setReceiveTarget(null); setReceiveImageData(''); }}
+        okText="确认收款" cancelText="取消" width={520} destroyOnClose
       >
         {receiveTarget && (
           <div style={{ marginBottom: 12, padding: '8px 12px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.8 }}>
-            应收 ¥{fmt(receiveTarget.amount)}　已收 ¥{fmt(receiveTarget.receivedAmount)}　未收 <Text strong style={{ color: '#ff4d4f' }}>¥{fmt((Number(receiveTarget.amount) || 0) - (Number(receiveTarget.receivedAmount) || 0))}</Text>
+            应收 ¥{fmt(receiveTarget.amount)}　已收 ¥{fmt(receivableReceivedTotal(receiveTarget))}　未收 <Text strong style={{ color: '#ff4d4f' }}>¥{fmt((Number(receiveTarget.amount) || 0) - receivableReceivedTotal(receiveTarget))}</Text>
           </div>
         )}
         <Form autoComplete="off" form={receiveForm} layout="vertical">
@@ -529,7 +579,92 @@ const OtherReceivablesPanel: React.FC = () => {
           <Form.Item name="remark" label="收款备注">
             <Input placeholder="选填，将追加到记录备注" />
           </Form.Item>
+          <Form.Item label="收款凭证图片">
+            <Space align="start">
+              {receiveImageData ? (
+                <div style={{ position: 'relative', width: 96, height: 96 }}>
+                  <img src={receiveImageData} alt="收款凭证" style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 6, border: '1px solid #d9d9d9' }} />
+                  <Button size="small" danger icon={<DeleteOutlined />} style={{ position: 'absolute', top: -8, right: -8 }} onClick={() => setReceiveImageData('')} />
+                </div>
+              ) : (
+                <>
+                  <div
+                    tabIndex={0}
+                    onPaste={e => {
+                      const items = e.clipboardData?.items;
+                      if (!items) return;
+                      for (let i = 0; i < items.length; i++) {
+                        if (items[i].type.startsWith('image/')) {
+                          const file = items[i].getAsFile();
+                          if (file) void handleImageFile(file, setReceiveImageData);
+                          return;
+                        }
+                      }
+                    }}
+                    onClick={() => receiveFileRef.current?.click()}
+                    style={{ width: 96, height: 96, border: '1px dashed #d9d9d9', borderRadius: 6, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#999', fontSize: 12, lineHeight: '18px', textAlign: 'center', outline: 'none' }}
+                  >
+                    <PictureOutlined style={{ fontSize: 20, marginBottom: 4 }} />
+                    点击上传
+                    （可Ctrl+V）
+                  </div>
+                  <Button icon={<SnippetsOutlined />} onClick={() => void handlePasteClipboard(setReceiveImageData)}>粘贴剪切板</Button>
+                </>
+              )}
+            </Space>
+            <input
+              ref={receiveFileRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void handleImageFile(file, setReceiveImageData);
+                e.target.value = '';
+              }}
+            />
+          </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 逐笔收款明细 */}
+      <Modal
+        title={<span style={{ color: '#52c41a' }}><DollarOutlined style={{ marginRight: 8 }} />收款明细 — {receiptDetailTarget?.counterparty || ''}</span>}
+        open={!!receiptDetailTarget}
+        footer={<Button onClick={() => setReceiptDetailTarget(null)}>关闭</Button>}
+        onCancel={() => setReceiptDetailTarget(null)}
+        width={820}
+        destroyOnClose
+      >
+        {receiptDetailTarget && (
+          <>
+            <div style={{ marginBottom: 12, padding: '8px 12px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85' }}>
+              应收 ¥{fmt(receiptDetailTarget.amount)}　累计已收 <Text strong style={{ color: '#52c41a' }}>¥{fmt(receivableReceivedTotal(receiptDetailTarget))}</Text>　未收 <Text strong style={{ color: '#ff4d4f' }}>¥{fmt((Number(receiptDetailTarget.amount) || 0) - receivableReceivedTotal(receiptDetailTarget))}</Text>
+            </div>
+            <Table<ReceivableReceipt>
+              bordered
+              size="small"
+              rowKey="key"
+              pagination={false}
+              dataSource={receivableReceiptsOf(receiptDetailTarget).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''))}
+              columns={[
+                { title: '收款日期', dataIndex: 'date', width: 120, align: 'center', render: v => v || '—' },
+                { title: '收款金额', dataIndex: 'amount', width: 130, align: 'right', render: v => <Text strong style={{ color: '#52c41a' }}>¥{fmt(v)}</Text> },
+                { title: '收款账户', dataIndex: 'bankAccount', width: 150, render: v => v || '—' },
+                { title: '备注', dataIndex: 'remark', render: v => v || '—' },
+                { title: '收款图片', dataIndex: 'image', width: 100, align: 'center', render: (v: string) => v ? (
+                  <img
+                    src={v}
+                    alt="收款凭证"
+                    onClick={() => setPreviewImage(v)}
+                    style={{ width: 42, height: 42, objectFit: 'cover', borderRadius: 4, cursor: 'pointer', border: '1px solid #eee' }}
+                  />
+                ) : '—' },
+              ]}
+              locale={{ emptyText: '暂无收款明细' }}
+            />
+          </>
+        )}
       </Modal>
 
       {/* 凭证图片预览 */}

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { verifyJWT } from './auth.routes';
+import { mysqlPageClause } from '../database/mysqlPaging';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
@@ -15,8 +16,8 @@ router.get('/', async (req: Request, res: Response) => {
     if (keyword) { whereClause += ' AND (customer_name LIKE ? OR customer_code LIKE ?)'; params.push(`%${keyword}%`, `%${keyword}%`); }
 
     const [rows]: any = await pool.execute(
-      `SELECT * FROM customers ${whereClause} ORDER BY id DESC LIMIT ? OFFSET ?`,
-      [...params, Number(pageSize), offset]
+      `SELECT * FROM customers ${whereClause} ORDER BY id DESC ${mysqlPageClause(pageSize, offset, 200)}`,
+      params
     );
     const [countRows]: any = await pool.execute(
       `SELECT COUNT(*) as total FROM customers ${whereClause}`, params
