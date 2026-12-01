@@ -22,6 +22,8 @@ import { removeBankTransaction } from '../utils/accountingBridge';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
+const bankAccountOptionValue = (bank: any, index: number): string =>
+  String(bank?.key || bank?.id || `bank-account-${index}`);
 
 // 二级分类体系（主分类 → 子分类）
 interface CategoryGroup { name: string; subs: string[]; }
@@ -85,7 +87,9 @@ interface BookRecord {
   remark: string;        // 记账说明
   person: string;        // 记账人
   payAccount?: string;   // 付款账户（支出/内部转账）
+  payAccountKey?: string; // 付款银行账户唯一键
   recvAccount?: string;  // 收款账户（收入/内部转账）
+  recvAccountKey?: string; // 收款银行账户唯一键
   recvBank?: string;     // 收款银行（开户银行）
   payBank?: string;      // 付款银行（开户银行）
   image?: string;        // 图片（base64）
@@ -377,14 +381,57 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   // 页面加载时读取银行账户（表格收款/付款银行列回退解析用）
   useEffect(() => { loadBankAccounts(); }, [loadBankAccounts]);
 
-  // 银行账户下拉选项：账户名称 + 开户银行 + 脱敏账号（前后各留4位）；值为账户名称
-  const bankAccountOptions = useMemo(() => bankAccounts.map((b: any) => {
+  // 列表筛选仍按账户名称匹配历史记账数据
+  const bankFilterOptions = useMemo(() => bankAccounts.map((b: any) => {
     const name = b.name || b.shortName || '';
     const no = String(b.bankAccountNo || '').replace(/\s/g, '');
     const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
     const bank = `${b.bankName || ''}${b.branchName ? `(${b.branchName})` : ''}`;
     return { label: `${name}　${bank}　${masked}`, value: name };
   }), [bankAccounts]);
+
+  // 记账表单必须用银行账户唯一键作为 value：同名账户不能再共用“账户名称”值
+  const formBankAccountOptions = useMemo(() => bankAccounts.map((b: any, index: number) => {
+    const name = b.name || b.shortName || '';
+    const no = String(b.bankAccountNo || '').replace(/\s/g, '');
+    const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
+    const bank = b.bankName || '';
+    const searchBank = `${bank}${b.branchName ? ` ${b.branchName}` : ''}`;
+    return {
+      label: `${name}　${bank}　${masked}`,
+      value: bankAccountOptionValue(b, index),
+      searchText: `${name} ${no} ${masked} ${searchBank}`.toLowerCase(),
+    };
+  }), [bankAccounts]);
+
+  // 历史记录只存账户名称+银行；编辑时按银行信息定位到唯一账户键
+  const resolveBankFormKey = useCallback((storedKey: string | undefined, accountName: string | undefined, bankName: string | undefined): string => {
+    if (storedKey && bankAccounts.some((b: any, index: number) => bankAccountOptionValue(b, index) === storedKey)) return storedKey;
+    const name = String(accountName || '').trim();
+    if (!name) return '';
+    const candidates = bankAccounts
+      .map((b: any, index: number) => ({ bank: b, value: bankAccountOptionValue(b, index) }))
+      .filter(({ bank }) => (bank.name || bank.shortName || '') === name);
+    const bankKeyword = String(bankName || '').trim();
+    const exactBank = bankKeyword
+      ? candidates.find(({ bank }) => `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}` === bankKeyword)
+      : undefined;
+    return (exactBank || candidates[0])?.value || '';
+  }, [bankAccounts]);
+
+  const findBankAccountForRecord = useCallback((accountKey: string | undefined, accountName: string | undefined, bankName: string | undefined): any | null => {
+    if (accountKey) {
+      const byKey = bankAccounts.find((b: any, index: number) => bankAccountOptionValue(b, index) === accountKey);
+      if (byKey) return byKey;
+    }
+    const name = String(accountName || '').trim();
+    if (!name) return null;
+    const candidates = bankAccounts.filter((b: any) => (b.name || b.shortName || '') === name);
+    const bankKeyword = String(bankName || '').trim();
+    return (bankKeyword
+      ? candidates.find((b: any) => `${b.bankName || ''}${b.branchName ? `(${b.branchName})` : ''}` === bankKeyword)
+      : undefined) || candidates[0] || null;
+  }, [bankAccounts]);
 
   // 主分类引用科目汇总科目名称：打开弹窗时读取科目列表（收入→收入类别科目，支出→费用类别科目）
   const [ledgerSubjects, setLedgerSubjects] = useState<any[]>([]);
@@ -556,9 +603,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const recvTypeIcon = (t: string) => t === '支付宝' ? <span style={{ color: '#1677ff' }}>🟢</span> : t === '银行账户' ? <span>🏦</span> : <span>📱</span>;
 
   // 表格收款/付款银行单元格：账户名称 + 开户银行 + 脱敏账号（两行展示）
-  const renderBankCell = (accountName: string, fallbackBank: string) => {
+  const renderBankCell = (accountKey: string, accountName: string, fallbackBank: string) => {
     if (!accountName) return <span style={{ color: '#bbb' }}>—</span>;
-    const acc = bankAccounts.find((b: any) => (b.name || b.shortName || '') === accountName);
+    const acc = findBankAccountForRecord(accountKey, accountName, fallbackBank);
     const no = String(acc?.bankAccountNo || '').replace(/\s/g, '');
     const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
     return (
@@ -618,8 +665,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormCounterparty(original.counterparty || '');
     setFormRemark(`冲红-${vNo}`);
     setFormAmount(Math.abs(Number(original.amount) || 0));  // 保持正数，由 bookType 反转实现冲红
-    setFormPayAccount(original.payAccount || '');
-    setFormRecvAccount(original.recvAccount || '');
+    setFormPayAccount(resolveBankFormKey(original.payAccountKey, original.payAccount, original.payBank));
+    setFormRecvAccount(resolveBankFormKey(original.recvAccountKey, original.recvAccount, original.recvBank));
     setFormImage(original.image || '');
     message.success(`已填充凭证 ${vNo} 的冲红内容（${original.bookType === '支出' ? '支出冲红→记为收入' : '收入冲红→记为支出'}）`);
   };
@@ -670,8 +717,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormAmount(Math.abs(Number(r.amount) || 0));
     setFormCounterparty(r.counterparty || '');
     setFormRemark(r.remark || '');
-    setFormPayAccount(r.payAccount || '');
-    setFormRecvAccount(r.recvAccount || '');
+    setFormPayAccount(resolveBankFormKey(r.payAccountKey, r.payAccount, r.payBank));
+    setFormRecvAccount(resolveBankFormKey(r.recvAccountKey, r.recvAccount, r.recvBank));
     setFormImage(r.image || '');
     // 本人垫付字段恢复
     setFormIsAdvance(!!r.isPersonalAdvance);
@@ -787,6 +834,22 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       message.warning(`${saveMonth} 已期末结转，不能新增记账记录`);
       return;
     }
+    const bankByOptionValue = (value: string) => {
+      const index = bankAccounts.findIndex((b: any, i: number) => bankAccountOptionValue(b, i) === value);
+      return index >= 0 ? bankAccounts[index] : null;
+    };
+    const selectedRecvBank = actualNeedRecv ? bankByOptionValue(formRecvAccount) : null;
+    const selectedPayBank = actualNeedPay && formPayAccount ? bankByOptionValue(formPayAccount) : null;
+    if (actualNeedRecv && !selectedRecvBank) { message.error('所选收款银行账户不存在，请重新选择'); return; }
+    if (payRequired && !selectedPayBank) { message.error('所选付款银行账户不存在，请重新选择'); return; }
+    const reversalRecvName = isReversal && reversalOriginal?.bookType === '支出' ? (reversalOriginal.payAccount || '') : '';
+    const reversalPayName = isReversal && reversalOriginal?.bookType === '收入' ? (reversalOriginal.recvAccount || '') : '';
+    const reversalRecvKey = isReversal && reversalOriginal?.bookType === '支出'
+      ? resolveBankFormKey(reversalOriginal.payAccountKey, reversalOriginal.payAccount, reversalOriginal.payBank)
+      : '';
+    const reversalPayKey = isReversal && reversalOriginal?.bookType === '收入'
+      ? resolveBankFormKey(reversalOriginal.recvAccountKey, reversalOriginal.recvAccount, reversalOriginal.recvBank)
+      : '';
     const rec: BookRecord = {
       key: editRecord?.key || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       voucherNo: editRecord?.voucherNo || generateVoucherNo(records, formDate.format('YYYY-MM-DD')),
@@ -797,10 +860,12 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       counterparty: formCounterparty.trim(),
       remark: formRemark.trim(),
       person: editRecord?.person || getDisplayName(),
-      payAccount: actualNeedPay ? formPayAccount : (isReversal && reversalOriginal && reversalOriginal.bookType === '收入' ? (reversalOriginal.recvAccount || '') : ''),
-      recvAccount: actualNeedRecv ? formRecvAccount : (isReversal && reversalOriginal && reversalOriginal.bookType === '支出' ? (reversalOriginal.payAccount || '') : ''),
-      recvBank: actualNeedRecv ? (bankAccounts.find((b: any) => (b.name || b.shortName || '') === formRecvAccount)?.bankName || '') : (isReversal && reversalOriginal?.bookType === '支出' ? (reversalOriginal.payBank || '') : ''),
-      payBank: actualNeedPay ? (bankAccounts.find((b: any) => (b.name || b.shortName || '') === formPayAccount)?.bankName || '') : (isReversal && reversalOriginal?.bookType === '收入' ? (reversalOriginal.recvBank || '') : ''),
+      payAccount: actualNeedPay ? (selectedPayBank?.name || selectedPayBank?.shortName || '') : reversalPayName,
+      payAccountKey: actualNeedPay ? formPayAccount : reversalPayKey,
+      recvAccount: actualNeedRecv ? (selectedRecvBank?.name || selectedRecvBank?.shortName || '') : reversalRecvName,
+      recvAccountKey: actualNeedRecv ? formRecvAccount : reversalRecvKey,
+      recvBank: actualNeedRecv ? (selectedRecvBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '支出' ? (reversalOriginal.payBank || '') : ''),
+      payBank: actualNeedPay ? (selectedPayBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '收入' ? (reversalOriginal.recvBank || '') : ''),
       image: formImage || '',
       isPersonalAdvance: formIsAdvance,
       isReturn: isIncomeReturn,
@@ -827,9 +892,10 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         const nowTime = `${rec.bookDate} ${new Date().toTimeString().slice(0, 8)}`;
         const txRemark = isReversal ? `冲红-${rec.reversalOf}（凭证${rec.voucherNo}）` : `日常记账-${rec.category}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo}）`;
         let changed = false;
-        const pushTx = (accountName: string, type: 'in' | 'out', amt?: number) => {
+        const pushTx = (accountRef: string, type: 'in' | 'out', amt?: number) => {
           const a = amt !== undefined ? amt : rec.amount;
-          const i = bas.findIndex((b: any) => (b.name || b.shortName || '') === accountName);
+          let i = bas.findIndex((b: any) => String(b.key || b.id || '') === accountRef);
+          if (i < 0) i = bas.findIndex((b: any) => (b.name || b.shortName || '') === accountRef);
           if (i < 0) return;
           const bal = Number(bas[i].balance) || 0;
           const nb = type === 'in' ? bal + a : bal - a;
@@ -837,8 +903,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           bas[i].balance = nb;
           changed = true;
         };
-        if (rec.recvAccount) pushTx(rec.recvAccount, 'in', isReversal ? Math.abs(rec.amount) : undefined);
-        if (rec.payAccount) pushTx(rec.payAccount, 'out', (isIncomeReturn || isReversal) ? Math.abs(rec.amount) : undefined);
+        if (rec.recvAccountKey || rec.recvAccount) pushTx(rec.recvAccountKey || rec.recvAccount || '', 'in', isReversal ? Math.abs(rec.amount) : undefined);
+        if (rec.payAccountKey || rec.payAccount) pushTx(rec.payAccountKey || rec.payAccount || '', 'out', (isIncomeReturn || isReversal) ? Math.abs(rec.amount) : undefined);
         if (changed) safeSetItem(baKey, JSON.stringify(bas));
       } catch { /* ignore */ }
     }
@@ -855,10 +921,11 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const handleExport = () => {
     const headers = ['记账日期', '收支类型', '分类', '金额', '收支对方', '账户名称', '开户银行', '银行账号', '部门', '记账说明', '记账人'];
     const rows = filtered.map(r => {
+      const accountKey = r.bookType === '收入' ? r.recvAccountKey : r.payAccountKey;
       const accountName = r.bookType === '收入' ? (r.recvAccount || '') : (r.payAccount || '');
       const bankName = r.bookType === '收入' ? (r.recvBank || '') : (r.payBank || '');
-      // 从bankAccounts列表中查找银行账号
-      const bankAcc = accountName ? bankAccounts.find((b: any) => (b.name || b.shortName || '') === accountName) : null;
+      // 优先按唯一键解析；历史记录回退账户名称+开户银行
+      const bankAcc = findBankAccountForRecord(accountKey, accountName, bankName);
       const bankAccountNo = bankAcc?.bankAccountNo || '';
       return [r.bookDate, r.bookType, r.category, String(r.amount), r.counterparty, accountName, bankName, bankAccountNo, r.department || '', r.remark, r.person];
     });
@@ -924,8 +991,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       ) : (v || '—')
     ) },
     { title: '部门', dataIndex: 'department', key: 'department', width: 80, align: 'center', render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '—' },
-    { title: '收款银行', dataIndex: 'recvBank', key: 'recvBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.recvAccount || '', v) },
-    { title: '付款银行', dataIndex: 'payBank', key: 'payBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.payAccount || '', v) },
+    { title: '收款银行', dataIndex: 'recvBank', key: 'recvBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.recvAccountKey || '', r.recvAccount || '', v) },
+    { title: '付款银行', dataIndex: 'payBank', key: 'payBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.payAccountKey || '', r.payAccount || '', v) },
     { title: '记账说明', dataIndex: 'remark', key: 'remark', width: 220, render: (v: string) => v || '—' },
     { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (
       v ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} /> : <span style={{ color: '#ccc' }}>—</span>
@@ -1015,11 +1082,11 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <Select placeholder="收款银行" allowClear showSearch style={{ width: 160 }} value={sRecvBank || undefined}
             onChange={v => setSRecvBank(v || '')}
             filterOption={(input, option) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
-            options={bankAccountOptions} />
+            options={bankFilterOptions} />
           <Select placeholder="付款银行" allowClear showSearch style={{ width: 160 }} value={sPayBank || undefined}
             onChange={v => setSPayBank(v || '')}
             filterOption={(input, option) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
-            options={bankAccountOptions} />
+            options={bankFilterOptions} />
           <Input placeholder="记账人" allowClear style={{ width: 100 }} value={sPerson}
             onChange={e => setSPerson(e.target.value)} />
           <Input placeholder="记账说明" allowClear style={{ width: 130 }} value={sRemark}
@@ -1332,16 +1399,16 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>收款账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
             <Select style={{ width: '100%' }} value={formRecvAccount || undefined} placeholder="点击选择收款账户（可输入检索）"
-              showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
-              onChange={v => setFormRecvAccount(v)} options={bankAccountOptions} />
+              showSearch filterOption={(input, option) => String((option as any)?.searchText ?? '').toLowerCase().includes(input.toLowerCase())}
+              onChange={v => setFormRecvAccount(v)} options={formBankAccountOptions} />
           </div>
         )}
         {actualNeedPay && (
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>付款账户 {payRequired ? <span style={{ color: '#ff4d4f' }}>*</span> : <span style={{ fontSize: 11, color: '#999' }}>（可选）</span>}</div>
             <Select style={{ width: '100%' }} value={formPayAccount || undefined} placeholder="点击选择付款账户（可输入检索）"
-              showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
-              onChange={v => setFormPayAccount(v)} options={bankAccountOptions} />
+              showSearch filterOption={(input, option) => String((option as any)?.searchText ?? '').toLowerCase().includes(input.toLowerCase())}
+              onChange={v => setFormPayAccount(v)} options={formBankAccountOptions} />
           </div>
         )}
         <div style={{ marginTop: 12 }}>

@@ -9823,7 +9823,17 @@ const ModuleChildPage: React.FC = () => {
     if (pageConfig?.title === '银行账户' && editValues.openDate && typeof editValues.openDate === 'string') {
       editValues.openDate = dayjs(editValues.openDate);
     }
-    editForm.setFieldsValue(editValues);
+    if (pageConfig?.title === '银行账户') {
+      // 密码字段可能在新旧账户间缺失：先清空表单，避免 setFieldsValue 合并时残留上一账户密码
+      editForm.resetFields();
+      editForm.setFieldsValue({
+        ...editValues,
+        uShieldPwd: record.uShieldPwd ?? '',
+        withdrawPwd: record.withdrawPwd ?? '',
+      });
+    } else {
+      editForm.setFieldsValue(editValues);
+    }
     // 余额支付：打开编辑时自动查询剩余额度
     if (record.payMethod === '余额支付') {
       const credit = queryCustomerCredit(record.customerName || '');
@@ -17545,6 +17555,15 @@ const handleBatchAttrsConfirm = () => {
                     ) : col.dataIndex === 'moldCode' ? (
                       <Input size="small" placeholder="点击选择模具" readOnly style={{ cursor: 'pointer' }}
                         onClick={() => { setMoldPickerTarget('edit'); setMoldPickerVisible(true); }} />
+                    ) : pageConfig?.title === '银行账户' && (col.dataIndex === 'uShieldPwd' || col.dataIndex === 'withdrawPwd') ? (
+                      <Input
+                        size="small"
+                        placeholder={col.title}
+                        name={`bank-${selectedRecord?.key || 'new'}-${col.dataIndex}`}
+                        autoComplete="new-password"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                      />
                     ) : (col.type === 'number' || col.type === 'money') ? (
                       <InputNumber size="small" style={{ width: '100%' }} min={0}
                         precision={col.type === 'money' ? 2 : undefined}
