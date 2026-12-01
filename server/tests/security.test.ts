@@ -333,6 +333,74 @@ test('8c. 店铺列表旧快照不能覆盖新版本，显式删除仍会生效'
   assert.ok(!kept.some((row: any) => row.key === 'shop-2'));
 });
 
+test('8d. 月末盘点旧快照不能覆盖新增，显式删除不会复活', async () => {
+  const key = `month_end_check_${A}`;
+  const first = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([
+      { key: 'check-1', currentBalance: 200, updatedAtTs: 2000 },
+      { key: 'check-2', currentBalance: 300, updatedAtTs: 2000 },
+    ]),
+    updatedAt: Date.now(),
+  }, tokA);
+  assert.equal(first.status, 200);
+
+  const stale = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([{ key: 'check-1', currentBalance: 100, updatedAtTs: 1000 }]),
+    updatedAt: Date.now() + 1,
+    baseTs: first.json?.newTs,
+  }, tokA);
+  assert.equal(stale.status, 200);
+
+  const afterStale = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const rows = JSON.parse(afterStale.json?.json || '[]');
+  assert.equal(rows.find((row: any) => row.key === 'check-1')?.currentBalance, 200);
+  assert.ok(rows.some((row: any) => row.key === 'check-2'), '旧快照不能删除新增的盘点记录');
+
+  const removed = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify(rows),
+    updatedAt: Date.now() + 2,
+    baseTs: stale.json?.newTs,
+    removedIds: ['check-2'],
+  }, tokA);
+  assert.equal(removed.status, 200);
+  const afterDelete = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const kept = JSON.parse(afterDelete.json?.json || '[]');
+  assert.ok(!kept.some((row: any) => row.key === 'check-2'), '显式删除后盘点记录不得复活');
+});
+
+test('8e. 店铺管理其余记录表不会被旧快照缩水', async () => {
+  for (const prefix of [
+    'shop_profit_', 'month_end_ship_', 'month_end_return_',
+    'withdrawal_record_', 'recharge_record_', 'invoice_record_',
+  ]) {
+    const key = `${prefix}${A}`;
+    const first = await PUT('/api/sync/dataset', {
+      key,
+      json: JSON.stringify([
+        { key: 'row-1', value: 'new', updatedAtTs: 2000 },
+        { key: 'row-2', value: 'keep' },
+      ]),
+      updatedAt: Date.now(),
+    }, tokA);
+    assert.equal(first.status, 200, `${prefix} 首次写入失败`);
+
+    const stale = await PUT('/api/sync/dataset', {
+      key,
+      json: JSON.stringify([{ key: 'row-1', value: 'old', updatedAtTs: 1000 }]),
+      updatedAt: Date.now() + 1,
+      baseTs: first.json?.newTs,
+    }, tokA);
+    assert.equal(stale.status, 200, `${prefix} 旧快照写入失败`);
+
+    const readBack = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+    const rows = JSON.parse(readBack.json?.json || '[]');
+    assert.ok(rows.some((row: any) => row.key === 'row-2'), `${prefix} 新增记录被旧快照删除`);
+  }
+});
+
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
   const r = await POST('/api/enterprise/verify', {
     username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',

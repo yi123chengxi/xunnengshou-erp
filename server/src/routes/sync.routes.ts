@@ -80,7 +80,8 @@ const NEVER_SHRINK_PREFIXES = [
   // 防止一个陈旧页面覆盖掉其他账号刚新增的营业执照。
   'business_license_', 'sales_stats_',
   // 店铺列表允许多人维护；陈旧整表上传不能抹掉其他电脑刚新增/编辑的店铺。
-  'shop_info_',
+  'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
 ];
 // reimbursement_ 前缀同时覆盖报销单 / 报销付款批次 / 报销负责人三个键。
 // 报销页只在挂载时从本地快照读一次，而 knownTs 每 60 秒被 /meta 轮询对齐到服务端最新版本——
@@ -94,9 +95,18 @@ const NEVER_SHRINK_PREFIXES = [
 // knownTs 对齐到服务端最新版本时，陈旧副本会带「baseTs=服务端版本」走整键替换分支，
 // 把另一端刚新增的账户整份擦掉（表现为「新增账号过会自动删除」）；纳入永不缩水后
 // 陈旧 PUT 一律并集，合法删除由客户端删除操作随 body 申报 removedIds。
-const isNeverShrinkKey = (key: string): boolean => NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
-const VERSIONED_ROW_PREFIXES = ['shop_info_'];
-const isVersionedRowKey = (key: string): boolean => VERSIONED_ROW_PREFIXES.some(p => key.startsWith(p));
+const isNeverShrinkKey = (key: string): boolean => {
+  if (key.startsWith('month_end_check_task_status_')) return false;
+  return NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
+};
+const VERSIONED_ROW_PREFIXES = [
+  'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'shop_profit_',
+];
+const isVersionedRowKey = (key: string): boolean => {
+  if (key.startsWith('month_end_check_task_status_')) return false;
+  return VERSIONED_ROW_PREFIXES.some(p => key.startsWith(p));
+};
 // 跨租户删除申报守卫的键家族（仅订单桶）：pageData_* 不按严格私有封收（采购商推单与撤回
 // 必须写进供应商账号下的键），所以「带 removedIds 的整桶排空」也对外开放；而客户端的
 // 租户成员判定依赖本机一份可能陈旧的 registeredUsers，脏隶属会把别家公司订单并进本桶
@@ -672,10 +682,17 @@ router.put('/dataset', async (req: Request, res: Response) => {
  * 字段级并集让两端贡献共存，incoming 显式携带的字段（含清空为 ''）仍以 incoming 为准。 */
 const rowTimestampOf = (row: any): number => {
   if (!row || typeof row !== 'object') return 0;
+  const numeric = (value: any): number => {
+    const asNumber = Number(value);
+    if (Number.isFinite(asNumber) && asNumber > 0) return asNumber;
+    const parsed = Date.parse(String(value || '').replace(/-/g, '/'));
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
   return Math.max(
-    Number(row.updatedAt) || 0,
-    Number(row.updated_at) || 0,
-    Number(row.updateTime) || 0,
+    numeric(row.updatedAtTs),
+    numeric(row.updatedAt),
+    numeric(row.updated_at),
+    numeric(row.updateTime),
   );
 };
 

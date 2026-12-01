@@ -12,7 +12,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { updateInboxStatus, readInbox, upsertInboxEntry, normInvoiceStatus, resolveSupplier, resolveApplicantCompany } from '../utils/invoiceApply';
 import { getSessionOwner } from '../utils/dataOwner';
 import dayjs from 'dayjs';
@@ -167,6 +167,7 @@ const InvoiceRecordPage: React.FC = () => {
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setRecords(list);
+    void flushDatasetUploadAsync(storageKey, json).catch(() => false);
   };
 
   // ===================== CRUD =====================
@@ -234,6 +235,7 @@ const InvoiceRecordPage: React.FC = () => {
   const supplierLocked = !!editingRecord && (editingRecord.pushStatus === '已推送' || editingRecord.pushStatus === '推送成功');
 
   const handleDelete = (key: string) => {
+    declareShrink(storageKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
   };

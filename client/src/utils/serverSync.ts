@@ -152,10 +152,15 @@ const NEVER_SHRINK_PREFIXES = [
   // 营业执照由主账号和多个子账号共同维护；陈旧整表上传不得抹掉其他账号新增的行。
   'business_license_', 'sales_stats_',
   // 店铺列表多人维护；旧页面不得用缩水快照删除其他端新增店铺。
-  'shop_info_',
+  'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
 ];
 // 导出供页面在删除点申报 removedIds（永不缩水键的合法删除必须显式申报，否则被服务端并集复活）
-export const isNeverShrinkKey = (key: string): boolean => NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
+export const isNeverShrinkKey = (key: string): boolean => {
+  // 盘点任务状态是对象映射，不是记录数组；不能走行级并集/删除墓碑逻辑。
+  if (key.startsWith('month_end_check_task_status_')) return false;
+  return NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
+};
 
 export function isSyncKey(key: string): boolean {
   if (!key || key.endsWith('_ts')) return false;

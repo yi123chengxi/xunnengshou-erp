@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, Select, AutoComplete,
   Row, Col, Popconfirm, Tag, Radio, Upload, Image, Divider, Tooltip, Checkbox,
@@ -14,7 +14,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import useFillTableHeight from '../hooks/useFillTableHeight';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { loadDataset, readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import {
   loadShopManagerPerms, saveShopManagerPerms, isShopScopeAdmin, scopeShops,
@@ -121,6 +121,7 @@ const ShopListPage: React.FC = () => {
   const licenseKey = `business_license_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
   const { ref: shopTableRef, scrollY: shopTableScrollY } = useFillTableHeight<HTMLDivElement>();
+  const licenseReloadSeq = useRef(0);
   const refreshKeys = useMemo(() => [
     storageKey,
     licenseKey,
@@ -303,10 +304,42 @@ const ShopListPage: React.FC = () => {
     try { setShops(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setShops([]); }
     try {
       const licenses = JSON.parse(localStorage.getItem(licenseKey) || '[]');
-      setCompanyNames(licenses.map((l: any) => l.companyName).filter(Boolean));
+      setCompanyNames(Array.isArray(licenses)
+        ? Array.from(new Set<string>(licenses.map((l: any) => String(l.companyName || '').trim()).filter(Boolean)))
+        : []);
     } catch { setCompanyNames([]); }
+    const seq = ++licenseReloadSeq.current;
+    const applyLicenseNames = (raw: string | null): string[] => {
+      if (!raw) return [];
+      try {
+        const licenses = JSON.parse(raw);
+        return Array.isArray(licenses)
+          ? Array.from(new Set<string>(
+            licenses.map((l: any) => String(l.companyName || '').trim()).filter(Boolean),
+          ))
+          : [];
+      } catch { return []; }
+    };
+    void readFreshDataset(licenseKey).then(async raw => {
+      if (seq !== licenseReloadSeq.current) return;
+      let names = applyLicenseNames(raw);
+      if (names.length === 0) {
+        const idb = await loadDataset(licenseKey).catch(() => null);
+        if (seq === licenseReloadSeq.current && idb?.json) names = applyLicenseNames(idb.json);
+      }
+      if (seq === licenseReloadSeq.current && names.length > 0) setCompanyNames(names);
+    }).catch(() => { /* 保留当前公司列表 */ });
   }, [storageKey, licenseKey]);
   useEffect(() => { reload(); }, [reload]);
+  useEffect(() => {
+    const onSync = () => reload();
+    window.addEventListener('sync-data-updated', onSync);
+    window.addEventListener('focus', onSync);
+    return () => {
+      window.removeEventListener('sync-data-updated', onSync);
+      window.removeEventListener('focus', onSync);
+    };
+  }, [reload]);
 
   const saveShops = async (list: ShopInfo[]): Promise<boolean> => {
     const json = JSON.stringify(list);
@@ -325,12 +358,14 @@ const ShopListPage: React.FC = () => {
   };
 
   const openAdd = () => {
+    reloadAfterPull(reload, [licenseKey]);
     setEditingShop(null);
     resetForm();
     setEditVisible(true);
   };
 
   const openEdit = (shop: ShopInfo) => {
+    reloadAfterPull(reload, [licenseKey]);
     setEditingShop(shop);
     setFormName(shop.shopName);
     setFormId(shop.accountId);

@@ -15,7 +15,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { sendPushNotification, showNativeNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { showRechargeNotification } from '../utils/rechargeNotification';
 import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
@@ -495,6 +495,7 @@ const WithdrawalRecordPage: React.FC = () => {
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setRecords(list);
+    void flushDatasetUploadAsync(storageKey, json).catch(() => false);
     // 同文档保活页与布局层待办复检只认 sync-data-updated：本页写入不触发原生 storage 事件，
     // 不主动广播则「录完提现后要等满 60 秒周期提醒卡片才撤下」，与「完成即撤」目标不符
     broadcastLocalDataChange();
@@ -506,6 +507,7 @@ const WithdrawalRecordPage: React.FC = () => {
     safeSetItem(`${rechargeKey}_ts`, String(Date.now()));
     saveDataset(rechargeKey, json);
     setRechargeRecords(list);
+    void flushDatasetUploadAsync(rechargeKey, json).catch(() => false);
     broadcastLocalDataChange();
   };
 
@@ -957,6 +959,7 @@ const WithdrawalRecordPage: React.FC = () => {
   };
 
   const handleDelete = (key: string) => {
+    declareShrink(storageKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
   };

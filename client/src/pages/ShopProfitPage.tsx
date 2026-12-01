@@ -16,7 +16,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { declareShrink, reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -69,6 +69,7 @@ interface ShipRecord {
   returnAmount: number;
   createdAt: string;
   updatedAt: string;
+  updatedAtTs?: number;
 }
 
 interface ReturnRecord {
@@ -127,6 +128,7 @@ interface ProfitRecord {
   inputAt: string;
   createdAt: string;
   updatedAt: string;
+  updatedAtTs?: number;
 }
 
 // ===================== 工具函数 =====================
@@ -167,7 +169,7 @@ const emptyRecord = (shopId: string, shopName: string, calcMonth: string): Profi
   prevBalance: 0, prevPending: 0, prevDeposit: 0, prevAdFunds: 0,
   manualAdjustment: 0, manualAdjustmentRemark: '',
   profit: 0, status: 0,
-  inputBy: '', inputAt: '', createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '',
+  inputBy: '', inputAt: '', createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '', updatedAtTs: Date.now(),
 });
 
 import { scopeShops, canEditShopData, resolveShopPersonDisplayName } from '../utils/shopScope';
@@ -290,6 +292,7 @@ const ShopProfitPage: React.FC = () => {
     safeSetItem(`${shopKey}_ts`, String(Date.now()));
     saveDataset(shopKey, json);
     setShops(list);
+    void flushDatasetUploadAsync(shopKey, json).catch(() => false);
   };
   const saveRecords = (list: ProfitRecord[]) => {
     const json = JSON.stringify(list);
@@ -297,6 +300,7 @@ const ShopProfitPage: React.FC = () => {
     safeSetItem(`${profitKey}_ts`, String(Date.now()));
     saveDataset(profitKey, json);
     setRecords(list);
+    void flushDatasetUploadAsync(profitKey, json).catch(() => false);
   };
 
   // ===================== 店铺 CRUD =====================
@@ -370,7 +374,7 @@ const ShopProfitPage: React.FC = () => {
   const handleSaveRecord = () => {
     if (!editRecord) return;
     const profit = calcProfit(editRecord);
-    const updated = { ...editRecord, profit, updatedAt: new Date().toLocaleString('zh-CN') };
+    const updated = { ...editRecord, profit, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() };
     let list: ProfitRecord[];
     if (isCreating) {
       list = [updated, ...records];
@@ -383,6 +387,7 @@ const ShopProfitPage: React.FC = () => {
   };
 
   const handleDeleteRecord = (key: string) => {
+    declareShrink(profitKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
   };
@@ -392,12 +397,12 @@ const ShopProfitPage: React.FC = () => {
     const existing = records.find(r => r.key === key);
     if (existing) {
       // 已有记录，直接更新状态
-      saveRecords(records.map(r => r.key === key ? { ...r, status, updatedAt: new Date().toLocaleString('zh-CN') } : r));
+      saveRecords(records.map(r => r.key === key ? { ...r, status, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() } : r));
     } else {
       // 自动生成的记录（未保存），从 displayRecords 中找到并保存为新记录
       const displayRec = displayRecords.find(r => r.key === key);
       if (displayRec) {
-        const newRec = { ...displayRec, status, updatedAt: new Date().toLocaleString('zh-CN') };
+        const newRec = { ...displayRec, status, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() };
         saveRecords([newRec, ...records]);
       }
     }
@@ -416,7 +421,7 @@ const ShopProfitPage: React.FC = () => {
   };
   const confirmAdjust = () => {
     if (!adjustingKey) return;
-    saveRecords(records.map(r => r.key === adjustingKey ? { ...r, manualAdjustment: Number(adjustingValue) || 0, updatedAt: new Date().toLocaleString('zh-CN') } : r));
+    saveRecords(records.map(r => r.key === adjustingKey ? { ...r, manualAdjustment: Number(adjustingValue) || 0, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() } : r));
     setAdjustingKey(null);
     message.success('修正金额已更新');
   };
@@ -439,7 +444,7 @@ const ShopProfitPage: React.FC = () => {
       amount: rechargeAmount,
       remark: rechargeRemark,
     };
-    const updated = { ...rec, adRecharges: [...rec.adRecharges, newRecharge], updatedAt: new Date().toLocaleString('zh-CN') };
+    const updated = { ...rec, adRecharges: [...rec.adRecharges, newRecharge], updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() };
     updated.profit = calcProfit({ ...updated, taxPayable: calcTaxPayable(updated) });
     saveRecords(records.map(r => r.key === updated.key ? updated : r));
     setRechargeVisible(false);

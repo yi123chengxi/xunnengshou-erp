@@ -16,7 +16,7 @@ import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { getSessionOwner } from '../utils/dataOwner';
 
@@ -62,6 +62,7 @@ interface MonthEndRecord {
   chargePerson?: string;       // 负责人（根据店铺名称匹配店铺列表中的负责人）
   createdAt: string;
   updatedAt: string;
+  updatedAtTs?: number;
   inputBy: string;
 }
 
@@ -82,6 +83,7 @@ interface ShipRecord {
   laborCost: number;       // 发货费用
   createdAt: string;
   updatedAt: string;
+  updatedAtTs?: number;
 }
 
 interface ReturnRecord {
@@ -104,6 +106,7 @@ interface ReturnRecord {
   payMonth: string;          // 支付月份 YYYY-MM（从 payDate 自动提取）
   createdAt: string;
   updatedAt: string;
+  updatedAtTs?: number;
 }
 
 /** 根据用户名查找显示名称 */
@@ -243,12 +246,24 @@ const MonthEndCheckPage: React.FC = () => {
   const [taskVisible, setTaskVisible] = useState(false);
   const [taskMonth, setTaskMonth] = useState<string>(dayjs().subtract(1, 'month').format('YYYY-MM'));
   const [taskSelected, setTaskSelected] = useState<string[]>([]);
+  const [taskSearchText, setTaskSearchText] = useState('');
 
   /** 指定月份该店铺在店铺资金表中是否已有盘点记录 */
   const hasCheckRecordInMonth = useCallback((shopKey: string, shopName: string, month: string): boolean => {
     if (!month) return false;
     return records.some(r => r.calcMonth === month && (r.shopId === shopKey || r.shopName === shopName));
   }, [records]);
+
+  const filteredTaskShops = useMemo(() => {
+    const query = taskSearchText.trim().toLowerCase();
+    if (!query) return shops;
+    return shops.filter(shop => {
+      const personName = resolveShopPersonDisplayName(owner, shop.person);
+      const status = hasCheckRecordInMonth(shop.key, shop.shopName, taskMonth) ? '已盘点' : '未盘点';
+      return [shop.shopName, personName, shop.person, status]
+        .some(value => String(value || '').toLowerCase().includes(query));
+    });
+  }, [shops, taskSearchText, owner, hasCheckRecordInMonth, taskMonth]);
 
   const handleLaunchInventoryTask = useCallback(() => {
     if (!taskMonth) { message.warning('请选择盘点月份'); return; }
@@ -329,12 +344,14 @@ const MonthEndCheckPage: React.FC = () => {
     const json = JSON.stringify(list);
     safeSetItem(shipKey, json); safeSetItem(`${shipKey}_ts`, String(Date.now()));
     saveDataset(shipKey, json); setShipRecords(list);
+    void flushDatasetUploadAsync(shipKey, json).catch(() => false);
     broadcastLocalDataChange();
   };
   const saveReturnRecords = (list: ReturnRecord[]) => {
     const json = JSON.stringify(list);
     safeSetItem(returnKey, json); safeSetItem(`${returnKey}_ts`, String(Date.now()));
     saveDataset(returnKey, json); setReturnRecords(list);
+    void flushDatasetUploadAsync(returnKey, json).catch(() => false);
     broadcastLocalDataChange();
   };
 
@@ -343,7 +360,7 @@ const MonthEndCheckPage: React.FC = () => {
   const [shipIsCreating, setShipIsCreating] = useState(false);
   const [shipEdit, setShipEdit] = useState<ShipRecord | null>(null);
   const openShipCreate = () => {
-    setShipEdit({ key: `ship-${Date.now()}`, shopName: shops[0]?.shopName || '', shopId: shops[0]?.key || '', chargePerson: shops[0]?.person || '', calcMonth: dayjs().format('YYYY-MM'), realOrders: 0, realQty: 0, returnOrders: 0, returnQty: 0, realCost: 0, realAmount: 0, freightCost: 0, returnCost: 0, laborCost: 0, createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '' });
+    setShipEdit({ key: `ship-${Date.now()}`, shopName: shops[0]?.shopName || '', shopId: shops[0]?.key || '', chargePerson: shops[0]?.person || '', calcMonth: dayjs().format('YYYY-MM'), realOrders: 0, realQty: 0, returnOrders: 0, returnQty: 0, realCost: 0, realAmount: 0, freightCost: 0, returnCost: 0, laborCost: 0, createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '', updatedAtTs: Date.now() });
     setShipIsCreating(true); setShipEditVisible(true);
   };
   const openShipEdit = (r: ShipRecord) => { setShipEdit({ ...r }); setShipIsCreating(false); setShipEditVisible(true); };
@@ -360,12 +377,16 @@ const MonthEndCheckPage: React.FC = () => {
   };
   const handleShipSave = () => {
     if (!shipEdit) return;
-    const updated = { ...shipEdit, updatedAt: new Date().toLocaleString('zh-CN') };
+    const updated = { ...shipEdit, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() };
     if (shipIsCreating) saveShipRecords([updated, ...shipRecords]);
     else saveShipRecords(shipRecords.map(r => r.key === updated.key ? updated : r));
     setShipEditVisible(false); message.success(shipIsCreating ? '发货记录已创建' : '发货记录已保存');
   };
-  const handleShipDelete = (key: string) => { saveShipRecords(shipRecords.filter(r => r.key !== key)); message.success('已删除'); };
+  const handleShipDelete = (key: string) => {
+    declareShrink(shipKey, [key]);
+    saveShipRecords(shipRecords.filter(r => r.key !== key));
+    message.success('已删除');
+  };
 
   // ===================== 退货费用设置 =====================
   const retFeeKey = `return_fee_unit_price_${owner}`;
@@ -427,7 +448,7 @@ const MonthEndCheckPage: React.FC = () => {
   const [retIsCreating, setRetIsCreating] = useState(false);
   const [retEdit, setRetEdit] = useState<ReturnRecord | null>(null);
   const openRetCreate = () => {
-    setRetEdit({ key: `ret-${Date.now()}`, shopName: shops[0]?.shopName || '', shopId: shops[0]?.key || '', chargePerson: shops[0]?.person || '', calcMonth: dayjs().format('YYYY-MM'), afterSalesNo: '', onlineOrderNo: '', productCode: '', costPrice: 0, returnQty: 0, returnAmount: 0, items: [], actualReceiptAmount: 0, returnFee: returnFeeUnitPrice, confirmDate: dayjs().format('YYYY-MM-DD'), payDate: '', payMonth: '', createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '' });
+    setRetEdit({ key: `ret-${Date.now()}`, shopName: shops[0]?.shopName || '', shopId: shops[0]?.key || '', chargePerson: shops[0]?.person || '', calcMonth: dayjs().format('YYYY-MM'), afterSalesNo: '', onlineOrderNo: '', productCode: '', costPrice: 0, returnQty: 0, returnAmount: 0, items: [], actualReceiptAmount: 0, returnFee: returnFeeUnitPrice, confirmDate: dayjs().format('YYYY-MM-DD'), payDate: '', payMonth: '', createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '', updatedAtTs: Date.now() });
     setRetIsCreating(true); setRetEditVisible(true);
   };
   const openRetEdit = (r: ReturnRecord) => { setRetEdit({ ...r }); setRetIsCreating(false); setRetEditVisible(true); };
@@ -459,7 +480,7 @@ const MonthEndCheckPage: React.FC = () => {
   const handleRetSave = () => {
     if (!retEdit) return;
     if (!retEdit.confirmDate) { message.warning('请选择最后确认日期'); return; }
-    const updated = { ...retEdit, returnAmount: Math.round((Number(retEdit.costPrice) || 0) * (Number(retEdit.returnQty) || 0) * 100) / 100, updatedAt: new Date().toLocaleString('zh-CN') };
+    const updated = { ...retEdit, returnAmount: Math.round((Number(retEdit.costPrice) || 0) * (Number(retEdit.returnQty) || 0) * 100) / 100, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: Date.now() };
     if (retIsCreating) {
       // 新增时检查售后单号是否重复
       if (updated.afterSalesNo) {
@@ -478,7 +499,11 @@ const MonthEndCheckPage: React.FC = () => {
     }
     setRetEditVisible(false); message.success(retIsCreating ? '退货记录已创建' : '退货记录已保存');
   };
-  const handleRetDelete = (key: string) => { saveReturnRecords(returnRecords.filter(r => r.key !== key)); message.success('已删除'); };
+  const handleRetDelete = (key: string) => {
+    declareShrink(returnKey, [key]);
+    saveReturnRecords(returnRecords.filter(r => r.key !== key));
+    message.success('已删除');
+  };
 
   // ===================== 退货搜索 =====================
   // 退货搜索：草稿状态（输入时更新）+ 已应用状态（点查询/回车时生效）
@@ -757,6 +782,7 @@ const MonthEndCheckPage: React.FC = () => {
         rec.returnCost = Number(mapped.returnCost) || rec.returnCost;
         rec.laborCost = Number(mapped.laborCost) || rec.laborCost;
         rec.updatedAt = new Date().toLocaleString('zh-CN');
+        rec.updatedAtTs = Date.now();
         updated++;
       } else {
         // 新增记录
@@ -777,6 +803,7 @@ const MonthEndCheckPage: React.FC = () => {
           laborCost: Number(mapped.laborCost) || 0,
           createdAt: new Date().toLocaleString('zh-CN'),
           updatedAt: '',
+          updatedAtTs: Date.now(),
         });
         added++;
       }
@@ -884,6 +911,7 @@ const MonthEndCheckPage: React.FC = () => {
         payDate: payDateStr,
         payMonth,
         updatedAt: new Date().toLocaleString('zh-CN'),
+        updatedAtTs: Date.now(),
       };
       // 售后单号合并：如果已存在则将商品明细追加到 items
       if (afterSalesNo) {
@@ -1050,6 +1078,8 @@ const MonthEndCheckPage: React.FC = () => {
     safeSetItem(`${checkKey}_ts`, String(Date.now()));
     saveDataset(checkKey, json);
     setRecords(list);
+    // 盘点是跨电脑共用数据：保存后立即推送到服务器，在线端由 WebSocket 通知后马上拉取。
+    void flushDatasetUploadAsync(checkKey, json).catch(() => false);
     // 同文档内其他保活页不会因 localStorage 写入收到 storage 事件，主动广播一下，
     // 否则“本端刚录的盘点记录”要手动切回页面才能看到
     broadcastLocalDataChange();
@@ -1068,7 +1098,7 @@ const MonthEndCheckPage: React.FC = () => {
       calcMonth: filterMonth || dayjs().format('YYYY-MM'),
       currentBalance: 0, pendingAmount: 0, adFunds: 0, deposit: 0,
       chargePerson: shops[0].person || '',
-      createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '',
+      createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '', updatedAtTs: Date.now(),
       inputBy: localStorage.getItem('username') || '',
     });
     setIsCreating(true);
@@ -1106,7 +1136,8 @@ const MonthEndCheckPage: React.FC = () => {
       return;
     }
 
-    const updated = { ...editRecord, updatedAt: new Date().toLocaleString('zh-CN') };
+    const nowTs = Date.now();
+    const updated = { ...editRecord, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: nowTs };
     let list: MonthEndRecord[];
     if (isCreating) {
       list = [updated, ...records];
@@ -1119,6 +1150,7 @@ const MonthEndCheckPage: React.FC = () => {
   };
 
   const handleDelete = (key: string) => {
+    declareShrink(checkKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
   };
@@ -1238,7 +1270,7 @@ const MonthEndCheckPage: React.FC = () => {
                 allowClear style={{ width: 160 }} prefix={<SearchOutlined />} />
               <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增记录</Button>
-              <Button icon={<SendOutlined />} onClick={() => { reload(); setTaskSelected([]); setTaskVisible(true); }}>发布盘点任务</Button>
+              <Button icon={<SendOutlined />} onClick={() => { reload(); setTaskSelected([]); setTaskSearchText(''); setTaskVisible(true); }}>发布盘点任务</Button>
               <Tag color="blue">{records.length} 条记录</Tag>
             </Space>
           </Col>
@@ -1366,16 +1398,26 @@ const MonthEndCheckPage: React.FC = () => {
       <Modal
         title={<span><SendOutlined style={{ marginRight: 8 }} />发布盘点任务</span>}
         open={taskVisible}
-        onCancel={() => { setTaskVisible(false); setTaskSelected([]); }}
+        onCancel={() => { setTaskVisible(false); setTaskSelected([]); setTaskSearchText(''); }}
         onOk={handleLaunchInventoryTask}
         okText="发布任务" cancelText="取消"
         width={700}
         bodyStyle={{ padding: '16px 24px' }}
       >
-        <div style={{ marginBottom: 12 }}>
-          <Text style={{ marginRight: 8 }}>盘点月份：</Text>
-          <DatePicker picker="month" allowClear={false} value={taskMonth ? dayjs(taskMonth + '-01') : undefined}
-            onChange={v => { setTaskMonth(v ? v.format('YYYY-MM') : ''); setTaskSelected([]); }} />
+        <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ whiteSpace: 'nowrap' }}>
+            <Text style={{ marginRight: 8 }}>盘点月份：</Text>
+            <DatePicker picker="month" allowClear={false} value={taskMonth ? dayjs(taskMonth + '-01') : undefined}
+              onChange={v => { setTaskMonth(v ? v.format('YYYY-MM') : ''); setTaskSelected([]); }} />
+          </div>
+          <Input
+            allowClear
+            prefix={<SearchOutlined style={{ color: '#999' }} />}
+            placeholder="搜索店铺名称、负责人、盘点状况"
+            value={taskSearchText}
+            onChange={e => setTaskSearchText(e.target.value)}
+            style={{ flex: 1, minWidth: 240 }}
+          />
         </div>
         <Table<ShopInfo>
           rowKey="key"
@@ -1383,17 +1425,21 @@ const MonthEndCheckPage: React.FC = () => {
           bordered
           pagination={false}
           scroll={{ y: 360 }}
-          dataSource={shops}
+          dataSource={filteredTaskShops}
           rowSelection={{
             selectedRowKeys: taskSelected,
             onChange: (keys) => setTaskSelected(keys as string[]),
+            preserveSelectedRowKeys: true,
             getCheckboxProps: (r) => ({ disabled: hasCheckRecordInMonth(r.key, r.shopName, taskMonth) }),
           }}
           columns={[
             { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 180,
               render: (v: string) => <Text strong>{v}</Text> },
             { title: '负责人', dataIndex: 'person', key: 'person', width: 100, align: 'center' as const,
-              render: (v: string) => v ? <Text>{v}</Text> : <Text type="secondary">—</Text> },
+              render: (v: string) => {
+                const name = resolveShopPersonDisplayName(owner, v);
+                return name ? <Text>{name}</Text> : <Text type="secondary">—</Text>;
+              } },
             { title: '盘点状况', key: 'status', width: 120, align: 'center' as const,
               render: (_: any, r: ShopInfo) => {
                 const done = hasCheckRecordInMonth(r.key, r.shopName, taskMonth);
@@ -1424,7 +1470,11 @@ const MonthEndCheckPage: React.FC = () => {
               <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openShipCreate}>新增记录</Button>
               <Button icon={<ImportOutlined />} onClick={() => setShipImportVisible(true)}>导入</Button>
-              <Popconfirm title="确认清空所有发货数据？" onConfirm={() => { saveShipRecords([]); message.success('已清空所有发货记录'); }} okText="确认" cancelText="取消">
+              <Popconfirm title="确认清空所有发货数据？" onConfirm={() => {
+                declareShrink(shipKey, shipRecords.map(r => r.key));
+                saveShipRecords([]);
+                message.success('已清空所有发货记录');
+              }} okText="确认" cancelText="取消">
                 <Button danger icon={<DeleteOutlined />}>清空数据</Button>
               </Popconfirm>
               <Button icon={<SettingOutlined />} onClick={() => setPricingModalVisible(true)}>发货费用配置</Button>
@@ -1541,7 +1591,11 @@ const MonthEndCheckPage: React.FC = () => {
               <Button type="primary" icon={<PlusOutlined />} onClick={openRetCreate}>新增记录</Button>
               <Button icon={<ImportOutlined />} onClick={() => setRetImportVisible(true)}>导入</Button>
               <Button icon={<SettingOutlined />} onClick={() => { setTempFeePrice(returnFeeUnitPrice); setTempFeeMode(returnFeeCalcMode); setRetFeeModalVisible(true); }}>费用设置</Button>
-              <Popconfirm title="确认清空所有退货数据？" onConfirm={() => { saveReturnRecords([]); message.success('已清空所有退货记录'); }} okText="确认" cancelText="取消">
+              <Popconfirm title="确认清空所有退货数据？" onConfirm={() => {
+                declareShrink(returnKey, returnRecords.map(r => r.key));
+                saveReturnRecords([]);
+                message.success('已清空所有退货记录');
+              }} okText="确认" cancelText="取消">
                 <Button danger icon={<DeleteOutlined />}>清空数据</Button>
               </Popconfirm>
               <Button icon={<SettingOutlined />} onClick={() => setRetFieldConfigVisible(true)}>显示字段</Button>

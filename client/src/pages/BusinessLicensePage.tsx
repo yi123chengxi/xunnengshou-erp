@@ -17,7 +17,7 @@ import useFillTableHeight from '../hooks/useFillTableHeight';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
-import { declareShrink, reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
@@ -410,6 +410,7 @@ const BusinessLicensePage: React.FC = () => {
     safeSetItem(`${salesKey}_ts`, String(Date.now()));
     saveDataset(salesKey, json);
     setSalesRecords(list);
+    void flushDatasetUploadAsync(salesKey, json).catch(() => false);
   };
 
   // 店铺选择确认
@@ -689,6 +690,7 @@ const BusinessLicensePage: React.FC = () => {
     safeSetItem(recKey, json);
     safeSetItem(`${recKey}_ts`, String(Date.now()));
     saveDataset(recKey, json);
+      void flushDatasetUploadAsync(recKey, json).catch(() => false);
     setInvoiceRecords(merged);
     setPreviewVisible(false);
     setApplyVisible(false);
@@ -729,6 +731,7 @@ const BusinessLicensePage: React.FC = () => {
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setRecords(list);
+    void flushDatasetUploadAsync(storageKey, json).catch(() => false);
   };
 
   // ===================== CRUD =====================

@@ -76,4 +76,16 @@ describe('财务域同步白名单', () => {
   it('店铺列表启用防缩水并集，旧页面不能覆盖新增店铺', () => {
     expect(isNeverShrinkKey('shop_info_owner1')).toBe(true);
   });
+
+  it('月末盘点记录防缩水，但任务状态对象不走记录级删除逻辑', () => {
+    expect(isNeverShrinkKey('month_end_check_owner1')).toBe(true);
+    expect(isNeverShrinkKey('month_end_check_task_status_owner1')).toBe(false);
+  });
+
+  it('店铺管理其余记录型数据集均启用防缩水和显式删除', () => {
+    [
+      'month_end_ship_owner1', 'month_end_return_owner1', 'shop_profit_owner1',
+      'withdrawal_record_owner1', 'recharge_record_owner1', 'invoice_record_owner1',
+    ].forEach(key => expect(isNeverShrinkKey(key)).toBe(true));
+  });
 });
