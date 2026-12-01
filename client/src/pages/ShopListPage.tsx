@@ -12,6 +12,7 @@ import type { ColumnsType } from 'antd/es/table';
 import * as XLSX from 'xlsx-js-style';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
+import useFillTableHeight from '../hooks/useFillTableHeight';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
@@ -114,6 +115,7 @@ const ShopListPage: React.FC = () => {
   const storageKey = `shop_info_${owner}`;
   const licenseKey = `business_license_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
+  const { ref: shopTableRef, scrollY: shopTableScrollY } = useFillTableHeight<HTMLDivElement>();
   const refreshKeys = useMemo(() => [
     storageKey,
     licenseKey,
@@ -656,9 +658,9 @@ const ShopListPage: React.FC = () => {
       : f);
 
   return (
-    <div style={{ padding: 0 }}>
+    <div style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 0 }}>
       {/* 顶部标题 */}
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '16px 24px' }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '16px 24px' }}>
         <Space>
           <ShopOutlined style={{ fontSize: 22, color: PRIMARY }} />
           <Title level={4} style={{ margin: 0, color: PRIMARY }}>店铺列表</Title>
@@ -667,7 +669,7 @@ const ShopListPage: React.FC = () => {
       </Card>
 
       {/* 搜索栏 */}
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '12px 24px' }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '12px 24px' }}>
         <Space wrap>
           <Input placeholder="店铺名称" value={searchShopName} onChange={e => setSearchShopName(e.target.value)}
             onPressEnter={handleSearch} allowClear style={{ width: 150 }} />
@@ -707,18 +709,47 @@ const ShopListPage: React.FC = () => {
       </Card>
 
       {/* 主表格 */}
-      <Card style={{ borderRadius: 8 }} bodyStyle={{ padding: 0 }}>
-        <Table<ShopInfo>
-          bordered
-          columns={wrapColumns(visibleColumns)}
-          dataSource={filteredShops}
-          rowKey="key"
-          scroll={{ y: 'calc(100vh - 380px)' }}
-          pagination={{ current: shopPage, pageSize: shopPageSize, showSizeChanger: true, showTotal: t => `共 ${t} 家店铺`,
-                    onChange: (p, ps) => { setShopPage(p); if (ps) setShopPageSize(ps); } }}
-          size="middle"
-          locale={{ emptyText: '暂无店铺，请点击"新增店铺"添加' }}
-        />
+      <Card
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+      >
+        <style>{`
+          .shop-list-fill-table,
+          .shop-list-fill-table .ant-table-wrapper,
+          .shop-list-fill-table .ant-spin-nested-loading,
+          .shop-list-fill-table .ant-spin-container {
+            height: 100%;
+            min-height: 0;
+          }
+          .shop-list-fill-table .ant-spin-container {
+            display: flex;
+            flex-direction: column;
+          }
+          .shop-list-fill-table .ant-table {
+            flex: 1;
+            min-height: 0;
+          }
+          .shop-list-fill-table .ant-table-body {
+            overflow-y: auto !important;
+          }
+          .shop-list-fill-table .ant-pagination {
+            flex-shrink: 0;
+            margin: 8px 0 0 !important;
+          }
+        `}</style>
+        <div ref={shopTableRef} className="shop-list-fill-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
+          <Table<ShopInfo>
+            bordered
+            columns={wrapColumns(visibleColumns)}
+            dataSource={filteredShops}
+            rowKey="key"
+            scroll={{ y: shopTableScrollY }}
+            pagination={{ current: shopPage, pageSize: shopPageSize, showSizeChanger: true, showTotal: t => `共 ${t} 家店铺`,
+                      onChange: (p, ps) => { setShopPage(p); if (ps) setShopPageSize(ps); } }}
+            size="middle"
+            locale={{ emptyText: '暂无店铺，请点击"新增店铺"添加' }}
+          />
+        </div>
       </Card>
 
       {/* 新增/编辑弹窗 */}

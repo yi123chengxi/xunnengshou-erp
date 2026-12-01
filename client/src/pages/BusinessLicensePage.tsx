@@ -13,6 +13,7 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
+import useFillTableHeight from '../hooks/useFillTableHeight';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
@@ -92,6 +93,7 @@ const BusinessLicensePage: React.FC = () => {
   const owner = useDataOwner();
   const storageKey = `business_license_${owner}`;
   const reloadSeq = useRef(0);
+  const { ref: licenseTableRef, scrollY: licenseTableScrollY } = useFillTableHeight<HTMLDivElement>();
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
   const [searchText, setSearchText] = useState('');
@@ -1091,7 +1093,14 @@ const BusinessLicensePage: React.FC = () => {
   ];
 
   return (
-    <div style={{ padding: 0 }}>
+    <div style={{
+      height: '100%',
+      minHeight: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      overflow: activeTab === 'license' ? 'hidden' : 'auto',
+      padding: 0,
+    }}>
       {/* 横向菜单栏 */}
       <div style={{
         display: 'flex',
@@ -1192,17 +1201,45 @@ const BusinessLicensePage: React.FC = () => {
         </Row>
       </Card>
 
-      <Card style={{ borderRadius: 8 }} bodyStyle={{ padding: 0 }}>
+      <Card
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+      >
         <style>{`
           .biz-license-table .ant-table-cell { white-space: normal !important; word-break: break-all; overflow-wrap: anywhere; }
+          .biz-license-table,
+          .biz-license-table .ant-table-wrapper,
+          .biz-license-table .ant-spin-nested-loading,
+          .biz-license-table .ant-spin-container {
+            height: 100%;
+            min-height: 0;
+          }
+          .biz-license-table .ant-spin-container {
+            display: flex;
+            flex-direction: column;
+          }
+          .biz-license-table .ant-table {
+            flex: 1;
+            min-height: 0;
+          }
+          .biz-license-table .ant-table-container {
+            min-height: 0;
+          }
+          .biz-license-table .ant-table-body {
+            overflow-y: auto !important;
+          }
+          .biz-license-table .ant-pagination {
+            flex-shrink: 0;
+            margin: 8px 0 0 !important;
+          }
         `}</style>
-        <div className="biz-license-table">
+        <div ref={licenseTableRef} className="biz-license-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         <Table<BusinessLicense>
           bordered
           columns={wrapColumns(columns)}
           dataSource={filtered}
           rowKey="key"
-          scroll={{ y: 'calc(100vh - 320px)' }}
+          scroll={{ y: licenseTableScrollY }}
           pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条记录` }}
           size="middle"
           locale={{ emptyText: '暂无记录，请点击“新增”添加' }}

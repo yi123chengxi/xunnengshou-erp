@@ -98,6 +98,7 @@ const ShopManagementPage: React.FC = () => {
     if (analyticsMatch) return analyticsMatch.component;
     return ShopListPage;
   }, [effectiveActiveKey, visibleAnalytics]);
+  const fillContent = effectiveActiveKey === 'list' || effectiveActiveKey === 'business-license';
 
   // 构建菜单项（店铺管理 + 业绩分析分组；子页全被禁止时隐藏整个分组）
   const menuItems = useMemo(() => [
@@ -111,7 +112,7 @@ const ShopManagementPage: React.FC = () => {
   ], [visibleAnalytics]);
 
   return (
-    <Layout style={{ height: 'calc(100vh - 64px)', background: 'transparent' }}>
+    <Layout style={{ height: '100%', minHeight: 0, overflow: 'hidden', background: 'transparent' }}>
       <Sider
         width={180}
         style={{
@@ -156,12 +157,17 @@ const ShopManagementPage: React.FC = () => {
         />
       </Sider>
       <Content style={{
-        overflow: 'auto',
-        padding: 16,
+        overflow: fillContent ? 'hidden' : 'auto',
+        padding: fillContent ? '16px 16px 0' : 16,
         background: '#f5f6fa',
-        height: '100%',
+        flex: 1,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
       }}>
-        <ActiveComponent />
+        <div style={{ flex: 1, minHeight: 0, overflow: fillContent ? 'hidden' : 'visible' }}>
+          <ActiveComponent />
+        </div>
       </Content>
     </Layout>
   );
