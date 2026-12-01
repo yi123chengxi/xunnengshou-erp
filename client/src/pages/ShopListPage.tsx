@@ -15,7 +15,7 @@ import useDataOwner from '../hooks/useDataOwner';
 import useFillTableHeight from '../hooks/useFillTableHeight';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import {
   loadShopManagerPerms, saveShopManagerPerms, isShopScopeAdmin, scopeShops,
   canEditShopData, canDeleteShop, resolveShopPersonUsername, resolveShopPersonDisplayName,
@@ -111,6 +111,7 @@ interface ShopInfo {
   remark: string;
   shopPassword: string;
   createdAt: string;
+  updatedAt?: number;
 }
 
 // ===================== 主组件 =====================
@@ -307,12 +308,14 @@ const ShopListPage: React.FC = () => {
   }, [storageKey, licenseKey]);
   useEffect(() => { reload(); }, [reload]);
 
-  const saveShops = (list: ShopInfo[]) => {
+  const saveShops = async (list: ShopInfo[]): Promise<boolean> => {
     const json = JSON.stringify(list);
     safeSetItem(storageKey, json);
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setShops(list);
+    // 店铺列表是多人共用的整表数据，保存后立即等待服务器确认，不再等后台 60 秒轮询。
+    return flushDatasetUploadAsync(storageKey, json).catch(() => false);
   };
 
   // ===================== CRUD =====================
@@ -341,9 +344,10 @@ const ShopListPage: React.FC = () => {
     setEditVisible(true);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!formName.trim()) { message.warning('请输入店铺名称'); return; }
     const list = [...shops];
+    const nowTs = Date.now();
     const data = {
       shopName: formName.trim(),
       accountId: formId.trim(),
@@ -354,6 +358,7 @@ const ShopListPage: React.FC = () => {
       person: resolveShopPersonUsername(owner, formPerson),
       remark: formRemark.trim(),
       shopPassword: formPassword.trim(),
+      updatedAt: nowTs,
     };
     // 店铺名称重复检查
     const dupName = list.find(s => s.shopName === data.shopName && (!editingShop || s.key !== editingShop.key));
@@ -367,18 +372,21 @@ const ShopListPage: React.FC = () => {
       const idx = list.findIndex(s => s.key === editingShop.key);
       if (idx >= 0) list[idx] = { ...list[idx], ...data };
     } else {
-      list.push({ key: `shop-${Date.now()}`, ...data, createdAt: new Date().toLocaleString('zh-CN') });
+      list.push({ key: `shop-${nowTs}`, ...data, createdAt: new Date().toLocaleString('zh-CN') });
     }
-    saveShops(list);
+    const synced = await saveShops(list);
     setEditVisible(false);
-    message.success(editingShop ? '店铺已更新' : '店铺已添加');
+    if (synced) message.success(editingShop ? '店铺已更新并同步到服务器' : '店铺已添加并同步到服务器');
+    else message.warning('店铺已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
   };
 
-  const handleDelete = (key: string) => {
+  const handleDelete = async (key: string) => {
     const target = shops.find(s => s.key === key);
     if (!canDeleteShop(owner, target?.person)) { message.warning('仅店铺负责人可删除该店铺'); return; }
-    saveShops(shops.filter(s => s.key !== key));
-    message.success('店铺已删除');
+    declareShrink(storageKey, [key]);
+    const synced = await saveShops(shops.filter(s => s.key !== key));
+    if (synced) message.success('店铺已删除并同步到服务器');
+    else message.warning('店铺已从本机删除，服务器同步暂未成功，系统会自动重试', 6);
   };
 
   // ===================== 导入功能 =====================
@@ -423,7 +431,7 @@ const ShopListPage: React.FC = () => {
     return false;
   };
 
-  const handleImportConfirm = () => {
+  const handleImportConfirm = async () => {
     if (importData.length === 0) { message.warning('请先选择要导入的文件'); return; }
     const list = [...shops];
     let added = 0, updated = 0;
@@ -451,6 +459,7 @@ const ShopListPage: React.FC = () => {
           remark: row.remark || '',
           shopPassword: row.shopPassword || '',
           createdAt: new Date().toLocaleString('zh-CN'),
+          updatedAt: Date.now(),
         });
         added++;
       });
@@ -467,24 +476,24 @@ const ShopListPage: React.FC = () => {
               updates[k] = k === 'person' ? resolveShopPersonUsername(owner, String(v || '')) : v;
             }
           });
-          list[idx] = { ...list[idx], ...updates };
+          list[idx] = { ...list[idx], ...updates, updatedAt: Date.now() };
           updated++;
         }
       });
     }
-    saveShops(list);
+    const synced = await saveShops(list);
     setImportVisible(false);
     setImportData([]);
     setImportFileName('');
     if (importMode === 'add') {
       const skipped = importData.length - added;
       if (skipped > 0) {
-        message.info(`导入完成：新增 ${added} 家店铺，跳过 ${skipped} 条（店铺名称或ERP店铺ID重复）`);
+        message.info(`导入完成：新增 ${added} 家店铺，跳过 ${skipped} 条（店铺名称或ERP店铺ID重复）${synced ? '，已同步到服务器' : '，服务器同步将在后台重试'}`);
       } else {
-        message.success(`新增 ${added} 家店铺`);
+        message.success(`新增 ${added} 家店铺${synced ? '并同步到服务器' : '，服务器同步将在后台重试'}`);
       }
     } else {
-      message.success(`更新 ${updated} 家店铺`);
+      message.success(`更新 ${updated} 家店铺${synced ? '并同步到服务器' : '，服务器同步将在后台重试'}`);
     }
   };
 

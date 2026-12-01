@@ -2,7 +2,7 @@
 // 历史缺陷：general_ledger_entries_ / general_ledger_closed_periods_ / ledger_summary_sources_ /
 // invoice_apply_settings_ / bank_reconciliation_ / installment_posted_ 曾漏入 SYNC_PREFIXES，
 // 这些键只存本机——在 A 电脑录入的会计账簿分录/开票设置，B 电脑登录同账号永远看不到。
-import { isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
+import { isNeverShrinkKey, isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
 
 const FINANCE_KEYS = [
   'reimbursement_owner1', 'receiving_accounts_owner1',
@@ -71,5 +71,9 @@ describe('财务域同步白名单', () => {
       expect(isSyncKey(k)).toBe(true);
       expect(isTodoNotifyKey(k)).toBe(true);
     });
+  });
+
+  it('店铺列表启用防缩水并集，旧页面不能覆盖新增店铺', () => {
+    expect(isNeverShrinkKey('shop_info_owner1')).toBe(true);
   });
 });

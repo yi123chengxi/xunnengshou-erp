@@ -294,6 +294,45 @@ test('8b. 营业执照仅本租户可访问，子账号新增不会抹掉主账�
   assert.equal(crossWrite.status, 403, '其他租户不得修改营业执照');
 });
 
+test('8c. 店铺列表旧快照不能覆盖新版本，显式删除仍会生效', async () => {
+  const key = `shop_info_${A}`;
+  const first = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([
+      { key: 'shop-1', shopName: '新名称', updatedAt: 2000 },
+      { key: 'shop-2', shopName: '待删除店铺', updatedAt: 2000 },
+    ]),
+    updatedAt: Date.now(),
+  }, tokA);
+  assert.equal(first.status, 200);
+
+  const stale = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([{ key: 'shop-1', shopName: '旧名称', updatedAt: 1000 }]),
+    updatedAt: Date.now() + 1,
+    baseTs: first.json?.newTs,
+  }, tokA);
+  assert.equal(stale.status, 200);
+
+  const afterStale = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const rows = JSON.parse(afterStale.json?.json || '[]');
+  assert.equal(rows.find((row: any) => row.key === 'shop-1')?.shopName, '新名称');
+  assert.ok(rows.some((row: any) => row.key === 'shop-2'), '旧快照不能删除另一台电脑新增的店铺');
+
+  const removed = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify(rows),
+    updatedAt: Date.now() + 2,
+    baseTs: stale.json?.newTs,
+    removedIds: ['shop-2'],
+  }, tokA);
+  assert.equal(removed.status, 200);
+  const afterDelete = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const kept = JSON.parse(afterDelete.json?.json || '[]');
+  assert.ok(kept.some((row: any) => row.key === 'shop-1'));
+  assert.ok(!kept.some((row: any) => row.key === 'shop-2'));
+});
+
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
   const r = await POST('/api/enterprise/verify', {
     username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',

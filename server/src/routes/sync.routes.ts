@@ -79,6 +79,8 @@ const NEVER_SHRINK_PREFIXES = [
   // 营业执照由主账号和多个子账号共同维护；整份 JSON 上传只允许并集和显式删除，
   // 防止一个陈旧页面覆盖掉其他账号刚新增的营业执照。
   'business_license_', 'sales_stats_',
+  // 店铺列表允许多人维护；陈旧整表上传不能抹掉其他电脑刚新增/编辑的店铺。
+  'shop_info_',
 ];
 // reimbursement_ 前缀同时覆盖报销单 / 报销付款批次 / 报销负责人三个键。
 // 报销页只在挂载时从本地快照读一次，而 knownTs 每 60 秒被 /meta 轮询对齐到服务端最新版本——
@@ -93,6 +95,8 @@ const NEVER_SHRINK_PREFIXES = [
 // 把另一端刚新增的账户整份擦掉（表现为「新增账号过会自动删除」）；纳入永不缩水后
 // 陈旧 PUT 一律并集，合法删除由客户端删除操作随 body 申报 removedIds。
 const isNeverShrinkKey = (key: string): boolean => NEVER_SHRINK_PREFIXES.some(p => key.startsWith(p));
+const VERSIONED_ROW_PREFIXES = ['shop_info_'];
+const isVersionedRowKey = (key: string): boolean => VERSIONED_ROW_PREFIXES.some(p => key.startsWith(p));
 // 跨租户删除申报守卫的键家族（仅订单桶）：pageData_* 不按严格私有封收（采购商推单与撤回
 // 必须写进供应商账号下的键），所以「带 removedIds 的整桶排空」也对外开放；而客户端的
 // 租户成员判定依赖本机一份可能陈旧的 registeredUsers，脏隶属会把别家公司订单并进本桶
@@ -607,8 +611,8 @@ router.put('/dataset', async (req: Request, res: Response) => {
       // （行缺 key/id 无法安合并时，退而记录级并集，仍比整键替换安全）
       if (isNeverShrinkKey(key)) {
         const coop = isCooperationMirrorKey(key);
-        const guarded = mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop)
-          || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key));
+        const guarded = mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key))
+          || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key));
         if (guarded) {
           const guardedFinal = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, guarded);
           const gTs = Math.max(ts, row.updated_at);
@@ -622,7 +626,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
       // 只增不删键/墓碑语义键：即使客户端自认为最新，也强制记录级并集合并，
       // 防止本地缺数据的客户端清空服务端记录或复活已墓碑的记录
       if (APPEND_ONLY_KEYS.includes(key) || isMergeAlwaysKey(key)) {
-        const guarded = mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), false, isStickyHandledKey(key));
+        const guarded = mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), false, isStickyHandledKey(key), isVersionedRowKey(key));
         if (guarded) {
           const gTs = Math.max(ts, row.updated_at);
           await store.forceUpsertDataset(key, guarded, owner, gTs);
@@ -645,8 +649,9 @@ router.put('/dataset', async (req: Request, res: Response) => {
     // 客户端已过期 → 并集合并，防止旧数据删除新增记录
     const coop = isCooperationMirrorKey(key);
     const merged = isNeverShrinkKey(key)
-      ? (mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop) || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key)))
-      : mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key));
+      ? (mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key))
+        || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key)))
+      : mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key));
     const finalJson = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, merged || json);
     const finalTs = Math.max(ts, row.updated_at);
     await store.forceUpsertDataset(key, finalJson, owner, finalTs);
@@ -665,7 +670,23 @@ router.put('/dataset', async (req: Request, res: Response) => {
  * 保留 existing 中 incoming 未携带的字段。对账记录由供应商/采购商双端各写不同断言字段
  * （supResult/supPerson vs purResult/purPerson），整条覆盖会互相抹除对方刚写入的结果；
  * 字段级并集让两端贡献共存，incoming 显式携带的字段（含清空为 ''）仍以 incoming 为准。 */
-function mergeArrayDatasets(existingJson: string, incomingJson: string, fieldLevel = false, coopGuard = false, stickyHandled = false): string | null {
+const rowTimestampOf = (row: any): number => {
+  if (!row || typeof row !== 'object') return 0;
+  return Math.max(
+    Number(row.updatedAt) || 0,
+    Number(row.updated_at) || 0,
+    Number(row.updateTime) || 0,
+  );
+};
+
+function mergeArrayDatasets(
+  existingJson: string,
+  incomingJson: string,
+  fieldLevel = false,
+  coopGuard = false,
+  stickyHandled = false,
+  rowVersionGuard = false,
+): string | null {
   try {
     const a = JSON.parse(existingJson);
     const b = JSON.parse(incomingJson);
@@ -681,7 +702,11 @@ function mergeArrayDatasets(existingJson: string, incomingJson: string, fieldLev
       const av = id ? aById.get(id) : null;
       if (!av) return r;
       // 字段级并集：existing 为底、incoming 覆盖其上（incoming 省略的字段保留 existing 值）
-      const base = fieldLevel ? { ...av, ...r } : (coopGuard ? protectStaleStatus(av, r) : r);
+      const base = fieldLevel
+        ? { ...av, ...r }
+        : (coopGuard
+          ? protectStaleStatus(av, r)
+          : (rowVersionGuard && rowTimestampOf(av) > rowTimestampOf(r) ? av : r));
       if (av.delisted === true && base.delisted !== true) return { ...base, delisted: true, delistedAt: av.delistedAt };
       // 已处理墓碑粘滞（待登记收件箱）：服务端已 handled 的行不被对方的陈旧 handled=false 快照复活
       if (stickyHandled && av.handled === true && base.handled !== true) {
@@ -700,7 +725,13 @@ function mergeArrayDatasets(existingJson: string, incomingJson: string, fieldLev
  * 安全加固（L3）：removedIds 仅认可「确实存在于该键存量行」的 id（交集），并设单次上限，越界/不存在部分忽略，
  * 防止伪造/超量 removedIds 删除非预期行。 */
 const MAX_EXPLICIT_REMOVALS = 200;
-function mergeWithExplicitRemovals(existingJson: string, incomingJson: string, removedIds: any, coopGuard = false): string | null {
+function mergeWithExplicitRemovals(
+  existingJson: string,
+  incomingJson: string,
+  removedIds: any,
+  coopGuard = false,
+  rowVersionGuard = false,
+): string | null {
   try {
     const a = JSON.parse(existingJson);
     const b = JSON.parse(incomingJson);
@@ -721,10 +752,15 @@ function mergeWithExplicitRemovals(existingJson: string, incomingJson: string, r
     // 而申报已被消费，表现为「删除命令没传到服务器」（银行账户/账单明细删了刷新又出现）。
     // rmList 已限定为存量确实存在的 id，因此剔除只作用于「删除尚未生效」的行；
     // 存量已无该主键时 rm 不会命中，同号重建的新行按并集语义正常保留。
-    let rows: any[] = rm.size > 0 ? b.filter((r: any) => !rm.has(idOf(r) as string)) : b;
+    const aById = new Map<string, any>();
+    a.forEach((r: any) => { const id = idOf(r); if (id) aById.set(id, r); });
+    let rows: any[] = (rm.size > 0 ? b.filter((r: any) => !rm.has(idOf(r) as string)) : b)
+      .map((r: any) => {
+        if (!rowVersionGuard) return r;
+        const av = aById.get(idOf(r) as string);
+        return av && rowTimestampOf(av) > rowTimestampOf(r) ? av : r;
+      });
     if (coopGuard) {
-      const aById = new Map<string, any>();
-      a.forEach((r: any) => { const id = idOf(r); if (id) aById.set(id, r); });
       rows = rows.map((r: any) => {
         const id = idOf(r);
         const av = id ? aById.get(id) : null;

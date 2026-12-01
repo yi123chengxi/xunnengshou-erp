@@ -16,7 +16,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, reloadAfterPull } from '../utils/serverSync';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -30,6 +30,7 @@ interface ShopInfo {
   companyName?: string;
   person?: string;
   createdAt: string;
+  updatedAt?: number;
 }
 
 const PLATFORMS = [
@@ -310,15 +311,16 @@ const ShopProfitPage: React.FC = () => {
     const list = [...shops];
     if (editingShop) {
       const idx = list.findIndex(s => s.key === editingShop.key);
-      if (idx >= 0) { list[idx] = { ...list[idx], shopName: shopFormName.trim(), accountId: shopFormId.trim() }; }
+      if (idx >= 0) { list[idx] = { ...list[idx], shopName: shopFormName.trim(), accountId: shopFormId.trim(), updatedAt: Date.now() }; }
     } else {
-      list.push({ key: `shop-${Date.now()}`, shopName: shopFormName.trim(), accountId: shopFormId.trim(), createdAt: new Date().toLocaleString('zh-CN') });
+      list.push({ key: `shop-${Date.now()}`, shopName: shopFormName.trim(), accountId: shopFormId.trim(), createdAt: new Date().toLocaleString('zh-CN'), updatedAt: Date.now() });
     }
     saveShops(list);
     setShopModalVisible(false);
     message.success(editingShop ? '店铺已更新' : '店铺已添加');
   };
   const handleDeleteShop = (key: string) => {
+    declareShrink(shopKey, [key]);
     saveShops(shops.filter(s => s.key !== key));
     message.success('店铺已删除');
   };
