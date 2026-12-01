@@ -16,7 +16,11 @@ import useFillTableHeight from '../hooks/useFillTableHeight';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
-import { loadShopManagerPerms, saveShopManagerPerms, isShopScopeAdmin, scopeShops, canEditShopData, canDeleteShop, ShopManagerPerm } from '../utils/shopScope';
+import {
+  loadShopManagerPerms, saveShopManagerPerms, isShopScopeAdmin, scopeShops,
+  canEditShopData, canDeleteShop, resolveShopPersonUsername, resolveShopPersonDisplayName,
+  ShopManagerPerm,
+} from '../utils/shopScope';
 import { canField, canFn, usePermTick } from '../utils/perm';
 import { SHOP_MENU_KEY } from '../config/permRegistry';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
@@ -331,7 +335,7 @@ const ShopListPage: React.FC = () => {
     setFormBrand(shop.brand || '');
     setFormCompany(shop.companyName || '');
     setFormPhone(shop.shopPhone || '');
-    setFormPerson(shop.person || '');
+    setFormPerson(resolveShopPersonUsername(owner, shop.person));
     setFormRemark(shop.remark || '');
     setFormPassword(shop.shopPassword || '');
     setEditVisible(true);
@@ -347,7 +351,7 @@ const ShopListPage: React.FC = () => {
       brand: formBrand.trim(),
       companyName: formCompany,
       shopPhone: formPhone.trim(),
-      person: formPerson.trim(),
+      person: resolveShopPersonUsername(owner, formPerson),
       remark: formRemark.trim(),
       shopPassword: formPassword.trim(),
     };
@@ -443,7 +447,7 @@ const ShopListPage: React.FC = () => {
           brand: row.brand || '',
           companyName: row.companyName || '',
           shopPhone: row.shopPhone || '',
-          person: row.person || '',
+          person: resolveShopPersonUsername(owner, row.person || ''),
           remark: row.remark || '',
           shopPassword: row.shopPassword || '',
           createdAt: new Date().toLocaleString('zh-CN'),
@@ -459,7 +463,9 @@ const ShopListPage: React.FC = () => {
         if (idx >= 0) {
           const updates: any = {};
           Object.entries(row).forEach(([k, v]) => {
-            if (k !== 'key' && k !== 'createdAt' && v !== '') updates[k] = v;
+            if (k !== 'key' && k !== 'createdAt' && v !== '') {
+              updates[k] = k === 'person' ? resolveShopPersonUsername(owner, String(v || '')) : v;
+            }
           });
           list[idx] = { ...list[idx], ...updates };
           updated++;
@@ -500,7 +506,10 @@ const ShopListPage: React.FC = () => {
     }
     if (s.person.trim()) {
       const q = s.person.toLowerCase();
-      list = list.filter(r => (r.person || '').toLowerCase().includes(q));
+      list = list.filter(r =>
+        (r.person || '').toLowerCase().includes(q) ||
+        resolveShopPersonDisplayName(owner, r.person).toLowerCase().includes(q)
+      );
     }
     if (s.phone.trim()) {
       const q = s.phone.toLowerCase();
@@ -533,7 +542,7 @@ const ShopListPage: React.FC = () => {
     { title: '店铺手机号', dataIndex: 'shopPhone', key: 'shopPhone', width: 130,
       render: (v: string) => v || <Text type="secondary">—</Text> },
     { title: '负责人', dataIndex: 'person', key: 'person', width: 100,
-      render: (v: string) => v || <Text type="secondary">—</Text> },
+      render: (v: string) => resolveShopPersonDisplayName(owner, v) || <Text type="secondary">—</Text> },
     { title: '备注', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true,
       render: (v: string) => v || <Text type="secondary">—</Text> },
     { title: '店铺登入密码', dataIndex: 'shopPassword', key: 'shopPassword', width: 130,
@@ -637,7 +646,7 @@ const ShopListPage: React.FC = () => {
       <Input value={formPhone} onChange={e => setFormPhone(e.target.value)} placeholder="请输入店铺手机号" />
     )},
     { label: '负责人', required: false, node: (
-      <Input value={formPerson} readOnly placeholder="点击选择负责人" onClick={() => { loadAccounts(); setPersonPickerVisible(true); }}
+      <Input value={resolveShopPersonDisplayName(owner, formPerson)} readOnly placeholder="点击选择负责人" onClick={() => { loadAccounts(); setPersonPickerVisible(true); }}
         suffix={<TeamOutlined style={{ color: PRIMARY, cursor: 'pointer' }} />}
         style={{ cursor: 'pointer' }} />
     )},
@@ -833,17 +842,17 @@ const ShopListPage: React.FC = () => {
             {accounts.map((acc: any) => (
               <div key={acc.username || acc.id}
                 onClick={() => {
-                  setFormPerson(acc.displayName || acc.person || acc.username || '');
+                  setFormPerson(String(acc.username || ''));
                   setPersonPickerVisible(false);
                 }}
                 style={{
                   display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                   padding: '8px 12px', borderRadius: 6, cursor: 'pointer',
-                  border: `1px solid ${formPerson === (acc.displayName || acc.person) ? PRIMARY : '#f0f0f0'}`,
-                  background: formPerson === (acc.displayName || acc.person) ? '#f0f7ff' : '#fff',
+                  border: `1px solid ${formPerson === acc.username ? PRIMARY : '#f0f0f0'}`,
+                  background: formPerson === acc.username ? '#f0f7ff' : '#fff',
                 }}>
                 <div>
-                  <Text strong style={{ fontSize: 14 }}>{acc.displayName || acc.person || acc.username}</Text>
+                  <Text strong style={{ fontSize: 14 }}>{acc.displayName || acc.contactPerson || acc.person || acc.username}</Text>
                   {acc.group && <Tag style={{ marginLeft: 8 }}>{acc.group}</Tag>}
                 </div>
                 <div>

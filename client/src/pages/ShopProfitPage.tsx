@@ -169,7 +169,7 @@ const emptyRecord = (shopId: string, shopName: string, calcMonth: string): Profi
   inputBy: '', inputAt: '', createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '',
 });
 
-import { scopeShops, canEditShopData } from '../utils/shopScope';
+import { scopeShops, canEditShopData, resolveShopPersonDisplayName } from '../utils/shopScope';
 
 // ===================== 主组件 =====================
 const ShopProfitPage: React.FC = () => {
@@ -597,7 +597,8 @@ const ShopProfitPage: React.FC = () => {
     { title: <span>负责人{srcTip('店铺列表中配置的负责人')}</span>, key: 'person', width: 80, align: 'center' as const,
       render: (_: any, r: ProfitRecord) => {
         const shop = shops.find(s => s.key === r.shopId);
-        return shop?.person ? <Tag>{shop.person}</Tag> : <Text type="secondary">—</Text>;
+        const personName = resolveShopPersonDisplayName(owner, shop?.person);
+        return personName ? <Tag>{personName}</Tag> : <Text type="secondary">—</Text>;
       } },
     { title: <span>月份{srcTip('手动选择或录入的月份')}</span>, dataIndex: 'calcMonth', key: 'calcMonth', width: 90, fixed: 'left' },
     {

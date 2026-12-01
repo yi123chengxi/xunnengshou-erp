@@ -17,6 +17,48 @@ export const getCurrentUsername = (): string => localStorage.getItem('username')
 
 export const isShopScopeAdmin = (): boolean => localStorage.getItem('isSubAccount') !== 'true';
 
+const loadPersonSource = (owner: string): any[] => {
+  const out: any[] = [];
+  try {
+    const accounts = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
+    if (Array.isArray(accounts)) out.push(...accounts);
+  } catch { /* ignore */ }
+  try {
+    const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+    if (Array.isArray(users)) {
+      users.forEach((u: any) => {
+        if (!out.some(a => String(a.username || '') === String(u.username || ''))) out.push(u);
+      });
+    }
+  } catch { /* ignore */ }
+  return out;
+};
+
+const personAliasesOf = (user: any): string[] => Array.from(new Set([
+  user?.username, user?.displayName, user?.contactPerson, user?.person, user?.name, user?.companyName,
+].map(v => String(v || '').trim()).filter(Boolean)));
+
+/** 店铺负责人统一保存 username；历史数据中的姓名会反查为账号。 */
+export const resolveShopPersonUsername = (owner: string, person?: string): string => {
+  const value = String(person || '').trim();
+  if (!value) return '';
+  const user = loadPersonSource(owner).find(u => personAliasesOf(u).includes(value));
+  return String(user?.username || value);
+};
+
+/** 负责人字段显示姓名；找不到成员时兼容显示历史姓名。 */
+export const resolveShopPersonDisplayName = (owner: string, person?: string): string => {
+  const value = String(person || '').trim();
+  if (!value) return '';
+  const user = loadPersonSource(owner).find(u =>
+    String(u?.username || '') === value || personAliasesOf(u).includes(value)
+  );
+  return String(
+    user?.displayName || user?.contactPerson || user?.person || user?.name ||
+    user?.companyName || user?.username || value
+  );
+};
+
 // 读取负责人权限（历史 string[] 名单兼容为 view/edit 均 true）
 export const loadShopManagerPerms = (owner: string): ShopManagerPerm[] => {
   try {
@@ -84,10 +126,11 @@ export const getLeaderMemberNames = (owner: string, displayName: string): string
 // 当前用户可见店铺（查看权限→全部；否则自己 + 本组组员）
 export const scopeShops = <T extends { person?: string }>(owner: string, shops: T[]): T[] => {
   if (canViewAllShops(owner)) return shops;
-  const me = getCurrentUserDisplayName();
+  const me = getCurrentUsername();
   const allowed = new Set<string>([me]);
-  getLeaderMemberNames(owner, me).forEach(n => allowed.add(n));
-  return shops.filter(s => allowed.has((s && s.person) || ''));
+  getLeaderMemberNames(owner, getCurrentUserDisplayName())
+    .forEach(n => allowed.add(resolveShopPersonUsername(owner, n)));
+  return shops.filter(s => allowed.has(resolveShopPersonUsername(owner, s.person)));
 };
 
 // 按可见店铺集合过滤店铺维度业务记录（shopId 优先匹配，缺失时按 shopName 匹配）
@@ -132,26 +175,15 @@ export const isShopPersonMe = (owner: string, person?: string): boolean =>
 
 /** 把 shop.person（显示名或账号名）反查为 username，供 Web Push 按账号定向推送 */
 export const resolvePersonToUsername = (owner: string, person: string): string => {
-  if (!person) return '';
-  try {
-    const accounts = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
-    const acc = accounts.find((a: any) => a.username === person || (a.displayName || a.person || a.username) === person);
-    if (acc?.username) return String(acc.username);
-  } catch { /* ignore */ }
-  try {
-    const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-    const user = users.find((u: any) => u.username === person || u.displayName === person || u.contactPerson === person);
-    if (user?.username) return String(user.username);
-  } catch { /* ignore */ }
-  return person;
+  return resolveShopPersonUsername(owner, person);
 };
 
 // 编辑门控：编辑权限→全部；否则仅本人负责/创建的记录
 export const canEditShopData = (owner: string, person?: string, creator?: string): boolean => {
   if (canEditAllShops(owner)) return true;
-  const me = getCurrentUserDisplayName();
   const username = getCurrentUsername();
-  return (!!person && person === me) || (!!creator && (creator === me || creator === username));
+  const displayName = getCurrentUserDisplayName();
+  return isShopPersonMe(owner, person) || (!!creator && (creator === username || creator === displayName));
 };
 
 // 删除门控：仅店铺负责人本人可删除该店铺（主账号始终豁免）；

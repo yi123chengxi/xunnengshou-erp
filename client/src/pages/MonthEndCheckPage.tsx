@@ -130,7 +130,10 @@ const fmt = (v: number | undefined | null) => {
   return '¥' + v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
-import { scopeShopRecords, scopeShops, canEditShopData, isShopPersonMe, resolvePersonToUsername } from '../utils/shopScope';
+import {
+  scopeShopRecords, scopeShops, canEditShopData, isShopPersonMe,
+  resolvePersonToUsername, resolveShopPersonDisplayName,
+} from '../utils/shopScope';
 import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { showTaskNotify } from '../utils/taskNotify';
 
@@ -1165,7 +1168,10 @@ const MonthEndCheckPage: React.FC = () => {
     { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 160, fixed: 'left',
       render: (v: string) => <Text strong>{v}</Text> },
     { title: '负责人', dataIndex: 'chargePerson', key: 'chargePerson', width: 100, fixed: 'left',
-      render: (v: string, r: MonthEndRecord) => v || getShopPerson(r.shopId, r.shopName) || <Text type="secondary">—</Text> },
+      render: (v: string, r: MonthEndRecord) => {
+        const name = resolveShopPersonDisplayName(owner, v || getShopPerson(r.shopId, r.shopName));
+        return name || <Text type="secondary">—</Text>;
+      } },
     { title: '月份', dataIndex: 'calcMonth', key: 'calcMonth', width: 100, fixed: 'left',
       render: (v: string) => <Tag color="blue">{v}</Tag> },
     { title: '已到账金额', dataIndex: 'currentBalance', key: 'currentBalance', width: 130, align: 'right',
@@ -1281,7 +1287,7 @@ const MonthEndCheckPage: React.FC = () => {
               </Col>
               <Col span={8}>
                 <Text style={{ display: 'block', marginBottom: 4 }}>负责人</Text>
-                <Input value={editRecord.chargePerson || getShopPerson(editRecord.shopId, editRecord.shopName)} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
+                <Input value={resolveShopPersonDisplayName(owner, editRecord.chargePerson || getShopPerson(editRecord.shopId, editRecord.shopName))} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
               </Col>
               <Col span={8}>
                 <Text style={{ display: 'block', marginBottom: 4 }}>月份 <Text type="danger">*</Text></Text>
@@ -1442,7 +1448,10 @@ const MonthEndCheckPage: React.FC = () => {
                 shopId: { title: <span>店铺编号 <Tooltip title="根据店铺列表自动匹配"><InfoCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, key: 'shopId', width: 120, align: 'center' as const,
                   render: (_: any, r: ShipRecord) => { const id = getShopAccountId(r.shopId, r.shopName); return id || <Text type="secondary">—</Text>; } },
                 chargePerson: { title: '负责人', dataIndex: 'chargePerson', key: 'chargePerson', width: 100, align: 'center' as const,
-                  render: (v: string, r: ShipRecord) => v || getShopPerson(r.shopId, r.shopName) || <Text type="secondary">—</Text> },
+                  render: (v: string, r: ShipRecord) => {
+                    const name = resolveShopPersonDisplayName(owner, v || getShopPerson(r.shopId, r.shopName));
+                    return name || <Text type="secondary">—</Text>;
+                  } },
                 calcMonth: { title: '月份', dataIndex: 'calcMonth', key: 'calcMonth', width: 100, align: 'center' as const, render: (v: string) => <Tag color="blue">{v}</Tag> },
                 realOrders: { title: '实发单数', dataIndex: 'realOrders', key: 'realOrders', width: 100, align: 'center' as const },
                 realQty: { title: '实发数量', dataIndex: 'realQty', key: 'realQty', width: 100, align: 'center' as const },
@@ -1553,7 +1562,10 @@ const MonthEndCheckPage: React.FC = () => {
                 shopName: { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 150, align: 'center' as const },
                 shopId: { title: '店铺编号', dataIndex: 'shopId', key: 'shopId', width: 120, align: 'center' as const },
                 chargePerson: { title: '负责人', dataIndex: 'chargePerson', key: 'chargePerson', width: 100, align: 'center' as const,
-                  render: (v: string, r: ReturnRecord) => v || getShopPerson(r.shopId, r.shopName) || <Text type="secondary">—</Text> },
+                  render: (v: string, r: ReturnRecord) => {
+                    const name = resolveShopPersonDisplayName(owner, v || getShopPerson(r.shopId, r.shopName));
+                    return name || <Text type="secondary">—</Text>;
+                  } },
                 calcMonth: { title: <span>确认月份 <Tooltip title="数据源：从最后确认日期中提取月份"><InfoCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, dataIndex: 'calcMonth', key: 'calcMonth', width: 100, align: 'center' as const, render: (v: string) => <Tag color="blue">{v}</Tag> },
                 afterSalesNo: { title: '售后单号', dataIndex: 'afterSalesNo', key: 'afterSalesNo', width: 140, align: 'center' as const, render: (v: string) => v ? <Tag color="geekblue">{v}</Tag> : <Text type="secondary">—</Text> },
                 onlineOrderNo: { title: '线上订单号', dataIndex: 'onlineOrderNo', key: 'onlineOrderNo', width: 150, align: 'center' as const },
@@ -1624,7 +1636,7 @@ const MonthEndCheckPage: React.FC = () => {
                   options={scopedShops.map(s => ({ value: s.key, label: s.shopName }))} placeholder="输入店铺名称搜索" />
               </Col>
               <Col span={8}><Text style={{ display: 'block', marginBottom: 4 }}>负责人</Text>
-                <Input value={shipEdit.chargePerson || getShopPerson(shipEdit.shopId, shipEdit.shopName)} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
+                <Input value={resolveShopPersonDisplayName(owner, shipEdit.chargePerson || getShopPerson(shipEdit.shopId, shipEdit.shopName))} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
               </Col>
               <Col span={8}><Text style={{ display: 'block', marginBottom: 4 }}>月份</Text>
                 <DatePicker picker="month" value={shipEdit.calcMonth ? dayjs(shipEdit.calcMonth + '-01') : undefined}
@@ -1688,7 +1700,7 @@ const MonthEndCheckPage: React.FC = () => {
                   options={scopedShops.map(s => ({ value: s.key, label: s.shopName }))} placeholder="输入店铺名称搜索" />
               </Col>
               <Col span={8}><Text style={{ display: 'block', marginBottom: 4 }}>负责人</Text>
-                <Input value={retEdit.chargePerson || getShopPerson(retEdit.shopId, retEdit.shopName)} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
+                <Input value={resolveShopPersonDisplayName(owner, retEdit.chargePerson || getShopPerson(retEdit.shopId, retEdit.shopName))} readOnly style={{ background: '#fafafa' }} placeholder="根据店铺自动匹配" />
               </Col>
               <Col span={8}><Text style={{ display: 'block', marginBottom: 4 }}>售后单号 <Tooltip title="导入时若重复则更新已有记录"><InfoCircleOutlined style={{ color: '#999' }} /></Tooltip></Text>
                 <Input value={retEdit.afterSalesNo} onChange={e => updateRetField('afterSalesNo', e.target.value)} placeholder="请输入售后单号" />
