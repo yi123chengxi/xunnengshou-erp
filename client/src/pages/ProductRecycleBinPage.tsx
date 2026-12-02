@@ -1,0 +1,220 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Alert, Button, Card, Image, Input, message, Modal, Popconfirm, Space, Table, Tag, Typography,
+} from 'antd';
+import { DeleteOutlined, ReloadOutlined, RollbackOutlined, SearchOutlined } from '@ant-design/icons';
+import type { ColumnsType } from 'antd/es/table';
+import useDataOwner from '../hooks/useDataOwner';
+import { loadBusinessRecordList } from '../utils/businessRecordApi';
+import { commitProductList } from '../utils/productListSync';
+import {
+  loadProductRecycleBin,
+  permanentlyRemoveRecycleBinRows,
+  productIdentity,
+  removeRestoredRowsFromRecycleBin,
+  stripRecycleMetadata,
+} from '../utils/productRecycleBin';
+
+const { Text, Title } = Typography;
+
+const ProductRecycleBinPage: React.FC = () => {
+  const owner = useDataOwner();
+  const [rows, setRows] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+
+  const load = useCallback(async () => {
+    if (!owner) return;
+    setLoading(true);
+    try {
+      setRows(await loadProductRecycleBin(owner));
+      setSelectedRowKeys([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [owner]);
+
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const onSync = () => { void load(); };
+    window.addEventListener('sync-data-updated', onSync);
+    window.addEventListener('focus', onSync);
+    document.addEventListener('visibilitychange', onSync);
+    return () => {
+      window.removeEventListener('sync-data-updated', onSync);
+      window.removeEventListener('focus', onSync);
+      document.removeEventListener('visibilitychange', onSync);
+    };
+  }, [load]);
+
+  const filtered = useMemo(() => {
+    const q = appliedSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(row => [
+      row.productCode, row.styleCode, row.shortName, row.name, row.productType,
+      row.supplierName, row.unit,
+    ].some(value => String(value || '').toLowerCase().includes(q)));
+  }, [rows, appliedSearch]);
+
+  const restore = useCallback(async (targetRows: any[]) => {
+    const targets = targetRows.filter(row => productIdentity(row));
+    if (!owner || targets.length === 0 || restoring) return;
+    setRestoring(true);
+    try {
+      const active = await loadBusinessRecordList('products', owner);
+      const byKey = new Map<string, any>();
+      active.forEach(row => {
+        const id = productIdentity(row);
+        if (id) byKey.set(id, row);
+      });
+      targets.forEach(row => {
+        const id = productIdentity(row);
+        if (id && !byKey.has(id)) byKey.set(id, stripRecycleMetadata(row));
+      });
+      const restoredList = Array.from(byKey.values());
+      const result = await commitProductList(owner, restoredList);
+      if (!result.uploaded) {
+        message.warning('商品已恢复到本机，但服务器尚未确认。回收站副本继续保留，恢复网络后可再次点击恢复', 8);
+        return;
+      }
+      const keys = targets.map(productIdentity).filter(Boolean);
+      const cleared = await removeRestoredRowsFromRecycleBin(owner, keys);
+      await load();
+      if (cleared) message.success(`已恢复 ${keys.length} 条商品`);
+      else message.warning('商品已恢复，回收站正在等待服务器同步清理，可稍后刷新', 6);
+    } finally {
+      setRestoring(false);
+    }
+  }, [owner, restoring, load]);
+
+  const permanentDelete = useCallback(async (targetRows: any[]) => {
+    const keys = targetRows.map(productIdentity).filter(Boolean);
+    if (!owner || keys.length === 0) return;
+    const uploaded = await permanentlyRemoveRecycleBinRows(owner, keys);
+    await load();
+    if (uploaded) message.success(`已永久删除 ${keys.length} 条商品`);
+    else message.warning('永久删除已保存在本机，服务器同步暂未成功，系统会自动重试', 8);
+  }, [owner, load]);
+
+  const columns: ColumnsType<any> = [
+    {
+      title: '图片', dataIndex: 'image', width: 72, align: 'center',
+      render: (value: string, row: any) => {
+        const src = value || row.imageUrl || '';
+        return src ? <Image src={src} width={42} height={42} style={{ objectFit: 'cover', borderRadius: 6 }} /> : '—';
+      },
+    },
+    { title: '商品编码', dataIndex: 'productCode', width: 140, render: value => <Text strong>{value || '—'}</Text> },
+    { title: '款式编码', dataIndex: 'styleCode', width: 130, render: value => value || '—' },
+    { title: '商品简称', dataIndex: 'shortName', width: 140, ellipsis: true, render: value => value || '—' },
+    {
+      title: '类型', dataIndex: 'productType', width: 90, align: 'center',
+      render: value => <Tag color={value === '原材料' ? 'orange' : value === '半成品' ? 'blue' : 'green'}>{value || '商品'}</Tag>,
+    },
+    { title: '规格', key: 'spec', width: 130, render: (_, row) => [row.color, row.spec].filter(Boolean).join(' / ') || '—' },
+    { title: '转入时间', dataIndex: '_recycledAt', width: 170, render: value => String(value || '').replace('T', ' ').slice(0, 19) || '—' },
+    { title: '转入人', dataIndex: '_recycledBy', width: 120, render: value => value || '—' },
+    { title: '来源页面', dataIndex: '_recycleSource', width: 160, ellipsis: true, render: value => value || '—' },
+    {
+      title: '操作', key: 'actions', width: 190, fixed: 'right',
+      render: (_, row) => (
+        <Space size={2}>
+          <Button
+            type="link"
+            size="small"
+            icon={<RollbackOutlined />}
+            loading={restoring}
+            onClick={() => void restore([row])}
+          >
+            恢复
+          </Button>
+          <Popconfirm
+            title="永久删除这条商品？"
+            description="永久删除后无法从回收站恢复，确定继续吗？"
+            okText="永久删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => permanentDelete([row])}
+          >
+            <Button type="link" danger size="small" icon={<DeleteOutlined />}>永久删除</Button>
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
+
+  const selectedRows = rows.filter(row => selectedRowKeys.includes(productIdentity(row)));
+
+  return (
+    <div style={{ padding: 16, background: '#f0f2f5', minHeight: '100%' }}>
+      <Card
+        title={<Title level={4} style={{ margin: 0 }}>商品回收站</Title>}
+        extra={<Text type="secondary">只能在这里永久删除；正式商品页面只能转入回收站</Text>}
+      >
+        <Alert
+          type="info"
+          showIcon
+          message="回收站中的商品不会出现在成品、半成品和原材料列表，也不会参与生产、采购和库存计算。"
+          style={{ marginBottom: 12 }}
+        />
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input
+            allowClear
+            value={search}
+            onChange={event => setSearch(event.target.value)}
+            onPressEnter={() => setAppliedSearch(search)}
+            prefix={<SearchOutlined />}
+            placeholder="搜索商品编码、款式编码、名称、类型、供应商"
+            style={{ width: 360 }}
+          />
+          <Button type="primary" icon={<SearchOutlined />} onClick={() => setAppliedSearch(search)}>查询</Button>
+          <Button onClick={() => { setSearch(''); setAppliedSearch(''); }}>重置</Button>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
+          <Button
+            icon={<RollbackOutlined />}
+            loading={restoring}
+            disabled={selectedRows.length === 0}
+            onClick={() => void restore(selectedRows)}
+          >
+            恢复选中（{selectedRows.length}）
+          </Button>
+          <Button
+            danger
+            icon={<DeleteOutlined />}
+            disabled={selectedRows.length === 0}
+            onClick={() => {
+              if (selectedRows.length === 0) return;
+              Modal.confirm({
+                title: `永久删除选中的 ${selectedRows.length} 条商品？`,
+                content: '永久删除后无法恢复，确定继续吗？',
+                okText: '永久删除',
+                cancelText: '取消',
+                okButtonProps: { danger: true },
+                onOk: () => permanentDelete(selectedRows),
+              });
+            }}
+          >
+            永久删除选中
+          </Button>
+        </Space>
+        <Table
+          rowKey={productIdentity}
+          loading={loading}
+          size="small"
+          bordered
+          columns={columns}
+          dataSource={filtered}
+          rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
+          pagination={{ pageSize: 50, showSizeChanger: true, showTotal: total => `共 ${total} 条回收记录` }}
+          scroll={{ x: 1400, y: 'calc(100vh - 360px)' }}
+          locale={{ emptyText: '回收站为空' }}
+        />
+      </Card>
+    </div>
+  );
+};
+
+export default ProductRecycleBinPage;

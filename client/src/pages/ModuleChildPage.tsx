@@ -109,11 +109,12 @@ import PendingProductionStatsPage from './production/PendingProductionStatsPage'
 import { safeSetItem, canCacheDataset, tryCacheDataset, invalidateDatasetCache } from '../utils/storageQuota';
 import { getDataOwner } from '../utils/brandAuth';
 import { escapeHtml } from '../utils/printSafe';
-import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
+import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { commitProductList, reconcileProductListWithServer, buildStoredProductListJson } from '../utils/productListSync';
 import { authorizeBusinessRecordDeletion } from '../utils/businessRecordApi';
+import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
@@ -8252,6 +8253,7 @@ const ModuleChildPage: React.FC = () => {
         const saved = localStorage.getItem(faKey);
         if (saved) {
           const faData = JSON.parse(saved);
+          declareShrink(faKey, Array.from(keys));
           pushRecordToPage(faKey, faData.filter((r: any) => !keys.has(r.key)));
         }
       } catch { /* ignore */ }
@@ -9203,6 +9205,9 @@ const ModuleChildPage: React.FC = () => {
     } catch { /* ignore */ }
     // 财务审核完成后从财务审核页面移除该记录（兼容财审记录key和订单id两种匹配方式）
     const matchFaRecord = (r: any) => r.key === record.key || r.orderId === orderId || r.id === orderId;
+    declareShrink(sharedDataKey, Array.from(new Set([
+      String(record.key || ''), String(record.orderId || ''), String(record.id || ''),
+    ].filter(Boolean))));
     setDataSource(prev => prev.filter(r => !matchFaRecord(r)));
     const faKey = `pageData_sales_finance-audit_${owner}`;
     try {
@@ -10480,8 +10485,39 @@ const ModuleChildPage: React.FC = () => {
     }).catch(() => {});
   }, [styleDetailForm, styleDetailRecord, supplierOptions, findUniqueFieldConflict]);
 
+  const moveProductsToRecycleBin = useCallback(async (rows: Record<string, any>[], source: string): Promise<boolean> => {
+    if (!isProductList || rows.length === 0) return false;
+    const owner = getDataOwner();
+    if (!owner) {
+      message.error('未识别当前账号归属，无法转回收站');
+      return false;
+    }
+    const result = await addProductsToRecycleBin(owner, rows, source, getSessionUsername());
+    if (!result.uploaded) {
+      message.warning('回收站备份尚未同步到服务器，正式商品暂未移除。请检查网络后重试', 8);
+      return false;
+    }
+    const movedIds = new Set(result.accepted.map(productIdentity).filter(Boolean));
+    const remaining = dataSourceRef.current.filter(item => !movedIds.has(productIdentity(item)));
+    const removedIds = Array.from(new Set(rows.flatMap(row => [
+      productIdentity(row),
+      String(row?.id || ''),
+      String(row?.key || ''),
+    ].filter(Boolean))));
+    declareShrink(sharedDataKey, removedIds);
+    authorizeBusinessRecordDeletion(sharedDataKey, removedIds);
+    if (remaining.length === 0) {
+      allowEmptyDatasetPersistRef.current = true;
+      allowEmptyProductPersistRef.current = true;
+    }
+    setDataSource(remaining);
+    setSelectedRowKeys([]);
+    message.success(`${rows.length} 条记录已转入回收站，可在“基础数据 → 回收站”恢复`);
+    return true;
+  }, [isProductList, sharedDataKey]);
+
   // 删除
-  const handleDelete = useCallback((record: Record<string, any>) => {
+  const handleDelete = useCallback(async (record: Record<string, any>) => {
     // 订单管理：订单只能取消不能删除（删除会切断账单/拣货/财审的回写链路，取消后仍可反取消恢复）
     if (pageConfig?.title === '订单管理') {
       message.warning('订单不支持删除，如需终止请在操作列取消订单');
@@ -10494,6 +10530,10 @@ const ModuleChildPage: React.FC = () => {
       return;
     }
     if (!fnOk('delete')) { message.warning('无删除权限'); return; }
+    if (isProductList) {
+      await moveProductsToRecycleBin([record], `行操作-${pageConfig?.title || childKey}`);
+      return;
+    }
     // 银行账户：余额不为0时禁止删除
     if (moduleKey === 'finance' && childKey === 'bank-account') {
       const balance = Number(record.balance) || 0;
@@ -10508,12 +10548,6 @@ const ModuleChildPage: React.FC = () => {
     // 会让另一侧认不出这行是「合法删除」而把它并回写入（账单删掉刷新即复活的根因）
     const delIds = Array.from(new Set([String(record.key || ''), String(record.id || '')].filter(Boolean)));
     if (delIds.length > 0 && isNeverShrinkKey(sharedDataKey)) declareShrink(sharedDataKey, delIds);
-    if (isProductList) {
-      authorizeBusinessRecordDeletion(sharedDataKey, delIds);
-      if (dataSourceRef.current.filter(item => item.key !== record.key).length === 0) {
-        allowEmptyProductPersistRef.current = true;
-      }
-    }
     if (dataSourceRef.current.filter(item => item.key !== record.key).length === 0) {
       allowEmptyDatasetPersistRef.current = true;
     }
@@ -10527,7 +10561,7 @@ const ModuleChildPage: React.FC = () => {
       } catch { /* ignore */ }
     }
     message.success('删除成功');
-  }, [moduleKey, childKey, pageConfig, getDataOwner, sharedDataKey]);
+  }, [moduleKey, childKey, pageConfig, getDataOwner, sharedDataKey, isProductList, moveProductsToRecycleBin]);
 
   // 账单明细作废/取消作废：不删除行，仅打/清 voided 标记；作废行不计入商品总额/数量统计并划线灰字。
   // 账单明细行由 buildBillDetailRows 从订单派生重建，故除 setDataSource 外必须手工落库（LS+IDB+服务端），
@@ -11473,8 +11507,11 @@ const ModuleChildPage: React.FC = () => {
     { key: 'print', icon: <PrinterOutlined />, label: '打印' },
     ...(isProductList ? [{ key: 'batch-image', icon: <PictureOutlined />, label: '批量修改图片' }] : []),
     ...(isProductFamily ? [{ key: 'batch-edit-attrs', icon: <EditOutlined />, label: '批量修改属性' }] : []),
-    // 订单管理：订单只能取消不能删除，不提供「批量删除」入口
-    ...(pageConfig?.title === '订单管理' ? [] : [
+    // 商品族只能转回收站；订单只能取消不能删除；其他页面保留原有批量删除语义。
+    ...(isProductFamily ? [
+      { type: 'divider' as const },
+      { key: 'batch-recycle', icon: <DeleteOutlined />, label: '批量转回收站', danger: true },
+    ] : pageConfig?.title === '订单管理' ? [] : [
       { type: 'divider' as const },
       { key: 'batch-delete', icon: <DeleteOutlined />, label: '批量删除', danger: true },
     ]),
@@ -11779,6 +11816,20 @@ const ModuleChildPage: React.FC = () => {
         setBatchAttrEnabled({});
         setBatchAttrValues({});
         setBatchAttrVisible(true);
+        break;
+      }
+      case 'batch-recycle': {
+        if (!fnOk('delete')) { message.warning('无删除权限'); return; }
+        const picked = dataSourceRef.current.filter((item: any) => selectedRowKeys.some((k: any) => String(k) === productIdentity(item)));
+        if (picked.length === 0) { message.warning('请先在表格中勾选需要转入回收站的记录'); return; }
+        Modal.confirm({
+          title: `确认将 ${picked.length} 条商品转入回收站`,
+          icon: <ExclamationCircleOutlined />,
+          content: '转入后正式商品列表不再显示，但可在“基础数据 → 回收站”恢复。',
+          okText: '转入回收站',
+          cancelText: '取消',
+          onOk: async () => { await moveProductsToRecycleBin(picked, `批量操作-${pageConfig?.title || childKey}`); },
+        });
         break;
       }
       case 'batch-delete':
@@ -13773,10 +13824,12 @@ const handleBatchAttrsConfirm = () => {
               {/* 账单明细改为「作废」（不删除、仅不计入统计，见下方作废按钮），故不渲染通用删除入口 */}
               {pageConfig?.title !== '账单明细' && pageConfig?.title !== '财务审核' && !(pageConfig?.title === '采购申请单' && ['已拆分', '已完成', '已取消'].includes(record.status)) && pageConfig?.title !== '采购申请单' && pageConfig?.title !== '加工订单' && !(pageConfig?.title === '订单管理' && record.orderSource === '采购商推送') && !isOrderDerived(record) && (
               <Popconfirm
-                title="确认删除"
-                description="删除后不可恢复，确定要删除吗？"
+                title={isProductFamily ? '确认转入回收站' : '确认删除'}
+                description={isProductFamily
+                  ? '正式商品列表将不再显示，可在“基础数据 → 回收站”恢复。'
+                  : '删除后不可恢复，确定要删除吗？'}
                 onConfirm={() => handleDelete(record)}
-                okText="确定"
+                okText={isProductFamily ? '转入回收站' : '确定'}
                 cancelText="取消"
                 okType="danger"
                 disabled={moduleKey === 'finance' && childKey === 'bank-account' && (Number(record.balance) || 0) !== 0}
@@ -13784,7 +13837,7 @@ const handleBatchAttrsConfirm = () => {
                 <Tooltip title={
                   isViewOnly ? '当前为只读模式，无法进行操作'
                   : (moduleKey === 'finance' && childKey === 'bank-account' && (Number(record.balance) || 0) !== 0) ? '账户余额不为0，无法删除'
-                  : '删除'
+                  : isProductFamily ? '转入回收站（可恢复）' : '删除'
                 }>
                   <Button
                     type="link"
@@ -13793,7 +13846,7 @@ const handleBatchAttrsConfirm = () => {
                     icon={<DeleteOutlined />}
                     disabled={isViewOnly || (moduleKey === 'finance' && childKey === 'bank-account' && (Number(record.balance) || 0) !== 0)}
                   >
-                    删除
+                    {isProductFamily ? '转回收站' : '删除'}
                   </Button>
                 </Tooltip>
               </Popconfirm>

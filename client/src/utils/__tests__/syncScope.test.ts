@@ -36,6 +36,12 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
   });
 
+  it('商品回收站加载正式商品与回收站数据', () => {
+    const path = '/basic-data/product-recycle-bin';
+    expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(true);
+    expect(isKeyInPathScope('basic_data_product_recycle_bin_main001', path)).toBe(true);
+  });
+
   it('供应商列表可加载合作和信用额度，但不拉品牌大表', () => {
     const path = '/purchaser/suppliers/list';
     expect(isKeyInPathScope('published_credit_supplier01', path)).toBe(true);

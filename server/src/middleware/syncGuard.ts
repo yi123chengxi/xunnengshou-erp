@@ -140,6 +140,7 @@ const STRICT_PRIVATE_PREFIXES = [
   'inventory_check_', 'stock_change_log_', 'sales_outbound_',
   'customerReceipts_', 'supplier_payments_', 'warehouses_', 'hr_', 'newstyle_', 'custom_',
   'notification_settings_',
+  'basic_data_product_recycle_bin_',
   // 图片空间索引（图片空间页面走 /api/images；此处防止经 /api/sync 直读他人图片清单）
   'image_assets_',
   // 报销/日常记账-本人垫付收款账户库（键后缀为登录账号）：账户名称/账号属敏感信息，仅本人可读写
@@ -740,6 +741,7 @@ const TENANT_OWNER_FAMILIES = [
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_',
+  'basic_data_product_recycle_bin_',
 ];
 
 /** 键属于租户规范家族时返回其 owner 后缀（可能为空串=污染键），否则返回 null */

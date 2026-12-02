@@ -32,6 +32,7 @@ const UI_CONFIG_PREFIXES = [
 ];
 
 const PRODUCT_PREFIXES = [
+  'basic_data_product_recycle_bin_',
   'pageData_basic-data_',
   'bom_',
   'prodImgUrl_',

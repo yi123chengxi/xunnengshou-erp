@@ -30,6 +30,7 @@ export const PERM_MENUS: Record<PermScope, PermMenuGroup[]> = {
         { key: 'basic-data/finished-product', label: '成品' },
         { key: 'basic-data/product-bom', label: '半成品' },
         { key: 'basic-data/raw-material', label: '原材料' },
+        { key: 'basic-data/product-recycle-bin', label: '回收站' },
         { key: 'basic-data/prod-process', label: '生产工序' },
         { key: 'basic-data/plan-design', label: '新款研发' },
         { key: 'basic-data/mold', label: '模具管理' },

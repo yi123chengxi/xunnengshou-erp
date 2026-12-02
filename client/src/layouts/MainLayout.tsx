@@ -105,6 +105,7 @@ const modules: MenuModule[] = [
       { key: 'finished-product', label: '成品' },
       { key: 'product-bom', label: '半成品' },
       { key: 'raw-material', label: '原材料' },
+      { key: 'product-recycle-bin', label: '回收站' },
       { key: 'prod-process', label: '生产工序' },
       { key: 'plan-design', label: '新款研发' },
       { key: 'mold', label: '模具管理' },

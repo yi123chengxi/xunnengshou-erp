@@ -26,7 +26,8 @@ import DevLayout from './layouts/DevLayout';
 // 懒加载所有页面组件
 const Dashboard = React.lazy(() => import('./pages/Dashboard'));
 const ModulePage = lazyRouteWithRetry(() => import('./pages/ModulePage'), '模块');
-const ModuleChildPage = lazyRouteWithRetry(() => import('./pages/ModuleChildPage'), '商品');
+const loadModuleChildPage = () => import('./pages/ModuleChildPage');
+const ModuleChildPage = lazyRouteWithRetry(loadModuleChildPage, '商品');
 const AccountManage = lazyRouteWithRetry(() => import('./pages/AccountManage'), '账号管理');
 const RoleManage = lazyRouteWithRetry(() => import('./pages/RoleManage'), '角色管理');
 const ReconciliationManage = lazyRouteWithRetry(() => import('./pages/ReconciliationManage'), '对账管理');
@@ -47,17 +48,26 @@ const PurchaserInvitePage = React.lazy(() => import('./pages/PurchaserInvitePage
 const WorkflowTemplatePage = React.lazy(() => import('./pages/production/WorkflowTemplatePage'));
 const JstPage = React.lazy(() => import('./pages/JstPage'));
 const JstDataPage = React.lazy(() => import('./pages/JstDataPage'));
-const ShopProfitPage = lazyRouteWithRetry(() => import('./pages/ShopProfitPage'), '月利润表');
-const ShopListPage = lazyRouteWithRetry(() => import('./pages/ShopListPage'), '店铺列表');
-const MonthEndCheckPage = lazyRouteWithRetry(() => import('./pages/MonthEndCheckPage'), '月末盘点');
-const WithdrawalRecordPage = lazyRouteWithRetry(() => import('./pages/WithdrawalRecordPage'), '提现充值');
-const DailyBookkeepingPage = lazyRouteWithRetry(() => import('./pages/DailyBookkeepingPage'), '日常记账');
-const BookkeepingStatsPage = lazyRouteWithRetry(() => import('./pages/BookkeepingStatsPage'), '记账统计');
-const ShopManagementPage = lazyRouteWithRetry(() => import('./pages/ShopManagementPage'), '店铺管理');
-const BusinessLicensePage = lazyRouteWithRetry(() => import('./pages/BusinessLicensePage'), '营业执照');
+const loadShopProfitPage = () => import('./pages/ShopProfitPage');
+const loadShopListPage = () => import('./pages/ShopListPage');
+const loadMonthEndCheckPage = () => import('./pages/MonthEndCheckPage');
+const loadWithdrawalRecordPage = () => import('./pages/WithdrawalRecordPage');
+const loadDailyBookkeepingPage = () => import('./pages/DailyBookkeepingPage');
+const loadBookkeepingStatsPage = () => import('./pages/BookkeepingStatsPage');
+const loadShopManagementPage = () => import('./pages/ShopManagementPage');
+const loadBusinessLicensePage = () => import('./pages/BusinessLicensePage');
+const ShopProfitPage = lazyRouteWithRetry(loadShopProfitPage, '月利润表');
+const ShopListPage = lazyRouteWithRetry(loadShopListPage, '店铺列表');
+const MonthEndCheckPage = lazyRouteWithRetry(loadMonthEndCheckPage, '月末盘点');
+const WithdrawalRecordPage = lazyRouteWithRetry(loadWithdrawalRecordPage, '提现充值');
+const DailyBookkeepingPage = lazyRouteWithRetry(loadDailyBookkeepingPage, '日常记账');
+const BookkeepingStatsPage = lazyRouteWithRetry(loadBookkeepingStatsPage, '记账统计');
+const ShopManagementPage = lazyRouteWithRetry(loadShopManagementPage, '店铺管理');
+const BusinessLicensePage = lazyRouteWithRetry(loadBusinessLicensePage, '营业执照');
 const NotificationSettingsPage = React.lazy(() => import('./pages/NotificationSettings'));
 const ContractFactoryPage = React.lazy(() => import('./pages/ContractFactoryPage'));
-const ReimbursementPage = lazyRouteWithRetry(() => import('./pages/ReimbursementPage'), '报销管理');
+const loadReimbursementPage = () => import('./pages/ReimbursementPage');
+const ReimbursementPage = lazyRouteWithRetry(loadReimbursementPage, '报销管理');
 const FactoryCooperationPage = React.lazy(() => import('./pages/FactoryCooperationPage'));
 const MarketPage = React.lazy(() => import('./pages/MarketPage'));
 const NewStyleProgressPage = React.lazy(() => import('./pages/NewStyleProgressPage'));
@@ -86,11 +96,16 @@ const EmployeePage = React.lazy(() => import('./pages/hr/EmployeePage'));
 const ShiftPage = React.lazy(() => import('./pages/hr/ShiftPage'));
 const LeavePage = React.lazy(() => import('./pages/hr/LeavePage'));
 const ResignedPage = React.lazy(() => import('./pages/hr/ResignedPage'));
-const PaymentRequestPage = lazyRouteWithRetry(() => import('./pages/PaymentRequestPage'), '付款申请');
-const InvoiceApplyPage = lazyRouteWithRetry(() => import('./pages/InvoiceApplyPage'), '开票申请');
-const GeneralLedgerPage = lazyRouteWithRetry(() => import('./pages/GeneralLedgerPage'), '总账薄');
-const SimpleLedgerPage = lazyRouteWithRetry(() => import('./pages/SimpleLedgerPage'), '简易账簿');
-const BossDashboard = lazyRouteWithRetry(() => import('./pages/BossDashboard'), '老板看板');
+const loadPaymentRequestPage = () => import('./pages/PaymentRequestPage');
+const loadInvoiceApplyPage = () => import('./pages/InvoiceApplyPage');
+const loadGeneralLedgerPage = () => import('./pages/GeneralLedgerPage');
+const loadSimpleLedgerPage = () => import('./pages/SimpleLedgerPage');
+const loadBossDashboard = () => import('./pages/BossDashboard');
+const PaymentRequestPage = lazyRouteWithRetry(loadPaymentRequestPage, '付款申请');
+const InvoiceApplyPage = lazyRouteWithRetry(loadInvoiceApplyPage, '开票申请');
+const GeneralLedgerPage = lazyRouteWithRetry(loadGeneralLedgerPage, '总账薄');
+const SimpleLedgerPage = lazyRouteWithRetry(loadSimpleLedgerPage, '简易账簿');
+const BossDashboard = lazyRouteWithRetry(loadBossDashboard, '老板看板');
 const PurchaseReceivingPage = React.lazy(() => import('./pages/inventory/PurchaseReceivingPage'));
 const InventoryCheckPage = React.lazy(() => import('./pages/inventory/InventoryCheckPage'));
 const InventoryOutboundPage = React.lazy(() => import('./pages/inventory/InventoryOutboundPage'));
@@ -100,6 +115,36 @@ const WarehouseStatsPage = React.lazy(() => import('./pages/WarehouseStatsPage')
 const MoldPage = React.lazy(() => import('./pages/MoldPage'));
 // 图片空间：基础数据下的云端统一图片库（须注册在通配路由之前）
 const ImageSpacePage = React.lazy(() => import('./pages/ImageSpacePage'));
+const ProductRecycleBinPage = lazyRouteWithRetry(() => import('./pages/ProductRecycleBinPage'), '商品回收站');
+
+/**
+ * 当前路由的代码包必须优先开始下载。若等 React 提交后再拉账号、客户和业务数据，
+ * HTTP/1.1 连接容易被后台 fetch 占满，表现为页面永久停在“页面加载中”。
+ */
+function preloadCurrentRoute(): void {
+  const path = String(window.location.pathname || '').replace(/\/+$/, '');
+  const run = (loader: () => Promise<any>) => { void loader().catch(() => { /* 由路由错误边界显示并允许重试 */ }); };
+  if (path.startsWith('/basic-data/') && !path.includes('image-space') && !path.includes('/mold') && !path.includes('product-recycle-bin')) {
+    run(loadModuleChildPage);
+    return;
+  }
+  if (path.includes('/finance/reimbursement')) return run(loadReimbursementPage);
+  if (path.includes('/finance/payment-request')) return run(loadPaymentRequestPage);
+  if (path.includes('/finance/invoice-apply')) return run(loadInvoiceApplyPage);
+  if (path.includes('/finance/general-ledger')) return run(loadGeneralLedgerPage);
+  if (path.includes('/finance/simple-ledger')) return run(loadSimpleLedgerPage);
+  if (path.includes('/finance/daily-bookkeeping-stats')) return run(loadBookkeepingStatsPage);
+  if (path.includes('/finance/daily-bookkeeping')) return run(loadDailyBookkeepingPage);
+  if (path.includes('/finance/boss-dashboard')) return run(loadBossDashboard);
+  if (path.includes('shop-management/business-license')) return run(loadBusinessLicensePage);
+  if (path.includes('shop-management/withdrawal')) return run(loadWithdrawalRecordPage);
+  if (path.includes('shop-management/check')) return run(loadMonthEndCheckPage);
+  if (path.includes('shop-management/profit')) return run(loadShopProfitPage);
+  if (path.includes('shop-management/list')) return run(loadShopListPage);
+  if (path.includes('shop-management')) return run(loadShopManagementPage);
+}
+
+preloadCurrentRoute();
 
 const Loading = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', padding: 40 }}>
@@ -358,6 +403,7 @@ function App() {
           {/* 模具管理 */}
           <Route path="basic-data/mold" element={<MoldPage />} />
           <Route path="basic-data/image-space" element={<ImageSpacePage />} />
+          <Route path="basic-data/product-recycle-bin" element={<ProductRecycleBinPage />} />
           {/* 各模块的子功能页面 */}
           <Route path=":moduleKey" element={<ModulePage />} />
           <Route path=":moduleKey/:childKey" element={<ModuleChildPage />} />
