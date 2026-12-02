@@ -36,6 +36,7 @@ export { declareShrink } from './shrinkRegistry';
 const SYNC_PREFIXES = [
   // ==== 原有业务数据 ====（molds_ 已迁服务端权威真表 /api/molds/*，退出全局键同步，本地仅 IndexedDB 只读缓存）
   'pageData_', 'custom_', 'warehouses_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'shop_info_', 'shop_profit_', 'month_end_check_', 'withdrawal_record_', 'dev_', 'hr_', 'newstyle_', 'brandauth_', 'published_credit_', 'payment_requests_', 'payment_request_managers_', 'notification_settings_', 'print_template_', 'price_strategy_', 'user_notice_', 'invoice_record_', 'invoice_apply_requests_', 'purchaser_bills_', 'recon_db_', 'roles_', 'preset_role_overrides_', 'role_permsettings_', 'preset_acct_deny_rev_', 'user_perm_overrides_', 'supplier_payments_', 'customerReceipts_', 'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_', 'sales_outbound_',
+  'basic_data_product_recycle_bin_',
   // ==== 财务/账务（此前仅存本机，换电脑即丢）====
   'reimbursement_',            // 报销单 + 报销付款 + 报销负责人（三者同前缀）
   'receiving_accounts_',       // 报销/日常记账-本人垫付收款账户库（键后缀为登录账号，子账号各自独立）
@@ -147,6 +148,7 @@ const SALVAGE_UNION_PREFIXES = ['purchaser_bills_', 'pageData_customer_bill-deta
 // 这些键的权威副本只增不减，拉取时不得整键覆盖本地——否则「本地新增但尚未上传成功」的行
 // 会被服务端旧版本抹掉（报销新增后过一会自动消失的另一半原因）。
 const NEVER_SHRINK_PREFIXES = [
+  'basic_data_product_recycle_bin_',
   'purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_',
   'accounts_', 'reimbursement_', 'pageData_finance_bank-account_',
   // 营业执照由主账号和多个子账号共同维护；陈旧整表上传不得抹掉其他账号新增的行。
@@ -154,6 +156,17 @@ const NEVER_SHRINK_PREFIXES = [
   // 店铺列表多人维护；旧页面不得用缩水快照删除其他端新增店铺。
   'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
+  // 财务总账/简易账的关键账务数据同样只允许显式删除，不能被陈旧空快照覆盖。
+  'general_ledger_',
+  'ledger_summary_sources_', 'ledger_auto_subjects_', 'ledger_period_amounts_',
+  'other_payables_', 'other_receivables_', 'daily_bookkeeping_', 'receiving_accounts_',
+  'daily_book_categories_', 'daily_book_main_categories_', 'bank_reconciliation_',
+  'payment_requests_', 'customerReceipts_', 'supplier_payments_',
+  // 其他业务表格/独立页面统一启用防缩水；删除必须由操作点申报 removedIds。
+  'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_',
+  'sales_outbound_', 'warehouses_', 'hr_', 'newstyle_', 'brandauth_', 'ws_',
+  'custom_', 'price_strategy_', 'published_credit_', 'supplier_analytics_', 'purchaser_analytics_',
+  'pageData_',
 ];
 // 导出供页面在删除点申报 removedIds（永不缩水键的合法删除必须显式申报，否则被服务端并集复活）
 export const isNeverShrinkKey = (key: string): boolean => {
@@ -398,6 +411,7 @@ const OWNER_FAMILIES = [
   'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_', 'accounts_',
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_', 'sales_stats_',
   'month_end_check_', 'month_end_ship_', 'month_end_return_', 'withdrawal_record_',
+  'basic_data_product_recycle_bin_',
 ];
 export function isEmptyOwnerKey(key: string): boolean {
   return key.endsWith('_') && OWNER_FAMILIES.some(p => key.startsWith(p));
@@ -1307,10 +1321,13 @@ export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise
     }
     fetchList.push({ key, serverTs, localTs, global });
   }
-  // —— 阶段1：变更键并行拉取（并发 6），不再按往返串行排队 ——
+  // —— 阶段1：变更键并行拉取（并发 3） ——
+  // 生产 Nginx 可能仍走 HTTP/1.1；并发过高会占满浏览器同域连接，导致懒加载页面 JS
+  // 迟迟排队而永久显示“页面加载中”。业务数据稍后完成可以接受，路由代码必须优先。
   const recs = new Map<string, { json: string; updatedAt: number } | null>();
-  for (let i = 0; i < fetchList.length; i += 6) {
-    const batch = fetchList.slice(i, i + 6);
+  const pullConcurrency = 3;
+  for (let i = 0; i < fetchList.length; i += pullConcurrency) {
+    const batch = fetchList.slice(i, i + pullConcurrency);
     await Promise.all(batch.map(async (it) => {
       try { recs.set(it.key, await fetchServerDataset(it.key)); } catch { recs.set(it.key, null); }
     }));

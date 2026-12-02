@@ -73,6 +73,7 @@ const isMergeAlwaysKey = (key: string): boolean => MERGE_ALWAYS_KEYS.includes(ke
 // 又因共享键对任何登录用户都下发 meta，陈旧副本会拿到「与服务端一致的 baseTs」→ 走整键替换分支 →
 // 对方刚新增的供应商/采购商卡片被陈旧副本擦掉、刚建立的合作被改回旧状态。表现为列表数量与状态来回跳动。
 const NEVER_SHRINK_PREFIXES = [
+  'basic_data_product_recycle_bin_',
   'purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_',
   'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'reimbursement_',
   'pageData_finance_bank-account_',
@@ -82,6 +83,17 @@ const NEVER_SHRINK_PREFIXES = [
   // 店铺列表允许多人维护；陈旧整表上传不能抹掉其他电脑刚新增/编辑的店铺。
   'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
+  // 总账/简易账及其他财务页：旧空快照不能删行，合法删除必须显式申报 removedIds。
+  'general_ledger_',
+  'ledger_summary_sources_', 'ledger_auto_subjects_', 'ledger_period_amounts_',
+  'other_payables_', 'other_receivables_', 'daily_bookkeeping_', 'receiving_accounts_',
+  'daily_book_categories_', 'daily_book_main_categories_', 'bank_reconciliation_',
+  'payment_requests_', 'customerReceipts_', 'supplier_payments_',
+  // 其他业务表格/独立页面统一启用防缩水。
+  'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_',
+  'sales_outbound_', 'warehouses_', 'hr_', 'newstyle_', 'brandauth_', 'ws_',
+  'custom_', 'price_strategy_', 'published_credit_', 'supplier_analytics_', 'purchaser_analytics_',
+  'pageData_',
 ];
 // reimbursement_ 前缀同时覆盖报销单 / 报销付款批次 / 报销负责人三个键。
 // 报销页只在挂载时从本地快照读一次，而 knownTs 每 60 秒被 /meta 轮询对齐到服务端最新版本——

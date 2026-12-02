@@ -27,7 +27,7 @@ beforeEach(() => {
   snapshotCalls = [];
   (global as any).fetch = async (url: string, init?: any) => {
     const text = String(url);
-    if (text.includes('/batch')) {
+    if (text.includes('/batch') || text.includes('/sync')) {
       if (!batchOk) return { ok: false, status: 503, json: async () => ({}) } as any;
       batches.push(JSON.parse(init?.body || '{}'));
       return { ok: true, status: 200, json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [] } }) } as any;

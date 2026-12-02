@@ -401,6 +401,48 @@ test('8e. 店铺管理其余记录表不会被旧快照缩水', async () => {
   }
 });
 
+test('8f. 商品回收站、总账和通用页面数据默认永不缩水，显式删除才生效', async () => {
+  for (const prefix of [
+    'basic_data_product_recycle_bin_',
+    'general_ledger_entries_',
+    'pageData_finance_other-test_',
+  ]) {
+    const key = `${prefix}${A}`;
+    const first = await PUT('/api/sync/dataset', {
+      key,
+      json: JSON.stringify([
+        { key: 'row-1', value: 'keep' },
+        { key: 'row-2', value: 'also-keep' },
+      ]),
+      updatedAt: Date.now(),
+    }, tokA);
+    assert.equal(first.status, 200, `${prefix} 首次写入失败`);
+
+    const stale = await PUT('/api/sync/dataset', {
+      key,
+      json: JSON.stringify([{ key: 'row-1', value: 'stale' }]),
+      updatedAt: Date.now() + 1,
+      baseTs: first.json?.newTs,
+    }, tokA);
+    assert.equal(stale.status, 200);
+    const beforeDelete = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+    const kept = JSON.parse(beforeDelete.json?.json || '[]');
+    assert.ok(kept.some((row: any) => row.key === 'row-2'), `${prefix} 未显式删除的行不得因缩水消失`);
+
+    const removed = await PUT('/api/sync/dataset', {
+      key,
+      json: JSON.stringify(kept),
+      updatedAt: Date.now() + 2,
+      baseTs: stale.json?.newTs,
+      removedIds: ['row-2'],
+    }, tokA);
+    assert.equal(removed.status, 200);
+    const afterDelete = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+    const finalRows = JSON.parse(afterDelete.json?.json || '[]');
+    assert.ok(!finalRows.some((row: any) => row.key === 'row-2'), `${prefix} 显式删除后不得复活`);
+  }
+});
+
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
   const r = await POST('/api/enterprise/verify', {
     username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',
@@ -610,6 +652,12 @@ test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写�
   const retry = await POST('/api/bizdata/products/batch', batchBody, tokA);
   assert.equal(first.status, 200);
   assert.equal(retry.status, 200);
+  const syncAlias = await POST('/api/bizdata/products/sync', {
+    owner: A,
+    updatedAt: Date.now() + 11,
+    upserts: [],
+  }, tokA);
+  assert.equal(syncAlias.status, 200, '/sync 必须与 /batch 具有相同记录级写入语义');
 
   const after = await GET('/api/bizdata/products/snapshot', tokA);
   assert.deepEqual(after.json.data.list.map((row: any) => row.key), ['prod-a', 'prod-c']);

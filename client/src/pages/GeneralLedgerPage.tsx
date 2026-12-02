@@ -13,11 +13,12 @@ import DailyBookkeepingPage from './DailyBookkeepingPage';
 import OtherReceivablesPanel from '../components/OtherReceivablesPanel';
 import OtherPayablesPanel from '../components/OtherPayablesPanel';
 import { getLedgerMode, setLedgerMode, loadAutoSubjectNames, type LedgerMode } from '../utils/accountingBridge';
-import { readProductListSync } from '../utils/dataStore';
+import { readFreshDataset, readProductListSync } from '../utils/dataStore';
 import useResizableColumns from '../hooks/useResizableColumns';
 import { loadSupplierSummary, ensureSupplierSummaryBuilt, loadCustomerSummary, ensureCustomerSummaryBuilt, toYuan } from '../utils/paySummary';
 import { safeSetItem } from '../utils/storageQuota';
 import { copyText } from '../utils/clipboard';
+import { declareShrink } from '../utils/serverSync';
 
 const { Text, Title } = Typography;
 const { RangePicker } = DatePicker;
@@ -232,9 +233,11 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
 
   // 已结账期间
   const [closedPeriods, setClosedPeriods] = useState<string[]>([]);
+  const ledgerLoadSeqRef = useRef(0);
 
   // 加载数据
   const loadData = useCallback(() => {
+    const seq = ++ledgerLoadSeqRef.current;
     setAutoSubjectNames(loadAutoSubjectNames(owner));
     try {
       const rawSubjects = localStorage.getItem(subjectKey);
@@ -253,6 +256,22 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
       const rawClosed = localStorage.getItem(closedPeriodKey);
       if (rawClosed) setClosedPeriods(JSON.parse(rawClosed));
     } catch { /* ignore */ }
+    const keys = [subjectKey, entryKey, closedPeriodKey];
+    void Promise.all(keys.map(key => readFreshDataset(key).catch(() => null))).then(([rawSubjects, rawEntries, rawClosed]) => {
+      if (seq !== ledgerLoadSeqRef.current) return;
+      try {
+        const rows = JSON.parse(rawSubjects || 'null');
+        if (Array.isArray(rows)) setSubjects(rows);
+      } catch { /* keep */ }
+      try {
+        const rows = JSON.parse(rawEntries || 'null');
+        if (Array.isArray(rows)) setEntries(rows);
+      } catch { /* keep */ }
+      try {
+        const rows = JSON.parse(rawClosed || 'null');
+        if (Array.isArray(rows)) setClosedPeriods(rows.map(String));
+      } catch { /* keep */ }
+    }).catch(() => { /* keep */ });
   }, [subjectKey, entryKey, closedPeriodKey]);
 
   useEffect(() => { loadData(); }, [loadData]);
@@ -271,16 +290,28 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   }, [loadData]);
 
   const saveSubjects = (list: LedgerSubject[]) => {
+    ledgerLoadSeqRef.current++;
+    const nextKeys = new Set(list.map(item => String(item.key || '')).filter(Boolean));
+    const removed = subjects.map(item => String(item.key || '')).filter(key => key && !nextKeys.has(key));
+    if (removed.length > 0) declareShrink(subjectKey, removed);
     setSubjects(list);
     localStorage.setItem(subjectKey, JSON.stringify(list));
   };
 
   const saveEntries = (list: LedgerEntry[]) => {
+    ledgerLoadSeqRef.current++;
+    const nextKeys = new Set(list.map(item => String(item.key || '')).filter(Boolean));
+    const removed = entries.map(item => String(item.key || '')).filter(key => key && !nextKeys.has(key));
+    if (removed.length > 0) declareShrink(entryKey, removed);
     setEntries(list);
     localStorage.setItem(entryKey, JSON.stringify(list));
   };
 
   const saveClosedPeriods = (list: string[]) => {
+    ledgerLoadSeqRef.current++;
+    const next = new Set(list);
+    const removed = closedPeriods.filter(period => !next.has(period));
+    if (removed.length > 0) declareShrink(closedPeriodKey, removed);
     setClosedPeriods(list);
     localStorage.setItem(closedPeriodKey, JSON.stringify(list));
   };

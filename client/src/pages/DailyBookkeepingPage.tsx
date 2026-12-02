@@ -590,6 +590,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const handleDeleteRecvAccount = (item: ReceivingAccount) => {
     const updated = receivingAccounts.filter(r => r.key !== item.key);
     setReceivingAccounts(updated);
+    declareShrink(getRecvAccountKey(), [String(item.key)]);
     safeSetItem(getRecvAccountKey(), JSON.stringify(updated));
     if (formAdvanceRecv === item.key) setFormAdvanceRecv('');
     message.success('已删除收款账户');

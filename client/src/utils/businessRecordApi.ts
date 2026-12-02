@@ -330,11 +330,15 @@ async function postBatch(
   updatedAt: number,
   allowBulkDelete = false,
 ): Promise<any[]> {
-  const res = await fetchWithTimeout(`${API_BASE}/bizdata/${kind}/batch`, {
+  const request = (path: 'sync' | 'batch') => fetchWithTimeout(`${API_BASE}/bizdata/${kind}/${path}`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ owner, upserts, deletes, positions, order, updatedAt, allowBulkDelete }),
   }, 30000);
+  // 部分代理/CDN 会单独拦截名为 batch 的 POST 路径并返回 405。sync 与 batch 服务端语义完全一致，
+  // 优先走 sync；老服务端部署尚未完成时再回退 batch。
+  let res = await request('sync');
+  if (res.status === 404 || res.status === 405) res = await request('batch');
   if (!res.ok) {
     const message = `bizdata ${kind} batch ${res.status}`;
     if ([400, 401, 403, 404, 409, 422].includes(res.status)) {

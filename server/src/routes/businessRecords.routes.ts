@@ -107,7 +107,7 @@ router.get('/:kind/snapshot', async (req: Request, res: Response) => {
  * body: { owner, updatedAt, upserts, deletes, order? }
  * upserts 中的记录按 key/id 幂等；deletes 写墓碑；order 为发生结构变化时的有序 key 列表。
  */
-router.post('/:kind/batch', async (req: Request, res: Response) => {
+router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response) => {
   try {
     const kind = kindOf(req);
     if (!kind) { res.status(404).json({ code: 404, message: '未知业务数据类型' }); return; }
