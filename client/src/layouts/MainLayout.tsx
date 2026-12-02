@@ -39,6 +39,7 @@ import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import KeepAliveOutlet from '../components/KeepAliveOutlet';
 import PageLoading from '../components/PageLoading';
+import RouteLoadBoundary from '../components/RouteLoadBoundary';
 import { menuVisible, menuKeyFromPath, usePermTick, getPreviewUser, setPreviewUser } from '../utils/perm';
 import { validatePassword } from '../utils/passwordPolicy';
 import { Result as AntResult } from 'antd';
@@ -2192,9 +2193,11 @@ const MainLayout: React.FC = () => {
                 return <AntResult status="403" title="403" subTitle={`无权访问该页面（${deniedKey}），请联系管理员分配权限`} style={{ paddingTop: 48 }} />;
               }
               return (
-                <React.Suspense fallback={<PageLoading />}>
-                  <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} context={{ activeModule, activeChild, currentModule }} />
-                </React.Suspense>
+                <RouteLoadBoundary routeKey={location.pathname}>
+                  <React.Suspense fallback={<PageLoading />}>
+                    <KeepAliveOutlet cacheKeys={tabs.map(t => t.path)} context={{ activeModule, activeChild, currentModule }} />
+                  </React.Suspense>
+                </RouteLoadBoundary>
               );
             })()}
           </div>

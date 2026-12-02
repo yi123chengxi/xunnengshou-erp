@@ -9,6 +9,7 @@ import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import PageLoading from '../components/PageLoading';
+import RouteLoadBoundary from '../components/RouteLoadBoundary';
 import ServiceOrdersModal from '../components/ServiceOrdersModal';
 import WxBindModal, { fetchWxBound } from '../components/WxBindModal';
 import { useDevPermSet, isPermAllowed } from '../utils/devPerms';
@@ -218,7 +219,11 @@ const FactoryLayout: React.FC = () => {
             if (deniedKey && !menuVisible('factory', deniedKey)) {
               return <AntResult status="403" title="403" subTitle={`无权访问该页面（${deniedKey}），请联系管理员分配权限`} style={{ paddingTop: 48 }} />;
             }
-            return <React.Suspense fallback={<PageLoading />}><Outlet /></React.Suspense>;
+            return (
+              <RouteLoadBoundary routeKey={location.pathname}>
+                <React.Suspense fallback={<PageLoading />}><Outlet /></React.Suspense>
+              </RouteLoadBoundary>
+            );
           })()}
         </Content>
       </Layout>
