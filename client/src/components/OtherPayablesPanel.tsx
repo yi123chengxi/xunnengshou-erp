@@ -7,6 +7,7 @@ import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, DollarOutli
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { safeSetItem } from '../utils/storageQuota';
+import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
@@ -129,12 +130,20 @@ const OtherPayablesPanel: React.FC = () => {
   const [payDetailVisible, setPayDetailVisible] = useState(false);
   const [payDetailRec, setPayDetailRec] = useState<PayableRec | null>(null);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(() => {
+    const seq = ++loadSeqRef.current;
     try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
     // 本地缓存优先；缓存为空回源服务器数据库并回填缓存
     setBankAccounts(readLocalBankAccounts(owner));
     loadBankAccountsAsync(owner).then(list => setBankAccounts(list)).catch(() => { /* ignore */ });
+    const bankKey = `pageData_finance_bank-account_${owner}`;
+    void Promise.all([readFreshDataset(storageKey), readFreshDataset(bankKey)]).then(([recordsRaw, banksRaw]) => {
+      if (seq !== loadSeqRef.current) return;
+      try { const value = JSON.parse(recordsRaw || '[]'); setRecords(Array.isArray(value) ? value : []); } catch { /* keep */ }
+      try { const value = JSON.parse(banksRaw || '[]'); if (Array.isArray(value) && value.length > 0) setBankAccounts(value); } catch { /* keep */ }
+    }).catch(() => { /* keep */ });
   }, [storageKey, owner]);
   useEffect(() => { load(); }, [load]);
 
@@ -205,6 +214,7 @@ const OtherPayablesPanel: React.FC = () => {
   };
 
   const save = (list: PayableRec[]) => {
+    loadSeqRef.current++;
     setRecords(list);
     safeSetItem(storageKey, JSON.stringify(list));
   };

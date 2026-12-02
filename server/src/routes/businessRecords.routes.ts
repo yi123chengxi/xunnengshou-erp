@@ -8,6 +8,7 @@ import {
   upsertBusinessRecordsBulk,
   deleteBusinessRecordsBulk,
   getBusinessRecord,
+  countBusinessRecords,
 } from '../database/business-record-store';
 import {
   businessRecordSnapshot,
@@ -129,6 +130,20 @@ router.post('/:kind/batch', async (req: Request, res: Response) => {
           req.body.deletes.map((key: any) => String(key || '').trim()).filter(Boolean),
         )).slice(0, 2000)
       : [];
+    // 旧客户端/新电脑初始空白可能把 "[]" 误解释成删除整表。无新增且一次删除达到 50 条，
+    // 或删除数量覆盖当前全部有效记录时，必须携带页面明确产生的 allowBulkDelete=true，
+    // 否则整个请求 fail-closed。
+    // 该保护位于服务端：即使其他浏览器仍运行旧包，也不能再清空商品、订单或账单真表。
+    if (normalized.length === 0 && deletes.length > 0 && req.body?.allowBulkDelete !== true) {
+      const activeCount = await countBusinessRecords(kind, targetOwner);
+      if (activeCount > 0 && (deletes.length >= activeCount || deletes.length >= 50)) {
+        res.status(409).json({
+          code: 409,
+          message: '已阻止未确认的整表清空；请通过页面删除操作重试',
+        });
+        return;
+      }
+    }
     const requestedTs = Number(req.body?.updatedAt);
     const requestedVersion = Number.isFinite(requestedTs) && requestedTs > 0
       ? Math.min(Math.floor(requestedTs), Date.now() + 5 * 60_000)

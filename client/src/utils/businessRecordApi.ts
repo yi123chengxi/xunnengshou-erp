@@ -31,6 +31,8 @@ const LEGACY_PREFIX: Record<BusinessRecordKind, string> = {
 
 const DIRTY_PREFIX = 'bizdata_dirty_v1_';
 const VERSION_PREFIX = 'bizdata_server_v1_';
+const DELETE_AUTH_PREFIX = 'bizdata_delete_auth_v1_';
+const DELETE_AUTH_TTL_MS = 24 * 60 * 60_000;
 const KIND_BY_PREFIX = Object.entries(LEGACY_PREFIX) as Array<[BusinessRecordKind, string]>;
 const nativeSet = getOriginalSetItem();
 
@@ -247,6 +249,49 @@ function clearDirty(key: string): void {
   try { localStorage.removeItem(`${DIRTY_PREFIX}${key}`); } catch { /* ignore */ }
 }
 
+/**
+ * 明确授权一次用户主动发起的记录删除提交。
+ *
+ * 商品页、订单页刚打开时 dataSource 初始为空；这个空状态只能用于渲染，不能代表用户
+ * 删除了服务器上的全部记录。只有删除操作确认删到最后一条时，页面才调用本函数。
+ * 授权短时有效并在成功提交后清除，避免旧空状态在后续刷新中被误当成删除。
+ */
+export function authorizeBusinessRecordDeletion(key: string, removedIds: string[]): void {
+  if (!isBusinessRecordKey(key)) return;
+  const ids = Array.from(new Set((removedIds || []).map(id => String(id || '').trim()).filter(Boolean)));
+  if (ids.length === 0) return;
+  const authKey = `${DELETE_AUTH_PREFIX}${key}`;
+  try {
+    const previous = JSON.parse(localStorage.getItem(authKey) || '{}');
+    const oldIds = Array.isArray(previous?.ids) ? previous.ids.map((id: any) => String(id)) : [];
+    nativeSet(authKey, JSON.stringify({
+      ts: Date.now(),
+      ids: Array.from(new Set([...oldIds, ...ids])),
+    }));
+  } catch {
+    try { nativeSet(authKey, JSON.stringify({ ts: Date.now(), ids })); } catch { /* ignore */ }
+  }
+}
+
+function authorizedDeletionIds(key: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(`${DELETE_AUTH_PREFIX}${key}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    const ts = Number(parsed?.ts) || 0;
+    if (!ts || Date.now() - ts > DELETE_AUTH_TTL_MS) {
+      localStorage.removeItem(`${DELETE_AUTH_PREFIX}${key}`);
+      return new Set();
+    }
+    return new Set(Array.isArray(parsed?.ids) ? parsed.ids.map((id: any) => String(id)) : []);
+  } catch { /* ignore */ }
+  return new Set();
+}
+
+function clearBusinessRecordDeletionAuthorization(key: string): void {
+  try { localStorage.removeItem(`${DELETE_AUTH_PREFIX}${key}`); } catch { /* ignore */ }
+}
+
 function savedServerVersion(key: string): number {
   try { return Number(localStorage.getItem(`${VERSION_PREFIX}${key}`) || 0) || 0; } catch { return 0; }
 }
@@ -283,11 +328,12 @@ async function postBatch(
   positions: Record<string, number>,
   order: string[] | undefined,
   updatedAt: number,
+  allowBulkDelete = false,
 ): Promise<any[]> {
   const res = await fetchWithTimeout(`${API_BASE}/bizdata/${kind}/batch`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ owner, upserts, deletes, positions, order, updatedAt }),
+    body: JSON.stringify({ owner, upserts, deletes, positions, order, updatedAt, allowBulkDelete }),
   }, 30000);
   if (!res.ok) {
     const message = `bizdata ${kind} batch ${res.status}`;
@@ -447,6 +493,7 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       return false;
     }
 
+    const baseRows = base.byKey.size;
     const nextByKey = rowsByKey(kind, list);
     const crossTarget = owner !== getSessionOwner();
     const upserts = list.filter((record) => {
@@ -459,6 +506,17 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       if (kind === 'orders' && crossTarget) return orderRecordOwnedByActor(base!.byKey.get(recKey));
       return true;
     });
+    const authorizedIds = authorizedDeletionIds(key);
+    const deletionAuthorized = deletes.length > 0 && deletes.every(id => authorizedIds.has(id));
+    if (list.length === 0 && baseRows > 0 && !deletionAuthorized) {
+      // 初始空白/缓存缺失决不能解释成“删除全部记录”，且授权必须覆盖本次将删除的每个主键。
+      // 清掉这个伪脏标记，后续水合会用服务器快照恢复页面；真正删除最后一条时由页面显式授权。
+      const queued = pending.get(key);
+      if (queued) pending.delete(key);
+      clearDirty(key);
+      console.warn('[bizdata] 已阻止未确认的整表清空', key);
+      return false;
+    }
     const nextSignature = orderSignature(kind, list);
     const order = nextSignature !== base.orderSignature
       ? list.map(record => recordKeyOf(kind, record)).filter(Boolean)
@@ -481,16 +539,17 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       const rejected: any[] = [];
       const chunks = chunkUpserts(upserts);
       for (const chunk of chunks) {
-        rejected.push(...await postBatch(kind, owner, chunk, [], positions, undefined, baseTs));
+        rejected.push(...await postBatch(kind, owner, chunk, [], positions, undefined, baseTs, deletionAuthorized));
       }
       for (let i = 0; i < deletes.length; i += 1000) {
-        rejected.push(...await postBatch(kind, owner, [], deletes.slice(i, i + 1000), positions, undefined, baseTs));
+        rejected.push(...await postBatch(kind, owner, [], deletes.slice(i, i + 1000), positions, undefined, baseTs, deletionAuthorized));
       }
-      if (order) rejected.push(...await postBatch(kind, owner, [], [], {}, order, baseTs));
+      if (order) rejected.push(...await postBatch(kind, owner, [], [], {}, order, baseTs, deletionAuthorized));
       if (rejected.length > 0) throw new PermanentBusinessRecordError(`bizdata ${kind} rejected ${rejected.length}`);
       setRecent(key, kind, list);
       lastSeenValue.set(key, value);
       clearDirty(key);
+      clearBusinessRecordDeletionAuthorization(key);
       return true;
     } catch (err) {
       if (isPermanentBusinessError(err)) {
@@ -562,6 +621,30 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
       });
       let dirty = false;
       try { dirty = localStorage.getItem(`${DIRTY_PREFIX}${key}`) === '1'; } catch { /* ignore */ }
+      let staleUnauthorizedEmpty = false;
+      if (dirty) {
+        const local = await localSnapshot(key, kind);
+        const authorizedIds = authorizedDeletionIds(key);
+        staleUnauthorizedEmpty = local.hasValue
+          && local.list.length === 0
+          && mergedList.length > 0
+          && !mergedList.every(row => authorizedIds.has(recordKeyOf(kind, row)));
+        if (staleUnauthorizedEmpty) {
+          // 本机保存了启动阶段的空数组，不能把它当作删除操作。
+          clearDirty(key);
+          dirty = false;
+        } else if (local.hasValue) {
+          const ok = await pushValue(key, JSON.stringify(local.list));
+          lastSeenValue.set(key, JSON.stringify(local.list));
+          return {
+            list: local.list,
+            total: local.list.length,
+            updatedAt: Math.max(changes.updatedAt, local.updatedAt),
+            hasMore: false,
+            sortOrders: mergedSortOrders,
+          };
+        }
+      }
       if (!dirty && mergedList.length !== changes.total) {
         // 本机游标或缓存不完整（可能是清理/换库），自动退回一次全量校准。
         const full = await fetchRecordSnapshotFromServer(kind, owner);
@@ -574,22 +657,8 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
       }
       setRecent(key, kind, mergedList, mergedSortOrders, changes.updatedAt);
       saveServerVersion(key, changes.updatedAt);
-      if (dirty) {
-        const local = await localSnapshot(key, kind);
-        if (local.hasValue) {
-          const ok = await pushValue(key, JSON.stringify(local.list));
-          lastSeenValue.set(key, JSON.stringify(local.list));
-          return {
-            list: local.list,
-            total: local.list.length,
-            updatedAt: Math.max(changes.updatedAt, local.updatedAt),
-            hasMore: false,
-            sortOrders: mergedSortOrders,
-          };
-        }
-      }
 
-      const changed = changes.list.length > 0 || changes.deletes.length > 0;
+      const changed = changes.list.length > 0 || changes.deletes.length > 0 || staleUnauthorizedEmpty;
       if (changed) {
         writeMirror(key, mergedList, changes.updatedAt);
         emitChanged();
@@ -608,9 +677,14 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
     const normalizedServer = snapshot.list;
 
     const local = await localSnapshot(key, kind);
+    const authorizedIds = authorizedDeletionIds(key);
+    const localEmptyAuthorized = local.list.length === 0
+      && normalizedServer.length > 0
+      && normalizedServer.every(row => authorizedIds.has(recordKeyOf(kind, row)));
     const localIsUnsaved = local.hasValue && (
       (local.list.length > 0 && normalizedServer.length === 0)
-      || local.updatedAt > snapshot.updatedAt + 1000
+      || (local.list.length > 0 && local.updatedAt > snapshot.updatedAt + 1000)
+      || (localEmptyAuthorized && local.updatedAt > snapshot.updatedAt + 1000)
     );
     if (localIsUnsaved) {
       setRecent(key, kind, normalizedServer, snapshot.sortOrders, snapshot.updatedAt);

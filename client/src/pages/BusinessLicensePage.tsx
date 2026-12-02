@@ -93,6 +93,7 @@ const BusinessLicensePage: React.FC = () => {
   const owner = useDataOwner();
   const storageKey = `business_license_${owner}`;
   const reloadSeq = useRef(0);
+  const salesReloadSeq = useRef(0);
   const { ref: licenseTableRef, scrollY: licenseTableScrollY } = useFillTableHeight<HTMLDivElement>();
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
@@ -201,14 +202,20 @@ const BusinessLicensePage: React.FC = () => {
     try { setInvoiceRecords(JSON.parse(localStorage.getItem(`invoice_record_${owner}`) || '[]')); } catch { setInvoiceRecords([]); }
     try { setShops(JSON.parse(localStorage.getItem(`shop_info_${owner}`) || '[]')); } catch { setShops([]); }
     try { setAccountingCompanies(JSON.parse(localStorage.getItem(acStorageKey) || '[]')); } catch { setAccountingCompanies([]); }
-    // localStorage 只有约 5MB。营业执照含图片时可能无法写入缓存，但服务端副本已落到 IndexedDB。
-    // 页面必须从 IndexedDB 再读一次，否则会出现“Network 已返回 2MB 数据、页面仍显示 0 条”。
-    void readFreshDataset(storageKey).then(raw => {
-      if (seq !== reloadSeq.current || !raw) return;
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setRecords(parsed);
-      } catch { /* 保留已显示结果 */ }
+    // localStorage 只有约 5MB。营业执照/开票数据含图片时可能只落到 IndexedDB 主存，
+    // 这里对页面依赖的全部清单按时间戳补读，避免次日缓存被清理后页面变空。
+    const freshSalesKey = `sales_stats_${owner}`;
+    const keys = [storageKey, `invoice_record_${owner}`, `shop_info_${owner}`, acStorageKey, freshSalesKey];
+    void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then((raws) => {
+      if (seq !== reloadSeq.current) return;
+      const parse = (raw: string | null): any[] => {
+        try { const value = JSON.parse(raw || '[]'); return Array.isArray(value) ? value : []; } catch { return []; }
+      };
+      setRecords(parse(raws[0]));
+      setInvoiceRecords(parse(raws[1]));
+      setShops(parse(raws[2]));
+      setAccountingCompanies(parse(raws[3]).map((v: any) => String(v || '')).filter(Boolean));
+      setSalesRecords(parse(raws[4]));
     }).catch(() => { /* 保留已显示结果 */ });
   }, [storageKey, owner, acStorageKey]);
 
@@ -379,7 +386,15 @@ const BusinessLicensePage: React.FC = () => {
   };
   // 加载销售额数据
   const reloadSales = useCallback(() => {
+    const seq = ++salesReloadSeq.current;
     try { setSalesRecords(JSON.parse(localStorage.getItem(salesKey) || '[]')); } catch { setSalesRecords([]); }
+    void readFreshDataset(salesKey).then(raw => {
+      if (seq !== salesReloadSeq.current) return;
+      try {
+        const value = JSON.parse(raw || '[]');
+        setSalesRecords(Array.isArray(value) ? value : []);
+      } catch { /* 保留同步缓存显示 */ }
+    }).catch(() => { /* 保留同步缓存显示 */ });
   }, [salesKey]);
   useEffect(() => { reloadSales(); }, [reloadSales]);
   useEffect(() => {
@@ -405,6 +420,7 @@ const BusinessLicensePage: React.FC = () => {
   }, [salesSearchShopName, salesSearchShopNo, salesSearchCompanyName, salesSearchMonth, owner, reloadSales]);
 
   const saveSalesRecords = (list: SalesRecord[]) => {
+    reloadSeq.current++;
     const json = JSON.stringify(list);
     safeSetItem(salesKey, json);
     safeSetItem(`${salesKey}_ts`, String(Date.now()));
@@ -726,6 +742,7 @@ const BusinessLicensePage: React.FC = () => {
   }, [salesRecords, selectedMonths]);
 
   const saveRecords = (list: BusinessLicense[]) => {
+    reloadSeq.current++;
     const json = JSON.stringify(list);
     safeSetItem(storageKey, json);
     safeSetItem(`${storageKey}_ts`, String(Date.now()));

@@ -15,7 +15,7 @@ import * as XLSX from 'xlsx';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 
 const { Text, Title } = Typography;
@@ -184,16 +184,17 @@ const ShopProfitPage: React.FC = () => {
   const withdrawKey = `withdrawal_record_${owner}`;
   const rechargeRecordKey = `recharge_record_${owner}`;
   const returnKey = `month_end_return_${owner}`;
+  const licenseKey = `business_license_${owner}`;
   const refreshKeys = useMemo(() => [
     shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey,
-    `business_license_${owner}`,
-  ], [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, owner]);
+    licenseKey,
+  ], [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, licenseKey]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   // 营业执照列表（取公司增值税税率）
-  const licenses = useMemo(() => {
-    try { const arr = JSON.parse(localStorage.getItem(`business_license_${owner}`) || '[]'); return Array.isArray(arr) ? arr : []; } catch { return []; }
-  }, [owner]);
+  const [licenses, setLicenses] = useState<any[]>(() => {
+    try { const arr = JSON.parse(localStorage.getItem(licenseKey) || '[]'); return Array.isArray(arr) ? arr : []; } catch { return []; }
+  });
   // 应交税费 =（实发金额 − 退货金额（收货时间））× 店铺对应公司的增值税税率；公司未设税率时为 0
   const calcTaxPayable = useCallback((r: Partial<ProfitRecord>): number => {
     const shop = shops.find(s => s.key === r.shopId);
@@ -202,6 +203,7 @@ const ShopProfitPage: React.FC = () => {
     return Math.round(((r.realAmount || 0) - (r.refundAmountByConfirm || 0)) * lic.vatRate) / 100;
   }, [shops, licenses]);
   const [records, setRecords] = useState<ProfitRecord[]>([]);
+  const reloadSeqRef = useRef(0);
   const [monthEndRecords, setMonthEndRecords] = useState<MonthEndRecord[]>([]);
   const [shipRecords, setShipRecords] = useState<ShipRecord[]>([]);
   const [withdrawalRecords, setWithdrawalRecords] = useState<WithdrawalRecord[]>([]);
@@ -263,6 +265,7 @@ const ShopProfitPage: React.FC = () => {
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
+    const seq = ++reloadSeqRef.current;
     try { setShops(JSON.parse(localStorage.getItem(shopKey) || '[]')); } catch { setShops([]); }
     try { setRecords(JSON.parse(localStorage.getItem(profitKey) || '[]')); } catch { setRecords([]); }
     try { setMonthEndRecords(JSON.parse(localStorage.getItem(checkKey) || '[]')); } catch { setMonthEndRecords([]); }
@@ -270,7 +273,23 @@ const ShopProfitPage: React.FC = () => {
     try { setWithdrawalRecords(JSON.parse(localStorage.getItem(withdrawKey) || '[]')); } catch { setWithdrawalRecords([]); }
     try { setExtRechargeRecords(JSON.parse(localStorage.getItem(rechargeRecordKey) || '[]')); } catch { setExtRechargeRecords([]); }
     try { setReturnRecords(JSON.parse(localStorage.getItem(returnKey) || '[]')); } catch { setReturnRecords([]); }
-  }, [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey]);
+    try { setLicenses(JSON.parse(localStorage.getItem(licenseKey) || '[]')); } catch { setLicenses([]); }
+    const keys = [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, licenseKey];
+    void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then(raws => {
+      if (seq !== reloadSeqRef.current) return;
+      const parse = (raw: string | null): any[] => {
+        try { const value = JSON.parse(raw || '[]'); return Array.isArray(value) ? value : []; } catch { return []; }
+      };
+      setShops(parse(raws[0]));
+      setRecords(parse(raws[1]));
+      setMonthEndRecords(parse(raws[2]));
+      setShipRecords(parse(raws[3]));
+      setWithdrawalRecords(parse(raws[4]));
+      setExtRechargeRecords(parse(raws[5]));
+      setReturnRecords(parse(raws[6]));
+      setLicenses(parse(raws[7]));
+    }).catch(() => { /* 保留同步缓存显示 */ });
+  }, [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, licenseKey]);
   useEffect(() => { reload(); }, [reload]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧店铺/利润快照整表回写，抹掉别端刚新增的记录
   useEffect(() => {
@@ -287,6 +306,7 @@ const ShopProfitPage: React.FC = () => {
   }, [reload]);
 
   const saveShops = (list: ShopInfo[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(shopKey, json);
     safeSetItem(`${shopKey}_ts`, String(Date.now()));
@@ -295,6 +315,7 @@ const ShopProfitPage: React.FC = () => {
     void flushDatasetUploadAsync(shopKey, json).catch(() => false);
   };
   const saveRecords = (list: ProfitRecord[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(profitKey, json);
     safeSetItem(`${profitKey}_ts`, String(Date.now()));

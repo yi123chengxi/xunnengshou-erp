@@ -181,14 +181,35 @@ describe('businessRecordApi 记录级同步', () => {
     expect(batches.some(body => (body.upserts || []).some((row: any) => row.key === 'p3'))).toBe(false);
   });
 
-  it('本地刚清空但时间戳更新时，会把删除同步到服务端而不是被旧快照复活', async () => {
+  it('本地刚清空但时间戳更新时，只有明确删除授权才把整表删除同步到服务端', async () => {
     snapshotPages.orders = [[{ key: 'o1', orderNo: 'SO-1' }]];
     await api.hydrateBusinessRecord(ORDER_KEY, true);
     localStorage.setItem(ORDER_KEY, '[]');
     localStorage.setItem(`${ORDER_KEY}_ts`, String(Date.now() + 5000));
+    api.authorizeBusinessRecordDeletion(ORDER_KEY, ['o1']);
     const ok = await api.flushBusinessRecordUploadAsync(ORDER_KEY, '[]');
     expect(ok).toBe(true);
     expect(batches.some(body => (body.deletes || []).includes('o1'))).toBe(true);
+    expect(batches.some(body => body.allowBulkDelete === true)).toBe(true);
+  });
+
+  it('新电脑初始空白未获删除授权时，不会上传整表删除，后续水合恢复服务器副本', async () => {
+    snapshotPages.products = [[
+      { key: 'raw-1', productType: '原材料', productCode: 'RAW-1' },
+      { key: 'raw-2', productType: '原材料', productCode: 'RAW-2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    localStorage.setItem(PRODUCT_KEY, '[]');
+    localStorage.setItem(`${PRODUCT_KEY}_ts`, String(Date.now() + 5000));
+
+    const ok = await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, '[]');
+    expect(ok).toBe(false);
+    expect(batches.some(body => (body.deletes || []).includes('raw-1'))).toBe(false);
+    expect(batches.some(body => (body.deletes || []).includes('raw-2'))).toBe(false);
+
+    // 服务器仍有数据时，后续水合必须采用服务器副本，而不是继续显示本机伪空列表。
+    const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['raw-1', 'raw-2']);
   });
 
   it('上传失败保留本地镜像，后续再次 flush 会重试', async () => {

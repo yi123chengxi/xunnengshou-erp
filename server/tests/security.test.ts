@@ -661,6 +661,31 @@ test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写�
   assert.equal(oldRows.some((row: any) => row.key === 'prod-c'), false);
   assert.equal(oldRows.some((row: any) => row.key === 'prod-d'), true);
   assert.equal(oldRows.find((row: any) => row.key === 'prod-a')?.shortName, '商品A-修改');
+
+  const beforeClear = await GET('/api/bizdata/products/snapshot', tokA);
+  const allKeys = beforeClear.json.data.list.map((row: any) => String(row.key));
+  const blockedClear = await POST('/api/bizdata/products/batch', {
+    owner: A,
+    updatedAt: Date.now() + 100,
+    deletes: allKeys,
+  }, tokA);
+  assert.equal(blockedClear.status, 409, '未明确确认的整表清空必须由服务端拒绝');
+  const afterBlocked = await GET('/api/bizdata/products/snapshot', tokA);
+  assert.deepEqual(
+    afterBlocked.json.data.list.map((row: any) => row.key).sort(),
+    allKeys.sort(),
+    '被拒绝的空表提交不得删除任何商品',
+  );
+
+  const confirmedClear = await POST('/api/bizdata/products/batch', {
+    owner: A,
+    updatedAt: Date.now() + 200,
+    deletes: allKeys,
+    allowBulkDelete: true,
+  }, tokA);
+  assert.equal(confirmedClear.status, 200);
+  const afterConfirmed = await GET('/api/bizdata/products/snapshot', tokA);
+  assert.equal(afterConfirmed.json.data.list.length, 0, '页面明确删除最后一条后仍应允许正常清空');
 });
 
 test('21a. MySQL 记录级分页不使用 LIMIT/OFFSET 占位符', () => {

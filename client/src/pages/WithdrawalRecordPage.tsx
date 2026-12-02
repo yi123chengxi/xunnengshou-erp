@@ -20,7 +20,7 @@ import { sendPushNotification, showNativeNotification, isNotificationBlocked, is
 import { showRechargeNotification } from '../utils/rechargeNotification';
 import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
-import { saveDataset } from '../utils/dataStore';
+import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions } from '../utils/accountingBridge';
 import { getSessionOwner } from '../utils/dataOwner';
@@ -157,6 +157,7 @@ const WithdrawalRecordPage: React.FC = () => {
   ], [storageKey, shopKey, bankKey, owner]);
 
   const [records, setRecords] = useState<WithdrawalRecord[]>([]);
+  const reloadSeqRef = React.useRef(0);
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   // 提现记录搜索（双态：输入态绑控件、已应用态供过滤 memo 读取，点查询/回车才生效，与充值记录同构）
@@ -359,6 +360,7 @@ const WithdrawalRecordPage: React.FC = () => {
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
+    const seq = ++reloadSeqRef.current;
     // applyIfChanged：内容相同时保持原引用。同步轮询/窗口聚焦都会跑 reload，
     // 若每次都返回新数组，下游依赖 records/shops 的 effect 会被无意义地反复触发。
     applyIfChanged(setRecords, readList(localStorage.getItem(storageKey)));
@@ -366,6 +368,15 @@ const WithdrawalRecordPage: React.FC = () => {
     applyIfChanged(setBankAccounts, readList(localStorage.getItem(bankKey)));
     applyIfChanged(setRechargeRecords, readList(localStorage.getItem(rechargeKey)));
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
+    // 提现截图可能让整表超过 localStorage 容量；按时间戳补读 IndexedDB，避免次日打开变空。
+    const keys = [storageKey, shopKey, bankKey, rechargeKey];
+    void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then(raws => {
+      if (seq !== reloadSeqRef.current) return;
+      applyIfChanged(setRecords, readList(raws[0]));
+      applyIfChanged(setShops, readList(raws[1]));
+      applyIfChanged(setBankAccounts, readList(raws[2]));
+      applyIfChanged(setRechargeRecords, readList(raws[3]));
+    }).catch(() => { /* 保留同步缓存显示 */ });
   }, [storageKey, shopKey, bankKey, rechargeKey, owner]);
   useEffect(() => { reload(); }, [reload]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧提现记录整表回写，抹掉别端刚新增的记录
@@ -490,6 +501,7 @@ const WithdrawalRecordPage: React.FC = () => {
   }, []);
 
   const saveRecords = (list: WithdrawalRecord[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(storageKey, json);
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
@@ -502,6 +514,7 @@ const WithdrawalRecordPage: React.FC = () => {
   };
 
   const saveRechRecords = (list: RechargeRecord[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(rechargeKey, json);
     safeSetItem(`${rechargeKey}_ts`, String(Date.now()));

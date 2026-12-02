@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, DatePicker,
   Row, Col, Select, Popconfirm, Tag, Image, Checkbox, Upload, Progress, Tooltip,
@@ -15,7 +15,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { getSessionOwner } from '../utils/dataOwner';
@@ -158,6 +158,7 @@ const MonthEndCheckPage: React.FC = () => {
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [records, setRecords] = useState<MonthEndRecord[]>([]);
+  const reloadSeqRef = useRef(0);
   const [shipRecords, setShipRecords] = useState<ShipRecord[]>([]);
   const [returnRecords, setReturnRecords] = useState<ReturnRecord[]>([]);
   const [filterShop, setFilterShop] = useState<string>('');
@@ -316,6 +317,7 @@ const MonthEndCheckPage: React.FC = () => {
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
+    const seq = ++reloadSeqRef.current;
     // applyIfChanged：同步轮询/窗口聚焦都会跑 reload，内容未变时保持原引用，
     // 避免“每次聚焦都产生新数组 → 下游 effect 反复触发 → 陈旧整表回写”抹掉别端新增。
     const parse = (k: string): any[] => { try { const v = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
@@ -324,6 +326,19 @@ const MonthEndCheckPage: React.FC = () => {
     applyIfChanged(setShipRecords, parse(shipKey));
     applyIfChanged(setReturnRecords, parse(returnKey));
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
+    // localStorage 只是小缓存；盘点含图片时经常只有 IndexedDB 主存和服务器有完整记录。
+    // readFreshDataset 会按时间戳选择 LS/IDB 中较新且完整的副本，避免“昨天录入、今天打开为空”。
+    const keys = [shopKey, checkKey, shipKey, returnKey];
+    void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then((raws) => {
+      if (seq !== reloadSeqRef.current) return;
+      const parseFresh = (raw: string | null): any[] => {
+        try { const value = JSON.parse(raw || '[]'); return Array.isArray(value) ? value : []; } catch { return []; }
+      };
+      applyIfChanged(setShops, parseFresh(raws[0]));
+      applyIfChanged(setRecords, parseFresh(raws[1]));
+      applyIfChanged(setShipRecords, parseFresh(raws[2]));
+      applyIfChanged(setReturnRecords, parseFresh(raws[3]));
+    }).catch(() => { /* 保留同步缓存显示 */ });
   }, [shopKey, checkKey, shipKey, returnKey, owner]);
   useEffect(() => { reload(); }, [reload]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧统计整表回写，抹掉别端刚新增的数据
@@ -341,6 +356,7 @@ const MonthEndCheckPage: React.FC = () => {
   }, [reload]);
 
   const saveShipRecords = (list: ShipRecord[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(shipKey, json); safeSetItem(`${shipKey}_ts`, String(Date.now()));
     saveDataset(shipKey, json); setShipRecords(list);
@@ -348,6 +364,7 @@ const MonthEndCheckPage: React.FC = () => {
     broadcastLocalDataChange();
   };
   const saveReturnRecords = (list: ReturnRecord[]) => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(returnKey, json); safeSetItem(`${returnKey}_ts`, String(Date.now()));
     saveDataset(returnKey, json); setReturnRecords(list);
@@ -1072,17 +1089,19 @@ const MonthEndCheckPage: React.FC = () => {
     );
   };
 
-  const saveRecords = (list: MonthEndRecord[]) => {
+  const saveRecords = async (list: MonthEndRecord[]): Promise<boolean> => {
+    reloadSeqRef.current++;
     const json = JSON.stringify(list);
     safeSetItem(checkKey, json);
     safeSetItem(`${checkKey}_ts`, String(Date.now()));
     saveDataset(checkKey, json);
     setRecords(list);
     // 盘点是跨电脑共用数据：保存后立即推送到服务器，在线端由 WebSocket 通知后马上拉取。
-    void flushDatasetUploadAsync(checkKey, json).catch(() => false);
+    const uploaded = await flushDatasetUploadAsync(checkKey, json).catch(() => false);
     // 同文档内其他保活页不会因 localStorage 写入收到 storage 事件，主动广播一下，
     // 否则“本端刚录的盘点记录”要手动切回页面才能看到
     broadcastLocalDataChange();
+    return uploaded;
   };
 
   // ===================== 新增/编辑 =====================
@@ -1122,7 +1141,7 @@ const MonthEndCheckPage: React.FC = () => {
     setEditRecord(updated);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!editRecord) return;
     if (!editRecord.shopId) { message.warning('请选择店铺'); return; }
     if (!editRecord.calcMonth) { message.warning('请选择月份'); return; }
@@ -1144,15 +1163,17 @@ const MonthEndCheckPage: React.FC = () => {
     } else {
       list = records.map(r => r.key === updated.key ? updated : r);
     }
-    saveRecords(list);
+    const uploaded = await saveRecords(list);
     setEditVisible(false);
-    message.success(isCreating ? '盘点记录已创建' : '盘点记录已保存');
+    if (uploaded) message.success(isCreating ? '盘点记录已创建并同步到服务器' : '盘点记录已保存并同步到服务器');
+    else message.warning('盘点记录已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
   };
 
-  const handleDelete = (key: string) => {
+  const handleDelete = async (key: string) => {
     declareShrink(checkKey, [key]);
-    saveRecords(records.filter(r => r.key !== key));
-    message.success('记录已删除');
+    const uploaded = await saveRecords(records.filter(r => r.key !== key));
+    if (uploaded) message.success('记录已删除并同步到服务器');
+    else message.warning('删除已保存在本机，服务器同步暂未成功，系统会自动重试', 6);
   };
 
   // 图片上传处理

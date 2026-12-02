@@ -308,6 +308,14 @@ const ShopListPage: React.FC = () => {
         ? Array.from(new Set<string>(licenses.map((l: any) => String(l.companyName || '').trim()).filter(Boolean)))
         : []);
     } catch { setCompanyNames([]); }
+    // localStorage 被配额清理后，店铺列表仍可能完整保存在 IndexedDB 主存。
+    void readFreshDataset(storageKey).then(raw => {
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setShops(parsed);
+      } catch { /* 保留同步缓存显示 */ }
+    }).catch(() => { /* 保留同步缓存显示 */ });
     const seq = ++licenseReloadSeq.current;
     const applyLicenseNames = (raw: string | null): string[] => {
       if (!raw) return [];

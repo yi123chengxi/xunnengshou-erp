@@ -113,6 +113,7 @@ import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner'
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { commitProductList, reconcileProductListWithServer, buildStoredProductListJson } from '../utils/productListSync';
+import { authorizeBusinessRecordDeletion } from '../utils/businessRecordApi';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
@@ -5480,6 +5481,10 @@ const ModuleChildPage: React.FC = () => {
   // 因此该闸口默认一律拦截：防瞬时空内存态（未加载/异常重建）经自动持久化清空订单存储导致订单占用数抖动归 0
   // 确实需要落空的极端场景（如多单合并后仅剩一单）需显式置 allowEmptyOrdersPersistRef.current = true 后才允许写入
   const allowEmptyOrdersPersistRef = React.useRef(false);
+  // 商品页初始 dataSource 必为空；只有用户明确删除最后一条商品时才允许把这个空数组落盘。
+  const allowEmptyProductPersistRef = React.useRef(false);
+  // 通用列表页（财务/采购/仓库等）同样存在初始空状态；只有用户删到最后一条时才允许空写。
+  const allowEmptyDatasetPersistRef = React.useRef(false);
   React.useEffect(() => {
     const onSyncUpdated = () => setSyncVersion(v => v + 1);
     window.addEventListener('sync-data-updated', onSyncUpdated);
@@ -6306,9 +6311,17 @@ const ModuleChildPage: React.FC = () => {
       // 注意：延迟 1s，给 IndexedDB 异步恢复充足时间，避免误清空
       const timer = setTimeout(async () => {
         if (dataSourceRef.current.length !== 0) return; // 加载后已有数据，跳过
+        const explicitlyEmptyProduct = isProductList && allowEmptyProductPersistRef.current;
+        const explicitlyEmptyDataset = explicitlyEmptyProduct
+          || allowEmptyDatasetPersistRef.current;
+        // 初始空白不能自动写成 "[]"：新电脑尚未完成服务端水合时写空，会覆盖本地主存；
+        // 商品还会被记录级同步解释为删除全部记录。只有用户删除到最后一条才允许空写。
+        if (!explicitlyEmptyDataset) return;
         // 订单键空写门禁：未申报的清空一律不落盘（订单存储被清=订单占用/账单派生全链路失真）
         if (String(sharedDataKey).includes('sales_order-manage') && !allowEmptyOrdersPersistRef.current) return;
         allowEmptyOrdersPersistRef.current = false;
+        allowEmptyProductPersistRef.current = false;
+        allowEmptyDatasetPersistRef.current = false;
         try {
           // 主存仍有行 = 页面数据还在异步恢复（大清单不落本地缓存/服务端回灌中），
           // 此时写空会连同主存一起清空并把空清单上传服务端，一律跳过
@@ -6316,10 +6329,10 @@ const ModuleChildPage: React.FC = () => {
           if (idbRows && typeof idbRows.json === 'string' && idbRows.json !== '' && idbRows.json !== '[]') {
             let n = -1;
             try { const parsed = JSON.parse(idbRows.json); if (Array.isArray(parsed)) n = parsed.length; } catch { /* ignore */ }
-            if (n > 0) return;
+            if (n > 0 && !explicitlyEmptyDataset) return;
           }
           const cur = localStorage.getItem(sharedDataKey);
-          if (cur && cur !== '[]') {
+          if (explicitlyEmptyProduct || (cur && cur !== '[]')) {
             if (safeSetItem(sharedDataKey, '[]')) {
               safeSetItem(`${sharedDataKey}_ts`, String(Date.now()));
             }
@@ -10495,6 +10508,15 @@ const ModuleChildPage: React.FC = () => {
     // 会让另一侧认不出这行是「合法删除」而把它并回写入（账单删掉刷新即复活的根因）
     const delIds = Array.from(new Set([String(record.key || ''), String(record.id || '')].filter(Boolean)));
     if (delIds.length > 0 && isNeverShrinkKey(sharedDataKey)) declareShrink(sharedDataKey, delIds);
+    if (isProductList) {
+      authorizeBusinessRecordDeletion(sharedDataKey, delIds);
+      if (dataSourceRef.current.filter(item => item.key !== record.key).length === 0) {
+        allowEmptyProductPersistRef.current = true;
+      }
+    }
+    if (dataSourceRef.current.filter(item => item.key !== record.key).length === 0) {
+      allowEmptyDatasetPersistRef.current = true;
+    }
     setDataSource(prev => prev.filter(item => item.key !== record.key));
     // 账单明细：删除账单行同时墓碑化关联的存活对账记录（撤回语义），避免采购商平台残留孤儿在途对账
     if (pageConfig?.title === '账单明细') {
@@ -11782,6 +11804,13 @@ const ModuleChildPage: React.FC = () => {
             if (delIds.length > 0 && isNeverShrinkKey(sharedDataKey)) declareShrink(sharedDataKey, delIds);
             // 本地只按勾选行的 key 移除（与表格 rowKey 同口径），申报的 id 只用于服务端删除匹配
             const delKeys = new Set(targets.map((r: any) => String(r?.key ?? '')));
+            if (isProductList) {
+              authorizeBusinessRecordDeletion(sharedDataKey, delIds);
+            }
+            if (dataSourceRef.current.filter(item => !delKeys.has(String(item.key))).length === 0) {
+              allowEmptyDatasetPersistRef.current = true;
+              if (isProductList) allowEmptyProductPersistRef.current = true;
+            }
             setDataSource(prev => prev.filter(item => !delKeys.has(String(item.key))));
             setSelectedRowKeys([]);
             message.success(skipped > 0 ? `已删除 ${targets.length} 条，另有 ${skipped} 条订单生成的账单不可删除` : '批量删除成功');

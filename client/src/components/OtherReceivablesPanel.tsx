@@ -8,6 +8,7 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
+import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import {
@@ -89,6 +90,7 @@ const OtherReceivablesPanel: React.FC = () => {
   const [receiveImageData, setReceiveImageData] = useState<string>('');
   const fileRef = useRef<HTMLInputElement>(null);
   const receiveFileRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
 
   // 图片上传（点击选文件，统一经 imageCompress 压缩一次）
   const handleImageFile = async (
@@ -127,8 +129,15 @@ const OtherReceivablesPanel: React.FC = () => {
   };
 
   const load = useCallback(() => {
+    const seq = ++loadSeqRef.current;
     try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
     try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]')); } catch { setBankAccounts([]); }
+    const bankKey = `pageData_finance_bank-account_${owner}`;
+    void Promise.all([readFreshDataset(storageKey), readFreshDataset(bankKey)]).then(([recordsRaw, banksRaw]) => {
+      if (seq !== loadSeqRef.current) return;
+      try { const value = JSON.parse(recordsRaw || '[]'); setRecords(Array.isArray(value) ? value : []); } catch { /* keep */ }
+      try { const value = JSON.parse(banksRaw || '[]'); setBankAccounts(Array.isArray(value) ? value : []); } catch { /* keep */ }
+    }).catch(() => { /* keep */ });
   }, [storageKey, owner]);
   useEffect(() => { load(); }, [load]);
 
@@ -193,6 +202,7 @@ const OtherReceivablesPanel: React.FC = () => {
   };
 
   const save = (list: ReceivableRec[]) => {
+    loadSeqRef.current++;
     setRecords(list);
     safeSetItem(storageKey, JSON.stringify(list));
   };
