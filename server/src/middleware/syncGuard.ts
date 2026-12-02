@@ -510,6 +510,11 @@ export function filterRegisteredUsersCreations(
     const oldByName = new Map<string, any>();
     // 公司编号 → 占用账号（存量先入表，本批采纳的新行随后入表，因此批内撞号也能拦下）
     const noOwner = new Map<string, string>();
+    // 法律主体识别码 → 主账号（营业执照/纳税人识别码；名称不参与唯一性判断）
+    const taxOwner = new Map<string, string>();
+    const taxIdOf = (row: any): string => String(
+      row?.taxpayerCode || row?.creditCode || row?.unifiedSocialCreditCode || '',
+    ).toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 64);
     try {
       const old = JSON.parse(existingJson || '[]');
       if (Array.isArray(old)) old.forEach((u: any) => {
@@ -517,6 +522,9 @@ export function filterRegisteredUsersCreations(
         oldByName.set(String(u.username), u);
         const no = String(u.companyNo || '').trim();
         if (no && !noOwner.has(no)) noOwner.set(no, String(u.username));
+        const taxId = taxIdOf(u);
+        const isSub = u.isSubAccount === true || !!String(u.parentAccount || '').trim();
+        if (taxId && !isSub && !taxOwner.has(taxId)) taxOwner.set(taxId, String(u.username));
       });
     } catch { /* ignore */ }
     const rejected: { username: string; reason: string }[] = [];
@@ -542,6 +550,19 @@ export function filterRegisteredUsersCreations(
           }
           noOwner.set(no, name);
         }
+        const wantsSub = u.isSubAccount === true || !!String(u.parentAccount || '').trim();
+        const taxId = taxIdOf(u);
+        if (!wantsSub && taxId) {
+          const holder = taxOwner.get(taxId);
+          if (holder && holder !== name) {
+            rejected.push({
+              username: name,
+              reason: `该营业执照/纳税人识别码已属于公司主账号 ${holder}，不能重复创建主账号，请使用子账号`,
+            });
+            return false;
+          }
+          taxOwner.set(taxId, name);
+        }
         return true;
       }
       const inTs = Number(u._createTs) || 0;
@@ -549,6 +570,19 @@ export function filterRegisteredUsersCreations(
       if (inTs && inTs !== oldTs) {
         rejected.push({ username: name, reason: '用户名已存在（可能已被其他租户创建），服务端已拒绝重复创建' });
         return false;
+      }
+      const incomingTaxId = taxIdOf(u);
+      const oldTaxId = taxIdOf(old);
+      if (incomingTaxId && incomingTaxId !== oldTaxId) {
+        const holder = taxOwner.get(incomingTaxId);
+        if (holder && holder !== name) {
+          rejected.push({
+            username: name,
+            reason: `该营业执照/纳税人识别码已属于公司主账号 ${holder}，不能绑定到第二个主账号`,
+          });
+          return false;
+        }
+        taxOwner.set(incomingTaxId, name);
       }
       return true;
     });

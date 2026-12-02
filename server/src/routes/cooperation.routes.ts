@@ -18,7 +18,7 @@
  */
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
-import { verifyJWT } from './auth.routes';
+import { requireDev, verifyJWT } from './auth.routes';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { store } from '../database/store';
 import {
@@ -27,10 +27,56 @@ import {
   listAllCoopApps, upsertCoopApp, deleteCoopApp,
 } from '../database/cooperation-store';
 import { marketOwnerOf } from '../services/market-listings';
+import {
+  backfillOwnerRelationships,
+  dedupeMirrorAgainstRelationships,
+  hasActiveRelationshipBetween,
+  markRelationshipRemoved,
+  organizationConflictReport,
+  relationshipViewsForOwner,
+  upsertRelationshipFromApplication,
+  upsertRelationshipFromBuyer,
+  upsertRelationshipFromSupplier,
+} from '../services/supplier-relationships';
 
 const router = Router();
 
 const actorOf = (req: Request): string => String((req as any).user?.username || '');
+
+/** 公开公司查找只返回展示所需的最小字段，不返回账号、联系人、手机号或权限。 */
+router.get('/public-company', async (req: Request, res: Response) => {
+  try {
+    const companyNo = String(req.query.no || '').trim();
+    if (!companyNo) {
+      res.status(400).json({ code: 400, message: '缺少公司编号' });
+      return;
+    }
+    const registry = await store.getDataset('registeredUsers');
+    let users: any[] = [];
+    try {
+      const parsed = JSON.parse(registry?.dataset_json || '[]');
+      if (Array.isArray(parsed)) users = parsed;
+    } catch { users = []; }
+    const company = users.find((user: any) =>
+      !user?.isSubAccount
+      && String(user?.companyNo || user?.companyShortName || '').trim() === companyNo);
+    if (!company) {
+      res.status(404).json({ code: 404, message: '未找到对应公司' });
+      return;
+    }
+    res.json({
+      code: 200,
+      data: {
+        companyNo,
+        companyName: String(company.companyName || company.company_name || '').trim(),
+        status: String(company.accountStatus || company.status || '').trim(),
+      },
+    });
+  } catch (err: any) {
+    console.error('[cooperation] public-company error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '公司资料读取失败' });
+  }
+});
 
 // ============ 邀约链接服务端签名（P1 加固） ============
 // 旧自包含 base64url token 无签名：拿到公司编号（注册表匿名可读）即可伪造邀约，
@@ -221,6 +267,8 @@ export async function isBoundCounterparty(actorRoot: string, targetRoot: string,
  */
 export async function hasCooperationRelation(rootA: string, rootB: string, idx: CompanyIndex): Promise<boolean> {
   if (!rootA || !rootB || rootA === rootB) return false;
+  // 新主体关系表是业务数据授权首选；旧申请/镜像仅作为未迁移数据的兼容回退。
+  if (await hasActiveRelationshipBetween(rootA, rootB)) return true;
   if (await hasHandshake(rootA, rootB, [], idx)) return true;
   if (await hasHandshake(rootB, rootA, [], idx)) return true;
   if (await isBoundCounterparty(rootA, rootB, idx)) return true;
@@ -293,11 +341,24 @@ async function migrateApps(): Promise<void> {
   }
 }
 
+const relationBackfilled = new Set<string>();
+async function ensureRelationsBackfilled(owner: string): Promise<void> {
+  if (relationBackfilled.has(owner)) return;
+  const result = await backfillOwnerRelationships(owner);
+  relationBackfilled.add(owner);
+  if (result.buyerRows > 0 || result.supplierRows > 0) {
+    console.log(
+      `[cooperation] ${owner} 供应关系收敛：buyer=${result.buyerRows} supplier=${result.supplierRows}`,
+    );
+  }
+}
+
 /** 组装 actor 的权威快照（读前先迁移） */
 async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPurchasers: any[]; applications: any[] }> {
   await migrateSuppliers(owner);
   await migrateBound(owner);
   await migrateApps();
+  await ensureRelationsBackfilled(owner);
   const [sup, bound, apps, idx] = await Promise.all([
     listSupplierDirectory(owner),
     listBoundPurchasers(owner),
@@ -309,7 +370,26 @@ async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPu
   const ownerRoot = rootOfAccount(idx, owner) || owner;
   const applications = rowsToRecords(apps).filter((a: any) =>
     rootOfAccount(idx, a?.purchaserUsername) === ownerRoot || rootOfAccount(idx, a?.supplierUsername) === ownerRoot);
-  return { suppliers: rowsToRecords(sup), boundPurchasers: rowsToRecords(bound), applications };
+  const canonical = await relationshipViewsForOwner(owner, true);
+  const legacySuppliers = dedupeMirrorAgainstRelationships(
+    rowsToRecords(sup),
+    'buyer',
+    canonical.suppliers,
+  );
+  const legacyBound = dedupeMirrorAgainstRelationships(
+    rowsToRecords(bound),
+    'supplier',
+    canonical.boundPurchasers,
+  );
+  return {
+    suppliers: [...canonical.suppliers, ...legacySuppliers]
+      .filter((row: any) => row?._relationHidden !== true)
+      .map(({ _relationHidden, ...row }: any) => row),
+    boundPurchasers: [...canonical.boundPurchasers, ...legacyBound]
+      .filter((row: any) => row?._relationHidden !== true)
+      .map(({ _relationHidden, ...row }: any) => row),
+    applications,
+  };
 }
 
 /** GET /api/cooperation/snapshot —— 拉取本人供应商目录 + 已绑定采购商 + 本租户相关合作申请（首访自动迁移旧键） */
@@ -320,6 +400,41 @@ router.get('/snapshot', verifyJWT, async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[cooperation] snapshot error:', err?.message || err);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/**
+ * GET /api/cooperation/relationships
+ * 新页面应优先使用主体 ID 关系视图；旧页面仍通过 /snapshot 使用兼容镜像字段。
+ */
+router.get('/relationships', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const owner = await marketOwnerOf(actorOf(req));
+    await migrateSuppliers(owner);
+    await migrateBound(owner);
+    await ensureRelationsBackfilled(owner);
+    const view = await relationshipViewsForOwner(owner);
+    res.json({
+      code: 200,
+      data: {
+        tenantId: view.tenantId,
+        asBuyer: view.suppliers,
+        asSupplier: view.boundPurchasers,
+      },
+    });
+  } catch (err: any) {
+    console.error('[cooperation] relationships error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '供应关系读取失败' });
+  }
+});
+
+/** GET /api/cooperation/organization-conflicts — 开发者核对历史重复主账号。 */
+router.get('/organization-conflicts', verifyJWT, requireDev, async (_req: Request, res: Response) => {
+  try {
+    res.json({ code: 200, data: await organizationConflictReport() });
+  } catch (err: any) {
+    console.error('[cooperation] organization-conflicts error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '公司主体冲突读取失败' });
   }
 });
 
@@ -378,6 +493,10 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       const own = target === owner;
       const rows: any[] = Array.isArray(sd.rows) ? sd.rows : [];
       const removed: string[] = Array.isArray(sd.removedKeys) ? sd.removedKeys.map((k: any) => String(k)) : [];
+      const existingRecords = rowsToRecords(await listSupplierDirectory(target));
+      const existingByKey = new Map(
+        existingRecords.map((record: any) => [String(record?.id || record?.key || ''), record]),
+      );
       const ts = Date.now();
       let i = 0;
       let targetRoot = '';
@@ -390,7 +509,7 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
         handshake = await hasHandshake(targetRoot, actorRoot, incomingApps, idx);
         // 对方目录里已存在的「指向我的行」：允许无申请更新（镜像补全/状态收敛/存量历史数据）
         acceptedRefs = new Set(
-          rowsToRecords(await listSupplierDirectory(target))
+          existingRecords
             .map((r: any) => rootOfAccount(idx, r?.supplierUsername))
             .filter(Boolean)
         );
@@ -428,9 +547,17 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
             continue;
           }
         }
+        await upsertRelationshipFromBuyer(target, r, ts + i);
         await upsertSupplierDirectoryRow(target, key, JSON.stringify(r), ts + (i++));
       }
-      if (own) { for (const k of removed) { if (k) await deleteSupplierDirectoryRow(target, k); } }
+      if (own) {
+        for (const k of removed) {
+          if (!k) continue;
+          const existing = existingByKey.get(k);
+          if (existing) await markRelationshipRemoved(target, 'buyer', existing, ts + i);
+          await deleteSupplierDirectoryRow(target, k);
+        }
+      }
     }
 
     // ---- bound_purchasers ----
@@ -441,6 +568,10 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       const own = target === owner;
       const rows: any[] = Array.isArray(bp.rows) ? bp.rows : [];
       const removed: string[] = Array.isArray(bp.removedKeys) ? bp.removedKeys.map((k: any) => String(k)) : [];
+      const existingRecords = rowsToRecords(await listBoundPurchasers(target));
+      const existingByKey = new Map(
+        existingRecords.map((record: any) => [String(record?.key || record?.id || ''), record]),
+      );
       const ts = Date.now();
       let i = 0;
       let targetRoot = '';
@@ -452,7 +583,7 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
         targetNo = idx.noOf.get(targetRoot) || '';
         handshake = await hasHandshake(actorRoot, targetRoot, incomingApps, idx);
         acceptedRefs = new Set(
-          rowsToRecords(await listBoundPurchasers(target))
+          existingRecords
             .map((r: any) => rootOfAccount(idx, r?.purchaserUsername))
             .filter(Boolean)
         );
@@ -488,9 +619,17 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
             continue;
           }
         }
+        await upsertRelationshipFromSupplier(target, r, ts + i);
         await upsertBoundPurchaserRow(target, key, JSON.stringify(r), ts + (i++));
       }
-      if (own) { for (const k of removed) { if (k) await deleteBoundPurchaserRow(target, k); } }
+      if (own) {
+        for (const k of removed) {
+          if (!k) continue;
+          const existing = existingByKey.get(k);
+          if (existing) await markRelationshipRemoved(target, 'supplier', existing, ts + i);
+          await deleteBoundPurchaserRow(target, k);
+        }
+      }
     }
 
     // ---- cooperation_apps（全局共享）：加归属门禁，防任意登录者自造握手凭证 ----
@@ -545,6 +684,7 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
         // 记录首创主体，供后续 approved 归属判定
         rec._creatorRoot = creator || actorRoot;
         await upsertCoopApp(key, String(r.purchaserUsername || ''), String(r.supplierUsername || ''), status, JSON.stringify(rec), ts + (i++));
+        await upsertRelationshipFromApplication(rec, ts + i);
       }
       for (const k of removed) {
         if (!k) continue;

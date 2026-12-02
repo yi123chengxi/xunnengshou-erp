@@ -18,6 +18,7 @@
  */
 import { STORE_DRIVER } from './store';
 import * as s from './sqlite';
+import sqliteDb from './sqlite';
 import pool from './init';
 
 export interface OwnerRow {
@@ -65,7 +66,7 @@ const MYSQL_DDL = [
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='合作申请（服务端权威真表，按双方账号作用域读）'`,
 ];
 
-async function ensureTables(): Promise<void> {
+export async function ensureCooperationTables(): Promise<void> {
   try {
     if (STORE_DRIVER === 'mysql') {
       for (const ddl of MYSQL_DDL) await pool.execute(ddl);
@@ -75,7 +76,7 @@ async function ensureTables(): Promise<void> {
     console.error('[cooperation-store] 建表失败:', err?.message || err);
   }
 }
-void ensureTables();
+void ensureCooperationTables();
 
 async function q(sql: string, params: any[] = []): Promise<any[]> {
   const [rows] = await pool.execute(sql, params);
@@ -100,6 +101,16 @@ export async function listSupplierDirectoryKeys(owner: string): Promise<string[]
     return rows.map(r => String(r.rec_key));
   }
   return (s.stmtSupDirKeys.all(owner) as any[]).map(r => String(r.rec_key));
+}
+
+export async function listSupplierDirectoryOwners(): Promise<string[]> {
+  if (STORE_DRIVER === 'mysql') {
+    const rows = await q('SELECT DISTINCT owner FROM supplier_directory');
+    return rows.map(row => String(row.owner || '')).filter(Boolean);
+  }
+  return (sqliteDb.prepare('SELECT DISTINCT owner FROM supplier_directory').all() as any[])
+    .map(row => String(row.owner || ''))
+    .filter(Boolean);
 }
 
 export async function upsertSupplierDirectoryRow(owner: string, recKey: string, recordJson: string, updatedAt: number): Promise<void> {
@@ -136,6 +147,16 @@ export async function listBoundPurchaserKeys(owner: string): Promise<string[]> {
     return rows.map(r => String(r.rec_key));
   }
   return (s.stmtBoundPurchKeys.all(owner) as any[]).map(r => String(r.rec_key));
+}
+
+export async function listBoundPurchaserOwners(): Promise<string[]> {
+  if (STORE_DRIVER === 'mysql') {
+    const rows = await q('SELECT DISTINCT owner FROM bound_purchasers');
+    return rows.map(row => String(row.owner || '')).filter(Boolean);
+  }
+  return (sqliteDb.prepare('SELECT DISTINCT owner FROM bound_purchasers').all() as any[])
+    .map(row => String(row.owner || ''))
+    .filter(Boolean);
 }
 
 export async function upsertBoundPurchaserRow(owner: string, recKey: string, recordJson: string, updatedAt: number): Promise<void> {

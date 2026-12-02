@@ -11,6 +11,7 @@ test('租户身份回填：主账号与子账号共享 tenant_id，不同公司�
       role: 'supplier',
       companyNo: 'COMPANY-A',
       companyName: '甲公司',
+      taxpayerCode: '91330000-TEST-A',
       status: '正常',
     },
     {
@@ -44,6 +45,7 @@ test('租户身份回填：主账号与子账号共享 tenant_id，不同公司�
   assert.equal(sub.isOwner, false);
   assert.notEqual(main.tenantId, other.tenantId);
   assert.equal(main.companyNo, 'COMPANY-A');
+  assert.equal(main.taxId, '91330000TESTA');
   assert.equal(sub.username, 'subfinance01');
 
   const second = await refreshTenantIdentities();

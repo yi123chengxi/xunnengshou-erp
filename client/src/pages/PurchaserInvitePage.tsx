@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Button, Card, Descriptions, Result, Space, Typography } from 'antd';
 import { LinkOutlined, ShopOutlined } from '@ant-design/icons';
 import {
-  decodeInviteToken, savePendingInvite, resolveUserByCompanyNo, verifyInviteToken,
+  decodeInviteToken, savePendingInvite, fetchPublicCompanyProfile, verifyInviteToken,
 } from '../utils/cooperationInvite';
 import { INVITE_REGISTRY_KEY, findInviteRecord, rememberActiveInviteCode } from '../utils/inviteRegistry';
 import { mergeDatasetFromServer } from '../utils/serverSync';
@@ -20,7 +20,7 @@ const PurchaserInvitePage: React.FC = () => {
   const { token } = useParams<{ token: string }>();
   const navigate = useNavigate();
   const payload = useMemo(() => decodeInviteToken(token || ''), [token]);
-  const supplier = useMemo(() => (payload ? resolveUserByCompanyNo(payload.no) : null), [payload]);
+  const [supplier, setSupplier] = useState<{ companyName: string; companyNo: string; status: string } | null>(null);
   const logged = !!localStorage.getItem('username');
   // 一次性邀约链接失效态：登记簿中该邀约码已被使用（同意/拒绝）
   const [expired, setExpired] = useState(false);
@@ -31,6 +31,8 @@ const PurchaserInvitePage: React.FC = () => {
     if (!payload) return;
     let alive = true;
     (async () => {
+      const publicCompany = await fetchPublicCompanyProfile(payload.no).catch(() => null);
+      if (alive) setSupplier(publicCompany);
       const sigOk = await verifyInviteToken(token || '');
       if (!alive) return;
       if (!sigOk) { setInvalid(true); return; }
@@ -80,7 +82,6 @@ const PurchaserInvitePage: React.FC = () => {
   // 已登录：跳转供应商列表页受理（弹窗在该页显示）
   if (logged) return null;
 
-  const address = supplier ? [supplier.province, supplier.city, supplier.district, supplier.addressDetail || supplier.businessAddress].filter(Boolean).join('') : '';
   return (
     <div style={{ minHeight: '100vh', background: 'linear-gradient(135deg, #1e4a7e 0%, #2d6bc4 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
       <Card style={{ width: 560, borderRadius: 12 }} bordered={false}>
@@ -93,9 +94,6 @@ const PurchaserInvitePage: React.FC = () => {
           <Descriptions column={1} bordered size="small">
             <Descriptions.Item label="公司名称">{supplier?.companyName || '（未找到对应注册账号）'}</Descriptions.Item>
             <Descriptions.Item label="公司编号">{payload.no}</Descriptions.Item>
-            <Descriptions.Item label="联系人">{supplier?.contactPerson || '-'}</Descriptions.Item>
-            <Descriptions.Item label="联系电话">{supplier?.phone || '-'}</Descriptions.Item>
-            {address && <Descriptions.Item label="公司地址">{address}</Descriptions.Item>}
             {payload.bind === 1 && (
               <Descriptions.Item label="合作负责人">合作建立后绑定供应商负责人「{payload.salesmanName || payload.salesman}」</Descriptions.Item>
             )}

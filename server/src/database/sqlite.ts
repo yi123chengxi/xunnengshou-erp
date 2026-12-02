@@ -69,6 +69,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     root_username TEXT NOT NULL UNIQUE,
     company_no TEXT NOT NULL DEFAULT '',
+    tax_id TEXT NOT NULL DEFAULT '',
     company_name TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
     created_at INTEGER NOT NULL,
@@ -339,6 +340,8 @@ db.exec(`
 `);
 
 // 兼容旧库：企业认证表增量列（法人身份证号 / 最近刷脸 CertifyId / 最近变更认证时间）
+try { db.exec("ALTER TABLE erp_tenants ADD COLUMN tax_id TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
+try { db.exec('CREATE INDEX IF NOT EXISTS idx_erp_tenants_tax_id ON erp_tenants(tax_id)'); } catch { /* ignore */ }
 try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN id_card TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
 try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN face_certify_id TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
 try { db.exec("ALTER TABLE enterprise_cert ADD COLUMN last_change_at TEXT NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
@@ -424,6 +427,7 @@ export const stmtGetTenantIdentity: Statement = db.prepare(`
     t.id AS tenant_id,
     t.company_name AS tenant_name,
     t.company_no,
+    t.tax_id,
     t.root_username,
     u.id AS user_id,
     u.username,
@@ -444,6 +448,7 @@ export const stmtListTenantIdentities: Statement = db.prepare(`
     t.id AS tenant_id,
     t.company_name AS tenant_name,
     t.company_no,
+    t.tax_id,
     t.root_username,
     u.id AS user_id,
     u.username,
@@ -458,11 +463,12 @@ export const stmtListTenantIdentities: Statement = db.prepare(`
   ORDER BY t.id, m.is_owner DESC, u.username
 `);
 const stmtUpsertErpTenant: Statement = db.prepare(`
-  INSERT INTO erp_tenants (id, root_username, company_no, company_name, status, created_at, updated_at)
-  VALUES (?, ?, ?, ?, 'active', ?, ?)
+  INSERT INTO erp_tenants (id, root_username, company_no, tax_id, company_name, status, created_at, updated_at)
+  VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
   ON CONFLICT(id) DO UPDATE SET
     root_username = excluded.root_username,
     company_no = excluded.company_no,
+    tax_id = excluded.tax_id,
     company_name = excluded.company_name,
     updated_at = excluded.updated_at
 `);
@@ -492,6 +498,7 @@ const writeTenantIdentityBatchTx = db.transaction((identities: TenantIdentity[])
       identity.tenantId,
       identity.rootUsername,
       identity.companyNo,
+      identity.taxId,
       identity.tenantName,
       identity.updatedAt,
       identity.updatedAt,

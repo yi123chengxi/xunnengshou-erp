@@ -28,6 +28,7 @@ function mapTenantIdentity(row: any): TenantIdentity {
     tenantId: String(row.tenant_id || ''),
     tenantName: String(row.tenant_name || ''),
     companyNo: String(row.company_no || ''),
+    taxId: String(row.tax_id || ''),
     rootUsername: String(row.root_username || ''),
     userId: String(row.user_id || ''),
     membershipId: String(row.membership_id || ''),
@@ -56,6 +57,7 @@ export const mysqlDriver: StoreDriver = {
             id VARCHAR(64) NOT NULL PRIMARY KEY,
             root_username VARCHAR(191) NOT NULL UNIQUE,
             company_no VARCHAR(64) NOT NULL DEFAULT '',
+            tax_id VARCHAR(64) NOT NULL DEFAULT '',
             company_name VARCHAR(255) NOT NULL DEFAULT '',
             status VARCHAR(32) NOT NULL DEFAULT 'active',
             created_at BIGINT NOT NULL,
@@ -87,6 +89,8 @@ export const mysqlDriver: StoreDriver = {
             INDEX idx_erp_membership_user (user_id)
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         `);
+        try { await q("ALTER TABLE erp_tenants ADD COLUMN tax_id VARCHAR(64) NOT NULL DEFAULT ''"); } catch { /* 已存在 */ }
+        try { await q('CREATE INDEX idx_erp_tenants_tax_id ON erp_tenants(tax_id)'); } catch { /* 已存在 */ }
         tenantIdentitySchemaReady = true;
       })();
     }
@@ -99,7 +103,7 @@ export const mysqlDriver: StoreDriver = {
   async getTenantIdentity(username) {
     await this.ensureTenantIdentitySchema();
     const rows = await q(`
-      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.root_username,
+      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.tax_id, t.root_username,
              u.id AS user_id, u.username, u.role, m.id AS membership_id, m.is_owner, m.status,
              GREATEST(t.updated_at, u.updated_at, m.updated_at) AS updated_at
       FROM erp_memberships m
@@ -114,7 +118,7 @@ export const mysqlDriver: StoreDriver = {
   async listTenantIdentities() {
     await this.ensureTenantIdentitySchema();
     const rows = await q(`
-      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.root_username,
+      SELECT t.id AS tenant_id, t.company_name AS tenant_name, t.company_no, t.tax_id, t.root_username,
              u.id AS user_id, u.username, u.role, m.id AS membership_id, m.is_owner, m.status,
              GREATEST(t.updated_at, u.updated_at, m.updated_at) AS updated_at
       FROM erp_memberships m
@@ -132,11 +136,11 @@ export const mysqlDriver: StoreDriver = {
       await conn.beginTransaction();
       for (const identity of identities) {
         await conn.execute(
-          `INSERT INTO erp_tenants (id, root_username, company_no, company_name, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'active', ?, ?)
+          `INSERT INTO erp_tenants (id, root_username, company_no, tax_id, company_name, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
            ON DUPLICATE KEY UPDATE root_username = VALUES(root_username), company_no = VALUES(company_no),
-             company_name = VALUES(company_name), updated_at = VALUES(updated_at)`,
-          [identity.tenantId, identity.rootUsername, identity.companyNo, identity.tenantName, identity.updatedAt, identity.updatedAt],
+             tax_id = VALUES(tax_id), company_name = VALUES(company_name), updated_at = VALUES(updated_at)`,
+          [identity.tenantId, identity.rootUsername, identity.companyNo, identity.taxId, identity.tenantName, identity.updatedAt, identity.updatedAt],
         );
         await conn.execute(
           `INSERT INTO erp_users (id, username, role, status, created_at, updated_at)

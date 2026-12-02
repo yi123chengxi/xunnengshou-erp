@@ -1014,6 +1014,11 @@ const Auth: React.FC = () => {
             if (verdict.token) {
               try { localStorage.setItem('token', verdict.token); } catch { /* ignore */ }
             }
+            try {
+              if (verdict.user?.tenantId) localStorage.setItem('tenantId', String(verdict.user.tenantId));
+              if (verdict.user?.userId) localStorage.setItem('userId', String(verdict.user.userId));
+              if (verdict.user?.membershipId) localStorage.setItem('membershipId', String(verdict.user.membershipId));
+            } catch { /* ignore */ }
           }
         }
 
@@ -1039,6 +1044,9 @@ const Auth: React.FC = () => {
             parentAccount: '',
             roles: [],
             needsPasswordChange: false,
+              tenantId: serverUser.tenantId || '',
+              userId: serverUser.userId || '',
+              membershipId: serverUser.membershipId || '',
           };
           userSource = 'mock';
           // 确保 mock 用户也在 registeredUsers 中，以便 getUserInfo 能正确显示公司名

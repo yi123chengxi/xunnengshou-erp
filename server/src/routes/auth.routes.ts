@@ -409,7 +409,24 @@ router.post('/login', async (req: Request, res: Response) => {
       getTenantIdentity(u.username).catch(() => null),
     ]);
     const token = signToken(u.username, u.role, owner, tv, identity);
-    res.json({ code: 200, data: { token, user: u }, message: '登录成功' });
+    res.json({
+      code: 200,
+      data: {
+        token,
+        user: {
+          ...u,
+          ...(identity ? {
+            tenantId: identity.tenantId,
+            userId: identity.userId,
+            membershipId: identity.membershipId,
+            isOwner: identity.isOwner,
+            companyNo: identity.companyNo,
+            companyName: identity.tenantName,
+          } : {}),
+        },
+      },
+      message: '登录成功',
+    });
     return;
   } catch (err: any) {
     console.error('[auth] login error:', err.message);

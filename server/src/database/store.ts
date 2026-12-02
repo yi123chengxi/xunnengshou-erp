@@ -24,6 +24,8 @@ export interface TenantIdentity {
   tenantId: string;
   tenantName: string;
   companyNo: string;
+  /** 营业执照/纳税人识别码等法律身份；名称为空时不能靠公司名称判断同一主体。 */
+  taxId: string;
   rootUsername: string;
   userId: string;
   membershipId: string;

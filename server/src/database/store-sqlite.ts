@@ -9,6 +9,7 @@ function mapTenantIdentity(row: any): TenantIdentity {
     tenantId: String(row.tenant_id || ''),
     tenantName: String(row.tenant_name || ''),
     companyNo: String(row.company_no || ''),
+    taxId: String(row.tax_id || ''),
     rootUsername: String(row.root_username || ''),
     userId: String(row.user_id || ''),
     membershipId: String(row.membership_id || ''),

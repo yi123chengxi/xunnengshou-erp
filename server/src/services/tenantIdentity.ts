@@ -22,6 +22,7 @@ interface RegistryProfile {
   role: string;
   status: string;
   companyNo: string;
+  taxId: string;
   companyName: string;
   parentAccount: string;
   isSubAccount: boolean;
@@ -41,6 +42,8 @@ const identityCache = new Map<string, { value: TenantIdentity | null; expiresAt:
 const text = (value: unknown): string => String(value == null ? '' : value).trim();
 const clipped = (value: unknown, max: number): string => text(value).slice(0, max);
 const newId = (prefix: string): string => `${prefix}_${crypto.randomUUID()}`;
+const normalizeTaxId = (value: unknown): string =>
+  text(value).toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 64);
 
 function normalizeStatus(profile: RegistryProfile): string {
   const raw = text(profile.status).toLowerCase();
@@ -52,8 +55,9 @@ function normalizeStatus(profile: RegistryProfile): string {
 function mergeProfile(target: RegistryProfile, source: Partial<RegistryProfile>): void {
   if (text(source.role)) target.role = text(source.role);
   if (text(source.status)) target.status = text(source.status);
-  if (text(source.companyNo)) target.companyNo = text(source.companyNo);
-  if (text(source.companyName)) target.companyName = text(source.companyName);
+  if (!target.companyNo && text(source.companyNo)) target.companyNo = text(source.companyNo);
+  if (!target.taxId && text(source.taxId)) target.taxId = normalizeTaxId(source.taxId);
+  if (!target.companyName && text(source.companyName)) target.companyName = text(source.companyName);
   if (text(source.parentAccount)) target.parentAccount = text(source.parentAccount);
   if (source.isSubAccount === true) target.isSubAccount = true;
 }
@@ -77,6 +81,7 @@ async function loadProfiles(): Promise<{
           role: text(raw?.role),
           status: text(raw?.accountStatus || raw?.status),
           companyNo: text(raw?.companyNo || raw?.companyShortName),
+          taxId: normalizeTaxId(raw?.taxpayerCode || raw?.creditCode || raw?.unifiedSocialCreditCode),
           companyName: text(raw?.companyName || raw?.company_name),
           parentAccount: text(raw?.parentAccount),
           isSubAccount: raw?.isSubAccount === true,
@@ -99,6 +104,7 @@ async function loadProfiles(): Promise<{
           role: text(raw?.role),
           status: text(raw?.status),
           companyNo: '',
+          taxId: '',
           companyName: text(raw?.company_name),
           parentAccount: '',
           isSubAccount: false,
@@ -129,6 +135,7 @@ async function loadProfiles(): Promise<{
       role: '',
       status: 'active',
       companyNo: '',
+      taxId: '',
       companyName: '',
       parentAccount: '',
       isSubAccount: false,
@@ -203,6 +210,7 @@ async function buildTenantIdentities(): Promise<{
       tenantId,
       tenantName: clipped(rootProfile?.companyName || oldTenant?.tenantName, 255),
       companyNo: clipped(rootProfile?.companyNo || oldTenant?.companyNo, 64),
+      taxId: clipped(rootProfile?.taxId || oldTenant?.taxId, 64),
       rootUsername: clipped(rootUsername, 191),
       userId: oldUser?.userId || newId('usr'),
       membershipId: oldUser?.tenantId === tenantId ? oldUser.membershipId : newId('mem'),

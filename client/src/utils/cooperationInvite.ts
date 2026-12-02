@@ -104,6 +104,32 @@ export const resolveUserByCompanyNo = (no: string): any | null => {
   return hits.find((u: any) => u.username === root) || hits[0];
 };
 
+/** 公开邀约页只取最小公司资料；不得把 registeredUsers 全量账号表暴露给匿名访客。 */
+export async function fetchPublicCompanyProfile(companyNo: string): Promise<{
+  companyNo: string;
+  companyName: string;
+  status: string;
+} | null> {
+  const no = String(companyNo || '').trim();
+  if (!no) return null;
+  try {
+    const res = await fetch(
+      `${API_BASE}/cooperation/public-company?no=${encodeURIComponent(no)}`,
+      { cache: 'no-store' },
+    );
+    if (!res.ok) return null;
+    const body = await res.json();
+    if (body?.code !== 200 || !body?.data) return null;
+    return {
+      companyNo: String(body.data.companyNo || no),
+      companyName: String(body.data.companyName || ''),
+      status: String(body.data.status || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
 // ========== 待受理邀约（落地页写入 → 供应商列表页弹窗读取）==========
 export const savePendingInvite = (p: CooperationInvitePayload, rawToken?: string): void => {
   // 一并保存服务端签名的原始 token：受理时随合作申请回传服务端验签，杜绝凭客户端字段自造 approved 握手
