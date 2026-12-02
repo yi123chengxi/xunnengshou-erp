@@ -24,6 +24,7 @@ import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions } from '../utils/accountingBridge';
 import { getSessionOwner } from '../utils/dataOwner';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -299,12 +300,8 @@ const WithdrawalRecordPage: React.FC = () => {
   }, [shops]);
   // 银行账号选项（从银行账户数据中提取）
   const bankAccountOptions = useMemo(() => {
-    return bankAccounts
-      .filter((b: any) => b.bankAccountNo)
-      .map((b: any) => ({
-        label: `${b.name || ''} ${b.bankAccountNo}`,
-        value: b.bankAccountNo,
-      }));
+    const usable = bankAccounts.filter((bank: any) => bank.bankAccountNo);
+    return buildBankAccountOptions(usable, bank => String(bank.bankAccountNo || ''));
   }, [bankAccounts]);
   const RECH_ALL_FIELDS = [
     { key: 'shopName', label: '店铺名称', width: 140 }, { key: 'shopCode', label: '店铺编码', width: 120 },
@@ -1285,15 +1282,7 @@ const WithdrawalRecordPage: React.FC = () => {
 
   // ===================== 银行账户选择 =====================
   const bankOptions = useMemo(() => {
-    return bankAccounts.map(b => {
-      const last4 = b.bankAccountNo ? '****' + String(b.bankAccountNo).slice(-4) : '';
-      const branch = b.branchName ? `（${b.branchName}）` : '';
-      return {
-        value: b.key,
-        // 银行账户历史数据可能没有 bankName：直接模板拼接会把字面 "undefined" 暴露在下拉里
-        label: `${b.name}${b.bankName ? ` - ${b.bankName}${branch}` : ''}${last4 ? ` ${last4}` : ''}`,
-      };
-    });
+    return buildBankAccountOptions(bankAccounts, bank => String(bank.key || ''));
   }, [bankAccounts]);
 
   const handleBankSelect = useCallback((bankKey: string) => {
@@ -1418,7 +1407,7 @@ const WithdrawalRecordPage: React.FC = () => {
           <Col xs={12} sm={6} md={4} lg={3}>
             <Select placeholder="银行账户" allowClear showSearch style={{ width: '100%' }} value={wdSearch.bankAccountNo || undefined}
               onChange={v => setWdSearch(p => ({ ...p, bankAccountNo: v || '' }))}
-              options={bankAccountOptions} filterOption={(input, option) => String(option?.label || '').toLowerCase().includes(input.toLowerCase())} />
+              options={bankAccountOptions} filterOption={filterBankAccountOption} />
           </Col>
           <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="操作人" allowClear value={wdSearch.operator} onChange={e => setWdSearch(p => ({ ...p, operator: e.target.value }))} onPressEnter={handleWdSearchApply} /></Col>
           <Col xs={12} sm={8} md={6} lg={4}>
@@ -1544,9 +1533,7 @@ const WithdrawalRecordPage: React.FC = () => {
               onChange={handleBankSelect}
               options={bankOptions}
               showSearch
-              filterOption={(input, option) =>
-                (option?.label || '').toLowerCase().includes(input.toLowerCase())
-              }
+              filterOption={filterBankAccountOption}
               notFoundContent={<Text type="secondary">暂无银行账户，请先在"银行账户"中添加</Text>}
             />
           </div>
@@ -1663,7 +1650,7 @@ const WithdrawalRecordPage: React.FC = () => {
             <Select placeholder="所属平台" allowClear showSearch style={{ width: '100%' }} value={rechSearch.platform || undefined} onChange={v => setRechSearch(p => ({ ...p, platform: v || '' }))} options={platformOptions} filterOption={(input, option) => String(option?.label || '').toLowerCase().includes(input.toLowerCase())} />
           </Col>
           <Col xs={12} sm={6} md={4} lg={3}>
-            <Select placeholder="银行账号" allowClear showSearch style={{ width: '100%' }} value={rechSearch.bankAccountNo || undefined} onChange={v => setRechSearch(p => ({ ...p, bankAccountNo: v || '' }))} options={bankAccountOptions} filterOption={(input, option) => String(option?.label || '').toLowerCase().includes(input.toLowerCase())} />
+            <Select placeholder="银行账号" allowClear showSearch style={{ width: '100%' }} value={rechSearch.bankAccountNo || undefined} onChange={v => setRechSearch(p => ({ ...p, bankAccountNo: v || '' }))} options={bankAccountOptions} filterOption={filterBankAccountOption} />
           </Col>
           <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="申请人" allowClear value={rechSearch.applicant} onChange={e => setRechSearch(p => ({ ...p, applicant: e.target.value }))} onPressEnter={handleRechSearchApply} /></Col>
           <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="操作人" allowClear value={rechSearch.operator} onChange={e => setRechSearch(p => ({ ...p, operator: e.target.value }))} onPressEnter={handleRechSearchApply} /></Col>
@@ -1903,7 +1890,7 @@ const WithdrawalRecordPage: React.FC = () => {
               <Text style={{ display: 'block', marginBottom: 4 }}>选择付款银行账户 <Text type="danger">*</Text></Text>
               <Select value={payBankKey || undefined} onChange={v => setPayBankKey(v)} style={{ width: '100%' }}
                 options={bankOptions} placeholder="选择银行账户" showSearch
-                filterOption={(input, option) => (option?.label || '').toLowerCase().includes(input.toLowerCase())} />
+                filterOption={filterBankAccountOption} />
             </div>
             {acctMode && (<>
               <Row gutter={12} style={{ marginTop: 16 }}>

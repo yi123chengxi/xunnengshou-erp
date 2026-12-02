@@ -21,6 +21,8 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
+import { fetchAnalyticsSources } from '../utils/analyticsApi';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -176,6 +178,7 @@ interface PaymentBatch {
 /** 报销管理页面：申请→审核→支付全流程 */
 const ReimbursementPage: React.FC = () => {
   const [records, setRecords] = useState<ReimbursementRecord[]>([]);
+  const [analyticsServerRecords, setAnalyticsServerRecords] = useState<ReimbursementRecord[]>([]);
   const [payments, setPayments] = useState<PaymentBatch[]>([]);
   const [activeTab, setActiveTab] = useState('my');
   const [searchInput, setSearchInput] = useState('');
@@ -328,6 +331,12 @@ const ReimbursementPage: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [load]);
+  useEffect(() => {
+    if (activeTab !== 'analytics') return;
+    void fetchAnalyticsSources<{ reimbursements: ReimbursementRecord[] }>(['reimbursements'])
+      .then(data => setAnalyticsServerRecords(data.reimbursements || []))
+      .catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, [activeTab]);
 
   // 计算表格体滚动高度：使横向滚动条固定在窗口底部
   const calcTableScrollY = useCallback(() => {
@@ -446,15 +455,10 @@ const ReimbursementPage: React.FC = () => {
   useEffect(() => { loadBankAccounts(); loadReceivingAccounts(); }, [loadBankAccounts, loadReceivingAccounts]);
 
   // 银行账户下拉
-  const bankAccountOptions = useMemo(() => bankAccounts
-    .filter((b: any) => b.status !== '冻结' && b.status !== 'disabled')
-    .map((b: any) => {
-      const name = b.name || b.shortName || '';
-      const no = String(b.bankAccountNo || '').replace(/\s/g, '');
-      const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
-      const bank = `${b.bankName || ''}${b.branchName ? `(${b.branchName})` : ''}`;
-      return { label: `${name} ${bank} ${masked}`, value: b.key };
-    }), [bankAccounts]);
+  const bankAccountOptions = useMemo(() => {
+    const usable = bankAccounts.filter((b: any) => b.status !== '冻结' && b.status !== 'disabled');
+    return buildBankAccountOptions(usable, bank => String(bank.key || ''));
+  }, [bankAccounts]);
 
   // 当前用户
   const currentUser = getCurrentUser();
@@ -626,7 +630,8 @@ const ReimbursementPage: React.FC = () => {
 
   // 报销统计分析：与顶部搜索及“申请日期”范围联动，排除已取消单据计算业务金额。
   const reimbursementAnalytics = useMemo(() => {
-    const rows = records.filter(r => {
+    const analyticsRows = activeTab === 'analytics' ? analyticsServerRecords : records;
+    const rows = analyticsRows.filter(r => {
       const haystack = `${r.reimbursementNo}${r.title}${r.category}${r.description}${r.applicantName}${r.department || ''}${r.financeReviewer || ''}${resolvePayOperator(r)}`;
       if (searchApplied && !haystack.toLowerCase().includes(searchApplied.toLowerCase())) return false;
       if (dateRangeApplied) {
@@ -746,7 +751,7 @@ const ReimbursementPage: React.FC = () => {
       statuses,
       cancellationCount: rows.length - validRows.length,
     };
-  }, [records, searchApplied, dateRangeApplied, resolveDept, resolvePayOperator]);
+  }, [activeTab, analyticsServerRecords, records, searchApplied, dateRangeApplied, resolveDept, resolvePayOperator]);
 
   // 汇总
   const stats = useMemo(() => {
@@ -2160,7 +2165,7 @@ const ReimbursementPage: React.FC = () => {
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>支付银行账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
           <Select style={{ width: '100%' }} placeholder="选择支付银行账户" value={payBankKey || undefined}
             onChange={v => setPayBankKey(v)} options={bankAccountOptions}
-            showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())} />
+            showSearch filterOption={filterBankAccountOption} />
         </div>
         <div style={{ marginBottom: 12, outline: 'none' }} tabIndex={0}
           onPaste={e => pasteImageTo(e, url => setPayScreenshots(prev => [...prev, url]))}>
@@ -2253,7 +2258,7 @@ const ReimbursementPage: React.FC = () => {
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>支付银行账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
           <Select style={{ width: '100%' }} placeholder="选择支付银行账户" value={batchBankKey || undefined}
             onChange={v => setBatchBankKey(v)} options={bankAccountOptions}
-            showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())} />
+            showSearch filterOption={filterBankAccountOption} />
         </div>
         <div style={{ marginBottom: 12, outline: 'none' }} tabIndex={0}
           onPaste={e => pasteImageTo(e, url => setBatchScreenshots(prev => [...prev, url]))}>

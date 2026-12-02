@@ -36,6 +36,7 @@ import FieldConfigModal from '../components/FieldConfigModal';
 import type { CertInfo } from '../components/EnterpriseCertModal';
 import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archiveActiveForParty, pruneArchivedBound, unarchiveParty, migrateTombsToArchive } from '../utils/customerArchive';
 import type { CustomerArchiveEntry } from '../utils/customerArchive';
 import { flushCooperationUpload } from '../utils/cooperationApi';
@@ -2262,18 +2263,14 @@ const CustomerInfo: React.FC = () => {
   }, []);
   useEffect(() => { refreshBankAccounts(); }, [refreshBankAccounts]);
 
-  // 收款账户下拉选项（财务管理-银行账户列表）：账户名称（有账户简称时默认显示简称）+ 银行账号后4位 + 开户银行 + 账户类型；
+  // 收款账户下拉选项（财务管理-银行账户列表）：账户名称 + 银行账号尾号后4位 + 开户银行 + 账户类型；
   // 不显示账户余额（收款登记只需识别账户，余额属资金敏感信息不在下拉暴露）
   const getBankAccountOptions = () => {
-    return bankAcctList.map((b: any) => {
-      const name = String(b.shortName || '').trim() || b.name || b.accountName || b.id || '';
-      const last4 = b.bankAccountNo ? String(b.bankAccountNo).slice(-4) : '';
-      return {
-        value: b.key,
-        bank: b,
-        label: `${name}${last4 ? `（${last4}）` : ''} - ${b.bankName || '—'} - ${b.accountType || '—'}`,
-      };
-    });
+    const usable = bankAcctList.filter((bank: any) => bank?.status !== 'disabled');
+    return buildBankAccountOptions(usable, bank => String(bank.key || '')).map((option, index) => ({
+      ...option,
+      bank: usable[index],
+    }));
   };
 
   // 采购商已支付待登记：打开「新增收款」时加载（本地即时 + 服务端补齐，换电脑/换浏览器也能看到）
@@ -3280,7 +3277,7 @@ const CustomerInfo: React.FC = () => {
           <div style={{ flex: 1, minWidth: 260 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>收款银行账户</div>
             <Select style={{ width: '100%' }} value={receiptBankKey || undefined} placeholder="选择收款入账银行账户" allowClear
-              showSearch filterOption={(input, option) => String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
+              showSearch filterOption={filterBankAccountOption}
               onChange={v => setReceiptBankKey(v || '')}
               options={getBankAccountOptions().filter(o => o.bank?.status !== 'disabled')} />
           </div>

@@ -11,6 +11,7 @@ import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -147,16 +148,10 @@ const OtherPayablesPanel: React.FC = () => {
   }, [storageKey, owner]);
   useEffect(() => { load(); }, [load]);
 
-  // 银行账户下拉：公司名称 + 账号后4位 + 开户银行 + 账户类型
-  const bankOptions = useMemo(() => bankAccounts.map((a: any) => {
-    const acct = String(a.bankAccountNo || '').replace(/\s/g, '');
-    const last4 = acct ? acct.slice(-4) : '';
-    const parts = [a.name || a.shortName || ''];
-    if (last4) parts.push(`尾号${last4}`);
-    if (a.bankName) parts.push(a.bankName);
-    if (a.accountType) parts.push(a.accountType);
-    return { value: a.name, label: parts.join(' | ') };
-  }), [bankAccounts]);
+  const bankOptions = useMemo(
+    () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
+    [bankAccounts],
+  );
 
   // 应付款收款/付款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
   const writePayLink = (opts: {
@@ -501,7 +496,7 @@ const OtherPayablesPanel: React.FC = () => {
             <Input placeholder="如：某供应商/某员工/某单位" />
           </Form.Item>
           <Form.Item name="bankAccount" label="收款银行账户">
-            <Select allowClear showSearch optionFilterProp="label" popupMatchSelectWidth={false} placeholder="选择资金到账的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false} placeholder="选择资金到账的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
@@ -551,7 +546,7 @@ const OtherPayablesPanel: React.FC = () => {
             <Input placeholder="选填，将追加到记录备注" />
           </Form.Item>
           <Form.Item name="bankAccount" label="付款银行账户">
-            <Select allowClear showSearch optionFilterProp="label" popupMatchSelectWidth={false} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Form.Item label="付款凭证图片">
             <Space align="start">

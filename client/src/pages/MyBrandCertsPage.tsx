@@ -8,6 +8,7 @@ import useStickTableHeight from '../hooks/useStickTableHeight';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import {
   getDataOwner, certMirrorKey, appMirrorKey, safeJson, BrandCertView, BrandAppView, printHtml,
   BrandRefundReq, fetchRefundReqs, refundReqKey, genKey, todayIso, writeJson,
@@ -661,7 +662,8 @@ const MyBrandCertsPage: React.FC = () => {
           placeholder="请填写退回原因、收款账户说明等（品牌方审核时查看）" />
         <div style={{ margin: '12px 0 4px', fontSize: 12, color: '#666' }}>代理商收款银行账户（默认取银行账户列表，也可手动输入）：</div>
         <AutoComplete style={{ width: '100%' }} value={reqBank} placeholder="选择或手动输入收款银行账户"
-          options={bankAccounts.map((b: any) => ({ value: composeBankValue(b) }))}
+          options={buildBankAccountOptions(bankAccounts, composeBankValue)}
+          filterOption={filterBankAccountOption}
           onSelect={(v: string) => {
             setReqBank(v);
             const hit = bankAccounts.find((b: any) => composeBankValue(b) === v);

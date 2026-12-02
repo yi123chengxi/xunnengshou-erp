@@ -11,6 +11,7 @@ import { loadSupplierProducts, loadSupplierFinishedProducts } from '../utils/sup
 import { QtyTemplateManagerModal, QtyFillConfirmModal, loadQtyTemplates, saveQtyTemplates, QtyTemplate } from '../components/QtyTemplateModals';
 import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModal';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -1494,11 +1495,8 @@ const MarketOrdersPage: React.FC = () => {
                 <div style={{ marginBottom: 12 }}>
                   <Text strong style={{ display: 'block', marginBottom: 6 }}>付款银行：</Text>
                   <Select style={{ width: 400 }} placeholder="请选择付款银行" value={addSelectedBank || undefined}
-                    showSearch filterOption={(input, opt) => String(opt?.label || '').includes(input)}
-                    options={bankAccounts.map(b => ({
-                      value: b.name || b.shortName,
-                      label: `${b.name || b.shortName}（${b.bankName || ''} | 余额 ¥${(Number(b.balance) || 0).toFixed(2)}）`,
-                    }))}
+                    showSearch filterOption={filterBankAccountOption}
+                    options={buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || ''))}
                     onChange={v => setAddSelectedBank(v)} />
                 </div>
                 <div>
@@ -1703,7 +1701,8 @@ const MarketOrdersPage: React.FC = () => {
             <div>
               <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>付款银行账户：</Text>
               <Select style={{ width: '100%' }} showSearch allowClear placeholder="选择付款银行账户" value={payRegBank || undefined}
-                options={bankAccounts.map((b: any) => ({ value: b.name || b.shortName, label: `${b.name || b.shortName}${b.bankName ? `（${b.bankName}）` : ''}` }))}
+                filterOption={filterBankAccountOption}
+                options={buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || ''))}
                 onChange={v => setPayRegBank(v || '')} />
             </div>
             <div>

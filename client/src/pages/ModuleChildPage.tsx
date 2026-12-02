@@ -112,6 +112,7 @@ import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { commitProductList, reconcileProductListWithServer, buildStoredProductListJson } from '../utils/productListSync';
 import { authorizeBusinessRecordDeletion } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
@@ -1873,24 +1874,10 @@ const ModuleChildPage: React.FC = () => {
     const owner = getDataOwner();
     let banks: any[] = [];
     try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]'); } catch { /* ignore */ }
-    return banks.map((b: any) => {
-      const name = b.name || b.accountName || b.id || '';
-      const last4 = b.bankAccountNo ? '****' + String(b.bankAccountNo).slice(-4) : '';
-      const searchText = `${name} ${b.bankName || ''} ${b.branchName || ''} ${b.bankAccountNo || ''} ${last4} ${b.accountType || ''}`.toLowerCase();
-      return {
-        value: name,
-        searchText,
-        bank: b,
-        label: (
-          <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', whiteSpace: 'nowrap' }}>
-            <span style={{ fontWeight: 600 }}>{name || '—'}</span>
-            <span style={{ color: '#888' }}>开户银行：{b.bankName || '—'}{b.branchName ? `（${b.branchName}）` : ''}</span>
-            <span style={{ color: '#888' }}>尾号：{last4 || '—'}</span>
-            <Tag color="blue" style={{ marginRight: 0 }}>{b.accountType || '—'}</Tag>
-          </span>
-        ),
-      };
-    });
+    return buildBankAccountOptions(
+      banks,
+      bank => String(bank.name || bank.accountName || bank.id || ''),
+    ).map((option, index) => ({ ...option, bank: banks[index] }));
   }, [getDataOwner]);
 
   // 银行账户收支明细弹窗状态
@@ -17296,7 +17283,7 @@ const handleBatchAttrsConfirm = () => {
                                 disabled={wPayMethod === '余额支付'}
                                 placeholder="收款账户"
                                 options={getBankAccountOptions()}
-                                filterOption={(input, option) => String((option as any)?.searchText || '').includes(input.toLowerCase())}
+                                filterOption={filterBankAccountOption}
                                 popupMatchSelectWidth={false}
                                 dropdownStyle={{ width: 560 }}
                                 style={{ width: 320 }}
@@ -18337,7 +18324,7 @@ const handleBatchAttrsConfirm = () => {
                             allowClear
                             placeholder="点击下拉或输入检索收款账户"
                             options={getBankAccountOptions()}
-                            filterOption={(input, option) => String((option as any)?.searchText || '').includes(input.toLowerCase())}
+                            filterOption={filterBankAccountOption}
                             popupMatchSelectWidth={false}
                             dropdownStyle={{ width: 560 }}
                             onChange={(val) => {
@@ -24881,16 +24868,9 @@ tr:nth-child(even) { background: #f5f9ff; }
                     options={(() => {
                       let banks: any[] = [];
                       try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]'); } catch { /* ignore */ }
-                      return banks.map((b: any) => {
-                        const name = b.name || b.accountName || b.id || '';
-                        const last4 = String(b.bankAccountNo || '').slice(-4);
-                        // 输入框/下拉仅显示内容：账户名称 + 开户银行 + 账号尾号后4位，不带字段名称
-                        const display = [name, b.bankName ? `${b.bankName}${b.branchName ? `（${b.branchName}）` : ''}` : '', last4].filter(Boolean).join('  ');
-                        const searchText = `${name} ${b.bankName || ''} ${b.branchName || ''} ${b.bankAccountNo || ''}`;
-                        return { value: name, label: display, searchText };
-                      });
+                      return buildBankAccountOptions(banks, bank => String(bank.name || bank.accountName || bank.id || ''));
                     })()}
-                    filterOption={(input: string, option: any) => String(option?.searchText || option?.value || '').includes(input)}
+                    filterOption={filterBankAccountOption}
                   onChange={(val: string) => {
                     const owner2 = getDataOwner();
                     const faKey = `pageData_sales_finance-audit_${owner2}`;

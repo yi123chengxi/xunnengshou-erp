@@ -6,12 +6,13 @@ import dayjs from 'dayjs';
 import ImageSlot from '../components/ImageSlot';
 import {
   baKeys, genKey, genShareCode, genAppNo, todayIso, fetchPublicInfo, fetchOwnBrands, PubInfo, BrandApplication, publishAppMirror,
-  fetchAgreement, substituteTokens, printHtml, SHOP_TYPES, shopTypeStyle,
+  fetchAgreement, fetchPublicBrandPortal, substituteTokens, printHtml, SHOP_TYPES, shopTypeStyle,
 } from '../utils/brandAuth';
 import { fetchServerDataset } from '../utils/serverSync';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { safeSetItem } from '../utils/storageQuota';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import DOMPurify from 'dompurify';
 
 const { Text, Title } = Typography;
@@ -32,7 +33,7 @@ const FIELD_LABELS: Record<string, string> = {
 const BrandApplyPage: React.FC = () => {
   const { code = '' } = useParams();
   // 公司编号/简称 → 品牌方登录账号（旧链接直传账号时原样兼容）
-  const owner = useMemo(() => {
+  const localOwner = useMemo(() => {
     const p = String(code || '').trim();
     if (!p) return '';
     try {
@@ -43,6 +44,7 @@ const BrandApplyPage: React.FC = () => {
       return byName ? byName.username : p;
     } catch { return p; }
   }, [code]);
+  const [owner, setOwner] = useState(localOwner);
   // 邀请链接绑定负责人：?pic=<子账号>，提交时自动写入申请负责人（子账号姓名）
   const picName = useMemo(() => {
     const pic = new URLSearchParams(window.location.search).get('pic') || '';
@@ -90,18 +92,40 @@ const BrandApplyPage: React.FC = () => {
   }, [done]);
 
   useEffect(() => {
-    (async () => {
-      // 并行拉取公开信息与自有品牌台账；申请品牌选项以台账为真值源（避免 pub 镜像滞后缺 brands）
-      const [info, ledger] = await Promise.all([fetchPublicInfo(owner), fetchOwnBrands(owner)]);
-      fetchAgreement(owner).then(setAgrDoc).catch(() => { /* ignore */ });
-      setPub({
-        companyName: info?.companyName || '',
-        recv: info?.recv || { accountName: '', bankName: '', branchName: '', bankAccountNo: '', note: '' },
-        brands: ledger.length ? ledger : (info?.brands || []),
-      });
-      setLoading(false);
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        // 先由服务端按公司编号解析真实品牌方；公开页不依赖本浏览器的 registeredUsers 副本。
+        const portal = await fetchPublicBrandPortal(code);
+        if (cancelled) return;
+        if (portal) {
+          setOwner(portal.brandOwner);
+          setPub({
+            companyName: portal.companyName || '',
+            recv: portal.recv || { accountName: '', bankName: '', branchName: '', bankAccountNo: '', note: '' },
+            brands: portal.brands || [],
+          });
+          setAgrDoc(portal.agreement?.html ? portal.agreement : null);
+          return;
+        }
+        // 兼容离线/旧服务端：回退到本机账号表与私有数据读取。
+        const fallbackOwner = localOwner;
+        setOwner(fallbackOwner);
+        const [info, ledger] = await Promise.all([fetchPublicInfo(fallbackOwner), fetchOwnBrands(fallbackOwner)]);
+        if (cancelled) return;
+        fetchAgreement(fallbackOwner).then(doc => { if (!cancelled) setAgrDoc(doc); }).catch(() => { /* ignore */ });
+        setPub({
+          companyName: info?.companyName || '',
+          recv: info?.recv || { accountName: '', bankName: '', branchName: '', bankAccountNo: '', note: '' },
+          brands: ledger.length ? ledger : (info?.brands || []),
+        });
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     })();
-  }, [owner]);
+    return () => { cancelled = true; };
+  }, [code, localOwner]);
 
   // 顶部信息栏：左软件名称，右本浏览器登录的软件账号
   const topBar = (
@@ -405,7 +429,8 @@ const BrandApplyPage: React.FC = () => {
             <Col span={12}>
               <Form.Item name="payBank" label="付款银行账户">
                 <AutoComplete placeholder="选择或手动填写付款银行账户（非必填）" allowClear
-                  options={myBankAccounts.map((b: any) => ({ value: composeBankValue(b) }))}
+                  options={buildBankAccountOptions(myBankAccounts, composeBankValue)}
+                  filterOption={filterBankAccountOption}
                   onSelect={(v: string) => {
                     const hit = myBankAccounts.find((b: any) => composeBankValue(b) === v);
                     setPayBankNo(hit?.bankAccountNo || '');

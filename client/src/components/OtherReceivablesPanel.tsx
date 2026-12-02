@@ -11,6 +11,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import {
   appendReceivableReceipt,
   nextReceivableReceiveLabel,
@@ -141,10 +142,10 @@ const OtherReceivablesPanel: React.FC = () => {
   }, [storageKey, owner]);
   useEffect(() => { load(); }, [load]);
 
-  const bankOptions = useMemo(() => bankAccounts.map((a: any) => ({
-    value: a.name,
-    label: `${a.name}${a.bankName ? `（${a.bankName}）` : ''}`,
-  })), [bankAccounts]);
+  const bankOptions = useMemo(
+    () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
+    [bankAccounts],
+  );
 
   // 应收款付出/收款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
   const writeReceiveLink = (opts: {
@@ -503,7 +504,7 @@ const OtherReceivablesPanel: React.FC = () => {
             <Input placeholder="如：某客户/某员工/某单位" />
           </Form.Item>
           <Form.Item name="bankAccount" label="付款银行账户">
-            <Select allowClear showSearch optionFilterProp="label" placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch filterOption={filterBankAccountOption} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
@@ -584,7 +585,7 @@ const OtherReceivablesPanel: React.FC = () => {
             </Col>
           </Row>
           <Form.Item name="bankAccount" label="收款银行账户" rules={[{ required: true, message: '请选择收款银行账户' }]}>
-            <Select showSearch optionFilterProp="label" placeholder="选择资金到账的银行账户" options={bankOptions} />
+            <Select showSearch filterOption={filterBankAccountOption} placeholder="选择资金到账的银行账户" options={bankOptions} />
           </Form.Item>
           <Form.Item name="remark" label="收款备注">
             <Input placeholder="选填，将追加到记录备注" />

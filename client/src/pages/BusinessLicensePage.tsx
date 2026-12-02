@@ -30,6 +30,7 @@ import {
   normalizeBusinessLicenseTaxpayer,
   type BusinessLicenseImportField,
 } from '../utils/businessLicenseImport';
+import { fetchAnalyticsSources } from '../utils/analyticsApi';
 
 // ===================== 销售额统计类型 =====================
 interface SalesRecord {
@@ -387,15 +388,11 @@ const BusinessLicensePage: React.FC = () => {
   // 加载销售额数据
   const reloadSales = useCallback(() => {
     const seq = ++salesReloadSeq.current;
-    try { setSalesRecords(JSON.parse(localStorage.getItem(salesKey) || '[]')); } catch { setSalesRecords([]); }
-    void readFreshDataset(salesKey).then(raw => {
+    void fetchAnalyticsSources<{ salesStats: SalesRecord[] }>(['salesStats']).then(data => {
       if (seq !== salesReloadSeq.current) return;
-      try {
-        const value = JSON.parse(raw || '[]');
-        setSalesRecords(Array.isArray(value) ? value : []);
-      } catch { /* 保留同步缓存显示 */ }
-    }).catch(() => { /* 保留同步缓存显示 */ });
-  }, [salesKey]);
+      setSalesRecords(data.salesStats || []);
+    }).catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, []);
   useEffect(() => { reloadSales(); }, [reloadSales]);
   useEffect(() => {
     const onSync = () => reloadSales();

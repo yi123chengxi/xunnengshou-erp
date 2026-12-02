@@ -19,6 +19,7 @@ import { escapeHtml } from '../utils/printSafe';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { removeBankTransaction } from '../utils/accountingBridge';
+import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -382,27 +383,16 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   useEffect(() => { loadBankAccounts(); }, [loadBankAccounts]);
 
   // 列表筛选仍按账户名称匹配历史记账数据
-  const bankFilterOptions = useMemo(() => bankAccounts.map((b: any) => {
-    const name = b.name || b.shortName || '';
-    const no = String(b.bankAccountNo || '').replace(/\s/g, '');
-    const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
-    const bank = `${b.bankName || ''}${b.branchName ? `(${b.branchName})` : ''}`;
-    return { label: `${name}　${bank}　${masked}`, value: name };
-  }), [bankAccounts]);
+  const bankFilterOptions = useMemo(
+    () => buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || '')),
+    [bankAccounts],
+  );
 
   // 记账表单必须用银行账户唯一键作为 value：同名账户不能再共用“账户名称”值
-  const formBankAccountOptions = useMemo(() => bankAccounts.map((b: any, index: number) => {
-    const name = b.name || b.shortName || '';
-    const no = String(b.bankAccountNo || '').replace(/\s/g, '');
-    const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`;
-    const bank = b.bankName || '';
-    const searchBank = `${bank}${b.branchName ? ` ${b.branchName}` : ''}`;
-    return {
-      label: `${name}　${bank}　${masked}`,
-      value: bankAccountOptionValue(b, index),
-      searchText: `${name} ${no} ${masked} ${searchBank}`.toLowerCase(),
-    };
-  }), [bankAccounts]);
+  const formBankAccountOptions = useMemo(
+    () => buildBankAccountOptions(bankAccounts, bankAccountOptionValue),
+    [bankAccounts],
+  );
 
   // 历史记录只存账户名称+银行；编辑时按银行信息定位到唯一账户键
   const resolveBankFormKey = useCallback((storedKey: string | undefined, accountName: string | undefined, bankName: string | undefined): string => {
@@ -1082,11 +1072,11 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
             onChange={e => setSAmount(e.target.value)} />
           <Select placeholder="收款银行" allowClear showSearch style={{ width: 160 }} value={sRecvBank || undefined}
             onChange={v => setSRecvBank(v || '')}
-            filterOption={(input, option) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
+            filterOption={filterBankAccountOption}
             options={bankFilterOptions} />
           <Select placeholder="付款银行" allowClear showSearch style={{ width: 160 }} value={sPayBank || undefined}
             onChange={v => setSPayBank(v || '')}
-            filterOption={(input, option) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
+            filterOption={filterBankAccountOption}
             options={bankFilterOptions} />
           <Input placeholder="记账人" allowClear style={{ width: 100 }} value={sPerson}
             onChange={e => setSPerson(e.target.value)} />
@@ -1400,7 +1390,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>收款账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
             <Select style={{ width: '100%' }} value={formRecvAccount || undefined} placeholder="点击选择收款账户（可输入检索）"
-              showSearch filterOption={(input, option) => String((option as any)?.searchText ?? '').toLowerCase().includes(input.toLowerCase())}
+              showSearch filterOption={filterBankAccountOption}
               onChange={v => setFormRecvAccount(v)} options={formBankAccountOptions} />
           </div>
         )}
@@ -1408,7 +1398,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>付款账户 {payRequired ? <span style={{ color: '#ff4d4f' }}>*</span> : <span style={{ fontSize: 11, color: '#999' }}>（可选）</span>}</div>
             <Select style={{ width: '100%' }} value={formPayAccount || undefined} placeholder="点击选择付款账户（可输入检索）"
-              showSearch filterOption={(input, option) => String((option as any)?.searchText ?? '').toLowerCase().includes(input.toLowerCase())}
+              showSearch filterOption={filterBankAccountOption}
               onChange={v => setFormPayAccount(v)} options={formBankAccountOptions} />
           </div>
         )}

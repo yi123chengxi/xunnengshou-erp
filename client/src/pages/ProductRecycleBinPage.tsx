@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Card, Image, Input, message, Modal, Popconfirm, Space, Table, Tag, Typography,
+  Alert, Button, Card, Image, Input, message, Modal, Pagination, Popconfirm, Space, Table, Tag, Typography,
 } from 'antd';
 import { DeleteOutlined, ReloadOutlined, RollbackOutlined, SearchOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
@@ -25,6 +25,8 @@ const ProductRecycleBinPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
 
   const load = useCallback(async () => {
     if (!owner) return;
@@ -58,6 +60,14 @@ const ProductRecycleBinPage: React.FC = () => {
       row.supplierName, row.unit,
     ].some(value => String(value || '').toLowerCase().includes(q)));
   }, [rows, appliedSearch]);
+  const pagedRows = useMemo(
+    () => filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    [filtered, currentPage, pageSize],
+  );
+  useEffect(() => {
+    const maxPage = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > maxPage) setCurrentPage(maxPage);
+  }, [filtered.length, currentPage, pageSize]);
 
   const restore = useCallback(async (targetRows: any[]) => {
     const targets = targetRows.filter(row => productIdentity(row));
@@ -149,10 +159,12 @@ const ProductRecycleBinPage: React.FC = () => {
   const selectedRows = rows.filter(row => selectedRowKeys.includes(productIdentity(row)));
 
   return (
-    <div style={{ padding: 16, background: '#f0f2f5', minHeight: '100%' }}>
+    <div style={{ padding: 16, background: '#f0f2f5', height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <Card
         title={<Title level={4} style={{ margin: 0 }}>商品回收站</Title>}
         extra={<Text type="secondary">只能在这里永久删除；正式商品页面只能转入回收站</Text>}
+        style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } }}
       >
         <Alert
           type="info"
@@ -165,13 +177,13 @@ const ProductRecycleBinPage: React.FC = () => {
             allowClear
             value={search}
             onChange={event => setSearch(event.target.value)}
-            onPressEnter={() => setAppliedSearch(search)}
+            onPressEnter={() => { setAppliedSearch(search); setCurrentPage(1); }}
             prefix={<SearchOutlined />}
             placeholder="搜索商品编码、款式编码、名称、类型、供应商"
             style={{ width: 360 }}
           />
-          <Button type="primary" icon={<SearchOutlined />} onClick={() => setAppliedSearch(search)}>查询</Button>
-          <Button onClick={() => { setSearch(''); setAppliedSearch(''); }}>重置</Button>
+          <Button type="primary" icon={<SearchOutlined />} onClick={() => { setAppliedSearch(search); setCurrentPage(1); }}>查询</Button>
+          <Button onClick={() => { setSearch(''); setAppliedSearch(''); setCurrentPage(1); }}>重置</Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
           <Button
             icon={<RollbackOutlined />}
@@ -206,12 +218,37 @@ const ProductRecycleBinPage: React.FC = () => {
           size="small"
           bordered
           columns={columns}
-          dataSource={filtered}
+          dataSource={pagedRows}
           rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
-          pagination={{ pageSize: 50, showSizeChanger: true, showTotal: total => `共 ${total} 条回收记录` }}
-          scroll={{ x: 1400, y: 'calc(100vh - 360px)' }}
+          pagination={false}
+          scroll={{ x: 1400, y: 'calc(100vh - 385px)' }}
           locale={{ emptyText: '回收站为空' }}
         />
+        <div style={{
+          position: 'sticky', bottom: 0, zIndex: 5, flexShrink: 0,
+          display: 'flex', justifyContent: 'flex-end', alignItems: 'center',
+          marginTop: 12, padding: '10px 14px', background: '#fff',
+          border: '1px solid #e8e8e8', borderRadius: 8,
+          boxShadow: '0 -2px 8px rgba(0,0,0,0.06)',
+        }}>
+          <Pagination
+            current={currentPage}
+            pageSize={pageSize}
+            total={filtered.length}
+            showSizeChanger
+            showQuickJumper
+            pageSizeOptions={['20', '50', '100', '200']}
+            showTotal={(total, range) => `第 ${range[0]}-${range[1]} 条，共 ${total} 条回收记录`}
+            onChange={(page, size) => {
+              if (size !== pageSize) {
+                setPageSize(size);
+                setCurrentPage(1);
+              } else {
+                setCurrentPage(page);
+              }
+            }}
+          />
+        </div>
       </Card>
     </div>
   );
