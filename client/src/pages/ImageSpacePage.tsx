@@ -15,6 +15,7 @@ import {
 } from '../utils/imageSpace';
 import { migrateLocalImages, scanLocalImages, readCandidateDataUrl, LocalImageCandidate } from '../utils/imageMigration';
 import { sessionDataOwner } from '../utils/storageQuota';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 
 const PRIMARY = '#1e4a7e';
 
@@ -107,6 +108,28 @@ const ImageSpacePage: React.FC = () => {
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { void loadTags(); }, [loadTags]);
+  useEffect(() => {
+    const onWake = () => {
+      void load();
+      void loadTags();
+    };
+    window.addEventListener('focus', onWake);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onWake();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [load, loadTags]);
+  useEffect(
+    () => subscribeRemoteDataset([`image_assets_${myOwner}`], () => {
+      void load();
+      void loadTags();
+    }),
+    [myOwner, load, loadTags],
+  );
 
   // 本机历史图片探测（有才显示迁移入口）
   useEffect(() => {

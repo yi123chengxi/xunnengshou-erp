@@ -65,8 +65,8 @@ const TRUST_SHRINK_MS = 5 * 60_000;
  * 2) 服务端只新出少量却比本机行数少 → 本机很可能是「刚写入但没上传成功」的副本，
  *    补传本机；只有服务端明显更新（超过 TRUST_SHRINK_MS）才当作其他端的真实删除。
  */
-export async function reconcileServerFirst(key: string): Promise<ServerFirstResult> {
-  if (!key || key.endsWith('_ts') || reconciled.has(key)) return { status: 'skip' };
+export async function reconcileServerFirst(key: string, force = false): Promise<ServerFirstResult> {
+  if (!key || key.endsWith('_ts') || (!force && reconciled.has(key))) return { status: 'skip' };
   if (!(await serverAvailable())) return { status: 'offline' };
   reconciled.add(key);
   const rec = await fetchServerDataset(key);
@@ -96,7 +96,7 @@ export async function reconcileServerFirst(key: string): Promise<ServerFirstResu
     try { noteServerVersion(key, serverTs); } catch { /* ignore */ }
     return { status: 'server', json: rec.json };
   };
-  if (serverTs > localTs) {
+  if (serverTs > localTs || (force && serverTs >= localTs)) {
     if (localRows === 0) return serverRows > 0 ? adopt() : { status: 'skip' };
     if (serverRows === 0) return pushLocal();
     if (serverRows < localRows && serverTs <= localTs + TRUST_SHRINK_MS) return pushLocal();

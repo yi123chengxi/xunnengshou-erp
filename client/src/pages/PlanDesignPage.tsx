@@ -858,7 +858,8 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   // 初始加载：先用本机副本出首屏，再后台回源对账（两者都不能让页面停在空白）
   useEffect(() => {
     void loadProducts();
-    void syncFromServer();
+    // 从其他浏览器进入本页时必须强制回源，不能复用上一个页面已经消费过的对账标记。
+    void syncFromServer(true);
   }, [loadProducts, syncFromServer]);
 
   // 轮询：仅在副本内容变化时重建（loadProducts 内部按序列化内容去抖）
@@ -1233,7 +1234,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     const owner = getDataOwner();
     // 生产工序服务端为主：先对账采纳权威副本，再加载选择列表
     if (type === 'process') {
-      try { await reconcileServerFirst(`pageData_basic-data_prod-process_${owner}`); } catch { /* 失败回落本地缓存 */ }
+      try { await reconcileServerFirst(`pageData_basic-data_prod-process_${owner}`, true); } catch { /* 失败回落本地缓存 */ }
     }
     const plKey = productListKey(owner);
     // 先记录本地已有数据的 key，用于保护本地新建记录不被服务端旧数据覆盖

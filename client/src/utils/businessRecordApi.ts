@@ -581,6 +581,66 @@ async function pushValue(key: string, value: string): Promise<boolean> {
   return task;
 }
 
+/**
+ * 只向权威记录表提交本次新增/修改的行。
+ *
+ * 回收站恢复只涉及少量商品，不能为此先读取完整商品表、再整表写回镜像。
+ * 若当前会话已有商品快照，则同步更新该快照；否则服务端记录表仍是唯一真源，
+ * 商品页面下次按记录级快照水合即可。
+ */
+export async function upsertBusinessRecords(
+  kind: BusinessRecordKind,
+  owner: string,
+  records: any[],
+): Promise<boolean> {
+  if (!owner || !Array.isArray(records) || records.length === 0) return false;
+  if (kind === 'products' && owner !== getSessionOwner()) return false;
+  const key = legacyBusinessRecordKey(kind, owner);
+  const upserts = normalizeList(kind, records);
+  if (upserts.length === 0) return false;
+
+  const baseTs = Math.max(Date.now(), (lastSentAt.get(key) || 0) + 1);
+  lastSentAt.set(key, baseTs);
+  const positions = Object.fromEntries(
+    upserts.map((record, index) => [recordKeyOf(kind, record), index]).filter(([id]) => !!id),
+  );
+  try {
+    const rejected = await postBatch(
+      kind,
+      owner,
+      upserts,
+      [],
+      positions,
+      undefined,
+      baseTs,
+      false,
+    );
+    if (rejected.length > 0) return false;
+
+    const current = recent.get(key);
+    if (current) {
+      const restoredIds = new Set(upserts.map(record => recordKeyOf(kind, record)).filter(Boolean));
+      const unchanged = Array.from(current.byKey.values()).filter(record => {
+        const id = recordKeyOf(kind, record);
+        return !!id && !restoredIds.has(id);
+      });
+      const merged = [...upserts, ...unchanged];
+      const sortOrders = Object.fromEntries(
+        merged.map((record, index) => [recordKeyOf(kind, record), index]).filter(([id]) => !!id),
+      );
+      const updatedAt = Math.max(current.serverVersion, baseTs);
+      writeMirror(key, merged, updatedAt);
+      setRecent(key, kind, merged, sortOrders, updatedAt);
+      saveServerVersion(key, updatedAt);
+      lastSeenValue.set(key, JSON.stringify(merged));
+      emitChanged();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function flushPending(key: string): Promise<void> {
   const item = pending.get(key);
   if (!item) return;
@@ -720,7 +780,7 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
 }
 
 /** 页面路由需要哪些旧键，就只拉对应的记录快照，不恢复启动时全量大表下载。 */
-export async function hydrateBusinessRecordsForPath(path: string): Promise<number> {
+export async function hydrateBusinessRecordsForPath(path: string, force = false): Promise<number> {
   const owner = getSessionOwner();
   if (!owner) return 0;
   const identity = { username: getSessionUsername(), owner };
@@ -729,7 +789,7 @@ export async function hydrateBusinessRecordsForPath(path: string): Promise<numbe
     const key = legacyBusinessRecordKey(kind, owner);
     if (!isKeyInPathScope(key, path, identity)) return;
     try {
-      await hydrateBusinessRecord(key);
+      await hydrateBusinessRecord(key, force);
       changed++;
     } catch { /* 离线时保留本机镜像 */ }
   }));

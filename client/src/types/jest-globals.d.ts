@@ -14,12 +14,18 @@ interface JestMockFn {
 }
 // resetModules/isolateModules：测试需重新加载已捕获原生 setItem 引用的模块
 // mock/fn：商品清单对账用例需拦截 dataStore、serverSync 等依赖模块
+// useFakeTimers/runOnlyPendingTimers/useRealTimers/advanceTimersByTime：防抖类用例
+// （如远端刷新订阅）需要手工推进定时器，避免用真实 sleep 拖慢整轮单测
 // 注意：jest.mock 的工厂必须是顶层调用，babel-plugin-jest-hoist 会提升到 import 之前
 declare const jest: {
   resetModules(): void;
   isolateModules(fn: () => void): void;
   mock(moduleName: string, factory?: () => unknown, options?: { virtual?: boolean }): void;
   fn(impl?: any): JestMockFn;
+  useFakeTimers(): void;
+  useRealTimers(): void;
+  runOnlyPendingTimers(): void;
+  advanceTimersByTime(ms: number): void;
 };
 // 供 `as jest.Mock` 这类类型标注使用（与上面的同名 const 合并：const 出值、namespace 出类型）
 declare namespace jest {
@@ -41,6 +47,8 @@ interface JestMatchers {
   toBeGreaterThanOrEqual(expected: number): void;
   toHaveLength(expected: number): void;
   toContain(expected: any): void;
+  toHaveBeenCalled(): void;
+  toHaveBeenCalledTimes(expected: number): void;
   not: JestMatchers;
 }
 declare function expect(actual: any): JestMatchers;

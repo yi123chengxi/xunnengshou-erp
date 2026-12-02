@@ -197,6 +197,7 @@ export function isUploadOnlyKey(key: string): boolean {
 // 店铺管理、待办和充值记录写入后，服务端经 WebSocket 广播 dataset_updated，
 // 在线端收到即做一次增量拉取，不再等 30/60 秒轮询。
 const TODO_NOTIFY_PREFIXES = [
+  'pageData_basic-data_',
   'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_', 'withdrawal_task_status_',
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',

@@ -17,8 +17,12 @@ import path from 'path';
 import crypto from 'crypto';
 import { store } from '../database/store';
 import { requireSyncAuth, currentSyncUser, SyncUser } from '../middleware/syncGuard';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
+const notifyImageChanged = (owner: string): void => {
+  try { notifyDatasetUpdated([owner], `image_assets_${owner}`); } catch { /* 页面聚焦刷新兜底 */ }
+};
 // P2 任务16：图片上传体（base64 原图+缩略图）上限 24m。权威上限由 app.ts 在 /api/images 路径专用解析器执行
 // （先于全局 20m 命中），此处保留同款 24m 声明作文档与冗余防护，两处需保持一致；不得再用旧的全局 60mb。
 router.use(express.json({ limit: '24mb' }));
@@ -442,6 +446,7 @@ router.post('/', async (req: Request, res: Response) => {
       await writeIndex(owner, list);
     });
 
+    notifyImageChanged(owner);
     res.json({ code: 0, data: asset });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片上传失败' });
@@ -487,6 +492,7 @@ router.post('/:id/repair', async (req: Request, res: Response) => {
       updated = found;
     });
     if (!updated) { res.status(404).json({ code: 404, message: '图片不存在或二进制校验失败' }); return; }
+    notifyImageChanged(owner);
     res.json({ code: 0, data: updated });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片修复失败' });
@@ -542,6 +548,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       }
     }
     if (!patched) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
+    notifyImageChanged(targetOwner);
     res.json({ code: 0, data: { ...patched, public: patched.public === true } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片修改失败' });
@@ -574,6 +581,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
     if (!result.removed) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
     await removeBinary(result.removed.url, owner);
     await removeBinary(result.removed.thumbUrl, owner);
+    notifyImageChanged(owner);
     res.json({ code: 0, data: { deleted: true } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片删除失败' });
@@ -600,6 +608,7 @@ router.post('/:id/refs', async (req: Request, res: Response) => {
       return list[idx];
     });
     if (!updated) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
+    notifyImageChanged(owner);
     res.json({ code: 0, data: updated });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '引用登记失败' });
@@ -624,6 +633,7 @@ router.delete('/:id/refs', async (req: Request, res: Response) => {
       return list[idx];
     });
     if (!updated) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
+    notifyImageChanged(owner);
     res.json({ code: 0, data: updated });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '引用解除失败' });

@@ -266,29 +266,37 @@ function notifyPermDatasetChanged(key: string, user: SyncUser | null): void {
   try { notifyDatasetUpdated(targets, key); } catch { /* ignore */ }
 }
 
-// ============ 租户内数据集变更实时通知 ============
-// 店铺管理、待办和充值记录写入成功后，通知该租户全部在线端立即拉取：
-// 主账号与子账号之间从「等满 30/60 秒轮询」变成秒级看到彼此新增的数据。
-const TODO_NOTIFY_PREFIXES = [
-  'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
-  'withdrawal_record_', 'withdrawal_task_status_',
-  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
-  'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
-];
-
-function todoNotifyTargets(key: string, user: SyncUser | null): string[] {
-  if (!user) return [];
-  if (!TODO_NOTIFY_PREFIXES.some(p => key.startsWith(p))) return [];
-  // 通知主账号即可：sendToUser 对主账号会自动扇出到全部在线子账号
-  const owner = user.owner || user.username;
-  return owner ? [owner] : [];
-}
-
-/** 待办数据落库后的实时通知，与权限通知同构（静默失败，轮询仍作兜底） */
-function notifyTodoDatasetChanged(key: string, user: SyncUser | null): void {
-  const targets = todoNotifyTargets(key, user);
-  if (targets.length === 0) return;
-  try { notifyDatasetUpdated(targets, key); } catch { /* ignore */ }
+/**
+ * 通用业务数据集写入通知。
+ *
+ * /api/sync/dataset 覆盖商品旧兼容镜像以外的大量页面数组/配置。此前只给白名单中的
+ * 权限和待办键发通知，其他页面写入虽已成功落库，但同租户其他浏览器要等 60 秒轮询。
+ * 这里通知当前主账号及键后缀指向的租户；客户端再按当前路由范围过滤，不会让无关页面重载。
+ */
+function notifySyncDatasetChanged(
+  key: string,
+  user: SyncUser | null,
+  targetSuffix?: string,
+): void {
+  if (!key || !user) return;
+  const targets = new Set<string>();
+  if (user.owner) targets.add(user.owner);
+  if (user.username) targets.add(user.username);
+  if (targetSuffix) targets.add(targetSuffix);
+  if (targetSuffix && targetSuffix !== user.owner && targetSuffix !== user.username) {
+    void resolveCompanyRoot(targetSuffix)
+      .then(root => {
+        if (root) {
+          targets.add(root);
+          notifyDatasetUpdated(Array.from(targets), key);
+        }
+      })
+      .catch(() => {
+        try { notifyDatasetUpdated(Array.from(targets), key); } catch { /* ignore */ }
+      });
+    return;
+  }
+  try { notifyDatasetUpdated(Array.from(targets), key); } catch { /* ignore */ }
 }
 
 // 合作镜像键的状态单调保护：双方都携带显式 statusTs（状态变更时刻）且服务端记录的事件更新时，
@@ -572,6 +580,8 @@ router.put('/dataset', async (req: Request, res: Response) => {
           await store.forceUpsertDataset(key, '[]', root, Math.max(rTs, srcRow ? srcRow.updated_at : 0));
           await applyUsageDeltaForWrite(key, srcRow ? srcRow.dataset_json : null, '[]');
           touchMetaCache(key, rTs);
+          notifySyncDatasetChanged(targetKey, user, root);
+          notifySyncDatasetChanged(key, user, root);
           console.warn(`[sync] 错桶写入重定向：${key} → ${targetKey}（user=${user.username}）`);
           res.json({ saved: true, redirected: targetKey, newTs: rTs });
           return;
@@ -582,7 +592,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
     res.on('finish', () => {
       if (res.statusCode < 400) {
         notifyPermDatasetChanged(key, user);
-        notifyTodoDatasetChanged(key, user);
+        notifySyncDatasetChanged(key, user, familySuffix || undefined);
         if (key === 'registeredUsers') {
           void refreshTenantIdentities().catch((err: any) => {
             console.warn('[tenantIdentity] registeredUsers 变更后同步失败:', err?.message || err);
@@ -877,6 +887,7 @@ router.delete('/dataset', async (req: Request, res: Response) => {
     await store.deleteDataset(key);
     await applyUsageDeltaForWrite(key, oldJson, null);
     touchMetaCache(key, null);
+    notifySyncDatasetChanged(key, delUser, tenantFamilySuffix(key) || undefined);
     res.json({ deleted: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });

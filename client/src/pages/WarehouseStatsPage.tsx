@@ -26,6 +26,7 @@ import {
   queueWarehouseOrderLabelSave,
   WarehouseOrderLabelRecord,
 } from '../utils/warehouseOrderLabelApi';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 
 // 表格贴底样式注入
@@ -1810,6 +1811,12 @@ const OrderLabelTab: React.FC = () => {
     void hydrateOL(owner).then(setRecords);
   }, [owner]);
   const [visible, setVisible] = useState(false); const [editing, setEditing] = useState<OrderLabelRecord | null>(null); const [form] = Form.useForm();
+  useEffect(
+    () => subscribeRemoteDataset([`ws_orderLabel_${owner}`], () => {
+      void hydrateOL(owner).then(setRecords);
+    }),
+    [owner],
+  );
   // 搜索字段拆分
   const [searchOrderNo, setSearchOrderNo] = useState('');
   const [searchLabel, setSearchLabel] = useState('');

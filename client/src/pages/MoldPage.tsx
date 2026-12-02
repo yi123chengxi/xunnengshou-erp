@@ -14,6 +14,7 @@ import { absoluteImageUrl } from '../utils/imageSpace';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import useResizableColumns from '../hooks/useResizableColumns';
 import FieldConfigModal from '../components/FieldConfigModal';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 
 const PRIMARY = '#1e4a7e';
 
@@ -139,6 +140,22 @@ const MoldPage: React.FC = () => {
   }, [owner]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    const onWake = () => { void refresh(); };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onWake();
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refresh]);
+  useEffect(
+    () => subscribeRemoteDataset([`molds_${owner}`], () => { void refresh(); }),
+    [owner, refresh],
+  );
 
   // ===================== 多字段搜索 =====================
   const [searchFields, setSearchFields] = useState({ moldCode: '', moldName: '', spec: '', status: '', creator: '' });

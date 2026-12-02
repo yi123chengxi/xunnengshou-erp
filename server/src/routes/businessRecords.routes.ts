@@ -20,12 +20,19 @@ import {
   reorderBusinessRecords,
   reserveBusinessRecordVersion,
 } from '../services/business-records';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
+import { touchMetaCache } from './sync.routes';
 
 const router = Router();
 router.use(verifyJWT);
 
 const actorOf = (req: Request): string => String((req as any).user?.username || '');
 const roleOf = (req: Request): string => String((req as any).user?.role || '');
+const LEGACY_KEYS: Record<BusinessRecordKind, string> = {
+  products: 'pageData_basic-data_product-list_',
+  orders: 'pageData_sales-order-manage_',
+  bills: 'pageData_customer_bill-detail_',
+};
 
 function kindOf(req: Request): BusinessRecordKind | null {
   const kind = String(req.params.kind || '');
@@ -237,6 +244,14 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     if (order.length > 0 && !crossTenant) {
       await reorderBusinessRecords(kind, targetOwner, order, updatedAt + written + deleted + 1);
     }
+
+    // 记录表写入完成后立即通知同租户所有在线浏览器。商品/订单/账单走独立记录接口，
+    // 不会再经过 /api/sync 的旧整表通知；缺这一步时另一端只能等 60 秒轮询。
+    const legacyKey = `${LEGACY_KEYS[kind]}${targetOwner}`;
+    try {
+      touchMetaCache(legacyKey, updatedAt + written + deleted);
+      notifyDatasetUpdated([targetOwner], legacyKey);
+    } catch { /* 实时通知失败不影响写库，客户端仍有增量轮询兜底 */ }
 
     res.json({
       code: 200,

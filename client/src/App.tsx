@@ -7,10 +7,14 @@ import {
   pullDatasetsForPath,
   pullPermDatasets,
   isPermSyncKey,
-  isTodoNotifyKey,
   shouldWarnOffline,
 } from './utils/serverSync';
-import { hydrateBusinessRecordsForPath, installBusinessRecordSync } from './utils/businessRecordApi';
+import {
+  hydrateBusinessRecord,
+  hydrateBusinessRecordsForPath,
+  installBusinessRecordSync,
+  isBusinessRecordKey,
+} from './utils/businessRecordApi';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
 import { isKeyInPathScope } from './utils/syncScope';
 import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
@@ -233,7 +237,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     if (!logged) return;
     const timer = setTimeout(() => {
       void pullDatasetsForPath(location.pathname);
-      void hydrateBusinessRecordsForPath(location.pathname);
+      void hydrateBusinessRecordsForPath(location.pathname, true);
     }, 120);
     return () => clearTimeout(timer);
   }, [location.pathname, ready, bootstrapDone]);
@@ -282,16 +286,38 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 服务端经 WebSocket 广播 dataset_updated → 这里立即增量拉取（无需刷新，也不等 30/60 秒轮询）
   React.useEffect(() => {
     let timer: any = null;
+    const pendingKeys = new Set<string>();
     const onRemoteUpdate = (e: Event) => {
       const key = String((e as CustomEvent)?.detail?.key || '');
       const isPerm = isPermSyncKey(key);
-      if (!key || (!isPerm && !isTodoNotifyKey(key))) return;
+      const isBusiness = isBusinessRecordKey(key);
+      if (!key) return;
+      // 服务端现在会对所有成功落库的业务数据集广播；这里仍按当前路由范围过滤，
+      // 只刷新用户正打开页面会消费的数据，其他页面等进入时再强制回源。
+      if (!isKeyInPathScope(key, routeRef.current, {
+        username: getSessionUsername(),
+        owner: getSessionOwner(),
+      })) return;
+      pendingKeys.add(key);
       if (timer) return; // 600ms 内的多次写入合并为一次拉取
       timer = setTimeout(() => {
         timer = null;
+        // 权限键走轻量增量；商品/订单/账单走记录级增量；其他待办键走整表增量。
+        // 同一时间窗收到的键全部处理，避免只刷新第一条广播。
+        const keys = Array.from(pendingKeys);
+        pendingKeys.clear();
+        const permissionChanged = keys.some(isPermSyncKey);
+        const businessKeys = keys.filter(isBusinessRecordKey);
+        const genericKeys = keys.filter(candidate =>
+          !isPermSyncKey(candidate) && !isBusinessRecordKey(candidate),
+        );
         // 权限键走轻量增量；待办键走整表增量，落地后自动派发 sync-data-updated，
         // 保活页列表与布局层待办弹窗复检随即跟上
-        void (isPerm ? pullPermDatasets() : pullDatasetsForKeys([key]));
+        if (permissionChanged) void pullPermDatasets();
+        if (genericKeys.length > 0) void pullDatasetsForKeys(genericKeys, { force: true });
+        if (businessKeys.length > 0) {
+          void Promise.all(businessKeys.map(key => hydrateBusinessRecord(key).catch(() => null)));
+        }
       }, 600);
     };
     window.addEventListener(REMOTE_UPDATE_EVENT, onRemoteUpdate);

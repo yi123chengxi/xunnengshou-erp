@@ -12,10 +12,14 @@ import { verifyJWT } from './auth.routes';
 import { store } from '../database/store';
 import { listMolds, upsertMold, deleteMoldRow, MoldRow } from '../database/mold-store';
 import { marketOwnerOf } from '../services/market-listings';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
 
 const actorOf = (req: Request): string => String((req as any).user?.username || '');
+const notifyMoldChanged = (owner: string): void => {
+  try { notifyDatasetUpdated([owner], `molds_${owner}`); } catch { /* 轮询/聚焦刷新兜底 */ }
+};
 
 /** 行转记录：record_json 解析失败的行跳过（坏行不阻断整列表） */
 function rowsToRecords(rows: MoldRow[]): any[] {
@@ -72,6 +76,7 @@ router.post('/create', verifyJWT, async (req: Request, res: Response) => {
     if (!record || !record.key) { res.status(400).json({ code: 400, message: '缺少模具记录键' }); return; }
     await upsertMold(owner, String(record.key), JSON.stringify(record), Date.now());
     const rows = await listMolds(owner);
+    notifyMoldChanged(owner);
     res.json({ code: 200, data: { list: rowsToRecords(rows) } });
   } catch (err: any) {
     console.error('[molds] create error:', err?.message || err);
@@ -87,6 +92,7 @@ router.post('/update', verifyJWT, async (req: Request, res: Response) => {
     if (!record || !record.key) { res.status(400).json({ code: 400, message: '缺少模具记录键' }); return; }
     await upsertMold(owner, String(record.key), JSON.stringify(record), Date.now());
     const rows = await listMolds(owner);
+    notifyMoldChanged(owner);
     res.json({ code: 200, data: { list: rowsToRecords(rows) } });
   } catch (err: any) {
     console.error('[molds] update error:', err?.message || err);
@@ -118,6 +124,7 @@ router.post('/import', verifyJWT, async (req: Request, res: Response) => {
       imported++;
     }
     const list = rowsToRecords(await listMolds(owner));
+    notifyMoldChanged(owner);
     res.json({ code: 200, data: { list, imported, skipped: skipReasons.length, skipReasons } });
   } catch (err: any) {
     console.error('[molds] import error:', err?.message || err);
@@ -133,6 +140,7 @@ router.post('/delete', verifyJWT, async (req: Request, res: Response) => {
     if (!key) { res.status(400).json({ code: 400, message: '缺少模具记录键' }); return; }
     await deleteMoldRow(owner, key);
     const rows = await listMolds(owner);
+    notifyMoldChanged(owner);
     res.json({ code: 200, data: { list: rowsToRecords(rows) } });
   } catch (err: any) {
     console.error('[molds] delete error:', err?.message || err);

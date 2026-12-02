@@ -8,6 +8,7 @@ import {
   upsertWarehouseOrderLabel,
 } from '../database/warehouse-store';
 import { marketOwnerOf } from '../services/market-listings';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
 router.use(verifyJWT);
@@ -100,6 +101,7 @@ router.post('/order-labels/batch', async (req: Request, res: Response) => {
     for (const key of deletes) {
       await deleteWarehouseOrderLabel(owner, key);
     }
+    try { notifyDatasetUpdated([owner], `ws_orderLabel_${owner}`); } catch { /* 聚焦刷新兜底 */ }
     res.json({ code: 200, data: { written, deleted: deletes.length, updatedAt: Date.now() } });
   } catch (err: any) {
     console.error('[warehouse] order-labels batch error:', err?.message || err);

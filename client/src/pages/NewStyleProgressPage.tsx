@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { reloadAfterPull } from '../utils/serverSync';
 import { loadNewStyle, saveNewStyle, NewStyleDataset } from '../utils/newStyleApi';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, ReloadOutlined,
   PictureOutlined, SnippetsOutlined, UploadOutlined, DownloadOutlined, RocketOutlined,
@@ -947,6 +948,13 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
     window.addEventListener('sync-data-updated', onSync);
     return () => window.removeEventListener('sync-data-updated', onSync);
   }, []);
+  useEffect(
+    () => subscribeRemoteDataset(
+      [`newstyle_progress_${owner}`, `newstyle_photo_${owner}`, `newstyle_arrival_${owner}`, `newstyle_listing_${owner}`],
+      () => setRefreshTick(t => t + 1),
+    ),
+    [owner],
+  );
   // 字段显示配置：顺序+显隐（持久化 newstyle_fieldcfg_<owner>）
   const [fieldCfg, setFieldCfg] = useState<{ order: string[]; hidden: string[] }>(() => safeJson(`newstyle_fieldcfg_${owner}`, { order: [], hidden: [] }));
   const [fieldCfgVisible, setFieldCfgVisible] = useState(false);

@@ -29,6 +29,7 @@ import {
 import { companyIndex, rootOfAccount, hasHandshake, isBoundCounterparty, CompanyIndex } from './cooperation.routes';
 import { listAllCoopApps } from '../database/cooperation-store';
 import { marketOwnerOf } from '../services/market-listings';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
 
@@ -407,6 +408,14 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       console.warn(`[customer] 写入被门禁拦下 ${rejected.length} 项（actor=${actor}）:`,
         rejected.slice(0, 5).map(r => `${r.section}/${r.owner}/${r.key}: ${r.reason}`).join(' | '));
     }
+    const notifyOwners = new Set<string>([owner]);
+    [body.customers, body.archives, body.creditAdjustments, body.paySummary].forEach((section: any) => {
+      const target = String(section?.owner || '').trim();
+      if (target) notifyOwners.add(target);
+    });
+    notifyOwners.forEach(target => {
+      try { notifyDatasetUpdated([target], `customers_${target}`); } catch { /* 轮询/聚焦兜底 */ }
+    });
     res.json({ code: 200, data: await buildSnapshot(owner), rejected });
   } catch (err: any) {
     console.error('[customer] push error:', err?.message || err);

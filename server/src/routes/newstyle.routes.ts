@@ -13,6 +13,7 @@ import { verifyJWT } from './auth.routes';
 import { store } from '../database/store';
 import { listNewStyleRows, listNewStyleKeys, upsertNewStyleRow, deleteNewStyleRow, isNewStyleDataset, NewStyleDataset, NewStyleRow } from '../database/newstyle-store';
 import { marketOwnerOf } from '../services/market-listings';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
 
@@ -90,6 +91,9 @@ router.post('/save', verifyJWT, async (req: Request, res: Response) => {
       if (!keep.has(k)) await deleteNewStyleRow(owner, dataset, k);
     }
     const list = rowsToRecords(await listNewStyleRows(owner, dataset));
+    try {
+      notifyDatasetUpdated([owner], `newstyle_${dataset}_${owner}`);
+    } catch { /* 页面聚焦/手动刷新兜底 */ }
     res.json({ code: 200, data: { list } });
   } catch (err: any) {
     console.error('[newstyle] save error:', err?.message || err);
