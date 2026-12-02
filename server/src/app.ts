@@ -7,6 +7,7 @@ import './database/sqlite';
 import { runCleanupFromDB } from './tasks/cleanup.task';
 import { ensureUsageBackfill } from './services/storageUsage';
 import { initAuthVersions } from './services/authVersions';
+import { pruneGenericOperations } from './database/generic-record-store';
 import { STORE_DRIVER, store, storeBase } from './database/store';
 import { startWriteBehindReplay, wbAll } from './database/writeBehind';
 import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
@@ -14,12 +15,17 @@ import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
 import { auditUnsafeLegacyTenantUsernames } from './services/tenantUsernameAudit';
 import { startTenantIdentityRefresh } from './services/tenantIdentity';
+import {
+  auditOrganizationConflicts,
+  backfillAllSupplierRelationships,
+} from './services/supplier-relationships';
 
 // 路由导入
 // P0 任务6：遗留 MySQL 业务 CRUD 路由（customer/supplier/product/material/order/production/
 // purchase/inventory/finance.*）已下线不再导入——它们查改全表且平行 MySQL 表无可靠 owner/tenant_id，
 // 属跨租户全局泄露/篡改面；业务数据早已迁至 dataset_store（按 owner 隔离）与 /api/customer、/api/cooperation 等权威接口。
 import dashboardRoutes from './routes/dashboard.routes';
+import analyticsRoutes from './routes/analytics.routes';
 import authRoutes from './routes/auth.routes';
 import wxRoutes from './routes/wx.routes';
 import syncRoutes, { warmMetaCache } from './routes/sync.routes';
@@ -31,6 +37,8 @@ import smsRoutes from './routes/sms.routes';
 import enterpriseRoutes from './routes/enterprise.routes';
 import systemRoutes from './routes/system.routes';
 import imageRoutes from './routes/image.routes';
+import brandRoutes from './routes/brand.routes';
+import genericRecordRoutes from './routes/genericRecords.routes';
 import marketRoutes from './routes/market.routes';
 import moldRoutes from './routes/mold.routes';
 import newstyleRoutes from './routes/newstyle.routes';
@@ -81,6 +89,8 @@ app.use('/api/sms', rateLimit({ name: 'sms', windowMs: 60_000, max: 60, message:
 app.use('/api/sync', rateLimit({ name: 'sync', windowMs: 60_000, max: 2400, message: '同步请求过于频繁，请稍后再试' }));
 // 图片空间：上传为 MB 级请求，单独限流避免挤占同步通道
 app.use('/api/images', rateLimit({ name: 'images', windowMs: 60_000, max: 300, message: '图片操作过于频繁，请稍后再试' }));
+// 外部品牌申请页：匿名只读公开品牌资料，单独限流避免枚举。
+app.use('/api/brand', rateLimit({ name: 'brand-public', windowMs: 60_000, max: 120 }));
 // 商机市场独立库：列表/批量写入/报价，按登录轮询与发布峰值给额度
 app.use('/api/market', rateLimit({ name: 'market', windowMs: 60_000, max: 600, message: '市场请求过于频繁，请稍后再试' }));
 // 模具管理权威真表：列表/增删改，低频业务按常规额度
@@ -93,6 +103,8 @@ app.use('/api/cooperation', rateLimit({ name: 'cooperation', windowMs: 60_000, m
 app.use('/api/customer', rateLimit({ name: 'customer', windowMs: 60_000, max: 600, message: '客户数据请求过于频繁，请稍后再试' }));
 app.use('/api/warehouse', rateLimit({ name: 'warehouse', windowMs: 60_000, max: 600, message: '仓库数据请求过于频繁，请稍后再试' }));
 app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900, message: '商品、订单或账单数据请求过于频繁，请稍后再试' }));
+app.use('/api/records', rateLimit({ name: 'records', windowMs: 60_000, max: 1800, message: '记录同步请求过于频繁，请稍后再试' }));
+app.use('/api/analytics', rateLimit({ name: 'analytics', windowMs: 60_000, max: 600, message: '统计请求过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/wx', wxRoutes);
@@ -120,12 +132,14 @@ app.use('/api/finance/payable', legacyGone('/api/finance/payable'));
 app.use('/api/finance/reconciliation', legacyGone('/api/finance/reconciliation'));
 app.use('/api/finance/accounts', legacyGone('/api/finance/accounts'));
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/analytics', analyticsRoutes);
 app.use('/api/jst', jstRoutes);
 app.use('/api/push', pushRoutes);
 app.use('/api/print', printRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/system', systemRoutes);
 app.use('/api/images', imageRoutes);
+app.use('/api/brand', brandRoutes);
 app.use('/api/market', marketRoutes);
 app.use('/api/molds', moldRoutes);
 app.use('/api/newstyle', newstyleRoutes);
@@ -133,6 +147,7 @@ app.use('/api/cooperation', cooperationRoutes);
 app.use('/api/customer', customerDataRoutes);
 app.use('/api/warehouse', warehouseRoutes);
 app.use('/api/bizdata', businessRecordRoutes);
+app.use('/api/records', genericRecordRoutes);
 
 // 健康检查
 app.get('/api/health', (_req, res) => {
@@ -248,6 +263,28 @@ export function startServer(): http.Server {
     // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
     // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
     setTimeout(() => warmMetaCache(), 2000);
+    // 供应商关系影子迁移：旧两张镜像表收敛到 buyer_tenant_id + supplier_tenant_id 唯一关系。
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const audit = await auditOrganizationConflicts();
+          if (audit.duplicateTaxIds || audit.duplicateCompanyNos || audit.duplicateCompanyNames) {
+            console.warn(
+              '[supplierRelationships] 公司主体冲突：'
+              + `taxId=${audit.duplicateTaxIds} companyNo=${audit.duplicateCompanyNos} companyName=${audit.duplicateCompanyNames}`,
+            );
+          }
+          const result = await backfillAllSupplierRelationships();
+          if (result.buyerRows || result.supplierRows) {
+            console.log(
+              `[supplierRelationships] 已收敛 ${result.owners} 个账号：buyer=${result.buyerRows} supplier=${result.supplierRows}`,
+            );
+          }
+        } catch (err: any) {
+          console.warn('[supplierRelationships] 启动迁移失败:', err?.message || err);
+        }
+      })();
+    }, 4000);
     // 写兜底回放：DB 故障期间落磁盘的数据集在 DB 恢复后自动写回 MySQL（启动 15s 首跑、每 5 分钟一轮）
     startWriteBehindReplay(storeBase);
     // 存储用量计数器背填：仅首次升级（计数器表为空）时全量聚合一次，后续走增量
@@ -289,6 +326,8 @@ export function startServer(): http.Server {
       console.log('🧹 执行过期用户数据清理（启动时）...');
       try {
         await runCleanupFromDB();
+        const pruned = await pruneGenericOperations(Date.now() - 90 * 24 * 60 * 60_000);
+        if (pruned > 0) console.log(`🧹 已清理 ${pruned} 条过期通用同步幂等记录`);
       } catch (err: any) {
         console.error('清理任务执行失败:', err.message);
       }
@@ -299,6 +338,7 @@ export function startServer(): http.Server {
       console.log('🧹 执行定时过期用户数据清理...');
       try {
         await runCleanupFromDB();
+        await pruneGenericOperations(Date.now() - 90 * 24 * 60 * 60_000);
       } catch (err: any) {
         console.error('定时清理任务执行失败:', err.message);
       }
