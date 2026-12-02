@@ -41,6 +41,7 @@ import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archi
 import type { CustomerArchiveEntry } from '../utils/customerArchive';
 import { flushCooperationUpload } from '../utils/cooperationApi';
 import { flushCustomerUpload, hydrateCustomer } from '../utils/customerApi';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { safeSetItem } from '../utils/storageQuota';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { loadTenantUsers } from '../utils/tenantUsers';
@@ -62,6 +63,7 @@ import { startCooperationTermination, cancelCooperationTermination, TERMINATE_GR
 import { resolveLatestCompanyName, buildCredIndex } from '../utils/nameSync';
 import { withCooperationCreds, myCompanyNo, purchaserNoOf, ensureCredsMigrated, noOfUser, isTargetSupplierApp, amTargetSupplier, noFromUsername, noFromCompanyName, findUserByNoOrUniqueName, ambiguousCompanyNames, uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { reconcileCooperationPairs, pruneInvalidCooperationRows } from '../utils/cooperationReconcile';
+import { hydrateCooperation } from '../utils/cooperationApi';
 import { dedupeBoundPurchasers } from '../utils/boundPurchaserDedupe';
 import { copyText } from '../utils/clipboard';
 import { loadSupplierReceiptInbox, markReceiptInboxHandled, inboxRowBelongsTo } from '../utils/supplierReceiptInbox';
@@ -406,73 +408,6 @@ export const loadBoundPurchasersFromStorage = (): BoundPurchaser[] => {
           city: (users.find((u: any) => u.username === a.purchaserUsername) as any)?.city || '',
           district: (users.find((u: any) => u.username === a.purchaserUsername) as any)?.district || '',
           detailAddress: (users.find((u: any) => u.username === a.purchaserUsername) as any)?.detailAddress || '',
-        } as BoundPurchaser];
-      });
-    }
-  } catch { /* ignore */ }
-  // 二级兜底：扫描采购商平台各 purchaser_suppliers_<账号> 列表，
-  // 凡与本公司已建立合作（approved/terminated/terminating）的采购商账号，反向补入已绑定采购商，
-  // 保证采购商供应商列表显示已合作时，供应商客户列表必然可见
-  try {
-    const owner = getDataOwner();
-    let users2: any[] = [];
-    try { users2 = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { /* ignore */ }
-    const me2 = users2.find((u: any) => u.username === owner);
-    const myCompany2 = me2?.companyName || owner;
-    const myNo2 = noOfUser(me2);
-    // 名称档只在全库唯一主体命中时放行（两家独立公司同名时不认）
-    const myNameUnique2 = !partyCtx.ambiguous!.has(String(myCompany2 || '').trim());
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (!k || k.indexOf('purchaser_suppliers_') !== 0) continue;
-      const pUser = k.slice('purchaser_suppliers_'.length);
-      if (!pUser || pUser === owner) continue;
-      let list: any[] = [];
-      try { list = JSON.parse(localStorage.getItem(k) || '[]'); } catch { continue; }
-      if (!Array.isArray(list)) continue;
-      list.forEach((s: any) => {
-        // 只认「确实指向本主体」的条目：供应商账号等值 > 公司编号等值 > 名称全等且唯一命中。
-        // 原写法只比公司名，同名另一家公司的条目会把该采购商反向补进我司客户列表（客户泄露）
-        const sUn = String(s.supplierUsername || '').trim();
-        const sRec = sUn ? users2.find((u: any) => u.username === sUn) : null;
-        const sNo = String(s.supplierNo || '').trim() || noOfUser(sRec);
-        const unHit = !!sUn && (sUn === owner || String(sRec?.parentAccount || '') === owner);
-        const noHit = !!myNo2 && !!sNo && sNo === myNo2;
-        const nameHit = !sUn && !sNo && String(s.supplierName || '').trim() === String(myCompany2 || '').trim() && myNameUnique2;
-        if (!unHit && !noHit && !nameHit) return;
-        const st = s.cooperationStatus || '';
-        if (st !== 'approved' && st !== 'terminated' && st !== 'terminating') return;
-        const pRec = users2.find((u: any) => u.username === pUser);
-        const name = pRec?.companyName || pUser;
-        const pNo = noOfUser(pRec);
-        // 归档命中：采购商侧目录不得把已归档客户反向补回（无时间戳让位）
-        if (archiveActiveForParty(archives, { purchaserUsername: pUser, purchaserNo: pNo, purchaserName: name }, partyCtx)) return;
-        const mappedStatus = st === 'approved' ? 'approved' : st === 'terminating' ? 'terminating' : 'terminated';
-        const existIdx = bound.findIndex((bp: any) => samePurchaserParty(bp, { purchaserUsername: pUser, purchaserNo: pNo, name }, partyCtx));
-        if (existIdx >= 0) {
-          // 采购商侧已解除/解除中时同步状态
-          if (mappedStatus !== 'approved' && (bound[existIdx] as any).status === 'approved') {
-            bound = bound.map((bp, bi) => (bi === existIdx ? { ...bp, status: mappedStatus } as BoundPurchaser : bp));
-          } else if (mappedStatus === 'approved' && (bound[existIdx] as any).status === 'terminated') {
-            // 采购商侧已重新建立合作：本地已解除残留升级为已合作
-            bound = bound.map((bp, bi) => (bi === existIdx ? { ...bp, status: 'approved' as const, terminateAt: undefined, terminateBy: undefined } as BoundPurchaser : bp));
-          }
-          return;
-        }
-        bound = [...bound, {
-          key: `bp-ps-${pUser}`,
-          id: `BIND-${pUser.slice(-6) || String(Date.now()).slice(-6)}`,
-          purchaserName: name,
-          purchaserContact: pRec?.contactPerson || '',
-          purchaserPhone: pRec?.phone || '',
-          bindDate: String(s.cooperationDate || s.addedDate || '').slice(0, 10),
-          status: mappedStatus,
-          purchaserUsername: pUser,
-          purchaserNo: pNo,
-          province: pRec?.province || '',
-          city: pRec?.city || '',
-          district: pRec?.district || '',
-          detailAddress: pRec?.detailAddress || '',
         } as BoundPurchaser];
       });
     }
@@ -1037,8 +972,10 @@ const CustomerInfo: React.FC = () => {
 
   // 首次进入页面同步数据（先做合作状态闭环对账，保证与对方后台显示一致）
   useEffect(() => {
-    reconcileCooperationPairs();
-    syncBoundPurchasers();
+    void hydrateCooperation(true).finally(() => {
+      reconcileCooperationPairs();
+      syncBoundPurchasers();
+    });
   }, [syncBoundPurchasers]);
 
   // 快照涉及的全部客户名（客户档案 + 合作采购商 + 快照已有条目）
@@ -1079,7 +1016,7 @@ const CustomerInfo: React.FC = () => {
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        syncBoundPurchasers();
+        void hydrateCooperation(true).finally(syncBoundPurchasers);
         setDataRefreshKey(k => k + 1);
         // 页面重新可见时水合权威快照并重载额度调整
         hydrateCustomer().then((ok) => {
@@ -1125,6 +1062,35 @@ const CustomerInfo: React.FC = () => {
       window.removeEventListener('sync-data-updated', handleSyncOrUpdate);
     };
   }, [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives]);
+
+  useEffect(
+    () => subscribeRemoteDataset(
+      ['customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'],
+      () => {
+        void hydrateCustomer().then((ok) => {
+          if (ok) setCreditAdjustments(loadCreditAdjustments());
+          setDataRefreshKey(k => k + 1);
+          reloadArchives();
+          syncBoundPurchasers();
+          reloadCustomerReceipts();
+          setCustSummary(loadCustomerSummary(getDataOwner()));
+        });
+      },
+    ),
+    [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives],
+  );
+  useEffect(
+    () => subscribeRemoteDataset(
+      ['purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications'],
+      () => {
+        void hydrateCooperation(true).finally(() => {
+          syncBoundPurchasers();
+          setDataRefreshKey(k => k + 1);
+        });
+      },
+    ),
+    [syncBoundPurchasers],
+  );
 
   // 收款确认同文档广播（收/付申请确认/订单分期入账）：重载台账 state 与已收货款快照
   useEffect(() => {
@@ -2570,6 +2536,9 @@ const CustomerInfo: React.FC = () => {
         {
           title: headerWithTip('信用额度(元)', '有效额度 = 基础额度 + 增加调整 - 削减调整，点击额度数字可查看调整明细'),
           dataIndex: 'credit', key: 'credit', width: 150, align: 'right',
+          sorter: (a: CustomerRecord, b: CustomerRecord) =>
+            getEffectiveCredit(a.id, a.name, Number(a.baseCredit) || 0, creditAdjustments)
+            - getEffectiveCredit(b.id, b.name, Number(b.baseCredit) || 0, creditAdjustments),
           render: (v: number, record: CustomerRecord) => {
             const effective = getEffectiveCredit(record.id, record.name, Number(record.baseCredit) || 0, creditAdjustments);
             return (
@@ -2604,9 +2573,15 @@ const CustomerInfo: React.FC = () => {
             );
           },
         },
-    { title: headerWithTip('采购总额(元)', '按客户名称自动汇总：只统计账单明细中该客户的金额合计（含手工新增行与退货负数行）；未生成账单的订单不计入，其在途金额请看「订单占用」列'), dataIndex: 'totalPurchase', key: 'totalPurchase', width: 120, align: 'right', render: (v: number) => (Number(v) || 0) },
+    {
+      title: headerWithTip('采购总额(元)', '按客户名称自动汇总：只统计账单明细中该客户的金额合计（含手工新增行与退货负数行）；未生成账单的订单不计入，其在途金额请看「订单占用」列'),
+      dataIndex: 'totalPurchase', key: 'totalPurchase', width: 120, align: 'right',
+      sorter: (a: CustomerRecord, b: CustomerRecord) => (Number(a.totalPurchase) || 0) - (Number(b.totalPurchase) || 0),
+      render: (v: number) => (Number(v) || 0),
+    },
     {
       title: headerWithTip('已收货款(元)', '该客户手工登记的收款合计；点击列内“明细”可查看收款记录'), dataIndex: 'receivedPayment', key: 'receivedPayment', width: 140, align: 'right',
+      sorter: (a: CustomerRecord, b: CustomerRecord) => (Number(a.receivedPayment) || 0) - (Number(b.receivedPayment) || 0),
       render: (v: number, record: CustomerRecord) => (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
           <span>{Number(v) || 0}</span>
@@ -2617,6 +2592,7 @@ const CustomerInfo: React.FC = () => {
     },
     {
       title: headerWithTip('应收欠款(元)', '应收欠款 = 采购总额 - 已收货款；大于 0 显示红色，小于等于 0 显示绿色'), key: 'receivableDebt', width: 120, align: 'right',
+      sorter: (a: CustomerRecord, b: CustomerRecord) => customerReceivableDebt(a) - customerReceivableDebt(b),
       render: (_: unknown, record: CustomerRecord) => {
         const debt = customerReceivableDebt(record);
         return <Text strong style={{ color: debt > 0 ? '#ff4d4f' : '#52c41a' }}>{debt}</Text>;
@@ -2624,6 +2600,11 @@ const CustomerInfo: React.FC = () => {
     },
     {
       title: headerWithTip('剩余额度(元)', '剩余额度 = 信用额度 + 已收货款 - 采购金额 - 订单占用；为负数（红色）时表示超出可用额度'), key: 'remainingCredit', width: 120, align: 'right',
+      sorter: (a: CustomerRecord, b: CustomerRecord) => {
+        const remaining = (record: CustomerRecord) =>
+          Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
+        return remaining(a) - remaining(b);
+      },
       render: (_: unknown, record: CustomerRecord) => {
         const rem = Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
         return <Text strong style={{ color: rem < 0 ? '#ff4d4f' : '#52c41a' }}>{rem}</Text>;
@@ -2632,6 +2613,12 @@ const CustomerInfo: React.FC = () => {
     {
       title: headerWithTip('订单占用(元)', '未发货完成的余额支付订单金额合计（已取消订单一律不占用）：包含采购商推送与订单管理手工新增选余额支付的未发货订单；点击可查看占用订单明细；“—”表示订单资料尚未同步到本机，此时不按 0 计算'),
       dataIndex: 'orderOccupied', key: 'orderOccupied', width: 120, align: 'right',
+      sorter: (a: CustomerRecord, b: CustomerRecord) => {
+        const valueOf = (record: CustomerRecord) => record.orderOccupied === undefined || record.orderOccupied === null
+          ? Number.NEGATIVE_INFINITY
+          : Number(record.orderOccupied) || 0;
+        return valueOf(a) - valueOf(b);
+      },
       render: (v: number | undefined, record: CustomerRecord) => {
         // 未加载（undefined）与“无占用”（0）必须可区分，否则同一个客户会出现“一会有一会没”的漂移观感
         if (v === undefined || v === null) {

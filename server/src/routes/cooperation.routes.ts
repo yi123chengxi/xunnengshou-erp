@@ -29,6 +29,7 @@ import {
 import { marketOwnerOf } from '../services/market-listings';
 import {
   backfillOwnerRelationships,
+  auditAndRepairUnverifiedRelationships,
   dedupeMirrorAgainstRelationships,
   hasActiveRelationshipBetween,
   markRelationshipRemoved,
@@ -38,6 +39,7 @@ import {
   upsertRelationshipFromBuyer,
   upsertRelationshipFromSupplier,
 } from '../services/supplier-relationships';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 
 const router = Router();
 
@@ -383,10 +385,10 @@ async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPu
   );
   return {
     suppliers: [...canonical.suppliers, ...legacySuppliers]
-      .filter((row: any) => row?._relationHidden !== true)
+      .filter((row: any) => row?._relationHidden !== true && row?.hiddenForBuyer !== true)
       .map(({ _relationHidden, ...row }: any) => row),
     boundPurchasers: [...canonical.boundPurchasers, ...legacyBound]
-      .filter((row: any) => row?._relationHidden !== true)
+      .filter((row: any) => row?._relationHidden !== true && row?.hiddenForSupplier !== true)
       .map(({ _relationHidden, ...row }: any) => row),
     applications,
   };
@@ -435,6 +437,26 @@ router.get('/organization-conflicts', verifyJWT, requireDev, async (_req: Reques
   } catch (err: any) {
     console.error('[cooperation] organization-conflicts error:', err?.message || err);
     res.status(500).json({ code: 500, message: '公司主体冲突读取失败' });
+  }
+});
+
+/** GET /api/cooperation/integrity-audit —— 全量检查无依据或同主体关系（开发者只读审计） */
+router.get('/integrity-audit', verifyJWT, requireDev, async (_req: Request, res: Response) => {
+  try {
+    res.json({ code: 200, data: await auditAndRepairUnverifiedRelationships(false) });
+  } catch (err: any) {
+    console.error('[cooperation] integrity audit error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '合作关系完整性检查失败' });
+  }
+});
+
+/** POST /api/cooperation/integrity-repair —— 软终止并隐藏无依据关系（开发者显式触发） */
+router.post('/integrity-repair', verifyJWT, requireDev, async (_req: Request, res: Response) => {
+  try {
+    res.json({ code: 200, data: await auditAndRepairUnverifiedRelationships(true) });
+  } catch (err: any) {
+    console.error('[cooperation] integrity repair error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '合作关系完整性修复失败' });
   }
 });
 
@@ -704,6 +726,20 @@ router.post('/push', verifyJWT, async (req: Request, res: Response) => {
       console.warn(`[cooperation] 跨租户代写被门禁拦下 ${rejected.length} 行（actor=${actor}）:`,
         rejected.slice(0, 5).map(r => `${r.section}/${r.owner}/${r.key}: ${r.reason}`).join(' | '));
     }
+    const notifyOwners = new Set<string>([owner]);
+    [body.supplierDirectory, body.boundPurchasers].forEach((section: any) => {
+      const target = String(section?.owner || '').trim();
+      if (target) notifyOwners.add(target);
+    });
+    incomingApps.forEach((app: any) => {
+      [app?.purchaserUsername, app?.supplierUsername].forEach((value: any) => {
+        const target = rootOfAccount(idx, String(value || ''));
+        if (target) notifyOwners.add(target);
+      });
+    });
+    notifyOwners.forEach(target => {
+      try { notifyDatasetUpdated([target], `purchaser_suppliers_${target}`); } catch { /* 聚焦刷新兜底 */ }
+    });
     res.json({ code: 200, data: await buildSnapshot(owner), rejected });
   } catch (err: any) {
     console.error('[cooperation] push error:', err?.message || err);

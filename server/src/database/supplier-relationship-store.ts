@@ -130,6 +130,25 @@ export async function listSupplierRelationshipsForTenant(
   ).all(tenantId, tenantId) as SupplierRelationshipRow[];
 }
 
+export async function listAllSupplierRelationships(): Promise<SupplierRelationshipRow[]> {
+  if (STORE_DRIVER === 'mysql') {
+    await ensureMySqlTable();
+    const [rows] = await pool.execute(
+      `SELECT relation_key, buyer_tenant_id, supplier_tenant_id, status, source,
+              buyer_record_json, supplier_record_json, created_at, updated_at
+       FROM supplier_relationships
+       ORDER BY updated_at ASC, relation_key ASC`,
+    );
+    return rows as SupplierRelationshipRow[];
+  }
+  return sqliteStmt(
+    `SELECT relation_key, buyer_tenant_id, supplier_tenant_id, status, source,
+            buyer_record_json, supplier_record_json, created_at, updated_at
+     FROM supplier_relationships
+     ORDER BY updated_at ASC, relation_key ASC`,
+  ).all() as SupplierRelationshipRow[];
+}
+
 export async function upsertSupplierRelationship(
   row: SupplierRelationshipRow,
 ): Promise<void> {

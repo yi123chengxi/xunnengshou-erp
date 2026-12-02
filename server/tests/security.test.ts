@@ -25,6 +25,17 @@ import {
 import { getTenantIdentity } from '../src/services/tenantIdentity';
 import { makeConvId } from '../src/ws/chat-store';
 import { mysqlPageClause } from '../src/database/mysqlPaging';
+import {
+  auditAndRepairUnverifiedRelationships,
+  organizationForUsername,
+  upsertRelationshipFromSupplier,
+} from '../src/services/supplier-relationships';
+import {
+  getSupplierRelationship,
+  upsertSupplierRelationship,
+} from '../src/database/supplier-relationship-store';
+import { listBoundPurchasers, upsertBoundPurchaserRow } from '../src/database/cooperation-store';
+import { refreshTenantIdentities } from '../src/services/tenantIdentity';
 
 // ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
 const PW = 'TestPass123';
@@ -34,6 +45,8 @@ const B = 'bobmain01';       // 主账号 B
 const C = 'carolmain';       // 无关主账号 C
 const D = 'daveowner';       // 用于「禁用后旧令牌失效」
 const E = 'eveowner1';       // 用于「改密后旧令牌失效」
+const F = 'frankcoop01';
+const G = 'gracecoop01';
 const DISABLED_DATASET_ONLY = 'disabledjson1';
 const DISABLED_MIXED = 'disabledmix1';
 const NO_A = 'NOA0001', NO_B = 'NOB0002';
@@ -88,7 +101,7 @@ async function login(username: string, password = PW): Promise<string> {
 before(async () => {
   const hash = await bcrypt.hash(PW, 10);
   // registered_users 表：登录凭据 + status（active）
-  for (const u of [A, A_SUB, B, C, D, E, DISABLED_MIXED]) {
+  for (const u of [A, A_SUB, B, C, D, E, F, G, DISABLED_MIXED]) {
     await store.insertUser({
       username: u, password: hash, role: 'user', company_name: u, contact_person: u,
       phone: '', email: '', register_date: '2026-01-01', status: 'active',
@@ -102,6 +115,8 @@ before(async () => {
     { username: C, passwordHash: hash, role: 'purchaser', companyName: 'C公司', companyNo: 'NOC0003', status: 'active' },
     { username: D, passwordHash: hash, role: 'factory', companyName: 'D公司', companyNo: 'NOD0004', status: 'active' },
     { username: E, passwordHash: hash, role: 'factory', companyName: 'E公司', companyNo: 'NOE0005', status: 'active' },
+    { username: F, passwordHash: hash, role: 'factory', companyName: 'F公司', companyNo: 'NOF0008', status: 'active' },
+    { username: G, passwordHash: hash, role: 'supplier', companyName: 'G公司', companyNo: 'NOG0009', status: 'active' },
     { username: DISABLED_DATASET_ONLY, passwordHash: hash, role: 'factory', companyName: '停用公司', companyNo: 'NOD0006', accountStatus: 'disabled' },
     { username: DISABLED_MIXED, passwordHash: hash, role: 'factory', companyName: '混合停用公司', companyNo: 'NOD0007', accountStatus: 'disabled' },
   ]), '', Date.now());
@@ -153,6 +168,57 @@ test('analytics summary requires authentication and isolates tenant data', async
     (other.json?.data?.summary || []).some((row: any) => row.supplierName === '分析测试供应商'),
     false,
   );
+});
+
+test('cooperation integrity blocks one-sided mirrors and repairs unverified active relationships', async () => {
+  await refreshTenantIdentities();
+  const blocked = await upsertRelationshipFromSupplier(G, {
+    purchaserUsername: F,
+    purchaserNo: 'NOF0008',
+    purchaserName: 'F公司',
+    cooperationStatus: 'approved',
+    status: 'approved',
+  }, Date.now());
+  assert.equal(blocked, null, '无批准申请且无双向镜像时，不得生成正式合作');
+
+  const buyer = await organizationForUsername(F);
+  const supplier = await organizationForUsername(G);
+  assert.ok(buyer && supplier);
+  const relationKey = 'rel-integrity-test';
+  await upsertBoundPurchaserRow(G, 'bp-integrity-test', JSON.stringify({
+    key: 'bp-integrity-test',
+    purchaserUsername: F,
+    purchaserNo: 'NOF0008',
+    purchaserName: 'F公司',
+    status: 'approved',
+  }), Date.now());
+  await upsertSupplierRelationship({
+    relation_key: relationKey,
+    buyer_tenant_id: buyer!.tenantId,
+    supplier_tenant_id: supplier!.tenantId,
+    status: 'active',
+    source: 'legacy',
+    buyer_record_json: JSON.stringify({ purchaserUsername: F, cooperationStatus: 'approved' }),
+    supplier_record_json: JSON.stringify({ purchaserUsername: F, cooperationStatus: 'approved' }),
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  });
+
+  const audit = await auditAndRepairUnverifiedRelationships(false);
+  assert.equal(
+    audit.issues.some(issue => issue.relationKey === relationKey),
+    true,
+    '全量体检必须标记无双向凭证的正式关系',
+  );
+  const repaired = await auditAndRepairUnverifiedRelationships(true);
+  assert.ok(repaired.repaired >= 1);
+  const current = await getSupplierRelationship(buyer!.tenantId, supplier!.tenantId);
+  assert.equal(current?.status, 'terminated');
+  assert.equal(JSON.parse(current!.buyer_record_json).hiddenForBuyer, true);
+  assert.equal(JSON.parse(current!.supplier_record_json).hiddenForSupplier, true);
+  const mirrors = await listBoundPurchasers(G);
+  const repairedMirror = mirrors.find(row => row.rec_key === 'bp-integrity-test');
+  assert.equal(JSON.parse(repairedMirror!.record_json).hiddenForSupplier, true);
 });
 
 // ============ P0：身份与租户隔离 ============

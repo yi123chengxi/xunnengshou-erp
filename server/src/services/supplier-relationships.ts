@@ -10,14 +10,19 @@ import { store } from '../database/store';
 import type { TenantIdentity } from '../database/store';
 import {
   getSupplierRelationship,
+  listAllSupplierRelationships,
   listSupplierRelationshipsForTenant,
   upsertSupplierRelationship,
   SupplierRelationshipRow,
 } from '../database/supplier-relationship-store';
 import {
   ensureCooperationTables,
+  listAllCoopApps,
   listBoundPurchaserOwners,
   listBoundPurchasers,
+  upsertCoopApp,
+  upsertBoundPurchaserRow,
+  upsertSupplierDirectoryRow,
   listSupplierDirectoryOwners,
   listSupplierDirectory,
 } from '../database/cooperation-store';
@@ -348,6 +353,134 @@ async function resolvePurchaser(record: any): Promise<TenantIdentity | null> {
   ));
 }
 
+function matchesTenant(record: any, tenant: TenantIdentity, side: 'buyer' | 'supplier'): boolean {
+  const username = side === 'buyer'
+    ? text(record?.purchaserUsername || record?.buyerUsername)
+    : text(record?.supplierUsername);
+  const companyNo = side === 'buyer'
+    ? text(record?.purchaserNo || record?.buyerCompanyNo)
+    : text(record?.supplierNo || record?.targetSupplierNo);
+  return (!!username && username === text(tenant.rootUsername))
+    || (!!companyNo && companyNo === text(tenant.companyNo));
+}
+
+async function hasApprovedCooperationApplication(
+  buyer: TenantIdentity,
+  supplier: TenantIdentity,
+): Promise<boolean> {
+  const rows = await listAllCoopApps();
+  return rows.some((row) => {
+    try {
+      const app = JSON.parse(row.record_json || '{}');
+      if (!app || app.superseded || (app.type || 'cooperation') !== 'cooperation' || app.status !== 'approved') {
+        return false;
+      }
+      return matchesTenant(app, buyer, 'buyer') && matchesTenant(app, supplier, 'supplier');
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function buyerDirectoryHasSupplier(
+  buyer: TenantIdentity,
+  supplier: TenantIdentity,
+): Promise<boolean> {
+  const rows = await listSupplierDirectory(text(buyer.rootUsername));
+  return rows.some((row) => {
+    try {
+      const record = JSON.parse(row.record_json || '{}');
+      const status = text(record.cooperationStatus || record.status).toLowerCase();
+      return status === 'approved'
+        && (
+          text(record.supplierUsername) === text(supplier.rootUsername)
+          || (!!text(record.supplierNo) && text(record.supplierNo) === text(supplier.companyNo))
+        );
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function supplierBoundHasBuyer(
+  buyer: TenantIdentity,
+  supplier: TenantIdentity,
+): Promise<boolean> {
+  const rows = await listBoundPurchasers(text(supplier.rootUsername));
+  return rows.some((row) => {
+    try {
+      const record = JSON.parse(row.record_json || '{}');
+      const status = text(record.cooperationStatus || record.status).toLowerCase();
+      return status === 'approved'
+        && (
+          text(record.purchaserUsername) === text(buyer.rootUsername)
+          || (!!text(record.purchaserNo) && text(record.purchaserNo) === text(buyer.companyNo))
+        );
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function hasTrustedActiveBasis(
+  buyer: TenantIdentity,
+  supplier: TenantIdentity,
+): Promise<boolean> {
+  if (await hasApprovedCooperationApplication(buyer, supplier)) return true;
+  return (await buyerDirectoryHasSupplier(buyer, supplier))
+    && (await supplierBoundHasBuyer(buyer, supplier));
+}
+
+async function hideLegacyMirrorsForPair(
+  buyer: TenantIdentity,
+  supplier: TenantIdentity,
+  now: number,
+): Promise<void> {
+  for (const row of await listSupplierDirectory(text(buyer.rootUsername))) {
+    let record: any;
+    try { record = JSON.parse(row.record_json || '{}'); } catch { continue; }
+    if (
+      text(record.supplierUsername) !== text(supplier.rootUsername)
+      && (!text(record.supplierNo) || text(record.supplierNo) !== text(supplier.companyNo))
+    ) continue;
+    await upsertSupplierDirectoryRow(
+      text(buyer.rootUsername),
+      row.rec_key,
+      JSON.stringify({
+        ...record,
+        cooperationStatus: 'terminated',
+        hiddenForBuyer: true,
+        terminateAt: now,
+        terminateBy: 'system',
+        statusTs: now,
+      }),
+      now,
+    );
+  }
+  for (const row of await listBoundPurchasers(text(supplier.rootUsername))) {
+    let record: any;
+    try { record = JSON.parse(row.record_json || '{}'); } catch { continue; }
+    if (
+      text(record.purchaserUsername) !== text(buyer.rootUsername)
+      && (!text(record.purchaserNo) || text(record.purchaserNo) !== text(buyer.companyNo))
+    ) continue;
+    await upsertBoundPurchaserRow(
+      text(supplier.rootUsername),
+      row.rec_key,
+      JSON.stringify({
+        ...record,
+        status: 'terminated',
+        cooperationStatus: 'terminated',
+        hiddenForSupplier: true,
+        terminateAt: now,
+        terminateBy: 'system',
+        statusTs: now,
+      }),
+      now,
+    );
+  }
+}
+
 export async function upsertRelationshipFromBuyer(
   ownerUsername: string,
   record: any,
@@ -359,6 +492,12 @@ export async function upsertRelationshipFromBuyer(
   const relationKey = relationKeyOf(buyer.tenantId, supplier.tenantId);
   const current = await getSupplierRelationship(buyer.tenantId, supplier.tenantId);
   const incomingStatus = normalizeRelationshipStatus(record);
+  if (!current && incomingStatus === 'terminating') return null;
+  if (
+    incomingStatus === 'active'
+    && (!current || !['active', 'terminating'].includes(current.status))
+    && !(await hasTrustedActiveBasis(buyer, supplier))
+  ) return null;
   const status = mergedStatus(current, incomingStatus, record, updatedAt);
   const currentBuyer = current ? jsonObject(current.buyer_record_json) : {};
   const currentSupplier = current ? jsonObject(current.supplier_record_json) : {};
@@ -390,6 +529,12 @@ export async function upsertRelationshipFromSupplier(
   const relationKey = relationKeyOf(buyer.tenantId, supplier.tenantId);
   const current = await getSupplierRelationship(buyer.tenantId, supplier.tenantId);
   const incomingStatus = normalizeRelationshipStatus(record);
+  if (!current && incomingStatus === 'terminating') return null;
+  if (
+    incomingStatus === 'active'
+    && (!current || !['active', 'terminating'].includes(current.status))
+    && !(await hasTrustedActiveBasis(buyer, supplier))
+  ) return null;
   const status = mergedStatus(current, incomingStatus, record, updatedAt);
   const currentBuyer = current ? jsonObject(current.buyer_record_json) : {};
   const currentSupplier = current ? jsonObject(current.supplier_record_json) : {};
@@ -424,6 +569,12 @@ export async function upsertRelationshipFromApplication(
       ? 'terminated'
       : application?.status,
   });
+  if (!current && incomingStatus === 'terminating') return null;
+  if (
+    incomingStatus === 'active'
+    && (!current || !['active', 'terminating'].includes(current.status))
+    && !(await hasApprovedCooperationApplication(buyer, supplier))
+  ) return null;
   const status = mergedStatus(current, incomingStatus, application, updatedAt);
   const buyerJson = buyerProjection(
     {
@@ -478,6 +629,15 @@ export async function markRelationshipRemoved(
   updatedAt = Date.now(),
 ): Promise<SupplierRelationshipRow | null> {
   if (!record || typeof record !== 'object') return null;
+  const buyer = side === 'buyer'
+    ? await resolveBuyer(ownerUsername, record)
+    : await resolvePurchaser(record);
+  const supplier = side === 'supplier'
+    ? await tenantByUsername(ownerUsername)
+    : await resolveSupplier(record);
+  if (!buyer || !supplier) return null;
+  const current = await getSupplierRelationship(buyer.tenantId, supplier.tenantId);
+  if (!current) return null;
   const marked = {
     ...record,
     cooperationStatus: 'terminated',
@@ -563,6 +723,153 @@ export async function backfillAllSupplierRelationships(): Promise<{
     }
   }
   return { owners: owners.length, buyerRows, supplierRows };
+}
+
+export interface RelationshipIntegrityIssue {
+  relationKey: string;
+  buyerTenantId: string;
+  supplierTenantId: string;
+  buyerUsername: string;
+  supplierUsername: string;
+  buyerCompanyNo: string;
+  supplierCompanyNo: string;
+  status: string;
+  reason: 'same_organization' | 'missing_tenant' | 'no_approved_application_or_reciprocal_mirror';
+}
+
+/**
+ * 全量关系完整性检查。
+ *
+ * 只修复“进行中”的关系；已终止/已拒绝关系保留为历史。进行中的关系必须满足：
+ * - 两个租户都存在且不是同一主体；
+ * - 存在已批准合作申请，或采购商目录与供应商客户镜像双向互证。
+ *
+ * repair=true 时会把异常关系软终止并双方隐藏，同时作废针对该异常对的待处理终止申请，
+ * 避免下一次 backfill 再次把旧镜像恢复成正式关系。
+ */
+export async function auditAndRepairUnverifiedRelationships(repair = false): Promise<{
+  scanned: number;
+  issues: RelationshipIntegrityIssue[];
+  repaired: number;
+}> {
+  const rows = await listAllSupplierRelationships();
+  const index = await organizationIndex(true);
+  const issues: RelationshipIntegrityIssue[] = [];
+  const repairTargets: SupplierRelationshipRow[] = [];
+  const mirrorRepairTargets: SupplierRelationshipRow[] = [];
+
+  for (const row of rows) {
+    if (!['active', 'terminating'].includes(row.status)) {
+      if (row.source === 'integrity_repair') mirrorRepairTargets.push(row);
+      continue;
+    }
+    const buyer = index.ownerByTenant.get(row.buyer_tenant_id);
+    const supplier = index.ownerByTenant.get(row.supplier_tenant_id);
+    let reason: RelationshipIntegrityIssue['reason'] | null = null;
+
+    if (!buyer || !supplier) {
+      reason = 'missing_tenant';
+    } else if (
+      buyer.tenantId === supplier.tenantId
+      || (!!buyer.companyNo && buyer.companyNo === supplier.companyNo)
+      || (!!buyer.taxId && buyer.taxId === supplier.taxId)
+    ) {
+      reason = 'same_organization';
+    } else if (!(await hasTrustedActiveBasis(buyer, supplier))) {
+      reason = 'no_approved_application_or_reciprocal_mirror';
+    }
+
+    if (!reason) continue;
+    issues.push({
+      relationKey: row.relation_key,
+      buyerTenantId: row.buyer_tenant_id,
+      supplierTenantId: row.supplier_tenant_id,
+      buyerUsername: buyer?.rootUsername || '',
+      supplierUsername: supplier?.rootUsername || '',
+      buyerCompanyNo: buyer?.companyNo || '',
+      supplierCompanyNo: supplier?.companyNo || '',
+      status: row.status,
+      reason,
+    });
+    repairTargets.push(row);
+  }
+
+  if (repair && repairTargets.length) {
+    const now = Date.now();
+    for (const row of repairTargets) {
+      const buyerRecord = jsonObject(row.buyer_record_json);
+      const supplierRecord = jsonObject(row.supplier_record_json);
+      await upsertSupplierRelationship({
+        ...row,
+        status: 'terminated',
+        source: 'integrity_repair',
+        buyer_record_json: JSON.stringify({
+          ...buyerRecord,
+          cooperationStatus: 'terminated',
+          hiddenForBuyer: true,
+          terminateAt: now,
+          terminateBy: 'system',
+          statusTs: now,
+        }),
+        supplier_record_json: JSON.stringify({
+          ...supplierRecord,
+          cooperationStatus: 'terminated',
+          status: 'terminated',
+          hiddenForSupplier: true,
+          terminateAt: now,
+          terminateBy: 'system',
+          statusTs: now,
+        }),
+        updated_at: now,
+      });
+      const buyer = index.ownerByTenant.get(row.buyer_tenant_id);
+      const supplier = index.ownerByTenant.get(row.supplier_tenant_id);
+      if (buyer && supplier) {
+        await hideLegacyMirrorsForPair(buyer, supplier, now);
+      }
+    }
+    // 异常关系对应的未决终止申请已失去业务基础，标记作废以停止继续流转。
+    const appRows = await listAllCoopApps();
+    for (const appRow of appRows) {
+      if (appRow.status !== 'pending') continue;
+      let app: any;
+      try { app = JSON.parse(appRow.record_json || '{}'); } catch { continue; }
+      const buyer = await resolvePurchaser(app);
+      const supplier = await resolveSupplier(app);
+      if (!buyer || !supplier) continue;
+      const invalid = issues.some((issue) =>
+        (issue.buyerTenantId === buyer.tenantId && issue.supplierTenantId === supplier.tenantId)
+        || (issue.buyerTenantId === supplier.tenantId && issue.supplierTenantId === buyer.tenantId),
+      );
+      if (!invalid) continue;
+      await upsertCoopApp(
+        appRow.app_key,
+        appRow.purchaser,
+        appRow.supplier,
+        'rejected',
+        JSON.stringify({
+          ...app,
+          status: 'rejected',
+          superseded: true,
+          supersededAt: now,
+          supersededReason: '系统完整性修复：不存在已批准合作申请或双向镜像凭证',
+        }),
+        now,
+      );
+    }
+  }
+
+  if (repair && mirrorRepairTargets.length) {
+    for (const row of mirrorRepairTargets) {
+      const buyer = index.ownerByTenant.get(row.buyer_tenant_id);
+      const supplier = index.ownerByTenant.get(row.supplier_tenant_id);
+      if (buyer && supplier) {
+        await hideLegacyMirrorsForPair(buyer, supplier, Date.now());
+      }
+    }
+  }
+
+  return { scanned: rows.length, issues, repaired: repair ? repairTargets.length : 0 };
 }
 
 export async function relationshipViewsForOwner(

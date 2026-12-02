@@ -50,6 +50,8 @@ import {
 import type { CooperationInvitePayload } from '../utils/cooperationInvite';
 import { dedupePurchaserSuppliers } from '../utils/cooperationDedupe';
 import { pruneInvalidCooperationRows } from '../utils/cooperationReconcile';
+import { hydrateCooperation } from '../utils/cooperationApi';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { loadSupplierFinishedProducts } from '../utils/supplierProducts';
 import { findInviteRecord, markInviteUsed } from '../utils/inviteRegistry';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -508,14 +510,14 @@ const PurchaserSupplierList: React.FC = () => {
 
   // 首次加载 & 跨标签页/切换回页面自动同步
   useEffect(() => {
-    reloadData();
+    void hydrateCooperation(true).finally(reloadData);
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === storageKey || e.key === COOPERATION_APPLICATIONS_KEY || e.key === 'cooperation_tokens' || e.key === 'registeredUsers') {
         reloadData();
       }
     };
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') reloadData();
+      if (document.visibilityState === 'visible') void hydrateCooperation(true).finally(reloadData);
     };
     const handleCoopChange = () => reloadData();
     window.addEventListener('storage', handleStorageChange);
@@ -527,6 +529,13 @@ const PurchaserSupplierList: React.FC = () => {
       window.removeEventListener('cooperation-applications-changed', handleCoopChange);
     };
   }, [reloadData]);
+  useEffect(
+    () => subscribeRemoteDataset(
+      ['purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications'],
+      () => { void hydrateCooperation(true).finally(reloadData); },
+    ),
+    [reloadData],
+  );
 
   // 挂载时受理待处理的合作邀约：弹窗显示邀约公司信息（同意/拒绝）
   useEffect(() => {
@@ -1721,9 +1730,11 @@ const PurchaserSupplierList: React.FC = () => {
       render: (_: any, record: SupplierEntry) => { const v = supplierCreditMap[record.id] ?? 0; return <Text strong style={{ color: '#1890ff' }}>¥{v.toFixed(2)}</Text>; } },
     // 采购金额 = 采购账单中对应供应商的采购总额（读增量快照，O(1)）
     purchaseAmount: { title: <Tooltip title="采购账单中该供应商的采购总额累计，数据来源于采购账单明细"><span>采购金额(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'purchaseAmount', width: 120, align: 'right' as const,
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.purchaseAmount || 0) - (paySummary[b.supplierName]?.purchaseAmount || 0),
       render: (_: any, record: SupplierEntry) => { const v = paySummary[record.supplierName]?.purchaseAmount || 0; return <Text strong>¥{v.toFixed(2)}</Text>; } },
     // 已付货款 = 付款台账累计（读快照）；点击明细查看付款记录
     paidAmount: { title: <Tooltip title="已通过付款台账支付给该供应商的累计金额，点击明细可查看付款记录"><span>已付货款(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'paidAmount', width: 140, align: 'right' as const,
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.paidAmount || 0) - (paySummary[b.supplierName]?.paidAmount || 0),
       render: (_: any, record: SupplierEntry) => { const v = paySummary[record.supplierName]?.paidAmount || 0; return (
         <Space size={4}>
           <Text style={{ color: '#52c41a' }}>¥{v.toFixed(2)}</Text>
@@ -1732,6 +1743,7 @@ const PurchaserSupplierList: React.FC = () => {
         </Space> ); } },
     // 应付欠款 = 采购金额 - 已付货款（快照直减，O(1)）
     dueAmount: { title: <Tooltip title="采购金额 - 已付货款，正数表示尚需支付，负数表示已超额付款"><span>应付欠款(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'dueAmount', width: 120, align: 'right' as const,
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.dueAmount || 0) - (paySummary[b.supplierName]?.dueAmount || 0),
       render: (_: any, record: SupplierEntry) => { const due = paySummary[record.supplierName]?.dueAmount || 0; return <Text strong style={{ color: due > 0 ? '#f5222d' : '#52c41a' }}>¥{due.toFixed(2)}</Text>; } },
     // 剩余额度 = 信用额度 + 已付货款 - 采购金额 - 订单占用（负值红色）
     remainingCredit: { title: <Tooltip title="信用额度 + 已付货款 - 采购金额 - 订单占用，即当前可用信用余额，负值表示超额"><span>剩余额度(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'remainingCredit', width: 120, align: 'right' as const,
