@@ -18,6 +18,11 @@ import bcrypt from 'bcryptjs';
 import app from '../src/app';
 import { store } from '../src/database/store';
 import { upsertCoopApp } from '../src/database/cooperation-store';
+import {
+  getSupplierRelationship,
+  listSupplierRelationshipsForTenant,
+} from '../src/database/supplier-relationship-store';
+import { getTenantIdentity } from '../src/services/tenantIdentity';
 import { makeConvId } from '../src/ws/chat-store';
 import { mysqlPageClause } from '../src/database/mysqlPaging';
 
@@ -125,6 +130,31 @@ after(async () => {
   try { if (server) await new Promise<void>((res) => server.close(() => res())); } catch { /* ignore */ }
 });
 
+test('analytics summary requires authentication and isolates tenant data', async () => {
+  const anonymous = await GET('/api/analytics/summary?scope=supplier-pay');
+  assert.equal(anonymous.status, 401);
+
+  const write = await putDataset(`purchaser_bills_${A}`, [{
+    key: 'analytics-bill-a',
+    supplier: '分析测试供应商',
+    totalAmount: 321.45,
+    date: '2026-01-01',
+  }], tokA);
+  assert.equal(write.status, 200);
+
+  const own = await GET('/api/analytics/summary?scope=supplier-pay', tokA);
+  assert.equal(own.status, 200);
+  const ownRow = (own.json?.data?.summary || []).find((row: any) => row.supplierName === '分析测试供应商');
+  assert.equal(ownRow?.purchaseAmount, 321.45);
+
+  const other = await GET('/api/analytics/summary?scope=supplier-pay', tokB);
+  assert.equal(other.status, 200);
+  assert.equal(
+    (other.json?.data?.summary || []).some((row: any) => row.supplierName === '分析测试供应商'),
+    false,
+  );
+});
+
 // ============ P0：身份与租户隔离 ============
 
 test('1. 匿名注册 role=dev 失败（清洗 + 登录角色兜底）', async () => {
@@ -184,6 +214,41 @@ test('2. 匿名注册 isSubAccount/parentAccount 失败', async () => {
   const tk = await login(hacker, 'HackPass123');
   const me = await GET('/api/auth/me', tk);
   assert.notEqual(me.json.data.owner, A, 'owner 不得被伪造成受害主账号');
+});
+
+test('1c. 同一营业执照/纳税人识别码不能重复创建公司主账号', async () => {
+  const taxId = '91330381TESTLEGAL0001';
+  const firstUser = 'legalfirst01';
+  const secondUser = 'legalsecond01';
+  const first = await putDataset('registeredUsers', [{
+    username: firstUser,
+    password: 'TestPass123',
+    role: 'factory',
+    companyName: '同一法律主体甲公司',
+    companyNo: 'NOLEGAL001',
+    taxpayerCode: taxId,
+  }]);
+  assert.equal(first.status, 200);
+
+  const second = await putDataset('registeredUsers', [{
+    username: secondUser,
+    password: 'TestPass123',
+    role: 'factory',
+    companyName: '同一法律主体换个名字',
+    companyNo: 'NOLEGAL002',
+    taxpayerCode: taxId.toLowerCase(),
+  }]);
+  assert.equal(second.status, 200);
+  assert.ok(
+    Array.isArray(second.json?.rejected)
+      && second.json.rejected.some((row: any) => row.username === secondUser),
+    '相同税号的法律主体必须拒绝第二个主账号',
+  );
+
+  const back = await GET('/api/sync/dataset?key=registeredUsers');
+  const rows = JSON.parse(back.json?.json || '[]');
+  assert.equal(rows.some((row: any) => row.username === firstUser), true);
+  assert.equal(rows.some((row: any) => row.username === secondUser), false);
 });
 
 test('3. 子账号不能修改主账号密码（403）', async () => {
@@ -443,6 +508,24 @@ test('8f. 商品回收站、总账和通用页面数据默认永不缩水，显�
   }
 });
 
+test('8g. 外部品牌申请链接按公司编号读取真实品牌方自有品牌', async () => {
+  await store.forceUpsertDataset(`brandauth_pub_${A}`, JSON.stringify([{
+    key: 'pub',
+    companyName: 'A公司',
+    recv: { accountName: 'A公司', bankName: '测试银行', branchName: '', bankAccountNo: '62220001', note: '' },
+    brands: [],
+  }]), A, Date.now());
+  await store.forceUpsertDataset(`brandauth_own_${A}`, JSON.stringify([
+    { key: 'brand-1', brandName: '品牌一', trademarkNo: 'TM-1', category: '鞋类' },
+    { key: 'brand-2', brandName: '品牌二', trademarkNo: 'TM-2', category: '服装' },
+  ]), A, Date.now());
+  const r = await GET(`/api/brand/public/${encodeURIComponent(NO_A)}`);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.data.brandOwner, A);
+  assert.equal(r.json.data.companyName, 'A公司');
+  assert.deepEqual(r.json.data.brands.map((brand: any) => brand.brandName), ['品牌一', '品牌二']);
+});
+
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
   const r = await POST('/api/enterprise/verify', {
     username: B, companyName: 'B公司', creditCode: '91310000MA1FL0000X',
@@ -521,6 +604,25 @@ test('15. 伪造邀约：不能为他人公司编号签发 invite-token（403）
   const ok = await POST('/api/cooperation/invite-token', { payload: { no: NO_A } }, tokA);
   assert.equal(ok.status, 200, '为本人公司编号签发应成功');
   assert.ok(ok.json.data.token, '应返回带签 token');
+});
+
+test('15a. 公开公司查找只返回最小展示字段，不泄露账号和联系人', async () => {
+  const found = await GET(`/api/cooperation/public-company?no=${encodeURIComponent(NO_A)}`);
+  assert.equal(found.status, 200);
+  assert.equal(found.json.data.companyNo, NO_A);
+  assert.equal(found.json.data.companyName, 'A公司');
+  assert.equal(Object.prototype.hasOwnProperty.call(found.json.data, 'username'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(found.json.data, 'contactPerson'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(found.json.data, 'phone'), false);
+});
+
+test('15b. 公司主体冲突报告仅开发者可读', async () => {
+  const denied = await GET('/api/cooperation/organization-conflicts', tokA);
+  assert.equal(denied.status, 403);
+  const report = await GET('/api/cooperation/organization-conflicts', tokDev);
+  assert.equal(report.status, 200);
+  assert.ok(Array.isArray(report.json.data.duplicateTaxIds));
+  assert.ok(Array.isArray(report.json.data.duplicateCompanyNames));
 });
 
 // ============ P2：令牌吊销 ============
@@ -824,4 +926,322 @@ test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', asy
   assert.ok(oldOrderKeyRead.status === 404 || oldOrderKeyRead.status === 200, '旧读接口保留用于迁移/回滚');
   const unrelatedRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokC);
   assert.equal(unrelatedRead.status, 403, '旧读接口也必须阻止无合作关系的跨租户订单读取');
+});
+
+test('23. 通用记录同步：迁移、事务写入、幂等重试、删除墓碑与租户隔离', async () => {
+  const key = `sales_stats_${A}`;
+  const legacyRows = [
+    { key: 'profit-1', shopName: '店铺一', profit: 100 },
+    { shopName: '无 ID 店铺', profit: 50 },
+  ];
+  await store.forceUpsertDataset(key, JSON.stringify(legacyRows), A, Date.now() - 1000);
+
+  const anonymous = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}`);
+  assert.equal(anonymous.status, 401, '未登录不能读取通用记录表');
+
+  const migrated = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, tokA);
+  assert.equal(migrated.status, 200, JSON.stringify(migrated.json));
+  assert.equal(migrated.json.data.list.length, 2, '旧 JSON 应迁移为两条记录');
+  assert.equal(migrated.json.data.list.find((row: any) => row.shopName === '店铺一')?.profit, 100);
+  assert.ok(
+    migrated.json.data.list.every((row: any) => !!row.key),
+    '没有业务 ID 的旧行也应生成稳定 key',
+  );
+  const backupMeta = await store.getAllMeta();
+  assert.ok(
+    backupMeta.some(row => row.dataset_key.startsWith('sys_generic_backup_v1_')),
+    '迁移前必须留下服务端压缩备份',
+  );
+  const versionBefore = Number(migrated.json.data.updatedAt) || 0;
+
+  const crossRead = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}`, tokB);
+  assert.equal(crossRead.status, 403, '其他租户不得读取通用记录表');
+
+  const bankKey = `pageData_finance_bank-account_${A}`;
+  await store.forceUpsertDataset(
+    bankKey,
+    JSON.stringify([{ key: 'bank-1', bankName: '测试银行', bankAccountNo: '62220001' }]),
+    A,
+    Date.now() - 500,
+  );
+  const bankCrossRead = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(bankKey)}`,
+    tokB,
+  );
+  assert.equal(bankCrossRead.status, 403, '非严格私有前缀的通用记录也必须按租户收口');
+
+  const operationId = `test-generic-op-${Date.now()}`;
+  const payload = {
+    key,
+    operationId,
+    upserts: [
+      { key: 'profit-1', shopName: '店铺一', profit: 120, updatedAtTs: Date.now() },
+      { key: 'profit-3', shopName: '店铺三', profit: 80, updatedAtTs: Date.now() },
+    ],
+    deletes: [],
+    positions: { 'profit-1': 0, 'profit-3': 1 },
+  };
+  const first = await POST('/api/records/sync', payload, tokA);
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.equal(first.json.data.written, 2);
+  assert.equal(first.json.data.duplicate, false);
+
+  const retry = await POST('/api/records/sync', payload, tokA);
+  assert.equal(retry.status, 200, JSON.stringify(retry.json));
+  assert.equal(retry.json.data.duplicate, true, '相同 operationId 重试必须命中幂等结果');
+
+  const liveAfterEdit = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, tokA);
+  const liveVersion = Number(liveAfterEdit.json.data.recordVersions?.['profit-1']) || 0;
+  assert.ok(liveVersion > 0, '快照必须返回每行的版本号');
+  const conflict = await POST('/api/records/sync', {
+    key,
+    operationId: `test-generic-conflict-${Date.now()}`,
+    upserts: [{ key: 'profit-1', shopName: '店铺一', profit: 999, updatedAtTs: Date.now() }],
+    rowVersions: { 'profit-1': Math.max(1, liveVersion - 1) },
+  }, tokA);
+  assert.equal(conflict.status, 409, '基于旧行版本的覆盖必须被拒绝，避免静默覆盖他人修改');
+
+  const targetId = String(
+    migrated.json.data.list.find((row: any) => row.shopName === '无 ID 店铺')?.key || '',
+  );
+  assert.ok(targetId, '迁移后应能取得自动生成的记录 ID');
+  const removed = await POST('/api/records/sync', {
+    key,
+    operationId: `test-generic-delete-${Date.now()}`,
+    upserts: [],
+    deletes: [targetId],
+    allowBulkDelete: true,
+  }, tokA);
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.equal(removed.json.data.deleted, 1);
+  const afterDeleteSnapshot = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`,
+    tokA,
+  );
+  assert.equal(
+    afterDeleteSnapshot.json.data.deletes.includes(targetId),
+    true,
+    '全量快照也应带删除墓碑，供已有本地缓存的客户端清掉幽灵行',
+  );
+  const legacyReadAfterDelete = await GET(
+    `/api/sync/dataset?key=${encodeURIComponent(key)}`,
+    tokA,
+  );
+  assert.equal(
+    legacyReadAfterDelete.json.removedIds.includes(targetId),
+    true,
+    '旧读接口也必须下发删除墓碑',
+  );
+
+  const delta = await GET(
+    `/api/records/changes?key=${encodeURIComponent(key)}&since=${encodeURIComponent(String(versionBefore))}&limit=100`,
+    tokA,
+  );
+  assert.equal(delta.status, 200, JSON.stringify(delta.json));
+  assert.equal(delta.json.data.list.some((row: any) => row.key === 'profit-1' && row.profit === 120), true);
+  assert.equal(delta.json.data.list.some((row: any) => row.key === 'profit-3'), true);
+  assert.equal(delta.json.data.deletes.includes(targetId), true, '增量接口必须下发删除墓碑');
+
+  const staleResurrect = await POST('/api/records/sync', {
+    key,
+    operationId: `test-generic-resurrect-${Date.now()}`,
+    upserts: [{ key: targetId, shopName: '无 ID 店铺', profit: 50, updatedAtTs: 1 }],
+    deletes: [],
+  }, tokA);
+  assert.equal(staleResurrect.status, 409, '陈旧副本不得复活已删除记录');
+
+  const legacyPut = await putDataset(key, [
+    { key: 'profit-legacy-new', shopName: '旧客户端新增店铺', profit: 30, updatedAtTs: Date.now() },
+  ], tokA);
+  assert.equal(legacyPut.status, 200, '旧客户端整表写入应继续兼容');
+  const afterLegacy = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, tokA);
+  assert.equal(afterLegacy.status, 200);
+  assert.equal(
+    afterLegacy.json.data.list.some((row: any) => row.key === 'profit-legacy-new'),
+    true,
+    '旧整表接口写入也必须落到记录表',
+  );
+  assert.equal(
+    afterLegacy.json.data.list.some((row: any) => row.key === 'profit-3'),
+    true,
+    '旧客户端缩水快照不得删除记录表中其他行',
+  );
+});
+
+test('24. 供应关系以采购商主体+供应商主体唯一成行，并向双方派生一致快照', async () => {
+  const buyerIdentity = await getTenantIdentity(A);
+  const supplierIdentity = await getTenantIdentity(B);
+  assert.ok(buyerIdentity?.tenantId);
+  assert.ok(supplierIdentity?.tenantId);
+
+  const firstPush = await POST('/api/cooperation/push', {
+    supplierDirectory: {
+      owner: A,
+      rows: [{
+        id: 'relation-card-a',
+        key: 'relation-card-a',
+        supplierUsername: B,
+        supplierNo: NO_B,
+        supplierName: 'B公司',
+        purchaserUsername: A,
+        purchaserNo: NO_A,
+        cooperationStatus: 'approved',
+        statusTs: Date.now(),
+      }],
+      removedKeys: [],
+    },
+  }, tokA);
+  assert.equal(firstPush.status, 200, JSON.stringify(firstPush.json));
+
+  const duplicatePush = await POST('/api/cooperation/push', {
+    supplierDirectory: {
+      owner: A,
+      rows: [{
+        id: 'relation-card-a2',
+        key: 'relation-card-a2',
+        supplierUsername: B,
+        supplierNo: NO_B,
+        supplierName: 'B公司别名',
+        purchaserUsername: A,
+        purchaserNo: NO_A,
+        cooperationStatus: 'approved',
+        statusTs: Date.now() + 1,
+      }],
+      removedKeys: [],
+    },
+  }, tokA);
+  assert.equal(duplicatePush.status, 200, JSON.stringify(duplicatePush.json));
+
+  const relation = await getSupplierRelationship(
+    buyerIdentity!.tenantId,
+    supplierIdentity!.tenantId,
+  );
+  assert.ok(relation, '采购商的一条镜像必须收敛成唯一主体关系');
+  assert.equal(relation?.status, 'active');
+
+  const buyerSnapshot = await GET('/api/cooperation/snapshot', tokA);
+  assert.equal(buyerSnapshot.status, 200);
+  const buyerRelations = buyerSnapshot.json.data.suppliers
+    .filter((row: any) => row.supplierUsername === B);
+  assert.equal(buyerRelations.length, 1, '同一供应商多张旧卡片只能显示一条关系');
+  assert.equal(buyerRelations[0].supplierName, 'B公司');
+
+  const canonicalApi = await GET('/api/cooperation/relationships', tokA);
+  assert.equal(canonicalApi.status, 200);
+  assert.equal(canonicalApi.json.data.tenantId, buyerIdentity!.tenantId);
+  assert.equal(
+    canonicalApi.json.data.asBuyer.some((row: any) =>
+      row.supplierTenantId === supplierIdentity!.tenantId
+      && row.buyerTenantId === buyerIdentity!.tenantId),
+    true,
+    '新接口必须直接暴露买卖双方的稳定公司主体 ID',
+  );
+
+  const applicationId = 'relation-app-c-b';
+  const pendingPush = await POST('/api/cooperation/push', {
+    applications: {
+      rows: [{
+        applicationId,
+        id: applicationId,
+        type: 'cooperation',
+        purchaserUsername: C,
+        purchaserNo: 'NOC0003',
+        supplierUsername: B,
+        targetSupplierNo: NO_B,
+        status: 'pending',
+        applyDate: '2026-12-02 12:00:00',
+      }],
+      removedKeys: [],
+    },
+  }, tokC);
+  assert.equal(pendingPush.status, 200, JSON.stringify(pendingPush.json));
+  const approvedPush = await POST('/api/cooperation/push', {
+    applications: {
+      rows: [{
+        applicationId,
+        id: applicationId,
+        type: 'cooperation',
+        purchaserUsername: C,
+        purchaserNo: 'NOC0003',
+        supplierUsername: B,
+        targetSupplierNo: NO_B,
+        status: 'approved',
+        applyDate: '2026-12-02 12:00:00',
+        approveDate: '2026-12-02 12:05:00',
+        statusTs: Date.now(),
+      }],
+      removedKeys: [],
+    },
+  }, tokB);
+  assert.equal(approvedPush.status, 200, JSON.stringify(approvedPush.json));
+  const billByCanonicalRelation = await POST('/api/bizdata/bills/batch', {
+    owner: B,
+    updatedAt: Date.now(),
+    upserts: [{
+      key: 'bill-relation-only',
+      id: 'bill-relation-only',
+      purchaserUsername: C,
+      supplierUsername: B,
+      billNo: 'BILL-REL-1',
+      totalAmount: 1,
+    }],
+  }, tokC);
+  assert.equal(
+    billByCanonicalRelation.json.data.written,
+    1,
+    '唯一主体关系处于合作中时，业务数据授权不应再依赖旧申请或任一镜像表',
+  );
+
+  const supplierSnapshot = await GET('/api/cooperation/snapshot', tokB);
+  assert.equal(supplierSnapshot.status, 200);
+  const supplierRelations = supplierSnapshot.json.data.boundPurchasers
+    .filter((row: any) => row.purchaserUsername === A);
+  assert.equal(supplierRelations.length, 1, '供应商侧应能直接从同一关系行派生出采购商');
+  assert.equal(supplierRelations[0].cooperationStatus, 'approved');
+  assert.equal(supplierRelations[0].purchaserName, 'A公司');
+
+  await POST('/api/cooperation/push', {
+    supplierDirectory: {
+      owner: A,
+      rows: [{
+        id: 'relation-card-a',
+        key: 'relation-card-a',
+        supplierUsername: B,
+        supplierNo: NO_B,
+        purchaserUsername: A,
+        purchaserNo: NO_A,
+        cooperationStatus: 'terminated',
+        statusTs: Date.now() + 100,
+      }],
+      removedKeys: [],
+    },
+  }, tokA);
+  const terminated = await getSupplierRelationship(
+    buyerIdentity!.tenantId,
+    supplierIdentity!.tenantId,
+  );
+  assert.equal(terminated?.status, 'terminated');
+
+  await POST('/api/cooperation/push', {
+    supplierDirectory: {
+      owner: A,
+      rows: [],
+      removedKeys: ['relation-card-a', 'relation-card-a2'],
+    },
+  }, tokA);
+  const afterDelete = await GET('/api/cooperation/snapshot', tokA);
+  assert.equal(
+    afterDelete.json.data.suppliers.some((row: any) =>
+      row.supplierUsername === B && row.cooperationStatus !== 'terminated'),
+    false,
+    '删除采购商投影后，旧镜像里的另一张活动卡片不能重新显示成有效合作',
+  );
+
+  const tenantRows = await listSupplierRelationshipsForTenant(buyerIdentity!.tenantId);
+  assert.equal(
+    tenantRows.filter(row =>
+      row.supplier_tenant_id === supplierIdentity!.tenantId).length,
+    1,
+    '关系表必须由数据库唯一主体对约束，而不是靠客户端数组去重',
+  );
 });
