@@ -4,6 +4,7 @@
  */
 import { getSessionOwner } from './dataOwner';
 import DOMPurify from 'dompurify';
+import { API_BASE } from './apiBase';
 
 // ============ 租户归属 ============
 /** 数据归属账号统一走 dataOwner 口径（本会话服务端确认 → JWT 声明 → parentAccount 链）：
@@ -181,6 +182,42 @@ export interface PubInfo {
   companyName: string;
   recv: RecvAccount;
   brands: { brandName: string; trademarkNo: string; category: string; signCompany?: string }[];
+}
+
+export interface PublicBrandPortal extends PubInfo {
+  brandOwner: string;
+  agreement?: { html: string; updatedAt: string } | null;
+}
+
+/** 公开申请页按公司编号从服务端解析品牌方，不依赖本浏览器是否保存账号表。 */
+export async function fetchPublicBrandPortal(code: string): Promise<PublicBrandPortal | null> {
+  const wanted = String(code || '').trim();
+  if (!wanted) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const res = await fetch(`${API_BASE}/brand/public/${encodeURIComponent(wanted)}`, {
+      headers: { Accept: 'application/json' },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    const data = body?.code === 200 ? body.data : null;
+    if (!data || !data.brandOwner) return null;
+    return {
+      companyName: String(data.companyName || ''),
+      recv: data.recv || { accountName: '', bankName: '', branchName: '', bankAccountNo: '', note: '' },
+      brands: Array.isArray(data.brands) ? data.brands : [],
+      brandOwner: String(data.brandOwner),
+      agreement: data.agreement && typeof data.agreement.html === 'string'
+        ? { html: data.agreement.html, updatedAt: String(data.agreement.updatedAt || '') }
+        : null,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ============ 枚举 ============
