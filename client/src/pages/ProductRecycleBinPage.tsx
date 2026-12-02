@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Image, Input, message, Modal, Pagination, Popconfirm, Space, Table, Tag, Typography,
 } from 'antd';
 import { DeleteOutlined, ReloadOutlined, RollbackOutlined, SearchOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import useDataOwner from '../hooks/useDataOwner';
-import { loadBusinessRecordList } from '../utils/businessRecordApi';
-import { commitProductList } from '../utils/productListSync';
+import { upsertBusinessRecords } from '../utils/businessRecordApi';
+import { runProductMutation } from '../utils/productMutationGate';
 import {
   loadProductRecycleBin,
   permanentlyRemoveRecycleBinRows,
@@ -27,21 +27,29 @@ const ProductRecycleBinPage: React.FC = () => {
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+  const loadVersionRef = useRef(0);
+  const restoringRef = useRef(false);
 
   const load = useCallback(async () => {
-    if (!owner) return;
+    if (!owner || restoringRef.current) return;
+    const version = ++loadVersionRef.current;
     setLoading(true);
     try {
-      setRows(await loadProductRecycleBin(owner));
+      const next = await loadProductRecycleBin(owner);
+      if (version !== loadVersionRef.current) return;
+      setRows(next);
       setSelectedRowKeys([]);
     } finally {
-      setLoading(false);
+      if (version === loadVersionRef.current) setLoading(false);
     }
   }, [owner]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    const onSync = () => { void load(); };
+    const onSync = () => {
+      if (restoringRef.current) return;
+      void load();
+    };
     window.addEventListener('sync-data-updated', onSync);
     window.addEventListener('focus', onSync);
     document.addEventListener('visibilitychange', onSync);
@@ -72,42 +80,51 @@ const ProductRecycleBinPage: React.FC = () => {
   const restore = useCallback(async (targetRows: any[]) => {
     const targets = targetRows.filter(row => productIdentity(row));
     if (!owner || targets.length === 0 || restoring) return;
+    restoringRef.current = true;
+    loadVersionRef.current += 1;
+    setLoading(false);
     setRestoring(true);
     try {
-      const active = await loadBusinessRecordList('products', owner);
-      const byKey = new Map<string, any>();
-      active.forEach(row => {
-        const id = productIdentity(row);
-        if (id) byKey.set(id, row);
+      const outcome = await runProductMutation(async () => {
+        const restored = targets.map(stripRecycleMetadata);
+        const uploaded = await upsertBusinessRecords('products', owner, restored);
+        if (!uploaded) return { uploaded: false, cleared: false, keys: [] as string[] };
+        const keys = targets.map(productIdentity).filter(Boolean);
+        const cleared = await removeRestoredRowsFromRecycleBin(owner, keys);
+        return { uploaded: true, cleared, keys };
       });
-      targets.forEach(row => {
-        const id = productIdentity(row);
-        if (id && !byKey.has(id)) byKey.set(id, stripRecycleMetadata(row));
-      });
-      const restoredList = Array.from(byKey.values());
-      const result = await commitProductList(owner, restoredList);
-      if (!result.uploaded) {
-        message.warning('商品已恢复到本机，但服务器尚未确认。回收站副本继续保留，恢复网络后可再次点击恢复', 8);
+      const { uploaded, cleared, keys } = outcome;
+      if (!uploaded) {
+        message.warning('服务器尚未确认恢复，回收站副本继续保留。请检查网络后重试', 8);
         return;
       }
-      const keys = targets.map(productIdentity).filter(Boolean);
-      const cleared = await removeRestoredRowsFromRecycleBin(owner, keys);
-      await load();
-      if (cleared) message.success(`已恢复 ${keys.length} 条商品`);
-      else message.warning('商品已恢复，回收站正在等待服务器同步清理，可稍后刷新', 6);
+      if (cleared) {
+        const restoredKeys = new Set(keys);
+        setRows(prev => prev.filter(row => !restoredKeys.has(productIdentity(row))));
+        setSelectedRowKeys(prev => prev.filter(key => !restoredKeys.has(String(key))));
+        message.success(`已恢复 ${keys.length} 条商品`);
+      } else {
+        message.warning('商品已恢复到正式列表，但回收站清理尚未确认；请稍后刷新重试', 8);
+      }
     } finally {
+      restoringRef.current = false;
       setRestoring(false);
     }
-  }, [owner, restoring, load]);
+  }, [owner, restoring]);
 
   const permanentDelete = useCallback(async (targetRows: any[]) => {
     const keys = targetRows.map(productIdentity).filter(Boolean);
     if (!owner || keys.length === 0) return;
-    const uploaded = await permanentlyRemoveRecycleBinRows(owner, keys);
-    await load();
-    if (uploaded) message.success(`已永久删除 ${keys.length} 条商品`);
-    else message.warning('永久删除已保存在本机，服务器同步暂未成功，系统会自动重试', 8);
-  }, [owner, load]);
+    const uploaded = await runProductMutation(() => permanentlyRemoveRecycleBinRows(owner, keys));
+    if (uploaded) {
+      const deletedKeys = new Set(keys);
+      setRows(prev => prev.filter(row => !deletedKeys.has(productIdentity(row))));
+      setSelectedRowKeys(prev => prev.filter(key => !deletedKeys.has(String(key))));
+      message.success(`已永久删除 ${keys.length} 条商品`);
+    } else {
+      message.warning('服务器尚未确认永久删除，请检查网络后重试', 8);
+    }
+  }, [owner]);
 
   const columns: ColumnsType<any> = [
     {

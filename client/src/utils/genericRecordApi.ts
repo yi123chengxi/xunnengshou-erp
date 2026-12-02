@@ -17,6 +17,7 @@ import {
 } from './shrinkRegistry';
 
 const GENERIC_PREFIXES = [
+  'basic_data_product_recycle_bin_',
   'pageData_finance_bank-account_',
   'business_license_',
   'shop_info_',
@@ -680,6 +681,111 @@ export async function flushGenericRecordUploadAsync(key: string, value: string):
     current = next.value;
   }
   return ok;
+}
+
+export interface GenericRecordPatchResult {
+  ok: boolean;
+  written: number;
+  deleted: number;
+  rejected: Array<{ key: string; reason: string }>;
+}
+
+/**
+ * 只提交用户本次真正改动的行。
+ *
+ * 商品回收站、永久删除等操作不应为了修改少量记录读取并重传完整历史表。
+ * 服务端记录表已由 /api/records/sync 事务处理增改和显式删除；这里仅在已有
+ * 会话快照时同步更新本地镜像，避免凭空构造一份可能缺失历史行的新整表。
+ */
+export async function syncGenericRecordChanges(
+  key: string,
+  patch: { upserts?: any[]; deletes?: string[] },
+): Promise<GenericRecordPatchResult> {
+  const empty: GenericRecordPatchResult = { ok: false, written: 0, deleted: 0, rejected: [] };
+  if (!isGenericRecordKey(key) || !belongsToCurrentAccount(key)) return empty;
+
+  const upserts = normalizeList(patch.upserts || []);
+  const deletes = Array.from(new Set(
+    (patch.deletes || []).map(value => String(value || '').trim()).filter(Boolean),
+  ));
+  if (upserts.length === 0 && deletes.length === 0) {
+    return { ok: true, written: 0, deleted: 0, rejected: [] };
+  }
+
+  try {
+    const response = await postSync(
+      key,
+      newOperationId(),
+      upserts,
+      deletes,
+      {},
+      {},
+      0,
+    );
+    const rejected = Array.isArray(response?.rejected)
+      ? response.rejected.map((row: any) => ({
+          key: String(row?.key || ''),
+          reason: String(row?.reason || '服务端拒绝'),
+        }))
+      : [];
+    const rejectedKeys = new Set(rejected.map((row: any) => row.key).filter(Boolean));
+    const acceptedUpserts = rejectedKeys.size > 0
+      ? upserts.filter(row => !rejectedKeys.has(recordKeyOf(row)))
+      : upserts;
+    const acceptedDeletes = rejectedKeys.size > 0
+      ? deletes.filter(id => !rejectedKeys.has(id))
+      : deletes;
+    const current = recent.get(key);
+
+    if (current) {
+      const byKey = new Map(current.byKey);
+      acceptedDeletes.forEach(id => byKey.delete(id));
+      acceptedUpserts.forEach(record => {
+        const id = recordKeyOf(record);
+        if (id) byKey.set(id, record);
+      });
+      const changedIds = new Set(acceptedUpserts.map(recordKeyOf).filter(Boolean));
+      acceptedDeletes.forEach(id => changedIds.add(id));
+      const unchanged = Array.from(byKey.values()).filter(row => {
+        const id = recordKeyOf(row);
+        return !!id && !changedIds.has(id);
+      });
+      const mergedList = [...acceptedUpserts, ...unchanged];
+      const updatedAt = Math.max(
+        current.serverVersion,
+        Number(response?.updatedAt) || 0,
+        Date.now(),
+      );
+      const sortOrders = Object.fromEntries(
+        mergedList.map((row, index) => [recordKeyOf(row), index]).filter(([id]) => !!id),
+      );
+      const recordVersions = { ...current.recordVersions };
+      acceptedDeletes.forEach(id => delete recordVersions[id]);
+      acceptedUpserts.forEach(row => {
+        const id = recordKeyOf(row);
+        const version = Number(response?.recordVersions?.[id]) || updatedAt;
+        if (id) recordVersions[id] = version;
+      });
+      writeMirror(key, mergedList, updatedAt);
+      setRecent(key, mergedList, updatedAt, sortOrders, recordVersions);
+      saveVersion(key, updatedAt);
+      saveRecordVersions(key, recordVersions);
+
+      const queued = pending.get(key);
+      if (queued?.timer) clearTimeout(queued.timer);
+      pending.delete(key);
+      clearDirty(key);
+    }
+
+    return {
+      ok: rejected.length === 0,
+      written: Number(response?.written) || acceptedUpserts.length,
+      deleted: Number(response?.deleted) || acceptedDeletes.length,
+      rejected,
+    };
+  } catch {
+    return empty;
+  }
 }
 
 export async function hydrateGenericRecord(key: string, force = false): Promise<Snapshot> {

@@ -102,6 +102,7 @@ describe('genericRecordApi 记录级同步', () => {
     expect(api.isGenericRecordKey(`general_ledger_entries_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`inventory_check_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`reimbursement_${OWNER}`)).toBe(true);
+    expect(api.isGenericRecordKey(`basic_data_product_recycle_bin_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`reimbursement_managers_${OWNER}`)).toBe(false);
     expect(api.isGenericRecordKey(`month_end_check_task_status_${OWNER}`)).toBe(false);
     expect(api.isGenericRecordKey(`${SHOP_KEY}_ts`)).toBe(false);

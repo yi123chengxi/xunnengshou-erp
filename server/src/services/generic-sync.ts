@@ -30,6 +30,7 @@ import { applyUsageDeltaForWrite, resolveCompanyRoot } from './storageUsage';
  * 跨租户协作文档继续走各自专用接口，不能靠通用通道放宽权限。
  */
 export const GENERIC_RECORD_PREFIXES = [
+  'basic_data_product_recycle_bin_',
   'pageData_finance_bank-account_',
   'business_license_',
   'shop_info_',

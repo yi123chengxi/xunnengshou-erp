@@ -1,6 +1,5 @@
-import { readFreshDataset, saveDataset } from './dataStore';
-import { safeSetItem } from './storageQuota';
-import { declareShrink, flushDatasetUploadAsync } from './serverSync';
+import { readFreshDataset } from './dataStore';
+import { hydrateGenericRecord, syncGenericRecordChanges } from './genericRecordApi';
 
 export const PRODUCT_RECYCLE_BIN_PREFIX = 'basic_data_product_recycle_bin_';
 
@@ -24,17 +23,14 @@ function normalizeRows(raw: string | null): any[] {
 export async function loadProductRecycleBin(owner: string): Promise<any[]> {
   if (!owner) return [];
   const key = productRecycleBinKey(owner);
-  const raw = await readFreshDataset(key).catch(() => null);
-  return normalizeRows(raw);
-}
-
-async function persistRecycleBin(owner: string, rows: any[]): Promise<boolean> {
-  const key = productRecycleBinKey(owner);
-  const json = JSON.stringify(rows);
-  safeSetItem(key, json);
-  safeSetItem(`${key}_ts`, String(Date.now()));
-  saveDataset(key, json);
-  return flushDatasetUploadAsync(key, json).catch(() => false);
+  try {
+    const snapshot = await hydrateGenericRecord(key, false);
+    return normalizeRows(JSON.stringify(snapshot.list));
+  } catch {
+    // 离线时仍保留本机镜像；恢复联网后记录级增量会补齐服务端变化。
+    const raw = await readFreshDataset(key).catch(() => null);
+    return normalizeRows(raw);
+  }
 }
 
 /**
@@ -46,24 +42,24 @@ export async function addProductsToRecycleBin(
   products: any[],
   sourcePage: string,
   recycledBy: string,
-): Promise<{ uploaded: boolean; accepted: any[]; list: any[] }> {
+): Promise<{ uploaded: boolean; accepted: any[] }> {
+  const recycledAtTs = Date.now();
+  const recycledAt = new Date(recycledAtTs).toISOString();
   const accepted = (Array.isArray(products) ? products : [])
     .filter(row => row && productIdentity(row))
     .map(row => ({
       ...row,
-      _recycledAt: new Date().toISOString(),
+      _recycledAt: recycledAt,
+      // 通用记录表用行时间判断是否可以覆盖已删除墓碑。再次把同一商品转入
+      // 回收站时，时间必须晚于上次永久删除，否则会被墓碑防复活保护拒绝。
+      updatedAtTs: recycledAtTs,
       _recycledBy: recycledBy || '',
       _recycleSource: sourcePage || '',
     }));
-  if (accepted.length === 0 || !owner) return { uploaded: false, accepted: [], list: await loadProductRecycleBin(owner) };
+  if (accepted.length === 0 || !owner) return { uploaded: false, accepted: [] };
 
-  const current = await loadProductRecycleBin(owner);
-  const byKey = new Map<string, any>();
-  current.forEach(row => byKey.set(productIdentity(row), row));
-  accepted.forEach(row => byKey.set(productIdentity(row), row));
-  const list = Array.from(byKey.values());
-  const uploaded = await persistRecycleBin(owner, list);
-  return { uploaded, accepted, list };
+  const result = await syncGenericRecordChanges(productRecycleBinKey(owner), { upserts: accepted });
+  return { uploaded: result.ok, accepted: result.ok ? accepted : [] };
 }
 
 /** 只有回收站页面应调用本函数；正式商品页不提供永久删除。 */
@@ -71,11 +67,10 @@ export async function permanentlyRemoveRecycleBinRows(owner: string, keys: strin
   if (!owner) return false;
   const wanted = new Set((keys || []).map(value => String(value || '').trim()).filter(Boolean));
   if (wanted.size === 0) return false;
-  const key = productRecycleBinKey(owner);
-  const current = await loadProductRecycleBin(owner);
-  const list = current.filter(row => !wanted.has(productIdentity(row)));
-  declareShrink(key, Array.from(wanted));
-  return persistRecycleBin(owner, list);
+  const result = await syncGenericRecordChanges(productRecycleBinKey(owner), {
+    deletes: Array.from(wanted),
+  });
+  return result.ok;
 }
 
 /** 正式商品恢复确认成功后调用；服务器写入失败时保留回收站副本。 */
@@ -87,6 +82,7 @@ export function stripRecycleMetadata(row: any): any {
   if (!row || typeof row !== 'object') return row;
   const clean = { ...row };
   delete clean._recycledAt;
+  delete clean.updatedAtTs;
   delete clean._recycledBy;
   delete clean._recycleSource;
   return clean;

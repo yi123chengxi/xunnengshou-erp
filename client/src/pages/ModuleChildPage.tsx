@@ -106,16 +106,17 @@ import ScheduleBoard from '../components/ScheduleBoard';
 import MoldPickerModal from '../components/MoldPickerModal';
 import SalesOutboundStatsPage from './inventory/SalesOutboundStatsPage';
 import PendingProductionStatsPage from './production/PendingProductionStatsPage';
-import { safeSetItem, canCacheDataset, tryCacheDataset, invalidateDatasetCache } from '../utils/storageQuota';
+import { safeSetItem, canCacheDataset, cacheDataset, tryCacheDataset, invalidateDatasetCache } from '../utils/storageQuota';
 import { getDataOwner } from '../utils/brandAuth';
 import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
-import { commitProductList, reconcileProductListWithServer, buildStoredProductListJson } from '../utils/productListSync';
-import { authorizeBusinessRecordDeletion } from '../utils/businessRecordApi';
+import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
+import { authorizeBusinessRecordDeletion, hydrateBusinessRecord, isBusinessRecordKey } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
+import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
@@ -5432,38 +5433,40 @@ const ModuleChildPage: React.FC = () => {
   // 查询时回源并集找回缺失行：历史陈旧回写曾把本地 _ts 对齐到服务端版本，宽限期判定
   // 此后永不回拉——服务端永不缩水并集仍持有的行在本地永久不可见。点击查询时主动
   // fetch 服务端副本，把本地缺失行并回 LS/IDB/状态（仅限永不缩水键，一次 GET 成本）
-  const unionMissingFromServer = useCallback((key: string) => {
+  const unionMissingFromServer = useCallback(async (key: string): Promise<void> => {
     if (!isNeverShrinkKey(key)) return;
-    void fetchServerDataset(key).then(rec => {
-      if (!rec || !rec.json) return;
-      let serverRows: any[] = [];
-      try { serverRows = JSON.parse(rec.json); } catch { return; }
-      if (!Array.isArray(serverRows) || serverRows.length === 0) return;
-      // 已删行不并回：服务端仍持有它们只说明删除申报尚未在云端生效（上传失败/他端陈旧副本
-      // 并集回灌），把这份幽灵行并回来并上报会彻底抵消用户的删除（账户删了刷新又出现）
-      const rm = removedIdSet(key);
-      if (rm.size > 0) serverRows = serverRows.filter((r: any) => { const id = rowPrimaryId(r); return !id || !rm.has(id); });
-      if (serverRows.length === 0) return;
-      void readFreshDataset(key).then(stored => {
-        let localRows: any[] = [];
-        try { localRows = JSON.parse(stored || '[]'); } catch { localRows = []; }
-        if (!Array.isArray(localRows)) localRows = [];
-        const ids = new Set(localRows.map((r: any) => String(r?.key || r?.id || '')));
-        const missing = serverRows.filter(r => !ids.has(String(r?.key || r?.id || '')));
-        if (missing.length === 0) return;
-        const merged = [...localRows, ...missing];
-        const json = JSON.stringify(merged);
-        safeSetItem(key, json);
-        safeSetItem(`${key}_ts`, String(rec.updatedAt || Date.now()));
-        saveDataset(key, json);
-        setDataSource(prev => {
-          const pids = new Set(prev.map((r: any) => String(r?.key || r?.id || '')));
-          const add = missing.filter(r => !pids.has(String(r?.key || r?.id || '')));
-          return add.length > 0 ? [...prev, ...add] : prev;
-        });
-        flushDatasetUploadAsync(key, json).catch(() => false);
-      }).catch(() => { /* ignore */ });
-    }).catch(() => { /* ignore */ });
+    // 商品、订单、账单已有 /api/bizdata 记录级增量对账。这里再次整表 GET 并写回，
+    // 既会与批量操作竞争，也会把商品大表硬塞进 localStorage，触发错误的“数据未落盘”告警。
+    if (isBusinessRecordKey(key)) return;
+    const rec = await fetchServerDataset(key).catch(() => null);
+    if (!rec || !rec.json) return;
+    let serverRows: any[] = [];
+    try { serverRows = JSON.parse(rec.json); } catch { return; }
+    if (!Array.isArray(serverRows) || serverRows.length === 0) return;
+    // 已删行不并回：服务端仍持有它们只说明删除申报尚未在云端生效（上传失败/他端陈旧副本
+    // 并集回灌），把这份幽灵行并回来并上报会彻底抵消用户的删除（账户删了刷新又出现）
+    const rm = removedIdSet(key);
+    if (rm.size > 0) serverRows = serverRows.filter((r: any) => { const id = rowPrimaryId(r); return !id || !rm.has(id); });
+    if (serverRows.length === 0) return;
+    const stored = await readFreshDataset(key).catch(() => null);
+    let localRows: any[] = [];
+    try { localRows = JSON.parse(stored || '[]'); } catch { localRows = []; }
+    if (!Array.isArray(localRows)) localRows = [];
+    const ids = new Set(localRows.map((r: any) => String(r?.key || r?.id || '')));
+    const missing = serverRows.filter(r => !ids.has(String(r?.key || r?.id || '')));
+    if (missing.length === 0) return;
+    const merged = [...localRows, ...missing];
+    const json = JSON.stringify(merged);
+    saveDataset(key, json);
+    // 非记录级历史数组也可能超过 localStorage 预算；缓存只是加速副本，
+    // 放不下时应淘汰旧缓存并继续走 IndexedDB/服务端，而不是宣布业务数据未保存。
+    cacheDataset(key, json);
+    setDataSource(prev => {
+      const pids = new Set(prev.map((r: any) => String(r?.key || r?.id || '')));
+      const add = missing.filter(r => !pids.has(String(r?.key || r?.id || '')));
+      return add.length > 0 ? [...prev, ...add] : prev;
+    });
+    await flushDatasetUploadAsync(key, json).catch(() => false);
   }, []);
   // 订单键空写申报：订单不提供删除功能（只能取消），正常业务下不存在“合法清空订单存储”的场景，
   // 因此该闸口默认一律拦截：防瞬时空内存态（未加载/异常重建）经自动持久化清空订单存储导致订单占用数抖动归 0
@@ -5653,10 +5656,12 @@ const ModuleChildPage: React.FC = () => {
           if (shouldWarnOffline()) message.warning('无法连接服务器：当前展示本地缓存商品清单，网络恢复后刷新将自动回到服务端权威数据');
           return;
         }
-        const res = await reconcileProductListWithServer(getDataOwner());
-        if (cancelled || res.status !== 'server') return;
-        const list = Array.isArray(res.list) ? res.list : [];
-        if (list.length === 0) return;
+        // 商品是记录级权威真表。页面每次进入都强制水合一次，不能依赖
+        // productListSync 中“每次页面加载只对账一次”的 Set：SPA 内切换菜单再回来时，
+        // 该 Set 仍然存在，会直接 skip，进而长期显示上一次打开时的本地旧快照。
+        const snapshot = await hydrateBusinessRecord(sharedDataKey, true);
+        if (cancelled) return;
+        const list = Array.isArray(snapshot.list) ? snapshot.list : [];
         // 历史数据补齐 productType（与主加载链路同口径）
         const repaired = list.map((item: any) => (item && item.productType) ? item : {
           ...item,
@@ -5674,7 +5679,7 @@ const ModuleChildPage: React.FC = () => {
           return item;
         });
         setDataSource(withImg);
-        message.info(`已同步服务器上的最新商品清单（${data.length} 条）`);
+        if (data.length > 0) message.info(`已同步服务器上的最新商品清单（${data.length} 条）`);
       } catch { /* 对账失败保持本机显示，下次进入页面再试 */ }
     }, 1500);
     return () => { cancelled = true; clearTimeout(timer); };
@@ -5698,7 +5703,9 @@ const ModuleChildPage: React.FC = () => {
       let offlineNoted = false;
       for (const k of keys) {
         if (cancelled) return;
-        const res = await reconcileServerFirst(k);
+        // 基础数据页面每次进入都强制与服务端确认一次；其他页面保持原有的一次对账节流。
+        // 这只改变“何时回源”，不改变服务端权威和本地缓存的既有数据方向。
+        const res = await reconcileServerFirst(k, moduleKey === 'basic-data');
         if (cancelled) return;
         if (res.status === 'offline' && !offlineNoted) {
           offlineNoted = true;
@@ -5724,7 +5731,7 @@ const ModuleChildPage: React.FC = () => {
     const timer = setTimeout(async () => {
       if (cancelled) return;
       try {
-        const res = await reconcileServerFirst(key);
+        const res = await reconcileServerFirst(key, moduleKey === 'basic-data');
         if (cancelled) return;
         if (res.status === 'offline') {
           if (shouldWarnOffline()) message.warning('无法连接服务器：当前展示本地缓存数据，网络恢复后刷新将自动回到服务端权威数据');
@@ -5856,9 +5863,9 @@ const ModuleChildPage: React.FC = () => {
               if (typeof item.image === 'string' && item.image.startsWith('data:') && item.key) { const { image: _, ...rest } = item; return rest; }
               return item;
             }));
-            safeSetItem(sharedDataKey, repairJson);
-            safeSetItem(`${sharedDataKey}_ts`, String(Date.now()));
             saveDataset(sharedDataKey, repairJson);
+            const cached = cacheDataset(sharedDataKey, repairJson);
+            if (!cached) uploadDatasetWithRetry(sharedDataKey, repairJson);
           } catch { /* ignore */ }
         }
         // 图片加载、孤儿清理、旧key迁移延迟到首次渲染后执行，避免阻塞页面切换
@@ -9390,38 +9397,25 @@ const ModuleChildPage: React.FC = () => {
   // 查询（自动刷新表单数据 + 应用筛选条件）
   const handleSearch = useCallback(() => {
     // 刷新数据：从 localStorage 重新读取最新数据，确保查询时拿到最新状态；再异步拉服务端二次重载（跨端新增数据立即可见）
-    const reloadFromStorage = () => {
+    const reloadFromStorage = async (): Promise<void> => {
       // 必须取 LS 缓存与 IndexedDB 主存较新者：配额压力下（启动主动清理/缓存预算淘汰）
       // 订单等大表的 LS 缓存可能陈旧或被删，新增行仅存主存；用陈旧缓存重建 dataSource 会被
       // 持久化 effect 把缩水列表回写主存/服务端，新增订单被「查询」抹掉且本地 _ts 与
       // 服务端对齐后宽限期永不回拉
-      void readFreshDataset(sharedDataKey).then((stored) => {
-        if (!stored) return;
-        try {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            // 账单明细查询不再做派生重建（与订单管理同方案）：落盘已含派生行
-            // （发货/订单变更时由 refreshBillDetailStorage 维护），重建是擦除面；
-            // 新派生行由同步重载/事件重建路径带救回地补充
-            const rebuilt = parsed;
-            // 商品族：查询时实际库存按日志自愈
-            setDataSource(isProductList ? healActualStockFromLogs(rebuilt) : rebuilt);
-          }
-        } catch { /* ignore */ }
-      }).catch(() => { /* ignore */ });
-    };
-    // 准确优先（用户明确要求：数据绝对准确、慢一点没关系）：查询先等服务器拉取完成
-    // （把其他端新增行并集进本地）再重载显示，最多等 4 秒，弱网超时回退本地显示；
-    // 随后再回源并集找回永不缩水键本地缺失行
-    const hideLoading = message.loading('正在同步最新数据…', 0);
-    void (async () => {
+      const stored = await readFreshDataset(sharedDataKey).catch(() => null);
+      if (!stored) return;
       try {
-        await Promise.race([pullDatasetsForPath(window.location.pathname), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
-      } catch { /* 弱网拉取失败回退本地显示 */ }
-      reloadFromStorage();
-      unionMissingFromServer(sharedDataKey);
-      hideLoading();
-    })();
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          // 账单明细查询不再做派生重建（与订单管理同方案）：落盘已含派生行
+          // （发货/订单变更时由 refreshBillDetailStorage 维护），重建是擦除面；
+          // 新派生行由同步重载/事件重建路径带救回地补充
+          const rebuilt = parsed;
+          // 商品族：查询时实际库存按日志自愈
+          setDataSource(isProductList ? healActualStockFromLogs(rebuilt) : rebuilt);
+        }
+      } catch { /* ignore */ }
+    };
     setAppliedSearchText(searchText);
     setAppliedStatusFilter(statusFilter);
     setAppliedDynamicFilters({ ...dynamicFilterValues });
@@ -9433,7 +9427,38 @@ const ModuleChildPage: React.FC = () => {
     setAppliedOrderStyles([...orderPickStyles]);
     setAppliedOrderAddr({ ...orderAddr });
     setJgApplied(Object.fromEntries(Object.entries(jgSearch).map(([k, v]) => [k, splitJgValues(v)])));
-    message.success(`查询完成`);
+    // 查询先排到商品批量操作之后，再回源并重新加载。旧实现让异步同步在后台继续跑，
+    // 既会与回收站操作交叉回写，也会在数据真正刷新前就提示“查询完成”。
+    const hideLoading = message.loading('正在同步最新数据…', 0);
+    void (async () => {
+      let serverSyncFailed = false;
+      try {
+        await waitForProductMutations();
+        const remoteTask: Promise<unknown> = isBusinessRecordKey(sharedDataKey)
+          // 商品/订单/账单是记录级权威表，查询必须直接按记录接口强制回源。
+          // pullDatasetsForPath 读的是 /sync/meta + 旧数据集通道，记录表更新并不会保证出现在那里。
+          ? hydrateBusinessRecord(sharedDataKey, true)
+          : moduleKey === 'basic-data'
+            ? reconcileServerFirst(sharedDataKey, true)
+            : pullDatasetsForPath(window.location.pathname);
+        await Promise.race([
+          remoteTask,
+          new Promise<void>(resolve => setTimeout(resolve, 4000)),
+        ]);
+      } catch {
+        serverSyncFailed = true;
+      }
+      try {
+        await reloadFromStorage();
+        await unionMissingFromServer(sharedDataKey);
+      } catch {
+        serverSyncFailed = true;
+      } finally {
+        hideLoading();
+      }
+      if (serverSyncFailed) message.warning('已显示本机最新数据，服务器同步尚未完成', 5);
+      else message.success('查询完成');
+    })();
   }, [searchText, statusFilter, dynamicFilterValues, bankNameFilter, bankAccountSearch, billProductCodes, billStyleCodes, orderPickCodes, orderPickStyles, orderAddr, jgSearch, sharedDataKey, moduleKey, childKey, buildBillDetailRows, unionMissingFromServer]);
 
   // 导出
@@ -9550,7 +9575,8 @@ const ModuleChildPage: React.FC = () => {
 
   // 确认新增
   const handleAddConfirm = useCallback(() => {
-    addForm.validateFields().then(values => {
+    addForm.validateFields().then(async values => {
+      let productServerConfirmed: boolean | null = null;
       // 开户日期：DatePicker 返回 dayjs 对象，统一转换为 YYYY-MM-DD 字符串
       if (values.openDate && typeof values.openDate === 'object' && typeof (values.openDate as any).format === 'function') {
         values.openDate = (values.openDate as any).format('YYYY-MM-DD');
@@ -9718,11 +9744,11 @@ const ModuleChildPage: React.FC = () => {
           const merged = [recordWithoutImage, ...existing.filter((e: any) => e.key !== newRecord.key)];
           const mergedJson = JSON.stringify(merged);
           const writeTs = Date.now();
-          const writeOk = safeSetItem(plKey, mergedJson);
-          if (writeOk) {
-            safeSetItem(`${plKey}_ts`, String(writeTs));
-          }
           saveDataset(plKey, mergedJson);
+          cacheDataset(plKey, mergedJson);
+          // 商品新增要求服务端记录表确认后再提示成功：另一个浏览器才能立即看到，
+          // 同时 flush 会把失败项留在持久队列里，断网不会丢数据。
+          productServerConfirmed = await flushDatasetUploadAsync(plKey, mergedJson).catch(() => false);
           // 更新加载快照和时间戳引用
           loadedIdsRef.current = rowIdSnapshot(merged);
           lastKnownTsRef.current = writeTs;
@@ -9734,7 +9760,11 @@ const ModuleChildPage: React.FC = () => {
         return [newRecord, ...prev];
       });
       setAddVisible(false);
-      message.success('新增成功');
+      if (productServerConfirmed === false) {
+        message.warning('商品已保存在本机并进入补传队列，服务器尚未确认；网络恢复后会自动同步', 8);
+      } else {
+        message.success('新增成功');
+      }
       // 异步写入日志（确保数据已持久化）
       if (pageConfig?.title === '订单管理') {
         setTimeout(() => appendOrderLog(newRecord.id, '创建订单'), 300);
@@ -9910,9 +9940,16 @@ const ModuleChildPage: React.FC = () => {
       setPsLoading(true);
       try {
         let list = await loadProductListLatest(owner);
-        if ((!list || list.length === 0) && (await serverAvailable())) {
-          const res = await reconcileProductListWithServer(owner);
-          if (res.status === 'server' && Array.isArray(res.list)) list = res.list;
+        if (await serverAvailable()) {
+          try {
+            // 选择商品必须以服务端记录表为准；本地缓存只用于离线兜底。
+            // 增量水合会补齐另一浏览器刚新增、尚未进入本机缓存的产品。
+            const snapshot = await hydrateBusinessRecord(
+              `pageData_basic-data_product-list_${owner}`,
+              false,
+            );
+            if (Array.isArray(snapshot.list)) list = snapshot.list;
+          } catch { /* 离线/弱网时继续使用本机副本 */ }
         }
         if (!cancelled) setPsProducts(Array.isArray(list) ? list : []);
       } catch { /* 加载失败保持空列表，下次打开重试 */ }
@@ -10479,28 +10516,30 @@ const ModuleChildPage: React.FC = () => {
       message.error('未识别当前账号归属，无法转回收站');
       return false;
     }
-    const result = await addProductsToRecycleBin(owner, rows, source, getSessionUsername());
-    if (!result.uploaded) {
-      message.warning('回收站备份尚未同步到服务器，正式商品暂未移除。请检查网络后重试', 8);
-      return false;
-    }
-    const movedIds = new Set(result.accepted.map(productIdentity).filter(Boolean));
-    const remaining = dataSourceRef.current.filter(item => !movedIds.has(productIdentity(item)));
-    const removedIds = Array.from(new Set(rows.flatMap(row => [
-      productIdentity(row),
-      String(row?.id || ''),
-      String(row?.key || ''),
-    ].filter(Boolean))));
-    declareShrink(sharedDataKey, removedIds);
-    authorizeBusinessRecordDeletion(sharedDataKey, removedIds);
-    if (remaining.length === 0) {
-      allowEmptyDatasetPersistRef.current = true;
-      allowEmptyProductPersistRef.current = true;
-    }
-    setDataSource(remaining);
-    setSelectedRowKeys([]);
-    message.success(`${rows.length} 条记录已转入回收站，可在“基础数据 → 回收站”恢复`);
-    return true;
+    return runProductMutation(async () => {
+      const result = await addProductsToRecycleBin(owner, rows, source, getSessionUsername());
+      if (!result.uploaded) {
+        message.warning('回收站备份尚未同步到服务器，正式商品暂未移除。请检查网络后重试', 8);
+        return false;
+      }
+      const movedIds = new Set(result.accepted.map(productIdentity).filter(Boolean));
+      const remaining = dataSourceRef.current.filter(item => !movedIds.has(productIdentity(item)));
+      const removedIds = Array.from(new Set(rows.flatMap(row => [
+        productIdentity(row),
+        String(row?.id || ''),
+        String(row?.key || ''),
+      ].filter(Boolean))));
+      declareShrink(sharedDataKey, removedIds);
+      authorizeBusinessRecordDeletion(sharedDataKey, removedIds);
+      if (remaining.length === 0) {
+        allowEmptyDatasetPersistRef.current = true;
+        allowEmptyProductPersistRef.current = true;
+      }
+      setDataSource(remaining);
+      setSelectedRowKeys([]);
+      message.success(`${rows.length} 条记录已转入回收站，可在“基础数据 → 回收站”恢复`);
+      return true;
+    });
   }, [isProductList, sharedDataKey]);
 
   // 删除
