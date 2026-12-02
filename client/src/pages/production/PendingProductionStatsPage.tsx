@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Card, Row, Col, Table, Typography, Button, Space, Tag, Tabs, Modal, Tooltip,
   Progress, Input, Select, Empty, Divider, Alert,
@@ -12,7 +12,8 @@ import type { ColumnsType } from 'antd/es/table';
 import { useNavigate } from 'react-router-dom';
 import { useDatasetSyncReload } from '../../utils/useDatasetSyncReload';
 import { loadProductionSnapshot, SHIFT_LABEL } from '../../utils/productionStats';
-import type { PendingRow, ProductionSnapshot } from '../../utils/productionStats';
+import type { PendingRow, ProductionSnapshot, ProductionSnapshotSources } from '../../utils/productionStats';
+import { fetchAnalyticsSources } from '../../utils/analyticsApi';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -26,6 +27,9 @@ const getDataOwner = (): string => {
 const fmt = (v: number) => (v || 0).toLocaleString();
 const STATUS_COLOR: Record<string, string> = {
   待排产: 'orange', 生产中: 'blue', 已完成: 'green', 异常: 'red', 已取消: 'default', 已拆分: 'purple',
+};
+const EMPTY_PRODUCTION_SOURCES: ProductionSnapshotSources = {
+  orders: [], processingOrders: [], purchaseRequisitions: [], schedules: [], prodInbound: [], products: [],
 };
 
 /** 指标卡：数值可点击下钻到订单明细 */
@@ -64,13 +68,47 @@ const SectionTitle: React.FC<{ children: React.ReactNode; hint?: string; icon?: 
 const PendingProductionStatsPage: React.FC = () => {
   const owner = getDataOwner();
   const navigate = useNavigate();
-  const [snap, setSnap] = useState<ProductionSnapshot>(() => loadProductionSnapshot(owner));
+  const [sources, setSources] = useState<ProductionSnapshotSources>(EMPTY_PRODUCTION_SOURCES);
+  const [snap, setSnap] = useState<ProductionSnapshot>(() => loadProductionSnapshot(owner, EMPTY_PRODUCTION_SOURCES));
   const [search, setSearch] = useState('');
   const [fPerson, setFPerson] = useState('');
   const [drill, setDrill] = useState<{ title: string; rows: PendingRow[] } | null>(null);
 
-  const reload = useCallback(() => setSnap(loadProductionSnapshot(owner)), [owner]);
-  useDatasetSyncReload(() => setSnap(loadProductionSnapshot(owner)));
+  const reload = useCallback(() => {
+    void fetchAnalyticsSources<{
+      productionOrders: any[]; processingOrders: any[]; purchaseRequisitions: any[];
+      schedules: any[]; prodInbound: any[]; products: any[];
+      productionScheduleLines: string[]; deferredProduction: string[];
+      productionLineCapacity: Record<string, number>; productionTemplates: any[];
+    }>([
+      'productionOrders', 'processingOrders', 'purchaseRequisitions', 'schedules', 'prodInbound', 'products',
+      'productionScheduleLines', 'deferredProduction', 'productionLineCapacity', 'productionTemplates',
+    ]).then(data => {
+      const templates = Array.isArray(data.productionTemplates) ? data.productionTemplates : [];
+      const fallbackWf = loadProductionSnapshot(owner, EMPTY_PRODUCTION_SOURCES).wfData;
+      const defaultTemplate = templates.find((tpl: any) => tpl?.id === 'preset-system')
+        || templates.find((tpl: any) => tpl?.isDefault)
+        || templates[0];
+      const next: ProductionSnapshotSources = {
+        wfData: templates.length > 0
+          ? { templates, defaultTemplateId: String(defaultTemplate?.id || '') }
+          : fallbackWf,
+        orders: data.productionOrders || [],
+        processingOrders: data.processingOrders || [],
+        purchaseRequisitions: data.purchaseRequisitions || [],
+        schedules: data.schedules || [],
+        lines: data.productionScheduleLines || [],
+        deferredIds: data.deferredProduction || [],
+        prodInbound: data.prodInbound || [],
+        products: data.products || [],
+        capacityMap: data.productionLineCapacity || {},
+      };
+      setSources(next);
+      setSnap(loadProductionSnapshot(owner, next));
+    }).catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, [owner]);
+  useDatasetSyncReload(reload);
+  useEffect(() => { reload(); }, [reload]);
 
   const { totals, bom, risk, nodes, persons, styles, colors, sizes, capacity, efficiency } = snap;
 

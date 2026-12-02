@@ -2,7 +2,7 @@
  * 供应商首页（经营看板模式）：全部指标取自系统真实数据
  * 数据源：订单 pageData_sales_order-manage_<owner> / 客户 customers+绑定采购商 / 商品列表 dataStore / 生产订单 / 账单明细
  */
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { Card, Row, Col, Table, Tag, Button, Tooltip, Typography, Space, message, Empty, Modal } from 'antd';
 import {
   ReloadOutlined, DownloadOutlined, PrinterOutlined, ShoppingCartOutlined, DatabaseOutlined,
@@ -12,10 +12,9 @@ import {
 import dayjs from 'dayjs';
 import { useNavigate } from 'react-router-dom';
 import { getDataOwner } from '../utils/brandAuth';
-import { readProductListSync } from '../utils/dataStore';
-import { loadAllCustomersFromStorage } from './CustomerInfo';
 import { loadPoTemplates, poToWfOrder, poPlanQty, poNodesOf, poCurrentNodeOverdue } from '../utils/poWorkflow';
 import FeedbackAnnouncementRow from '../components/FeedbackAnnouncementRow';
+import { fetchAnalyticsSources, fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 // 按需打包图表组件（echarts/core + 柱/环）懒加载：chunk 在首屏之后并行下载，不阻塞 KPI 卡与表格首帧
 const EChartsLite = React.lazy(() => import('../components/EChartsLite'));
@@ -23,9 +22,6 @@ const EChartsLite = React.lazy(() => import('../components/EChartsLite'));
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
 
-const loadJson = (k: string, d: any = []): any[] => {
-  try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return Array.isArray(v) ? v : d; } catch { return d; }
-};
 const money = (n: number) => `¥${(Number(n) || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 const ORDER_STATUS_COLOR: Record<string, string> = { 待付款: 'orange', 已付款: 'blue', 已发货: 'cyan', 已完成: 'green', 已取消: 'default' };
@@ -40,89 +36,37 @@ const Dashboard: React.FC = () => {
   const reload = useCallback(() => { setNonce(n => n + 1); setLastUpdate(dayjs().format('YYYY-MM-DD HH:mm:ss')); }, []);
   const handleRefresh = () => { setRefreshing(true); setTimeout(() => { reload(); setRefreshing(false); message.success('数据已刷新'); }, 300); };
 
-  // ============ 真实数据聚合 ============
-  const stats = useMemo(() => {
-    void nonce;
-    const orders = loadJson(`pageData_sales_order-manage_${owner}`);
-    const customers = loadAllCustomersFromStorage();
-    const products = readProductListSync(owner);
-    const production = loadJson(`pageData_production_production-order_${owner}`);
-    const bills = loadJson(`pageData_customer_bill-detail_${owner}`);
-    const nowM = dayjs().format('YYYY-MM');
-    const today = dayjs().format('YYYY-MM-DD');
-    const isToday = (s: any) => !!s && dayjs(s).isValid() && dayjs(s).format('YYYY-MM-DD') === today;
-
-    // 单趟聚合：旧实现「6 个月 × 全量 filter」+「5 状态 × 全量 filter」+ 多趟 isToday 遍历，
-    // 同一订单日期被 dayjs 反复格式化（O(k·N) 次）；现每单最多格式化两次并直接入桶
-    const months: string[] = [];
-    for (let i = 5; i >= 0; i--) months.push(dayjs().subtract(i, 'month').format('YYYY-MM'));
-    const trendSum: Record<string, number> = {};
-    const statusCount: Record<string, number> = {};
-    const paidOrders: any[] = [];
-    const pendingPay: any[] = [];
-    const pendingShip: any[] = [];
-    const todayNewOrders: any[] = [];
-    const todaySoldOrders: any[] = [];
-    const todayShippedOrders: any[] = [];
-    let monthSales = 0;
-    let todaySoldAmount = 0;
-    for (const o of orders) {
-      if (!o) continue;
-      const st = o.orderStatus;
-      statusCount[st] = (statusCount[st] || 0) + 1;
-      if (st === '待付款') pendingPay.push(o);
-      else if (st === '已付款') pendingShip.push(o);
-      if (isToday(o.createTime)) todayNewOrders.push(o);
-      if (isToday(o.shipTime)) todayShippedOrders.push(o);
-      // 销售额口径：已付款订单（排除已取消/待付款；无付款时间的旧数据按状态推断），按付款月份归属
-      if (st !== '已取消' && st !== '待付款' && (o.payTime || ['已付款', '已发货', '已完成'].includes(st))) {
-        paidOrders.push(o);
-        const m = dayjs(o.payTime || o.createTime || o.date || '').format('YYYY-MM');
-        const amt = Number(o.productAmount) || 0;
-        trendSum[m] = (trendSum[m] || 0) + amt;
-        if (m === nowM) monthSales += amt;
-        if (isToday(o.payTime || o.createTime)) { todaySoldOrders.push(o); todaySoldAmount += amt; }
-      }
-    }
-    const trend = months.map(m => Math.round((trendSum[m] || 0) * 100) / 100);
-    // 订单状态分布
-    const statusList = ['待付款', '已付款', '已发货', '已完成', '已取消'];
-    const statusDist = statusList.map(st => ({ name: st, value: statusCount[st] || 0 }));
-
-    const debt = customers.reduce((s: number, c: any) => s + Math.max(0, (Number(c.totalPurchase) || 0) - (Number(c.receivedPayment) || 0)), 0);
-    const finished = products.filter((p: any) => p.productType === '成品' && !(p.productCode || '').startsWith('SEMI-'));
-    const stockout = finished.filter((p: any) => (Number(p.actualStock) || 0) <= 0);
-    const stockQty = finished.reduce((s: number, p: any) => s + (Number(p.actualStock) || 0), 0);
-    const boundPurchasers = customers.filter((c: any) => c.type === 'purchaser');
-    const prodActive = production.filter((p: any) => p.status !== '已完成' && p.status !== '已取消');
-    const monthBills = bills.filter((b: any) => dayjs(b.date || b.createdAt || '').format('YYYY-MM') === nowM);
-
-    const recentOrders = [...orders].sort((a: any, b: any) =>
-      String(b.createTime || b.date || '').localeCompare(String(a.createTime || a.date || ''))).slice(0, 8);
-
-    // 今日经营统计（按自然日归属）
-    const receipts = loadJson(`customerReceipts_${owner}`);
-    const todayReceipts = receipts.filter((r: any) => isToday(r.receiptDate || r.createdAt));
-    const todayReceiptAmount = todayReceipts.reduce((s: number, r: any) => s + (Number(r.amount) || 0), 0);
-    const todayProdDone = production.filter((p: any) => (p.status === 'completed' || p.status === '已完成')
-      && isToday(p.updateTime || (p.wf && p.wf.updatedAt)));
-
-    return {
-      monthSales, pendingPay, pendingShip, debt, stockout, stockQty,
-      customerCount: customers.length, boundCount: boundPurchasers.length,
-      productCount: products.length, finishedCount: finished.length,
-      prodTotal: production.length, prodActive, monthBillCount: monthBills.length,
-      orderTotal: orders.length, trend, months, statusDist, recentOrders,
-      today: today,
-      todayNewOrders, todaySoldOrders, todaySoldAmount, todayShippedOrders,
-      todayReceipts, todayReceiptAmount, todayProdDone,
-      prodList: production,
-      prodWarning: production.filter((p: any) => p.status === 'warning').length,
-    };
-  }, [owner, nonce]);
+  // 全部经营指标由服务端统计接口返回，页面不再读取本地缓存汇总。
+  const [stats, setStats] = useState<any>({
+    monthSales: 0, pendingPay: [], pendingShip: [], debt: 0, stockout: [], stockQty: 0,
+    customerCount: 0, boundCount: 0, productCount: 0, finishedCount: 0,
+    prodTotal: 0, prodActive: [], monthBillCount: 0, orderTotal: 0,
+    trend: [], months: [], statusDist: [], recentOrders: [], today: '',
+    todayNewOrders: [], todaySoldOrders: [], todaySoldAmount: 0, todayShippedOrders: [],
+    todayReceipts: [], todayReceiptAmount: 0, todayProdDone: [], prodList: [], prodWarning: 0,
+  });
+  useEffect(() => {
+    void fetchAnalyticsSummary<any>('supplier-dashboard')
+      .then(data => setStats(data))
+      .catch(() => { /* 保留上一次服务端结果 */ });
+  }, [nonce]);
 
   // 生产订单看板：模板与卡片映射（与生产订单页卡片视图同口径）
-  const poData = useMemo(() => loadPoTemplates(owner), [owner, nonce]);
+  const [poData, setPoData] = useState(() => loadPoTemplates(owner));
+  useEffect(() => {
+    void fetchAnalyticsSources<{ productionTemplates: any[] }>(['productionTemplates'])
+      .then(data => {
+        const templates = Array.isArray(data.productionTemplates) ? data.productionTemplates : [];
+        if (!templates.length) return;
+        const current = poData;
+        const defaultTemplate = templates.find((tpl: any) => tpl?.id === current.defaultTemplateId)
+          || templates.find((tpl: any) => tpl?.id === 'preset-system')
+          || templates.find((tpl: any) => tpl?.isDefault)
+          || templates[0];
+        setPoData({ templates, defaultTemplateId: String(defaultTemplate?.id || '') });
+      })
+      .catch(() => { /* 保留上次服务端模板，失败时使用只读配置回退 */ });
+  }, [owner, nonce]);
   // 生产订单统计看板：进行中/超时/卡点/本月完工 + 节点超时分布（点击弹出订单列表）
   const [poListModal, setPoListModal] = useState<{ title: string; rows: any[] } | null>(null);
   // 今日经营统计明细弹窗（kind 决定列结构）

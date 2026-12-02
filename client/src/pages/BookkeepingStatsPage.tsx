@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Card, Row, Col, Statistic, DatePicker, Button, Space, Table, Tag, Typography, Empty, Divider } from 'antd';
 import { ArrowLeftOutlined, ArrowUpOutlined, ArrowDownOutlined, FundOutlined, AccountBookOutlined, BarChartOutlined } from '@ant-design/icons';
 import { useNavigate, useLocation } from 'react-router-dom';
 import EChartsLite from '../components/EChartsLite';
 import dayjs from 'dayjs';
+import { fetchAnalyticsSources } from '../utils/analyticsApi';
 
 const { Title, Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -39,9 +40,12 @@ const BookkeepingStatsPage: React.FC = () => {
     else navigate(`${prefix}/finance/daily-bookkeeping`);
   };
 
-  const allRecords = useMemo<BookRecord[]>(() => {
-    try { return JSON.parse(localStorage.getItem(`daily_bookkeeping_${getDataOwner()}`) || '[]'); } catch { return []; }
-  }, []);
+  const [allRecords, setAllRecords] = useState<BookRecord[]>([]);
+  useEffect(() => {
+    void fetchAnalyticsSources<{ dailyBookkeeping: BookRecord[] }>(['dailyBookkeeping'])
+      .then(data => setAllRecords(data.dailyBookkeeping || []))
+      .catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, [location.pathname]);
 
   const records = useMemo(() => {
     if (!range || !range[0] || !range[1]) return allRecords;

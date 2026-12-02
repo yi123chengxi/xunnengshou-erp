@@ -5,6 +5,8 @@
 import React, { useMemo, useEffect, useState } from 'react';
 import { Card, Table, Tag, Button, Typography, Space, Empty, Skeleton } from 'antd';
 import { computeNewstyleBoard } from '../pages/NewStyleProgressPage';
+import type { NewstyleBoardSources } from '../pages/NewStyleProgressPage';
+import { fetchAnalyticsSources } from '../utils/analyticsApi';
 
 const { Text } = Typography;
 
@@ -15,12 +17,28 @@ const NewstyleBoardCard: React.FC<Props> = ({ owner, nonce, onMore }) => {
   // 计算完成后再一次性提交看板内容
   const [tick, setTick] = useState(0);
   const [ready, setReady] = useState(false);
+  const [sources, setSources] = useState<NewstyleBoardSources>({ progress: [], photos: [], arrivals: [], listings: [] });
   useEffect(() => {
     setReady(false);
-    const t = setTimeout(() => { setTick(x => x + 1); setReady(true); }, 0);
-    return () => clearTimeout(t);
+    let alive = true;
+    void fetchAnalyticsSources<{
+      newstyleProgress: any[]; newstylePhotos: any[]; newstyleArrivals: any[]; newstyleListings: any[];
+    }>(['newstyleProgress', 'newstylePhotos', 'newstyleArrivals', 'newstyleListings'])
+      .then(data => {
+        if (!alive) return;
+        setSources({
+          progress: data.newstyleProgress || [],
+          photos: data.newstylePhotos || [],
+          arrivals: data.newstyleArrivals || [],
+          listings: data.newstyleListings || [],
+        });
+        setTick(x => x + 1);
+        setReady(true);
+      })
+      .catch(() => { if (alive) setReady(false); });
+    return () => { alive = false; };
   }, [owner, nonce]);
-  const board = useMemo(() => (ready ? computeNewstyleBoard(owner) : null), [owner, ready, tick]);
+  const board = useMemo(() => (ready ? computeNewstyleBoard(owner, sources) : null), [owner, ready, tick, sources]);
   const s = board?.stats || { total: 0, emptyCode: 0, emptyCost: 0, arrivalOver: 0, incomplete: 0, photoOver: 0, listOver: 0 };
   const items = [
     { label: '新款总数', value: s.total, color: '#1a2b45' },

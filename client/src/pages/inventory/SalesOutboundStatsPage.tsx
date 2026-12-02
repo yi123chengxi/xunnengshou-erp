@@ -12,6 +12,7 @@ import {
 import dayjs, { Dayjs } from 'dayjs';
 import FieldConfigModal, { FieldConfigItem } from '../../components/FieldConfigModal';
 import { useDatasetSyncReload } from '../../utils/useDatasetSyncReload';
+import { fetchAnalyticsSources } from '../../utils/analyticsApi';
 
 const { Text, Title } = Typography;
 const { RangePicker } = DatePicker;
@@ -124,8 +125,9 @@ const loadOrderData = (owner: string): any[] => {
  */
 const SalesOutboundStatsPage: React.FC = () => {
   const owner = getDataOwner();
-  const [allData, setAllData] = useState<SoRecord[]>(() => loadOutboundData(owner));
-  const [allOrders, setAllOrders] = useState<any[]>(() => loadOrderData(owner));
+  const [allData, setAllData] = useState<SoRecord[]>([]);
+  const [allOrders, setAllOrders] = useState<any[]>([]);
+  const [serverProducts, setServerProducts] = useState<any[]>([]);
 
   // 筛选条件
   const [dateRange, setDateRange] = useState<[Dayjs, Dayjs]>([dayjs('2026-01-01'), dayjs()]);
@@ -182,21 +184,24 @@ const SalesOutboundStatsPage: React.FC = () => {
 
   // 刷新数据
   const refresh = useCallback(() => {
-    setAllData(loadOutboundData(owner));
-    setAllOrders(loadOrderData(owner));
+    void fetchAnalyticsSources<{ salesOutbound: SoRecord[]; orders: any[]; products: any[] }>([
+      'salesOutbound', 'orders', 'products',
+    ]).then(data => {
+      setAllData(data.salesOutbound || []);
+      setAllOrders(data.orders || []);
+      setServerProducts(data.products || []);
+    }).catch(() => { /* 保留上一次服务端统计结果 */ });
   }, [owner]);
 
   // 同步落地/窗口重新可见时重读：出货统计是实时聚合快照，不重读就会
   // 一直展示别端出库前的旧数字
   useDatasetSyncReload(refresh);
+  useEffect(() => { refresh(); }, [refresh]);
 
   // 加载成品列表（仅成品），提取款式编码和商品编码
   const productList = useMemo(() => {
-    try {
-      const all = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]');
-      return (Array.isArray(all) ? all : []).filter((p: any) => p.productType === '成品');
-    } catch { return []; }
-  }, [owner]);
+    return serverProducts.filter((p: any) => p.productType === '成品');
+  }, [serverProducts]);
 
   const styleCodeList = useMemo(() => {
     const map = new Map<string, { styleCode: string; products: string[]; shortNames: string[] }>();

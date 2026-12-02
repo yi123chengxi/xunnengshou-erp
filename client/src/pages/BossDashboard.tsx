@@ -17,9 +17,7 @@ import {
   ArrowUpOutlined, ArrowDownOutlined,
 } from '@ant-design/icons';
 import { useLocation } from 'react-router-dom';
-import { getDataOwner } from '../utils/brandAuth';
-import { readProductListSync } from '../utils/dataStore';
-import { loadSupplierSummary, ensureSupplierSummaryBuilt, loadCustomerSummary, ensureCustomerSummaryBuilt, toYuan } from '../utils/paySummary';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 const { Title, Text } = Typography;
 
@@ -37,7 +35,7 @@ interface Metrics {
 
 const emptyStock = (): StockAgg => ({ amount: 0, qty: 0, count: 0 });
 
-const calcMetrics = (owner: string): Metrics => {
+const emptyMetrics = (): Metrics => {
   const m: Metrics = {
     bankBalance: 0, bankCount: 0,
     arTotal: 0, arCount: 0,
@@ -48,82 +46,6 @@ const calcMetrics = (owner: string): Metrics => {
     monthIn: 0, monthInCount: 0, monthOut: 0, monthOutCount: 0,
     curMonthLabel: '',
   };
-  const now = new Date();
-  m.curMonthLabel = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const lm = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  m.lastMonthLabel = `${lm.getFullYear()}-${String(lm.getMonth() + 1).padStart(2, '0')}`;
-  // 银行账户余额总和 + 本月收支流水
-  try {
-    const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-    (Array.isArray(bas) ? bas : []).forEach(b => {
-      m.bankBalance += Number(b?.balance) || 0;
-      m.bankCount += 1;
-      ((b?.transactions || []) as any[]).forEach(t => {
-        const mm = String(t?.date || t?.time || '').slice(0, 7);
-        if (mm !== m.curMonthLabel) return;
-        const amt = Number(t?.amount) || 0;
-        if (t?.type === 'in' || t?.type === '收入') { m.monthIn += amt; m.monthInCount += 1; }
-        else if (t?.type === 'out' || t?.type === '支出') { m.monthOut += amt; m.monthOutCount += 1; }
-      });
-    });
-  } catch { /* ignore */ }
-  // 客户欠款总和（应收−已收）
-  try {
-    ensureCustomerSummaryBuilt(owner, {});
-    const map = loadCustomerSummary(owner);
-    Object.values(map).forEach((e: any) => {
-      const v = toYuan((e?.purchaseTotal || 0) - (e?.receivedTotal || 0));
-      m.arTotal += v;
-      if (v > 0.005) m.arCount += 1;
-    });
-  } catch { /* ignore */ }
-  // 供应商应付总和（采购−已付）
-  try {
-    ensureSupplierSummaryBuilt(owner);
-    const map = loadSupplierSummary(owner);
-    Object.values(map).forEach((e: any) => {
-      const v = toYuan((e?.purchaseTotal || 0) - (e?.paidTotal || 0));
-      m.apTotal += v;
-      if (v > 0.005) m.apCount += 1;
-    });
-  } catch { /* ignore */ }
-  // 三类库存金额/数量
-  try {
-    const prods: any[] = readProductListSync(owner) || [];
-    prods.forEach(p => {
-      const qty = Number(p?.actualStock ?? p?.currentStock) || 0;
-      const amt = qty * (Number(p?.costPrice) || 0);
-      const bucket = p?.productType === '原材料' ? m.raw : p?.productType === '半成品' ? m.semi : p?.productType === '成品' ? m.finished : null;
-      if (!bucket) return;
-      bucket.qty += qty; bucket.amount += amt; bucket.count += 1;
-    });
-  } catch { /* ignore */ }
-  // 上月工资发放总额
-  try {
-    const ss: any[] = JSON.parse(localStorage.getItem(`hr_salary_${owner}`) || '[]');
-    (Array.isArray(ss) ? ss : []).forEach(r => {
-      if (r?.month !== m.lastMonthLabel) return;
-      m.lastMonthSalary += Number(r?.netPay) || 0;
-      m.lastMonthSalaryCount += 1;
-    });
-  } catch { /* ignore */ }
-  // 本月销售收入（供应商账单明细）+ 本月采购金额（采购商账单）
-  try {
-    const bills: any[] = JSON.parse(localStorage.getItem(`pageData_customer_bill-detail_${owner}`) || '[]');
-    (Array.isArray(bills) ? bills : []).forEach(b => {
-      if (String(b?.date || '').slice(0, 7) !== m.curMonthLabel) return;
-      m.monthSales += Number(b?.totalAmount) || 0;
-      m.monthSalesCount += 1;
-    });
-  } catch { /* ignore */ }
-  try {
-    const pb: any[] = JSON.parse(localStorage.getItem(`purchaser_bills_${owner}`) || '[]');
-    (Array.isArray(pb) ? pb : []).forEach(b => {
-      if (String(b?.date || '').slice(0, 7) !== m.curMonthLabel) return;
-      m.monthSales += Number(b?.totalAmount) || 0;
-      m.monthSalesCount += 1;
-    });
-  } catch { /* ignore */ }
   return m;
 };
 
@@ -132,11 +54,15 @@ const CARD_BODY: React.CSSProperties = { padding: '16px 20px' };
 const BossDashboard: React.FC = () => {
   const location = useLocation();
   const isPurchaser = location.pathname.startsWith('/purchaser');
-  const [tick, setTick] = useState(0);
+  const [metrics, setMetrics] = useState<Metrics>(emptyMetrics);
   const [updatedAt, setUpdatedAt] = useState<string>('');
   const refresh = useCallback(() => {
-    setTick(t => t + 1);
-    setUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+    void fetchAnalyticsSummary<Metrics>('boss')
+      .then(data => {
+        setMetrics(data);
+        setUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      })
+      .catch(() => { /* 保留上一次服务端结果，不清空看板 */ });
   }, []);
   useEffect(() => {
     refresh();
@@ -153,7 +79,6 @@ const BossDashboard: React.FC = () => {
       window.removeEventListener('visibilitychange', onVis);
     };
   }, [refresh]);
-  const metrics = useMemo(() => calcMetrics(getDataOwner()), [tick]);
   const fmt = (v: number) => `¥${v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   return (

@@ -2,7 +2,7 @@
  * 采购商首页（经营看板模式）：指标取自采购商侧真实数据
  * 数据源：供应商列表 purchaser_suppliers_<owner> / 采购账单 purchaser_bills_<owner> / 交易订单 market_trade_orders / 商品列表 dataStore
  */
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { Card, Row, Col, Table, Tag, Button, Tooltip, Typography, Space, Empty } from 'antd';
 import {
   ReloadOutlined, TeamOutlined, DollarOutlined, ShoppingCartOutlined, FileTextOutlined,
@@ -11,9 +11,9 @@ import {
 import dayjs from 'dayjs';
 import { useNavigate } from 'react-router-dom';
 import { getDataOwner } from '../utils/brandAuth';
-import { readProductListSync } from '../utils/dataStore';
 import NewstyleBoardCard from './NewstyleBoardCard';
 import FeedbackAnnouncementRow from './FeedbackAnnouncementRow';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 // 图表 chunk 懒加载：首屏先出指标卡与表格，echarts 按需 chunk 并行下载后再补图
 const EChartsLite = React.lazy(() => import('./EChartsLite'));
@@ -21,15 +21,11 @@ const EChartsLite = React.lazy(() => import('./EChartsLite'));
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
 
-const loadJson = (k: string, d: any = []): any[] => {
-  try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return Array.isArray(v) ? v : d; } catch { return d; }
-};
 const money = (n: number) => `¥${(Number(n) || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const RECON_DONE = ['一致', '已对账', '对账完成', '按供方入账'];
 
 const PurchaserDashboard: React.FC = () => {
   const owner = getDataOwner();
-  const username = localStorage.getItem('username') || '';
   const navigate = useNavigate();
   const [nonce, setNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -37,52 +33,23 @@ const PurchaserDashboard: React.FC = () => {
   const reload = useCallback(() => { setNonce(n => n + 1); setLastUpdate(dayjs().format('YYYY-MM-DD HH:mm:ss')); }, []);
   const handleRefresh = () => { setRefreshing(true); setTimeout(() => { reload(); setRefreshing(false); }, 300); };
 
-  const stats = useMemo(() => {
-    void nonce;
-    const suppliers = loadJson(`purchaser_suppliers_${owner}`);
-    const bills = loadJson(`purchaser_bills_${owner}`);
-    const trades = loadJson('market_trade_orders').filter((o: any) => o.purchaserUsername === username || o.purchaserUsername === owner);
-    const products = readProductListSync(owner);
-    const nowM = dayjs().format('YYYY-MM');
-
-    const approved = suppliers.filter((s: any) => s.cooperationStatus === 'approved');
-    const pendingSup = suppliers.filter((s: any) => s.cooperationStatus === 'pending');
-    // 单趟聚合：旧实现「6 个月 × 全量 filter」重复格式化账单日期，现每单一次入桶
-    const months: string[] = [];
-    for (let i = 5; i >= 0; i--) months.push(dayjs().subtract(i, 'month').format('YYYY-MM'));
-    const trendSum: Record<string, number> = {};
-    let billTotal = 0;
-    let monthAmount = 0;
-    let monthBillCount = 0;
-    let unreconCount = 0;
-    for (const b of bills) {
-      if (!b) continue;
-      const amt = Number(b.totalAmount) || 0;
-      billTotal += amt;
-      const m = dayjs(b.date || b.createdAt || '').format('YYYY-MM');
-      trendSum[m] = (trendSum[m] || 0) + amt;
-      if (m === nowM) { monthAmount += amt; monthBillCount += 1; }
-      if (!RECON_DONE.includes(String(b.reconcileResult || ''))) unreconCount += 1;
-    }
-    const trend = months.map(m => Math.round((trendSum[m] || 0) * 100) / 100);
-    const waitPush = trades.filter((o: any) => o.status === '待推送');
-    const pushed = trades.filter((o: any) => o.status === '已推送');
-    const tradeTotal = trades.reduce((s: number, o: any) => s + (Number(o.totalAmount) || 0), 0);
-    const statusDist = [
-      { name: '待推送', value: waitPush.length },
-      { name: '已推送', value: pushed.length },
-      { name: '其他状态', value: Math.max(0, trades.length - waitPush.length - pushed.length) },
-    ];
-    const recentBills = [...bills].sort((a: any, b: any) =>
-      String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || ''))).slice(0, 6);
-
-    return {
-      approvedCount: approved.length, pendingSupCount: pendingSup.length,
-      billTotal, monthAmount, monthBillCount, unreconCount,
-      waitPushCount: waitPush.length, pushedCount: pushed.length, tradeTotal,
-      productCount: products.length, months, trend, statusDist, recentBills,
-    };
-  }, [owner, username, nonce]);
+  const [stats, setStats] = useState<any>({
+    approvedCount: 0, pendingSupCount: 0, billTotal: 0, monthAmount: 0, monthBillCount: 0,
+    unreconCount: 0, waitPushCount: 0, pushedCount: 0, tradeTotal: 0, productCount: 0,
+    months: [], trend: [], statusDist: [], recentBills: [],
+  });
+  useEffect(() => {
+    void fetchAnalyticsSummary<any>('purchaser-dashboard')
+      .then(data => {
+        setStats({
+          ...data,
+          pendingSupCount: data.pendingSupplierCount || 0,
+          statusDist: data.statusDist || [],
+          recentBills: data.recentBills || [],
+        });
+      })
+      .catch(() => { /* 保留上一次服务端结果 */ });
+  }, [nonce]);
 
   const kpis = [
     { title: '合作供应商', value: `${stats.approvedCount} 家`, icon: <TeamOutlined />, color: '#2d7a5f', tip: `另有 ${stats.pendingSupCount} 家待确认` },

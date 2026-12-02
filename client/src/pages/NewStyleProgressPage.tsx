@@ -1884,13 +1884,19 @@ export interface NewstyleBoardStats {
   incomplete: number; photoOver: number; listOver: number;
 }
 export interface NewstyleBoard { stats: NewstyleBoardStats; rows: any[]; }
+export interface NewstyleBoardSources {
+  progress?: ProgressRec[];
+  photos?: PhotoRec[];
+  arrivals?: ArrivalRec[];
+  listings?: any[];
+}
 
 /** 读取新款进度四表并按本页同口径计算看板统计（逾期/未完善判定与本页完全一致） */
-export function computeNewstyleBoard(owner: string): NewstyleBoard {
-  const progress: ProgressRec[] = safeJson(`newstyle_progress_${owner}`, []);
-  const photos: PhotoRec[] = safeJson(`newstyle_photo_${owner}`, []);
-  const arrivals: ArrivalRec[] = safeJson(`newstyle_arrival_${owner}`, []);
-  const listings: any[] = safeJson(`newstyle_listing_${owner}`, []);
+export function computeNewstyleBoard(owner: string, sources?: NewstyleBoardSources): NewstyleBoard {
+  const progress: ProgressRec[] = sources?.progress ?? safeJson(`newstyle_progress_${owner}`, []);
+  const photos: PhotoRec[] = sources?.photos ?? safeJson(`newstyle_photo_${owner}`, []);
+  const arrivals: ArrivalRec[] = sources?.arrivals ?? safeJson(`newstyle_arrival_${owner}`, []);
+  const listings: any[] = sources?.listings ?? safeJson(`newstyle_listing_${owner}`, []);
   const deadlines = readDeadlines(owner);
   // 四表先建索引再判定：旧实现每个判定函数内部全表 filter/find，
   // 单行成本 O(P+L+N)，整板 O(N·P+N·L+P·N)，首页首帧被它阻塞十多秒

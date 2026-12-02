@@ -204,21 +204,34 @@ export interface ProductionSnapshot {
   openCgsq: any[];
 }
 
+export interface ProductionSnapshotSources {
+  wfData?: PoWfData;
+  orders?: any[];
+  processingOrders?: any[];
+  purchaseRequisitions?: any[];
+  schedules?: any[];
+  lines?: string[];
+  deferredIds?: string[];
+  prodInbound?: any[];
+  products?: any[];
+  capacityMap?: Record<string, number>;
+}
+
 /** 统计主入口：读取原始键并产出全部指标（纯函数式，页面每次刷新重算） */
-export function loadProductionSnapshot(owner: string): ProductionSnapshot {
-  const wfData = loadPoTemplates(owner);
-  const rawOrders = readList(`pageData_production_production-order_${owner}`);
-  const jgRows = readList(`pageData_production_processing-order_${owner}`);
-  const cgsqRows = readList(`pageData_production_purchase-requisition_${owner}`);
-  const schedules = readList(`pageData_production_production-schedule_${owner}`);
+export function loadProductionSnapshot(owner: string, sources?: ProductionSnapshotSources): ProductionSnapshot {
+  const wfData = sources?.wfData ?? loadPoTemplates(owner);
+  const rawOrders = sources?.orders ?? readList(`pageData_production_production-order_${owner}`);
+  const jgRows = sources?.processingOrders ?? readList(`pageData_production_processing-order_${owner}`);
+  const cgsqRows = sources?.purchaseRequisitions ?? readList(`pageData_production_purchase-requisition_${owner}`);
+  const schedules = sources?.schedules ?? readList(`pageData_production_production-schedule_${owner}`);
   const lines: string[] = (() => {
-    const v = readList(`production_schedule_lines_${owner}`);
+    const v = sources?.lines ?? readList(`production_schedule_lines_${owner}`);
     return Array.isArray(v) && v.length ? v.map(String) : ['生产线1', '生产线2', '生产线3'];
   })();
-  const deferredIds = new Set<string>(readList(`sb_deferred_${owner}`).map(String));
-  const prodIn = readList(`pageData_inventory_prod-in-stats_${owner}`);
-  const products = readList(`pageData_basic-data_product-list_${owner}`);
-  const capacityMap = readLineCapacity(owner);
+  const deferredIds = new Set<string>((sources?.deferredIds ?? readList(`sb_deferred_${owner}`)).map(String));
+  const prodIn = sources?.prodInbound ?? readList(`pageData_inventory_prod-in-stats_${owner}`);
+  const products = sources?.products ?? readList(`pageData_basic-data_product-list_${owner}`);
+  const capacityMap = sources?.capacityMap ?? readLineCapacity(owner);
 
   // 关联索引
   const scheduledByPo = new Map<string, number>();

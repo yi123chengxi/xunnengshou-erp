@@ -26,6 +26,7 @@ import {
   queueWarehouseOrderLabelSave,
   WarehouseOrderLabelRecord,
 } from '../utils/warehouseOrderLabelApi';
+import { fetchAnalyticsSources } from '../utils/analyticsApi';
 
 // 表格贴底样式注入
 const STICKY_BOTTOM_STYLE = `
@@ -1661,22 +1662,28 @@ const NoteTab: React.FC = () => {
 
 // ============ 工资汇总（自动计算） ============
 const SalaryTab: React.FC = () => {
-  const owner = getDataOwner(); const sk = SK(owner);
+  const owner = getDataOwner();
   const { wrapColumns: wrapSalaryCols } = useResizableColumns<any>(`colWidths_ws_salary_${owner}`);
   const { viewManagers, editManagers } = useWarehouseCtx();
-  const [stockRecords] = useState<StockRecord[]>(() => safeJson<StockRecord[]>(sk.stock, []));
-  const [urgentRecords] = useState<UrgentRecord[]>(() => safeJson<UrgentRecord[]>(sk.urgent, []));
-  const [pickRecords] = useState<PickRecord[]>(() => safeJson<PickRecord[]>(sk.pick, []));
-  const [noteItems, setNoteItems] = useState<NoteItem[]>(() => safeJson<NoteItem[]>(sk.note, []));
+  const [stockRecords, setStockRecords] = useState<StockRecord[]>([]);
+  const [urgentRecords, setUrgentRecords] = useState<UrgentRecord[]>([]);
+  const [pickRecords, setPickRecords] = useState<PickRecord[]>([]);
+  const [noteItems, setNoteItems] = useState<NoteItem[]>([]);
   const [fMonth, setFMonth] = useState(dayjs().format('YYYY-MM'));
   const [noteDetailPerson, setNoteDetailPerson] = useState<string | null>(null);
   const personNotes = useMemo(() => noteDetailPerson ? noteItems.filter(n => n.person === noteDetailPerson && n.month === fMonth) : [], [noteItems, noteDetailPerson, fMonth]);
-  // 监听奖惩记录变更，即时从 localStorage 重读并刷新缓存
   useEffect(() => {
-    const refresh = () => setNoteItems(safeJson<NoteItem[]>(sk.note, []));
-    window.addEventListener('note-changed', refresh);
-    return () => window.removeEventListener('note-changed', refresh);
-  }, []);
+    void fetchAnalyticsSources<{
+      warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[];
+      warehousePickStats: PickRecord[]; warehouseNotes: NoteItem[];
+    }>(['warehouseStockStats', 'warehouseUrgentStats', 'warehousePickStats', 'warehouseNotes'])
+      .then(data => {
+        setStockRecords(data.warehouseStockStats || []);
+        setUrgentRecords(data.warehouseUrgentStats || []);
+        setPickRecords(data.warehousePickStats || []);
+        setNoteItems(data.warehouseNotes || []);
+      }).catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, [owner]);
 
   const allMonths = useMemo(() => {
     const s = new Set<string>();
@@ -2136,10 +2143,17 @@ const DA_CARD: React.CSSProperties = { borderRadius: 12, border: 'none', backgro
 
 const DataAnalysisTab: React.FC = () => {
   const owner = getDataOwner();
-  const sk = SK(owner);
-  const [stockRecords] = useState<StockRecord[]>(() => safeJson<StockRecord[]>(sk.stock, []));
-  const [urgentRecords] = useState<UrgentRecord[]>(() => safeJson<UrgentRecord[]>(sk.urgent, []));
+  const [stockRecords, setStockRecords] = useState<StockRecord[]>([]);
+  const [urgentRecords, setUrgentRecords] = useState<UrgentRecord[]>([]);
   const [monthFilter, setMonthFilter] = useState<string>('');
+  useEffect(() => {
+    void fetchAnalyticsSources<{ warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[] }>([
+      'warehouseStockStats', 'warehouseUrgentStats',
+    ]).then(data => {
+      setStockRecords(data.warehouseStockStats || []);
+      setUrgentRecords(data.warehouseUrgentStats || []);
+    }).catch(() => { /* 保留上一次服务端统计结果 */ });
+  }, [owner]);
 
   // 所有月份选项
   const allMonths = useMemo(() => {
