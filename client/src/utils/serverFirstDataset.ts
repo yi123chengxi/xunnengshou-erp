@@ -23,6 +23,7 @@ import {
   isSyncKeyForCurrentAccount,
   isNeverShrinkKey,
 } from './serverSync';
+import { isGenericRecordKey } from './genericRecordApi';
 
 export type ServerFirstResult =
   /** 服务端不可达：调用方应提示离线缓存并继续用本机副本 */
@@ -125,6 +126,7 @@ const APPEND_ONLY_GLOBAL_KEYS = ['market_trade_orders', 'purchaser_pushed_orders
 export function shouldSkipServerFirst(key: string): boolean {
   if (!key || key.endsWith('_ts')) return true;
   if (!isSyncKey(key)) return true;
+  if (isGenericRecordKey(key)) return true;
   if (isNeverShrinkKey(key)) return true;
   if (UPLOAD_ONLY_PREFIXES.some(p => key.startsWith(p))) return true;
   if (APPEND_ONLY_GLOBAL_KEYS.includes(key)) return true;

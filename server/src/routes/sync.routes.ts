@@ -28,6 +28,12 @@ import {
   readBusinessRecordsForLegacyKey,
   businessRecordVersion,
 } from '../services/business-records';
+import {
+  canonicalGenericTarget,
+  isGenericRecordKey,
+  readGenericRecordsAsLegacy,
+  replaceGenericRecordsFromLegacy,
+} from '../services/generic-sync';
 
 const router = Router();
 router.use(express.json({ limit: '20mb' })); // P2 任务16：普通 API 请求体 20m，与全局解析器及 Nginx client_max_body_size 一致（原 60mb 已废）
@@ -198,9 +204,32 @@ async function getMetaCached(): Promise<Record<string, number>> {
 }
 
 /** 写入/删除后就地更新键版本：本进程立即可见，无需等整表刷新 */
-function touchMetaCache(key: string, ts: number | null): void {
+export function touchMetaCache(key: string, ts: number | null): void {
   if (!metaCacheData) return;
   if (ts === null) delete metaCacheData[key]; else metaCacheData[key] = ts;
+}
+
+/**
+ * 旧整表 PUT 兼容桥：先把数组翻译成记录级增改/显式删除，再写旧 JSON 镜像。
+ * 新客户端直接走 /api/records；旧客户端仍可工作，但不再拥有“整表覆盖”能力。
+ */
+async function syncGenericLegacyWrite(
+  key: string,
+  json: string,
+  removedIds: any[],
+  requestedVersion: number,
+): Promise<void> {
+  if (!isGenericRecordKey(key)) return;
+  let rows: any;
+  try {
+    rows = JSON.parse(json);
+  } catch {
+    throw Object.assign(new Error('记录数组 JSON 无法解析'), { status: 400 });
+  }
+  if (!Array.isArray(rows)) {
+    throw Object.assign(new Error('该类数据必须提交数组'), { status: 400 });
+  }
+  await replaceGenericRecordsFromLegacy(key, rows, removedIds, requestedVersion);
 }
 
 /** 启动预热：后台先把版本表读进缓存，避免部署后第一个用户等整表扫描 */
@@ -380,6 +409,30 @@ router.get('/dataset', async (req: Request, res: Response) => {
       });
       return;
     }
+    const genericTarget = await canonicalGenericTarget(key);
+    if (genericTarget) {
+      if (user && user.role !== 'dev') {
+        const idx = await companyIndex();
+        const actorRoot = rootOfAccount(idx, user.username) || user.owner || user.username;
+        const targetRoot = rootOfAccount(idx, genericTarget.owner) || genericTarget.owner;
+        if (actorRoot !== targetRoot) {
+          denyKey(res, user, key, '读取');
+          return;
+        }
+      }
+      const generic = await readGenericRecordsAsLegacy(genericTarget.key);
+      if (!generic) {
+        res.status(404).json({ error: 'not found' });
+        return;
+      }
+      res.json({
+        key: genericTarget.key,
+        json: generic.json,
+        updatedAt: generic.updatedAt,
+        ...(generic.removedIds.length > 0 ? { removedIds: generic.removedIds } : {}),
+      });
+      return;
+    }
     const row = await store.getDataset(key);
     if (!row) { res.status(404).json({ error: 'not found' }); return; }
     // 账号数据集读取脱敏：不下发任何密码凭据
@@ -510,6 +563,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
           const mergedRaw = mergeRowsUnionJson(targetRow ? targetRow.dataset_json : null, json, req.body.removedIds);
           const merged = await applyNeverShrinkLedgerToSaved(targetKey, targetRow ? targetRow.dataset_json : null, mergedRaw);
           const rTs = Math.max(Number(req.body.updatedAt) || Date.now(), targetRow ? targetRow.updated_at : 0);
+          await syncGenericLegacyWrite(targetKey, merged, req.body.removedIds || [], rTs);
           await store.forceUpsertDataset(targetKey, merged, root, rTs);
           await applyUsageDeltaForWrite(targetKey, targetRow ? targetRow.dataset_json : null, merged);
           touchMetaCache(targetKey, rTs);
@@ -613,6 +667,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
     const row = await store.getDataset(key);
 
     if (!row) {
+      await syncGenericLegacyWrite(key, json, req.body.removedIds || [], ts);
       await store.forceUpsertDataset(key, json, owner, ts);
       await applyUsageDeltaForWrite(key, null, json);
       touchMetaCache(key, ts);
@@ -621,6 +676,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
     }
     if (force) {
       const finalTs = Math.max(ts, row.updated_at);
+      await syncGenericLegacyWrite(key, json, req.body.removedIds || [], finalTs);
       await store.forceUpsertDataset(key, json, owner, finalTs);
       await applyUsageDeltaForWrite(key, row.dataset_json, json);
       if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, json);
@@ -638,6 +694,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
         if (guarded) {
           const guardedFinal = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, guarded);
           const gTs = Math.max(ts, row.updated_at);
+          await syncGenericLegacyWrite(key, guardedFinal, req.body.removedIds || [], gTs);
           await store.forceUpsertDataset(key, guardedFinal, owner, gTs);
           await applyUsageDeltaForWrite(key, row.dataset_json, guardedFinal);
           touchMetaCache(key, gTs);
@@ -651,6 +708,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
         const guarded = mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), false, isStickyHandledKey(key), isVersionedRowKey(key));
         if (guarded) {
           const gTs = Math.max(ts, row.updated_at);
+          await syncGenericLegacyWrite(key, guarded, [], gTs);
           await store.forceUpsertDataset(key, guarded, owner, gTs);
           await applyUsageDeltaForWrite(key, row.dataset_json, guarded);
           if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, guarded);
@@ -661,6 +719,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
       }
       // 客户端基于最新版本修改 → 整体替换
       const finalTs = Math.max(ts, row.updated_at);
+      await syncGenericLegacyWrite(key, json, req.body.removedIds || [], finalTs);
       await store.forceUpsertDataset(key, json, owner, finalTs);
       await applyUsageDeltaForWrite(key, row.dataset_json, json);
       if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, json);
@@ -676,6 +735,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
       : mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key));
     const finalJson = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, merged || json);
     const finalTs = Math.max(ts, row.updated_at);
+    await syncGenericLegacyWrite(key, finalJson, req.body.removedIds || [], finalTs);
     await store.forceUpsertDataset(key, finalJson, owner, finalTs);
     await applyUsageDeltaForWrite(key, row.dataset_json, finalJson);
     if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, finalJson);
@@ -683,7 +743,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
     savedJson({ saved: true, merged: !!merged, newTs: finalTs });
   } catch (err: any) {
     console.error('[sync] /dataset PUT error:', err.message);
-    res.status(500).json({ error: err.message });
+    res.status(Number(err?.status) || 500).json({ error: err.message });
   }
 });
 

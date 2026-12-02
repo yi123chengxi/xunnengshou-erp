@@ -13,6 +13,7 @@ dayjs.locale('zh-cn');
 import { installStorageQuotaGuard, registerSetItemHook, proactiveQuotaCleanup } from './utils/storageQuota';
 import { installStorageWriteFailureNotice } from './utils/storageFailureNotice';
 import { scheduleDatasetUpload, installUploadQueueRetry, reconcileSessionIdentity } from './utils/serverSync';
+import { installGenericRecordSync } from './utils/genericRecordApi';
 import { hydrateProductListCache } from './utils/dataStore';
 import { hydrateImageUrlMap } from './utils/imageSpace';
 import { initPushNotifications } from './utils/pushNotification';
@@ -34,6 +35,8 @@ registerSetItemHook((key, value) => scheduleCooperationUpload(key, value));
 registerSetItemHook((key, value) => scheduleCustomerUpload(key, value));
 // 待上传队列自动补传：断网/关页面期间未及上传的保存，联网、切回前台或每 30 秒自动重试
 installUploadQueueRetry();
+// 通用记录级同步：店铺/营业执照/月末盘点/银行账户等数组只上传变化行
+installGenericRecordSync();
 // 商品清单内存缓存预热：本地缓存被预算淘汰后，仪表盘等同步读取的页面仍能取到数据
 // 图片云端绑定表预热：localStorage 被配额清理删掉时用 IndexedDB 副本回灌，BOM/款式图不致空白
 setTimeout(() => {

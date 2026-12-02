@@ -27,6 +27,13 @@ import {
   flushBusinessRecordUploadAsync,
   hydrateBusinessRecord,
 } from './businessRecordApi';
+import {
+  isGenericRecordKey,
+  scheduleGenericRecordUpload,
+  flushGenericRecordUploadAsync,
+  fetchGenericRecordDataset,
+  hydrateGenericRecord,
+} from './genericRecordApi';
 export { declareShrink } from './shrinkRegistry';
 
 // 需要同步的业务数据 key 前缀/精确名
@@ -197,7 +204,7 @@ const TODO_NOTIFY_PREFIXES = [
 ];
 
 export function isTodoNotifyKey(key: string): boolean {
-  return TODO_NOTIFY_PREFIXES.some(p => key.startsWith(p));
+  return isGenericRecordKey(key) || TODO_NOTIFY_PREFIXES.some(p => key.startsWith(p));
 }
 
 /**
@@ -481,6 +488,10 @@ async function doUploadDetailed(
   removedIdsOverride?: string[],
   allowCrossTenant = false,
 ): Promise<UploadOutcome> {
+  if (isGenericRecordKey(key)) {
+    const ok = await flushGenericRecordUploadAsync(key, json);
+    return { ok, status: ok ? 200 : -1, permanent: false };
+  }
   if (isEmptyOwnerKey(key)) return { ok: false, status: 400, permanent: true };
   if (!allowCrossTenant && !canUploadKey(key)) {
     return {
@@ -689,6 +700,10 @@ export async function salvageLocalFromUploadQueue(): Promise<number> {
 
 /** 写入钩子回调：业务 key 变更后调度上传，并刷新本地 _ts 时间戳 */
 export function scheduleDatasetUpload(key: string, value: string): void {
+  if (isGenericRecordKey(key)) {
+    scheduleGenericRecordUpload(key, value);
+    return;
+  }
   if (isBusinessRecordKey(key)) {
     scheduleBusinessRecordUpload(key, value);
     return;
@@ -725,6 +740,10 @@ export function scheduleDatasetUpload(key: string, value: string): void {
 
 /** 立即上传（注册等关键操作后调用） */
 export function flushDatasetUpload(key: string, value: string): void {
+  if (isGenericRecordKey(key)) {
+    void flushGenericRecordUploadAsync(key, value);
+    return;
+  }
   if (isBusinessRecordKey(key)) {
     flushBusinessRecordUpload(key, value);
     return;
@@ -741,6 +760,7 @@ export function flushDatasetUpload(key: string, value: string): void {
 
 /** 立即上传并等待完成（关键数据保存后确保服务端已落库） */
 export async function flushDatasetUploadAsync(key: string, value: string): Promise<boolean> {
+  if (isGenericRecordKey(key)) return flushGenericRecordUploadAsync(key, value);
   if (isBusinessRecordKey(key)) return flushBusinessRecordUploadAsync(key, value);
   if (!isSyncKey(key) || isEmptyOwnerKey(key)) return false;
   const e = pending.get(key);
@@ -758,6 +778,14 @@ export async function ensureDatasetFromServer(key: string): Promise<boolean> {
   if (isBusinessRecordKey(key)) {
     try {
       const snapshot = await hydrateBusinessRecord(key, true);
+      return snapshot.list.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  if (isGenericRecordKey(key)) {
+    try {
+      const snapshot = await hydrateGenericRecord(key, true);
       return snapshot.list.length > 0;
     } catch {
       return false;
@@ -857,6 +885,7 @@ export function fetchServerDataset(key: string, timeoutMs = 5000): Promise<{ jso
     })();
     return recordTask;
   }
+  if (isGenericRecordKey(key)) return fetchGenericRecordDataset(key);
   const existing = datasetFetchInFlight.get(key);
   if (existing) return existing;
   const task = (async () => {
