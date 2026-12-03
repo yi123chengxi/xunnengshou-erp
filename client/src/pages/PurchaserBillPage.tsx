@@ -24,7 +24,7 @@ import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
-import { reloadAfterPull, appendRowsToRemoteKey } from '../utils/serverSync';
+import { reloadAfterPull, appendRowsToRemoteKey, flushDatasetUploadAsync, serverDatasetNewerThanLocal, pullDatasetsForKeys } from '../utils/serverSync';
 import { compressImageFile } from '../utils/imageCompress';
 import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
@@ -678,6 +678,15 @@ const PurchaserBillPage: React.FC = () => {
   const [ownProducts, setOwnProducts] = useState<any[]>([]);
   const [rawProducts, setRawProducts] = useState<any[]>([]);
   const [ownLoading, setOwnLoading] = useState(false);
+  // 快速新增（成品/原材料）：添加商品弹窗内嵌套表单，落库到对应商品列表并跨端同步
+  const [quickAddVisible, setQuickAddVisible] = useState(false);
+  const [quickAddType, setQuickAddType] = useState<'成品' | '原材料'>('成品');
+  const [qaStyle, setQaStyle] = useState('');
+  const [qaCode, setQaCode] = useState('');
+  const [qaSupplier, setQaSupplier] = useState('');
+  const [qaCost, setQaCost] = useState<number | null>(null);
+  const [qaUnit, setQaUnit] = useState('');
+  const [ownListVersion, setOwnListVersion] = useState(0);
   useEffect(() => {
     if (!addProductVisible || addProductTab === 'supplier') return;
     let cancelled = false;
@@ -701,7 +710,78 @@ const PurchaserBillPage: React.FC = () => {
       .catch(() => { /* ignore */ })
       .finally(() => { if (!cancelled) setOwnLoading(false); });
     return () => { cancelled = true; };
-  }, [addProductVisible, addProductTab]);
+  }, [addProductVisible, addProductTab, ownListVersion]);
+
+  // 快速新增供应商候选：本采购商供应商列表（名称去重），允许手动输入新供应商
+  const qaSupplierOptions = useMemo(() => {
+    try {
+      const list: any[] = JSON.parse(localStorage.getItem(`purchaser_suppliers_${getDataOwner()}`) || '[]');
+      return Array.from(new Set((Array.isArray(list) ? list : []).map((s: any) => String(s?.supplierName || '').trim()).filter(Boolean))).map(n => ({ value: n }));
+    } catch { return []; }
+  }, [quickAddVisible]);
+
+  /** 快速新增确认：查重后写入商品列表（成品/原材料按页签分流），
+   * 写盘+主存+立即上传（记录级差分通道自动接管跨端同步），并即时刷新页签列表供勾选 */
+  const handleQuickAddOk = useCallback(() => {
+    const styleCode = qaStyle.trim();
+    const productCode = qaCode.trim();
+    const supplierName = qaSupplier.trim();
+    const cost = Number(qaCost);
+    if (!styleCode) { message.warning('请填写款式编码'); return; }
+    if (!productCode) { message.warning('请填写商品编码'); return; }
+    if (!supplierName) { message.warning('请选择或输入供应商'); return; }
+    if (!(cost > 0)) { message.warning('请填写大于 0 的成本价'); return; }
+    const owner = getDataOwner();
+    const productKey = `pageData_basic-data_product-list_${owner}`;
+    let list: any[] = [];
+    try { list = readProductListSync(owner); } catch { list = []; }
+    if ((Array.isArray(list) ? list : []).some((p: any) => String(p?.productCode || '').trim() === productCode)) {
+      message.error(`商品编码 ${productCode} 已存在，不能重复新增`);
+      return;
+    }
+    const now = new Date();
+    const rec: Record<string, any> = {
+      key: productCode,
+      productCode,
+      styleCode,
+      name: productCode,
+      shortName: '',
+      supplierName,
+      costPrice: cost,
+      unit: qaUnit.trim(),
+      productType: quickAddType,
+      productStatus: '在售',
+      ...(quickAddType === '成品' ? { level: '0' } : {}),
+      creator: getCurrentUserDisplayName(),
+      createdAt: now.toISOString().slice(0, 10),
+      updatedAt: now.toISOString().slice(0, 10),
+    };
+    const next = [rec, ...(Array.isArray(list) ? list : [])];
+    const json = JSON.stringify(next);
+    try { safeSetItem(productKey, json); } catch { /* ignore */ }
+    try { saveDataset(productKey, json); } catch { /* ignore */ }
+    void flushDatasetUploadAsync(productKey, json).then(ok => {
+      if (!ok) message.warning(`商品 ${productCode} 已保存在本机并进入补传队列，服务器尚未确认`, 6);
+    });
+    if (quickAddType === '成品') setOwnProducts(prev => [rec, ...prev.filter((p: any) => p.key !== rec.key)]);
+    else setRawProducts(prev => [rec, ...prev.filter((p: any) => p.key !== rec.key)]);
+    setOwnListVersion(v => v + 1);
+    setQuickAddVisible(false);
+    message.success(`商品 ${productCode} 已新增到${quickAddType}列表，可直接勾选带入账单`);
+  }, [qaStyle, qaCode, qaSupplier, qaCost, qaUnit, quickAddType, getDataOwner]);
+
+  // 本方商品主数据索引（新建单据弹窗「缺」标记 + 保存时自动新增商品的查重/分流依据）；
+  // 快速新增/保存自动新增后 ownListVersion 递增触发重建
+  const ownMasterMap = useMemo(() => {
+    const m = new Map<string, any>();
+    try {
+      (readProductListSync(getDataOwner()) || []).forEach((p: any) => {
+        const c = String(p?.productCode || '').trim();
+        if (c) m.set(c, p);
+      });
+    } catch { /* ignore */ }
+    return m;
+  }, [createVisible, ownListVersion]);
 
   // 添加商品弹窗我的成品/原材料页签搜索（双态：输入不触发，回车/点查询才生效）
   const [apInputCode, setApInputCode] = useState('');
@@ -804,6 +884,19 @@ const PurchaserBillPage: React.FC = () => {
     return unit ? { ...it, unit } : it;
   };
 
+  /** 采购账单键权威提交（把供应商账单明细记录级通道的即时性移植到旧整键通道）：
+   * 落盘 + IndexedDB 主存 + 立即上传（取消 800ms 防抖队列）并等服务端 ack。
+   * 裸 localStorage.setItem 只进防抖上传、服务端落地不即时也不确认，多机场景
+   * 表现为「新增/修改要刷新浏览器才同步到其他电脑」。 */
+  const commitBills = useCallback((list: any[]) => {
+    const json = JSON.stringify(list);
+    try { safeSetItem(storageKey, json); } catch { /* ignore */ }
+    try { saveDataset(storageKey, json); } catch { /* ignore */ }
+    void flushDatasetUploadAsync(storageKey, json).then(ok => {
+      if (!ok) message.warning('账单已保存在本机并进入补传队列，服务器尚未确认，请检查网络', 6);
+    });
+  }, [storageKey]);
+
   const reload = useCallback(() => {
     try {
       let list: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -838,7 +931,7 @@ const PurchaserBillPage: React.FC = () => {
               purchaserReconciler: b.purchaserReconciler || t.purPerson || '',
             };
           });
-          if (ch) localStorage.setItem(storageKey, JSON.stringify(list));
+          if (ch) commitBills(list);
         }
       } catch { /* ignore */ }
       setBills(list);
@@ -854,6 +947,34 @@ const PurchaserBillPage: React.FC = () => {
     window.addEventListener('storage', onStorage);
     return () => { window.removeEventListener('sync-data-updated', onUpd); window.removeEventListener('storage', onStorage); };
   }, [reload, storageKey]);
+
+  // 服务端权威回源（与订单管理修复同机制，对应账单明细「写后即时水合」的即时性）：
+  // 每 15 秒 + 窗口回焦/可见性恢复时比对账单键服务端与本地版本，服务端更新则强制拉取并重载。
+  // 不依赖 WebSocket 广播目标覆盖（子账号/多机场景广播可能不达），也不受拉取宽限期阻断；
+  // 仅服务端确实更新才拉，不会用服务端旧副本覆盖本地尚未上传的写入。
+  useEffect(() => {
+    let cancelled = false;
+    const revalidate = () => {
+      void (async () => {
+        try {
+          if (cancelled) return;
+          if (!(await serverDatasetNewerThanLocal(storageKey))) return;
+          if (cancelled) return;
+          await pullDatasetsForKeys([storageKey], { force: true });
+          if (!cancelled) reload();
+        } catch { /* 回源失败下轮重试 */ }
+      })();
+    };
+    const timer = setInterval(revalidate, 15000);
+    window.addEventListener('focus', revalidate);
+    document.addEventListener('visibilitychange', revalidate);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener('focus', revalidate);
+      document.removeEventListener('visibilitychange', revalidate);
+    };
+  }, [storageKey, reload]);
 
   // ==== 会计账薄联动：对账结果变更为终态时自动生成会计分录（借：原材料/自定义科目，贷：应付账款）====
   const [acctDebitSubject, setAcctDebitSubject] = useState<string>(() => {
@@ -896,7 +1017,7 @@ const PurchaserBillPage: React.FC = () => {
                 const bi = raw.findIndex((x: any) => x.key === b.key);
                 if (bi >= 0) {
                   raw[bi] = { ...raw[bi], billLog: appendBillLogEntry(raw[bi].billLog, '生成会计凭证', undefined, `对账完成自动生成会计凭证 ${voucherNo}（借：${debit}／贷：应付账款）`)};
-                  localStorage.setItem(storageKey, JSON.stringify(raw));
+                  commitBills(raw);
                 }
               }
             } catch { /* ignore */ }
@@ -942,6 +1063,7 @@ const PurchaserBillPage: React.FC = () => {
   // 保存单据
   const handleSave = () => {
     if (!outboundNo.trim()) { message.warning('请填写出库单号'); return; }
+    if (!String(supplier || '').trim()) { message.warning('请选择供应商'); return; }
     // 源头防重：同供应商下出库单号已存在时强提示；若已对账完成则禁止新增
     // （避免新增账单复用历史已对账单号，被旧对账证据经单号回写感染为「自动对账完成」）
     try {
@@ -958,6 +1080,16 @@ const PurchaserBillPage: React.FC = () => {
       }
     } catch { /* ignore */ }
     const validItems = mergeDuplicateItems(items.filter(hasData).map(withUnitFromMaster));
+    // 商品编码不在商品列表的行：产品种类必选（保存时按它分流自动新增），未选则拦截
+    const missingRows = validItems.filter(it => {
+      const c = String(it.productCode || '').trim();
+      return !!c && !ownMasterMap.has(c);
+    });
+    const noTypeRow = missingRows.find(it => !String(it.productType || '').trim());
+    if (noTypeRow) {
+      message.warning(`商品编码 ${noTypeRow.productCode} 不在商品列表中，请先选择产品种类（成品/半成品/原材料）`);
+      return;
+    }
     // 供应商身份凭证：优先选供应商时记下的账号，其次名称唯一命中（同名两家公司时宁缺毋滥）
     const supOwner = supCred.username || resolveSupplierOwnerOfEntry({ supplierName: supplier });
     const supNoVal = supCred.no || noFromUsername(supOwner);
@@ -986,14 +1118,57 @@ const PurchaserBillPage: React.FC = () => {
     } as any;
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
     const updated = [rec, ...all];
-    localStorage.setItem(storageKey, JSON.stringify(updated));
+    commitBills(updated);
+    // 保存单据时自动新增商品：编码不在商品列表的行按所选产品种类落库（供应商/款式编码/商品编码/
+    // 产品种类/单位/单价）；已存在的编码不保存也不更新；成功后提示新增条数
+    let addedProducts = 0;
+    if (missingRows.length > 0) {
+      const pOwner = getDataOwner();
+      const productKey = `pageData_basic-data_product-list_${pOwner}`;
+      let plist: any[] = [];
+      try { plist = readProductListSync(pOwner); } catch { plist = []; }
+      const existCodes = new Set((Array.isArray(plist) ? plist : []).map((p: any) => String(p?.productCode || '').trim()).filter(Boolean));
+      const nowP = new Date();
+      const additions: any[] = [];
+      missingRows.forEach(it => {
+        const code = String(it.productCode || '').trim();
+        if (!code || existCodes.has(code)) return; // 已存在：不保存也不更新
+        existCodes.add(code);
+        additions.push({
+          key: code,
+          productCode: code,
+          styleCode: String(it.styleCode || '').trim(),
+          name: code,
+          shortName: '',
+          supplierName: String(supplier || '').trim(),
+          costPrice: Number(it.unitPrice) || 0,
+          unit: String(it.unit || '').trim(),
+          productType: String(it.productType || '').trim(),
+          productStatus: '在售',
+          ...(String(it.productType || '').trim() === '成品' ? { level: '0' } : {}),
+          creator: getRecorderName(),
+          createdAt: nowP.toISOString().slice(0, 10),
+          updatedAt: nowP.toISOString().slice(0, 10),
+        });
+      });
+      if (additions.length > 0) {
+        const pjson = JSON.stringify([...additions, ...(Array.isArray(plist) ? plist : [])]);
+        try { safeSetItem(productKey, pjson); } catch { /* ignore */ }
+        try { saveDataset(productKey, pjson); } catch { /* ignore */ }
+        void flushDatasetUploadAsync(productKey, pjson).then(ok => {
+          if (!ok) message.warning(`${additions.length} 条商品已保存在本机并进入补传队列，服务器尚未确认`, 6);
+        });
+        addedProducts = additions.length;
+        setOwnListVersion(v => v + 1);
+      }
+    }
     // 供应商采购金额快照：单对象增量重算（避免列表全量遍历）
     refreshSupplierPurchase(getDataOwner(), [supplier]);
     reload();
     setCreateVisible(false);
     resetCreate();
     setHighlightCodes(new Set());
-    message.success('采购账单已保存');
+    message.success(addedProducts > 0 ? `采购账单已保存，并新增 ${addedProducts} 条商品` : '采购账单已保存');
   };
 
   // ============ 退货登记：负数退货账单 + 镜像同步供应商平台 + 库存出入库联动 ============
@@ -1044,7 +1219,7 @@ const PurchaserBillPage: React.FC = () => {
     const operator = getCurrentUserDisplayName();
     const rec = buildPurchaserReturnBill(p, { operator, supplierName: p.counterpartyName, now },
       appendBillLogEntry(undefined, '退货登记', undefined, p.linkedOutboundNo ? `关联原出库单号 ${p.linkedOutboundNo}` : '')) as unknown as BillRecord;
-    localStorage.setItem(storageKey, JSON.stringify([rec, ...all]));
+    commitBills([rec, ...all]);
     // 不再即时镜像写供应商账单明细：退货与正常账单一致走对账管理流程，
     // 对方负数退货行由对账完成（completeRecon）时在本端自建（避免跨端整键覆盖擦除对方数据）
     // 库存联动：采购商侧退货出库 + 供应商侧退货仓入库
@@ -1191,8 +1366,7 @@ const PurchaserBillPage: React.FC = () => {
       images: editImage ? [editImage] : [], purchaserImages: editImage ? [editImage] : [],
       ...(diffDetail ? { billLog: appendBillLogEntry((b as any).billLog, '编辑账单', undefined, diffDetail) } : {}),
     } : b);
-    localStorage.setItem(storageKey, JSON.stringify(updated));
-    saveDataset(storageKey, JSON.stringify(updated)); // 编辑结果同步上传（缺此调用时跨浏览器端刷新后读回旧值）
+    commitBills(updated); // 落盘+主存+立即上传并等服务端确认（账单明细记录级通道同口径）
     // 供应商采购金额快照：编辑可能改供应商/金额，新旧供应商均单对象重算
     refreshSupplierPurchase(getDataOwner(), Array.from(new Set([oldRec?.supplier, eSupplier].filter((s): s is string => !!s))));
     reload(); setEditVisible(false); setHighlightCodes(new Set()); message.success('采购账单已更新');
@@ -1336,12 +1510,12 @@ const PurchaserBillPage: React.FC = () => {
     upsertRecords(reconList);
     // 发起后账单对账结果置为"已发起对账" + 记录日志
     const allBills: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    localStorage.setItem(storageKey, JSON.stringify(allBills.map(b => initiatedKeys.includes(b.key) ? {
+    commitBills(allBills.map(b => initiatedKeys.includes(b.key) ? {
       ...b,
       reconcileResult: '已发起对账',
       purchaserReconciler: getCurrentUserDisplayName(),
       billLog: appendBillLogEntry((b as any).billLog, '发起对账', undefined, `出库单号 ${b.outboundNo} 已发送至供应商对账管理`),
-    } : b)));
+    } : b));
     reload();
     message.success(`已对 ${added} 条账单发起对账，对账请求已发送至供应商平台${skipped > 0 ? `，跳过 ${skipped} 条（已对账完成或供应商已发起对账）` : ''}`);
   };
@@ -1392,13 +1566,13 @@ const PurchaserBillPage: React.FC = () => {
     const all: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
     // 撤回即取消对账请求：无条件还原为未对账（不再仅限“已发起对账”），
     // 避免陈旧终态值残留后被 reload/同步重建读回“对账完成”
-    localStorage.setItem(storageKey, JSON.stringify(all.map(b => b.key === r.key ? {
+    commitBills(all.map(b => b.key === r.key ? {
       ...b,
       reconcileResult: '',
       purchaserReconciler: '',
       diffNote: '',
       billLog: appendBillLogEntry(b.billLog, '撤回对账'),
-    } : b)));
+    } : b));
     reload();
     message.success('已撤回对账请求');
   };
@@ -1408,11 +1582,11 @@ const PurchaserBillPage: React.FC = () => {
   const voidBill = (r: BillRecord, next: boolean) => {
     const all: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
     const nowIso = new Date().toISOString();
-    localStorage.setItem(storageKey, JSON.stringify(all.map((b: any) => b.key === r.key ? {
+    commitBills(all.map((b: any) => b.key === r.key ? {
       ...b,
       ...(next ? { voided: true, voidedAt: nowIso } : { voided: false, voidedAt: '' }),
       billLog: appendBillLogEntry(b.billLog, next ? '作废账单' : '取消作废'),
-    } : b)));
+    } : b));
     // 镜像供应商账单明细：按出库单号/订单号匹配同步行 voided 标记
     try {
       const su = String((r as any).supplierUsername || '');
@@ -1618,7 +1792,7 @@ const PurchaserBillPage: React.FC = () => {
         okText="保存单据" cancelText="取消" width={860} destroyOnClose>
         <Row gutter={16} style={{ marginBottom: 12 }}>
           <Col span={7}>
-            <Text style={{ fontSize: 12 }}>出库单号</Text>
+            <Text style={{ fontSize: 12 }}>出库单号 <span style={{ color: '#ff4d4f' }}>*</span></Text>
             <AutoComplete
               value={outboundNo}
               onChange={v => handleOutboundChange(v)}
@@ -1655,7 +1829,7 @@ const PurchaserBillPage: React.FC = () => {
             <Input value={prefix} readOnly style={{ background: '#fafafa' }} placeholder="自动识别" />
           </Col>
           <Col span={6}>
-            <Text style={{ fontSize: 12 }}>供应商</Text>
+            <Text style={{ fontSize: 12 }}>供应商 <span style={{ color: '#ff4d4f' }}>*</span></Text>
             <Input value={supplier} readOnly placeholder="点击选择供应商" onClick={() => { setSupplierPickTarget('create'); setSupplierPickSearch(''); setSupplierPickVisible(true); }}
               suffix={<TeamOutlined style={{ color: PRIMARY }} />} style={{ cursor: 'pointer' }} />
           </Col>
@@ -1671,8 +1845,35 @@ const PurchaserBillPage: React.FC = () => {
             columns={[
               { title: <Checkbox checked={items.length > 0 && checkedRows.size === items.length} indeterminate={checkedRows.size > 0 && checkedRows.size < items.length} onChange={e => { if (e.target.checked) setCheckedRows(new Set(items.map((_, i) => i))); else setCheckedRows(new Set()); }} />, key: 'ck', width: 36, align: 'center' as const, render: (_: any, __: any, i: number) => <Checkbox checked={checkedRows.has(i)} onChange={e => { const s = new Set(checkedRows); if (e.target.checked) s.add(i); else s.delete(i); setCheckedRows(s); }} /> },
               billDisplay.showStyleCode && { title: '款式编号', key: 's', width: 110, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].styleCode} onChange={e => updateItem(i, { styleCode: e.target.value })} /> },
-              billDisplay.showProductCode && { title: '商品编码', key: 'p', width: 120, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].productCode} onChange={e => updateItem(i, { productCode: e.target.value })} style={highlightCodes.has(items[i].productCode) ? { color: '#f5222d', fontWeight: 600 } : undefined} /> },
-              billDisplay.showProductType && { title: '产品种类', key: 'pt', width: 80, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].productType || ''} onChange={e => updateItem(i, { productType: e.target.value })} /> },
+              billDisplay.showProductCode && { title: '商品编码', key: 'p', width: 140, render: (_: any, __: any, i: number) => {
+                const code0 = String(items[i].productCode || '').trim();
+                const missing0 = !!code0 && !ownMasterMap.has(code0);
+                return (
+                  <Space size={2} style={{ display: 'flex' }}>
+                    <Input size="small" value={items[i].productCode} onChange={e => updateItem(i, { productCode: e.target.value })} style={highlightCodes.has(items[i].productCode) ? { color: '#f5222d', fontWeight: 600 } : undefined} />
+                    {missing0 && (
+                      <Tooltip title="该商品编码不在商品列表中：请选择产品种类，保存单据时自动新增到对应列表">
+                        <Text style={{ color: '#ff4d4f', fontWeight: 700, cursor: 'help' }}>缺</Text>
+                      </Tooltip>
+                    )}
+                  </Space>
+                );
+              } },
+              billDisplay.showProductType && { title: '产品种类', key: 'pt', width: 90, render: (_: any, __: any, i: number) => {
+                const code1 = String(items[i].productCode || '').trim();
+                const missing1 = !!code1 && !ownMasterMap.has(code1);
+                // 「缺」行产品种类必填：下拉选择成品/半成品/原材料，保存时按它分流自动新增
+                if (missing1) {
+                  return (
+                    <Select size="small" style={{ width: '100%' }} placeholder="必选"
+                      status={String(items[i].productType || '').trim() ? undefined : 'error'}
+                      value={items[i].productType || undefined}
+                      options={[{ value: '成品' }, { value: '半成品' }, { value: '原材料' }]}
+                      onChange={v => updateItem(i, { productType: v })} />
+                  );
+                }
+                return <Input size="small" value={items[i].productType || ''} onChange={e => updateItem(i, { productType: e.target.value })} />;
+              } },
               billDisplay.showUnit && { title: '单位', key: 'un', width: 70, render: (_: any, __: any, i: number) => <Input size="small" placeholder="单位" value={items[i].unit || productUnitMap.get((items[i].productCode || '').trim()) || ''} onChange={e => updateItem(i, { unit: e.target.value })} /> },
               billDisplay.showColor && { title: '颜色', key: 'c', width: 80, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].color} onChange={e => updateItem(i, { color: e.target.value })} /> },
               billDisplay.showSpec && { title: '规格', key: 'sp', width: 90, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].spec} onChange={e => updateItem(i, { spec: e.target.value })} /> },
@@ -2059,10 +2260,41 @@ const PurchaserBillPage: React.FC = () => {
         </div>
       </Modal>
 
+      {/* 快速新增商品（成品/原材料）：嵌套于添加商品弹窗之上，新增后写入对应商品列表并跨端同步 */}
+      <Modal title={<span style={{ color: PRIMARY }}><PlusOutlined style={{ marginRight: 8 }} />快速新增{quickAddType}</span>}
+        open={quickAddVisible} onCancel={() => setQuickAddVisible(false)} onOk={handleQuickAddOk}
+        okText="新增" cancelText="取消" width={520} zIndex={1050} destroyOnClose>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <div style={{ fontSize: 12, color: '#595959', marginBottom: 4 }}>款式编码 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Input value={qaStyle} onChange={e => setQaStyle(e.target.value)} placeholder="如 018-2" />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: '#595959', marginBottom: 4 }}>商品编码 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Input value={qaCode} onChange={e => setQaCode(e.target.value)} placeholder="如 018-2-黑色-36，全站唯一" />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: '#595959', marginBottom: 4 }}>供应商 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <AutoComplete value={qaSupplier} onChange={v => setQaSupplier(String(v || ''))} options={qaSupplierOptions}
+              placeholder="选择或输入供应商名称" filterOption={(input, opt) => String(opt?.value || '').toLowerCase().includes(String(input || '').toLowerCase())} />
+          </div>
+          <Row gutter={12}>
+            <Col span={12}>
+              <div style={{ fontSize: 12, color: '#595959', marginBottom: 4 }}>成本价 <span style={{ color: '#ff4d4f' }}>*</span></div>
+              <InputNumber style={{ width: '100%' }} min={0} precision={2} value={qaCost} onChange={v => setQaCost(typeof v === 'number' ? v : null)} placeholder="0.00" />
+            </Col>
+            <Col span={12}>
+              <div style={{ fontSize: 12, color: '#595959', marginBottom: 4 }}>单位</div>
+              <Input value={qaUnit} onChange={e => setQaUnit(e.target.value)} placeholder="如 双 / 个 / kg" />
+            </Col>
+          </Row>
+        </div>
+      </Modal>
+
       {/* 添加商品弹窗（默认自己的成品，可切换供应商货品） */}
       <Modal title={<span style={{ color: PRIMARY }}><ShopOutlined style={{ marginRight: 8 }} />添加商品</span>}
         open={addProductVisible} onCancel={() => { setAddProductVisible(false); setAddCheckedKeys(new Set()); setAddQtyMap({}); handleSpReset(); }} footer={null} width={960} destroyOnClose
-        centered styles={{ body: { maxHeight: 'calc(100vh - 220px)', overflowY: 'auto', paddingRight: 8 } }}>
+        centered styles={{ body: { height: 'min(640px, calc(100vh - 220px))', overflowY: 'auto', paddingRight: 8 } }}>
         {/* 标签切换：我的成品 / 供应商货品 / 数量模版 */}
         <div style={{ display: 'flex', gap: 4, marginBottom: 12, borderBottom: '1px solid #f0f0f0', paddingBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <Button type={addProductTab === 'own' ? 'primary' : 'default'} ghost={addProductTab === 'own'} onClick={() => { setAddProductTab('own'); setAddCheckedKeys(new Set()); setAddQtyMap({}); }}>
@@ -2071,6 +2303,13 @@ const PurchaserBillPage: React.FC = () => {
           <Button type={addProductTab === 'raw' ? 'primary' : 'default'} ghost={addProductTab === 'raw'} onClick={() => { setAddProductTab('raw'); setAddCheckedKeys(new Set()); setAddQtyMap({}); }}>
             原材料
           </Button>
+          {(addProductTab === 'own' || addProductTab === 'raw') && (
+            <Button icon={<PlusOutlined />} onClick={() => {
+              setQuickAddType(addProductTab === 'own' ? '成品' : '原材料');
+              setQaStyle(''); setQaCode(''); setQaSupplier(''); setQaCost(null); setQaUnit('');
+              setQuickAddVisible(true);
+            }}>快速新增</Button>
+          )}
           <Button type={addProductTab === 'supplier' ? 'primary' : 'default'} ghost={addProductTab === 'supplier'}
             disabled={!(addProductTarget === 'create' ? supplier : eSupplier)}
             onClick={() => { setAddProductTab('supplier'); setAddCheckedKeys(new Set()); setAddQtyMap({}); handleSpReset(); }}>

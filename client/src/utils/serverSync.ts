@@ -1742,6 +1742,24 @@ export function pullDatasetsForKeys(keys: string[], options: { force?: boolean }
   return task;
 }
 
+/** 服务端副本是否比本地新（meta 时间戳比对）：供页面做「失效回源」判定。
+ * 借鉴成熟 ERP（Odoo 服务端唯一真源 + 缓存失效、ERPNext 保存后重取）模式：
+ * 仅当服务端版本确实更新时才强制拉取，避免用服务端旧副本覆盖本地尚未上传的写入。 */
+export async function serverDatasetNewerThanLocal(key: string): Promise<boolean> {
+  try {
+    const res = await fetchWithTimeout(`${API_BASE}/sync/meta`, { headers: authHeaders() }, 5000);
+    if (!res.ok) return false;
+    const meta = (await res.json()) || {};
+    const serverTs = Number(meta[key]) || 0;
+    if (!serverTs) return false;
+    let localTs = 0;
+    try { localTs = Number(localStorage.getItem(`${key}_ts`) || 0) || 0; } catch { /* ignore */ }
+    return serverTs > localTs;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 权限增量拉取（轻量）：只拉权限域数据集，落地后派发权限事件。
  * 服务端在权限类数据集写入成功后经 WebSocket 广播 dataset_updated，
