@@ -123,7 +123,7 @@ import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
-import { pullDatasetsForPath, flushDatasetUploadAsync, ensureDatasetFromServer, appendRowsToRemoteKey, declareShrink, isNeverShrinkKey, fetchServerDataset, serverAvailable, shouldWarnOffline } from '../utils/serverSync';
+import { pullDatasetsForPath, pullDatasetsForKeys, serverDatasetNewerThanLocal, flushDatasetUploadAsync, ensureDatasetFromServer, appendRowsToRemoteKey, declareShrink, isNeverShrinkKey, fetchServerDataset, serverAvailable, shouldWarnOffline } from '../utils/serverSync';
 import { reconcileServerFirst, shouldSkipServerFirst } from '../utils/serverFirstDataset';
 import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegistry';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
@@ -1296,10 +1296,20 @@ const ModuleChildPage: React.FC = () => {
         : (bodyEl ? bodyEl.getBoundingClientRect().top : cardRect.top);
       // 分页器占位：实测高度 + 上下 margin(4+4)；缺失时按 40 估
       const pagReserve = pagEl ? pagEl.getBoundingClientRect().height + 8 : 40;
-      const next = Math.max(Math.round(cardRect.bottom - bodyTop - pagReserve), 80);
+      const cardBased = Math.round(cardRect.bottom - bodyTop - pagReserve);
+      // 防自参照锁死：卡片未被外层 flex 拉伸时（挂载测量过早/容器链未撑起），
+      // cardRect.bottom 会被表体自身高度反压——越算越小直至锁在下限，
+      // 表现为「表体只有一行高、其余行藏在内部滚动里」（成品列表部分电脑只显示一行的根因）。
+      // 此时改用视口基准打破循环；卡片高度正常时仍用卡片基准（下方有兄弟节点时更精确）。
+      const viewportBased = Math.round(window.innerHeight - bodyTop - pagReserve - 12);
+      const next = Math.max(cardRect.height >= 360 ? cardBased : Math.max(cardBased, viewportBased), 240);
       setTableBodyHeight(prev => (Math.abs(prev - next) > 1 ? next : prev));
     };
     calcTableHeight();
+    // 挂载时单次测量可能命中布局中间态（卡片尚未拉伸）；补偿重算避免锁在下限高度
+    const raf = requestAnimationFrame(() => calcTableHeight());
+    const t1 = setTimeout(() => calcTableHeight(), 300);
+    const t2 = setTimeout(() => calcTableHeight(), 1200);
     window.addEventListener('resize', calcTableHeight);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -1311,9 +1321,16 @@ const ModuleChildPage: React.FC = () => {
     }
     return () => {
       window.removeEventListener('resize', calcTableHeight);
+      cancelAnimationFrame(raf);
+      clearTimeout(t1);
+      clearTimeout(t2);
       if (ro) ro.disconnect();
     };
   }, [mainTablePageSize]);
+
+  // 首屏数据到达（空表→有行）会改变表体真实高度与卡片拉伸状态；
+  // 补一次重算，避免空表期间的测量把表体高度锁死（成品列表大数据量租户只显示一行的另一触发路径）
+  const hadRowsRef = useRef(false);
 
   // 表体固定高度（min=max）：行数不足时横向滚动条仍固定在窗口最下方始终显示
   useEffect(() => {
@@ -1560,6 +1577,16 @@ const ModuleChildPage: React.FC = () => {
 
   // 数据状态 - 支持运行时增删改，持久化到 localStorage
   const [dataSource, setDataSource] = useState<Record<string, any>[]>([]);
+
+  // 首屏数据到达（空表→有行）会改变表体真实高度与卡片拉伸状态；补一次重算，
+  // 避免空表期间的测量把表体高度锁死在下限（成品列表大数据量租户只显示一行的触发路径之一）
+  useEffect(() => {
+    const hasRows = dataSource.length > 0;
+    if (hasRows === hadRowsRef.current) return;
+    hadRowsRef.current = hasRows;
+    const t = setTimeout(() => window.dispatchEvent(new Event('resize')), 80);
+    return () => clearTimeout(t);
+  }, [dataSource.length]);
   const tableRef = useRef<any>(null);
   // 已由「权威提交通道」(commitProductList) 落盘并上传过的清单 JSON：
   // 通用持久化 effect 遇到同一份内容直接跳过，避免同一份大表重复整键上传
@@ -5482,6 +5509,35 @@ const ModuleChildPage: React.FC = () => {
     return () => window.removeEventListener('sync-data-updated', onSyncUpdated);
   }, []);
 
+  // 服务端权威回源（借鉴成熟 ERP：Odoo 服务端唯一真源+缓存失效重取、ERPNext 保存后重取；
+  // 并配轮询兜底，等同 frappe realtime 不可用时的降级通道）：每 15 秒 + 窗口回焦/可见性恢复时
+  // 比对订单键服务端与本地版本，服务端更新则强制拉取并刷新列表。不依赖 WebSocket 广播目标
+  // 覆盖（子账号/多机场景广播可能不达），也不受拉取宽限期阻断；仅服务端确实更新才拉，
+  // 不会用服务端旧副本覆盖本地尚未上传的写入。
+  React.useEffect(() => {
+    if (!(moduleKey === 'sales' && childKey === 'order-manage')) return;
+    let cancelled = false;
+    const revalidate = () => {
+      void (async () => {
+        try {
+          if (cancelled) return;
+          if (!(await serverDatasetNewerThanLocal(sharedDataKey))) return;
+          if (cancelled) return;
+          await pullDatasetsForKeys([sharedDataKey], { force: true });
+        } catch { /* 回源失败下轮重试 */ }
+      })();
+    };
+    const timer = setInterval(revalidate, 15000);
+    window.addEventListener('focus', revalidate);
+    document.addEventListener('visibilitychange', revalidate);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener('focus', revalidate);
+      document.removeEventListener('visibilitychange', revalidate);
+    };
+  }, [moduleKey, childKey, sharedDataKey]);
+
   // 同浏览器多标签页同步：其他标签页写入本页数据 key 时，立即用新值刷新内存数据，
   // 避免本标签页持有旧数据并在后续持久化时覆盖新数据（导致新增记录“自动删除”）
   // 注意：360浏览器可能在同标签页内也触发 storage 事件，因此需要合并保护本地新记录
@@ -7591,6 +7647,14 @@ const ModuleChildPage: React.FC = () => {
     } catch { /* ignore */ }
   }, [getDataOwner, getCurrentUserDisplayName]);
 
+  // 同 tick 日志写入必须等 React 提交落盘后再做：appendOrderLog 是「读整表→改日志→回写整表」的
+  // read-modify-write，在 setDataSource 之后立即调用会读到提交前的陈旧副本，把「旧字段+新日志」
+  // 写回存储并上传，覆盖刚编辑的字段（表现为保存后只有日志变化、字段还是原样）。
+  // 延迟到提交后执行，读基即为本次保存的落盘内容（成熟 ERP 不做客户端整表 RMW 的同因防御）。
+  const deferOrderLog = useCallback((orderId: string, action: string, detail?: string, beforeImages?: string[]) => {
+    setTimeout(() => { appendOrderLog(orderId, action, detail, beforeImages); }, 0);
+  }, [appendOrderLog]);
+
   // 取消订单确认（原因弹窗）：落库已取消 + 供应商订单日志 + 采购商推送订单状态/原因/日志回传（safeSetItem 跨浏览器同步）
   const confirmCancelWithReason = useCallback(() => {
     const reason = cancelReasonText.trim();
@@ -7604,7 +7668,7 @@ const ModuleChildPage: React.FC = () => {
       // 已收货款（分段确认收款 / 银行转账确认到账）：取消后转为待退回挂账，以银行流水为准不生成会计凭证
       const refundAmt = Math.round(((isInstallmentOrder(rec) ? sumPayRecords(rec.payRecords) : (rec.payConfirmed ? Number(rec.paidAmount) || 0 : 0)) || 0) * 100) / 100;
       patchOrderInStorage(rec.id, { auditStatus: '已取消', _cancelledProductAmount: Number(rec.productAmount) || 0, productAmount: 0, cancelReason: reason, cancelTime: now, ...(refundAmt > 0 ? { refundPending: refundAmt } : {}) });
-      appendOrderLog(rec.id, '取消订单', `订单 ${rec.id} 已取消，取消原因：${reason}${refundAmt > 0 ? `；已收 ¥${refundAmt.toFixed(2)} 转为待退回挂账（按银行流水核对退款）` : ''}`);
+      deferOrderLog(rec.id, '取消订单', `订单 ${rec.id} 已取消，取消原因：${reason}${refundAmt > 0 ? `；已收 ¥${refundAmt.toFixed(2)} 转为待退回挂账（按银行流水核对退款）` : ''}`);
       // 取消后作废该订单待确认的收款单，避免取消后仍可确认到账
       try {
         const prKey = `payment_requests_${getDataOwner()}`;
@@ -7645,7 +7709,7 @@ const ModuleChildPage: React.FC = () => {
     setCancelReasonTargets([]);
     setSelectedRowKeys([]);
     message.success(`已取消 ${ids.length} 个订单，取消原因已回传采购商订单日志`);
-  }, [cancelReasonTargets, cancelReasonText, appendOrderLog, getCurrentUserDisplayName, patchOrderInStorage, getDataOwner]);
+  }, [cancelReasonTargets, cancelReasonText, appendOrderLog, deferOrderLog, getCurrentUserDisplayName, patchOrderInStorage, getDataOwner]);
 
   // 采购商推送订单状态跟随：供应商处理节点（审核/安排生产/发货/取消）变更时，
   // 实时回写采购商推送订单状态与订单日志（safeSetItem 触发跨浏览器同步）
@@ -10330,7 +10394,7 @@ const ModuleChildPage: React.FC = () => {
           }
         });
         if (changedLabels.length > 0) {
-          appendOrderLog(selectedRecord.id, `编辑订单-${changedLabels.join('，')}`, detailLines.join('\n'));
+          deferOrderLog(selectedRecord.id, `编辑订单-${changedLabels.join('，')}`, detailLines.join('\n'));
         }
         if (orderEditItems.length > 0) {
           const validItems = orderEditItems.filter(it => it.productCode.trim());
@@ -10348,13 +10412,13 @@ const ModuleChildPage: React.FC = () => {
             const removedParts: string[] = [];
             newCodeQty.forEach((qty, code) => { const old = oldCodeQty.get(code) || 0; if (qty > old) addedParts.push(`${code}*${qty - old}`); });
             oldCodeQty.forEach((qty, code) => { const nw = newCodeQty.get(code) || 0; if (qty > nw) removedParts.push(`${code}*${qty - nw}`); });
-            if (addedParts.length > 0) appendOrderLog(selectedRecord.id, '新增商品', addedParts.join('、'));
-            if (removedParts.length > 0) appendOrderLog(selectedRecord.id, '删除商品', removedParts.join('、'));
+            if (addedParts.length > 0) deferOrderLog(selectedRecord.id, '新增商品', addedParts.join('、'));
+            if (removedParts.length > 0) deferOrderLog(selectedRecord.id, '删除商品', removedParts.join('、'));
           }
         }
         // 写入缓存的换货日志
         if (pendingExchangeLogs.length > 0) {
-          pendingExchangeLogs.forEach(log => appendOrderLog(selectedRecord.id, '更换商品', log));
+          pendingExchangeLogs.forEach(log => deferOrderLog(selectedRecord.id, '更换商品', log));
           setPendingExchangeLogs([]);
         }
         const oldStatus = String(selectedRecord.orderStatus || '');
@@ -10371,7 +10435,7 @@ const ModuleChildPage: React.FC = () => {
             }
             postShipRevenueEntry(getDataOwner(), selectedRecord.id, paidAmt2 || totalAmt2, getCurrentUserDisplayName());
           }
-          appendOrderLog(selectedRecord.id, '订单发货', `订单状态：${oldStatus || '空'}变更为已发货`);
+          deferOrderLog(selectedRecord.id, '订单发货', `订单状态：${oldStatus || '空'}变更为已发货`);
           // 编辑模式发货：自动生成销售出库单并扣减库存（与 handleShipNow 同口径）
           try {
             const owner = getDataOwner();
@@ -10427,7 +10491,7 @@ const ModuleChildPage: React.FC = () => {
               };
               soList.unshift(newOutbound);
               safeSetItem(soKey, JSON.stringify(soList));
-              appendOrderLog(selectedRecord.id, '订单发货', `编辑发货：生成出库单 ${docNo}，订单状态变更为已发货`);
+              deferOrderLog(selectedRecord.id, '订单发货', `编辑发货：生成出库单 ${docNo}，订单状态变更为已发货`);
             }
           } catch { /* ignore */ }
           // 编辑路径发货后同步重建账单明细（批量发货 handleShipNow 同口径），余额支付订单立即生成账单
@@ -10437,7 +10501,7 @@ const ModuleChildPage: React.FC = () => {
         // 余额支付自动确认收款日志
         if (values.payMethod === '余额支付' && oldStatus === '待付款') {
           const totalAmt = orderEditItems.filter(it => it.productCode.trim()).reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
-          appendOrderLog(selectedRecord.id, '确认收款', `余额支付自动确认收款，已付金额 ¥${(Math.round(totalAmt * 100) / 100).toFixed(2)}`);
+          deferOrderLog(selectedRecord.id, '确认收款', `余额支付自动确认收款，已付金额 ¥${(Math.round(totalAmt * 100) / 100).toFixed(2)}`);
         }
         // 已付款余额支付订单增加商品时自动补款日志
         const isOrigBalance = selectedRecord?.payMethod === '余额支付' || String(selectedRecord?.orderTag || '').includes('余额支付');
@@ -10446,9 +10510,22 @@ const ModuleChildPage: React.FC = () => {
           const origAmt = Number(selectedRecord.productAmount) || 0;
           const increase = newAmt - origAmt;
           if (increase > 0) {
-            appendOrderLog(selectedRecord.id, '余额补款', `货品总额增加 ¥${increase.toFixed(2)}，自动余额支付，已付金额 ¥${(Math.round((Number(selectedRecord.paidAmount || 0) + increase) * 100) / 100).toFixed(2)}`);
+            deferOrderLog(selectedRecord.id, '余额补款', `货品总额增加 ¥${increase.toFixed(2)}，自动余额支付，已付金额 ¥${(Math.round((Number(selectedRecord.paidAmount || 0) + increase) * 100) / 100).toFixed(2)}`);
           }
         }
+        // 权威提交确认（借鉴 ERPNext「保存=服务端单事务，确认后才算成功」）：提交落盘后读取最终
+        // 落盘内容立即上传并等服务端确认；失败明确提示补传队列，不再静默「编辑成功」。
+        // 排在 deferOrderLog 之后入队，读到的是含日志的最终副本，一次上传收敛。
+        setTimeout(() => {
+          try {
+            const commitKey = `pageData_sales_order-manage_${getDataOwner()}`;
+            const finalJson = localStorage.getItem(commitKey);
+            if (!finalJson) return;
+            void flushDatasetUploadAsync(commitKey, finalJson).then(ok => {
+              if (!ok) message.warning(`订单 ${selectedRecord.id} 服务器未确认保存，已进入补传队列，请检查网络`, 6);
+            });
+          } catch { /* ignore */ }
+        }, 0);
         // 备注图片变更：单独记录“编辑订单-备注图片”，保存编辑前缩略图（点击可放大）
         const oldImgs = Array.isArray((selectedRecord as any).sellerImages) ? ((selectedRecord as any).sellerImages as any[]).filter(Boolean).map(String) : [];
         const newImgs = sellerImages.filter(Boolean);
