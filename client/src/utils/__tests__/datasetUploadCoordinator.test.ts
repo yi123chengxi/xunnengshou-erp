@@ -59,6 +59,32 @@ describe('DatasetUploadCoordinator', () => {
     expect((await coordinator.request('published_credit_x', 'B', 3, 'user-b', denied)).ok).toBe(false);
     expect(count).toBe(2);
   });
+
+  it('上一次上传完成后再次请求必须真正发送（空闲 lane 不得吞请求）', async () => {
+    const coordinator = new DatasetUploadCoordinator();
+    const calls: string[] = [];
+    const task = async (value: string) => { calls.push(value); return ok; };
+    // 串行三次：每次都在上一次完成之后才到达（用户连续新增的真实时序）
+    expect((await coordinator.request('bills', 'A', 1, 'user-a', task)).ok).toBe(true);
+    expect((await coordinator.request('bills', 'B', 2, 'user-a', task)).ok).toBe(true);
+    expect((await coordinator.request('bills', 'C', 3, 'user-a', task)).ok).toBe(true);
+    expect(calls).toEqual(['A', 'B', 'C']);
+  });
+
+  it('上传抛异常时排队版本仍会被重试发送', async () => {
+    const coordinator = new DatasetUploadCoordinator();
+    const calls: string[] = [];
+    const task = async (value: string) => {
+      calls.push(value);
+      if (calls.length === 1) throw new Error('network reset');
+      return ok;
+    };
+    const a = coordinator.request('orders', 'A', 1, 'user-a', task);
+    const b = coordinator.request('orders', 'B', 2, 'user-a', task);
+    expect((await a).ok).toBe(false);
+    expect((await b).ok).toBe(true);
+    expect(calls).toEqual(['A', 'B']);
+  });
 });
 
 describe('UploadConcurrencyGate', () => {
