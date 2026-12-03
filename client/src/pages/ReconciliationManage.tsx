@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import {
-  Card, Row, Col, Typography, Statistic, Table, Input, Select, Button, AutoComplete,
+  Card, Row, Col, Typography, Table, Input, Select, Button, AutoComplete,
   Space, Tag, message, Modal, Form, Descriptions, Dropdown,
   Popconfirm, Badge, Tooltip, Tabs, Steps, Divider, Alert, Result,
   InputNumber, DatePicker, Timeline, Popover, Checkbox, Upload, Image, Switch,
@@ -735,13 +735,17 @@ const ReconciliationManage: React.FC = () => {
   const hasFeedbackInfo = useCallback((r: ReconRecord) => loadFeedbackThread(feedbackThreadId(r)).length > 0, []);
 
   // ==================== 统计 ====================
+  // 口径（与业务确认）：「已对账一致」= 金额一致的记录（含明细不一致者，与「明细差异」同时计数）；
+  // 「对账完成率」= 已出对账结论（完全一致/明细差异/金额差异）÷ 全部单据，未入账/未匹配不计入分子。
   const stats = useMemo(() => {
     const total = roleData.length;
     const pending = roleData.filter(r => r.reconResult === 'pending').length;
-    const matched = roleData.filter(r => r.reconResult === 'matched').length;
+    const fullMatched = roleData.filter(r => r.reconResult === 'matched').length;
     const detailDiff = roleData.filter(r => r.reconResult === 'detail_diff').length;
     const amountDiff = roleData.filter(r => r.reconResult === 'amount_diff').length;
-    const rate = total > 0 ? Math.round(((matched) / total) * 100) : 0;
+    const matched = fullMatched + detailDiff; // 金额一致即计入
+    const concluded = fullMatched + detailDiff + amountDiff; // 已出结论即完成
+    const rate = total > 0 ? Math.round((concluded / total) * 100) : 0;
     return { total, pending, matched, detailDiff, amountDiff, rate };
   }, [roleData]);
 
@@ -1874,8 +1878,15 @@ const ReconciliationManage: React.FC = () => {
 
   return (
     <div>
-      {/* 对账流程说明 */}
-      <Card style={{ marginBottom: 16 }} bodyStyle={{ padding: '16px 24px' }}>
+      {/* 对账流程说明（紧凑行高：卡片内边距与 Steps 图标/标题/描述均压缩，避免顶部占用过高） */}
+      <style>{`
+        .recon-compact-flow .ant-steps-item-icon { width: 20px !important; height: 20px !important; margin-right: 6px !important; }
+        .recon-compact-flow .ant-steps-item-icon .ant-steps-icon { font-size: 13px !important; }
+        .recon-compact-flow .ant-steps-item-title { font-size: 13px !important; line-height: 20px !important; }
+        .recon-compact-flow .ant-steps-item-description { font-size: 11px !important; line-height: 15px !important; }
+        .recon-compact-flow .ant-steps-item-tail { top: 10px !important; }
+      `}</style>
+      <Card className="recon-compact-flow" style={{ marginBottom: 12 }} bodyStyle={{ padding: '6px 16px' }}>
         <Row align="middle" gutter={16}>
           <Col flex="auto">
             <Steps
@@ -1907,11 +1918,11 @@ const ReconciliationManage: React.FC = () => {
           </Col>
           <Col>
             <div style={{
-              background: '#f6ffed', borderRadius: 8, padding: '10px 16px',
-              border: '1px solid #b7eb8f',
+              background: '#f6ffed', borderRadius: 6, padding: '4px 12px',
+              border: '1px solid #b7eb8f', lineHeight: 1.5,
             }}>
               <InfoCircleOutlined style={{ color: '#52c41a', marginRight: 6 }} />
-              <Text style={{ color: '#389e0d', fontSize: 13 }}>
+              <Text style={{ color: '#389e0d', fontSize: 12 }}>
                 对账规则：优先按单据编号匹配，比对同一单据金额是否一致。
                 <br />金额一致但明细不一致时标注"金额一致，明细不一致"。
               </Text>
@@ -1920,61 +1931,46 @@ const ReconciliationManage: React.FC = () => {
         </Row>
       </Card>
 
-      {/* 统计卡片 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+      {/* 统计卡片（自绘单行 flex：antd Statistic 双行结构压不到 60px 以下，单行实测约 33px） */}
+      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
         <Col xs={12} sm={4}>
-          <Card bodyStyle={{ padding: '14px 18px' }} hoverable onClick={() => setActiveTab('all')}>
-            <Statistic
-              title={<Text style={{ fontSize: 12 }}>待对账单据</Text>}
-              value={stats.pending}
-              prefix={<ClockCircleOutlined style={{ fontSize: 18, color: '#8c8c8c' }} />}
-              suffix={<Text style={{ fontSize: 12, color: '#999' }}>张</Text>}
-              valueStyle={{ color: '#8c8c8c', fontSize: 22 }}
-            />
+          <Card size="small" bodyStyle={{ padding: '4px 12px' }} hoverable onClick={() => setActiveTab('all')}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}><ClockCircleOutlined style={{ marginRight: 4 }} />待对账单据</Text>
+              <Text strong style={{ fontSize: 16, color: '#8c8c8c', whiteSpace: 'nowrap' }}>{stats.pending}<Text style={{ fontSize: 12, color: '#999', fontWeight: 400 }}> 张</Text></Text>
+            </div>
           </Card>
         </Col>
         <Col xs={12} sm={5}>
-          <Card bodyStyle={{ padding: '14px 18px' }} hoverable onClick={() => setActiveTab('all')}>
-            <Statistic
-              title={<Text style={{ fontSize: 12 }}>已对账一致</Text>}
-              value={stats.matched}
-              prefix={<CheckCircleOutlined style={{ fontSize: 18, color: '#52c41a' }} />}
-              suffix={<Text style={{ fontSize: 12, color: '#999' }}>张</Text>}
-              valueStyle={{ color: '#52c41a', fontSize: 22 }}
-            />
+          <Card size="small" bodyStyle={{ padding: '4px 12px' }} hoverable onClick={() => setActiveTab('all')}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}><CheckCircleOutlined style={{ marginRight: 4, color: '#52c41a' }} />已对账一致</Text>
+              <Text strong style={{ fontSize: 16, color: '#52c41a', whiteSpace: 'nowrap' }}>{stats.matched}<Text style={{ fontSize: 12, color: '#999', fontWeight: 400 }}> 张</Text></Text>
+            </div>
           </Card>
         </Col>
         <Col xs={12} sm={5}>
-          <Card bodyStyle={{ padding: '14px 18px' }} hoverable onClick={() => setActiveTab('abnormal')}>
-            <Statistic
-              title={<Text style={{ fontSize: 12 }}>明细差异</Text>}
-              value={stats.detailDiff}
-              prefix={<WarningOutlined style={{ fontSize: 18, color: '#faad14' }} />}
-              suffix={<Text style={{ fontSize: 12, color: '#999' }}>张</Text>}
-              valueStyle={{ color: '#faad14', fontSize: 22 }}
-            />
+          <Card size="small" bodyStyle={{ padding: '4px 12px' }} hoverable onClick={() => setActiveTab('abnormal')}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}><WarningOutlined style={{ marginRight: 4, color: '#faad14' }} />明细差异</Text>
+              <Text strong style={{ fontSize: 16, color: '#faad14', whiteSpace: 'nowrap' }}>{stats.detailDiff}<Text style={{ fontSize: 12, color: '#999', fontWeight: 400 }}> 张</Text></Text>
+            </div>
           </Card>
         </Col>
         <Col xs={12} sm={5}>
-          <Card bodyStyle={{ padding: '14px 18px' }} hoverable onClick={() => setActiveTab('abnormal')}>
-            <Statistic
-              title={<Text style={{ fontSize: 12 }}>金额差异</Text>}
-              value={stats.amountDiff}
-              prefix={<CloseCircleOutlined style={{ fontSize: 18, color: '#ff4d4f' }} />}
-              suffix={<Text style={{ fontSize: 12, color: '#999' }}>张</Text>}
-              valueStyle={{ color: '#ff4d4f', fontSize: 22 }}
-            />
+          <Card size="small" bodyStyle={{ padding: '4px 12px' }} hoverable onClick={() => setActiveTab('abnormal')}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}><CloseCircleOutlined style={{ marginRight: 4, color: '#ff4d4f' }} />金额差异</Text>
+              <Text strong style={{ fontSize: 16, color: '#ff4d4f', whiteSpace: 'nowrap' }}>{stats.amountDiff}<Text style={{ fontSize: 12, color: '#999', fontWeight: 400 }}> 张</Text></Text>
+            </div>
           </Card>
         </Col>
         <Col xs={12} sm={5}>
-          <Card bodyStyle={{ padding: '14px 18px' }}>
-            <Statistic
-              title={<Text style={{ fontSize: 12 }}>对账完成率</Text>}
-              value={stats.rate}
-              prefix={<SafetyCertificateOutlined style={{ fontSize: 18, color: PRIMARY }} />}
-              suffix="%"
-              valueStyle={{ color: PRIMARY, fontSize: 22 }}
-            />
+          <Card size="small" bodyStyle={{ padding: '4px 12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}><SafetyCertificateOutlined style={{ marginRight: 4, color: PRIMARY }} />对账完成率</Text>
+              <Text strong style={{ fontSize: 16, color: PRIMARY, whiteSpace: 'nowrap' }}>{stats.rate}%</Text>
+            </div>
           </Card>
         </Col>
       </Row>
