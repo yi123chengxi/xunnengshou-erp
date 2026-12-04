@@ -5,6 +5,7 @@
  */
 import React from 'react';
 import { Button, notification } from 'antd';
+import { isPrevUi } from './uiVersion';
 
 const MAIN_RE = /\/static\/js\/main\.[0-9a-f]+\.js/;
 
@@ -27,6 +28,9 @@ const latestMainAsset = async (): Promise<string> => {
 };
 
 export const startNewVersionWatch = (): void => {
+  // 主动停留在旧版回退通道的浏览器不催刷新：其 asset-manifest 恒指向新版，
+  // 轮询必报“有新版本”，会把租户的回退选择催没
+  if (isPrevUi()) return;
   const base = currentMainAsset();
   if (!base) return;
   let notified = false;
