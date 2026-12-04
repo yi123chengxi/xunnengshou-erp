@@ -277,6 +277,17 @@ export const SHOP_ANALYTICS_FN: { action: string; label: string }[] = [
   { action: 'analytics-performance', label: '业绩分析-绩效考核' },
   { action: 'analytics-newstyle', label: '业绩分析-新款列表' },
 ];
+/** 报销管理子页面权限点（页内 Tabs，非布局路由）：action 与 ReimbursementPage 的 activeTab key 一一对应 */
+export const REIMBURSE_TAB_FN: { action: string; label: string }[] = [
+  { action: 'tab-my', label: '报销-我的申请' },
+  { action: 'tab-review', label: '报销-待审核' },
+  { action: 'tab-payment', label: '报销-待支付' },
+  { action: 'tab-paid', label: '报销-已报销清单' },
+  { action: 'tab-analytics', label: '报销-报销统计分析' },
+];
+export const REIMBURSE_MENU_KEY = 'finance/reimbursement';
+export const PURCHASER_REIMBURSE_MENU_KEY = 'purchaser/finance/reimbursement';
+export const FACTORY_REIMBURSE_MENU_KEY = 'factory/finance/reimbursement';
 export let FN_POINTS: PermPoint[] = [];
 export let FIELD_POINTS: PermPoint[] = [];
 
@@ -330,6 +341,13 @@ FN_POINTS = (() => {
 FN_POINTS = FN_POINTS.concat([
   ...SHOP_ANALYTICS_FN.map(a => ({ key: `fn:${SHOP_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'supplier' as PermScope, def: 'allow' as const })),
   ...SHOP_ANALYTICS_FN.map(a => ({ key: `fn:${PURCHASER_SHOP_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'purchaser' as PermScope, def: 'allow' as const })),
+]);
+
+// 报销管理子页面功能点：供应商/采购商/加工厂三 scope 各挂一组（默认 allow 保证存量行为零破坏）
+FN_POINTS = FN_POINTS.concat([
+  ...REIMBURSE_TAB_FN.map(a => ({ key: `fn:${REIMBURSE_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'finance', scope: 'supplier' as PermScope, def: 'allow' as const })),
+  ...REIMBURSE_TAB_FN.map(a => ({ key: `fn:${PURCHASER_REIMBURSE_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'finance', scope: 'purchaser' as PermScope, def: 'allow' as const })),
+  ...REIMBURSE_TAB_FN.map(a => ({ key: `fn:${FACTORY_REIMBURSE_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'finance', scope: 'factory' as PermScope, def: 'allow' as const })),
 ]);
 
 // 字段点：商品列表（pageConfig）+ 全页面扫描产物（按子页面分组，查看/编辑双点）

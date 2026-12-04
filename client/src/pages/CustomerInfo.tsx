@@ -52,6 +52,7 @@ import {
 } from '../utils/paySummary';
 import type { CustomerSummaryEntry } from '../utils/paySummary';
 import { createOccupiedAmountResolver, getOrderOccupiedList, useOrderOccupiedVersion } from '../utils/orderOccupied';
+import { calculateRemainingCredit } from '../utils/creditBalance';
 import { canFn, usePermTick } from '../utils/perm';
 import { compressImageFile } from '../utils/imageCompress';
 import { absoluteImageUrl } from '../utils/imageSpace';
@@ -710,9 +711,12 @@ export const showCustomerDetail = (record: CustomerRecord) => {
           </Text>
         </Descriptions.Item>
         <Descriptions.Item label="剩余额度">
-          <Text strong style={{ color: (Number(record.credit) || 0) - ((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0)) < 0 ? '#ff4d4f' : '#52c41a' }}>
-            {Math.round(((Number(record.credit) || 0) - ((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0))) * 100) / 100}元
-          </Text>
+          {(() => {
+            const remaining = calculateRemainingCredit(record);
+            return remaining === null
+              ? <Text type="secondary">—</Text>
+              : <Text strong style={{ color: remaining < 0 ? '#ff4d4f' : '#52c41a' }}>{remaining}元</Text>;
+          })()}
         </Descriptions.Item>
         <Descriptions.Item label="客户等级">
           <Tag color={record.level === 'vip' ? 'gold' : record.level === 'A' ? 'blue' : 'green'}>
@@ -2104,14 +2108,14 @@ const CustomerInfo: React.FC = () => {
     const headers = ['客户编码', '客户名称', '备注', '采购商编号', '客户类型', '客户等级', '联系人', '联系电话', '所在地区', '客户地址', '详细地址', '信用额度(元)', '采购总额(元)', '已收货款(元)', '应收欠款(元)', '剩余额度(元)', '订单占用(元)', '业务员', '状态', '创建日期'];
     const rows = filteredData.map(c => {
       const debt = Math.round(((Number(c.totalPurchase) || 0) - (Number(c.receivedPayment) || 0)) * 100) / 100;
-      const rem = Math.round(((Number(c.credit) || 0) + (Number(c.receivedPayment) || 0) - (Number(c.totalPurchase) || 0) - (Number(c.orderOccupied) || 0)) * 100) / 100;
+      const rem = calculateRemainingCredit(c);
       return [
         c.id, c.name, c.remark || '-', c.purchaserNo || '-',
         c.type === 'direct' ? '直接客户' : '已合作采购商',
         levelText(c.level), c.contact, c.phone, c.region,
         [c.province, c.city, c.district].filter(Boolean).join(''),
         c.detailAddress,
-        Number(c.credit) || 0, Number(c.totalPurchase) || 0, Number(c.receivedPayment) || 0, debt, rem,
+        Number(c.credit) || 0, Number(c.totalPurchase) || 0, Number(c.receivedPayment) || 0, debt, rem ?? '',
         Number(c.orderOccupied) || 0,
         c.salesman || '',
         c.type === 'direct' ? '合作中' : (c.bindStatus || '已合作'),
@@ -2602,11 +2606,12 @@ const CustomerInfo: React.FC = () => {
       title: headerWithTip('剩余额度(元)', '剩余额度 = 信用额度 + 已收货款 - 采购金额 - 订单占用；为负数（红色）时表示超出可用额度'), key: 'remainingCredit', width: 120, align: 'right',
       sorter: (a: CustomerRecord, b: CustomerRecord) => {
         const remaining = (record: CustomerRecord) =>
-          Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
+          calculateRemainingCredit(record) ?? Number.NEGATIVE_INFINITY;
         return remaining(a) - remaining(b);
       },
       render: (_: unknown, record: CustomerRecord) => {
-        const rem = Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
+        const rem = calculateRemainingCredit(record);
+        if (rem === null) return <Tooltip title="订单资料尚未同步到本机"><Text type="secondary">—</Text></Tooltip>;
         return <Text strong style={{ color: rem < 0 ? '#ff4d4f' : '#52c41a' }}>{rem}</Text>;
       },
     },
@@ -3092,7 +3097,15 @@ const CustomerInfo: React.FC = () => {
             </Col>
             <Col span={12}>
               <Form.Item label="剩余额度(元)">
-                <Input disabled value={String(Math.round(((Number(watchCredit) || 0) + (Number(watchReceivedPayment) || 0) - (Number(watchTotalPurchase) || 0) - (Number(watchOrderOccupied) || 0)) * 100) / 100)} style={{ color: (Number(watchCredit) || 0) + (Number(watchReceivedPayment) || 0) - (Number(watchTotalPurchase) || 0) - (Number(watchOrderOccupied) || 0) < 0 ? '#ff4d4f' : '#52c41a', fontWeight: 600 }} />
+                {(() => {
+                  const remaining = calculateRemainingCredit({
+                    credit: watchCredit,
+                    totalPurchase: watchTotalPurchase,
+                    receivedPayment: watchReceivedPayment,
+                    orderOccupied: watchOrderOccupied,
+                  });
+                  return <Input disabled value={remaining === null ? '—' : String(remaining)} style={{ color: remaining !== null && remaining < 0 ? '#ff4d4f' : '#52c41a', fontWeight: 600 }} />;
+                })()}
               </Form.Item>
             </Col>
           </Row>

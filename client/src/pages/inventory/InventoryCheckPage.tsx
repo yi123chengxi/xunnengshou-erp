@@ -322,9 +322,11 @@ const InventoryCheckPage: React.FC = () => {
   }, [formItems, scanDefaultQty]);
 
   // 确认新增：盘点单创建即生效——盘点数量覆盖商品列表实际库存（用户契约：库存盘点=实际库存真值源）
-  const handleConfirmAdd = useCallback(() => {
+  const handleConfirmAdd = useCallback(async () => {
     if (formItems.length === 0) { message.warning('请至少添加一项商品'); return; }
-    const docNo = generateDocNo('PD');
+    let docNo = '';
+    try { docNo = await generateDocNo('PD'); }
+    catch { message.error('服务器未返回盘点单号，请检查网络后重试'); return; }
     const now = new Date().toLocaleString('zh-CN');
     const owner = getDataOwner();
     const rec: CheckRecord = {

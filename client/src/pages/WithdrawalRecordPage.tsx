@@ -18,6 +18,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { sendPushNotification, showNativeNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { showRechargeNotification } from '../utils/rechargeNotification';
+import { sendPrintClientPopup } from '../utils/printClientNotify';
 import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
@@ -207,12 +208,12 @@ const WithdrawalRecordPage: React.FC = () => {
   const rechargeKey = `recharge_record_${owner}`;
   const [rechargeRecords, setRechargeRecords] = useState<RechargeRecord[]>([]);
   const [rechFieldOrder, setRechFieldOrder] = useState<string[]>(() => {
-    try { const s = localStorage.getItem(`rechFieldOrder_${owner}`); if (s) { const arr = JSON.parse(s); if (Array.isArray(arr) && arr.length) { if (!arr.includes('paidAt')) arr.push('paidAt'); return arr; } } } catch {}
-    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'status', 'paidAt'];
+    try { const s = localStorage.getItem(`rechFieldOrder_${owner}`); if (s) { const arr = JSON.parse(s); if (Array.isArray(arr) && arr.length) { if (!arr.includes('paidAt')) arr.push('paidAt'); if (!arr.includes('createdAt')) { const i = arr.indexOf('status'); if (i >= 0) arr.splice(i, 0, 'createdAt'); else arr.push('createdAt'); } return arr; } } } catch {}
+    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'createdAt', 'status', 'paidAt'];
   });
   const [rechFieldVis, setRechFieldVis] = useState<Record<string, boolean>>(() => {
-    try { const s = localStorage.getItem(`rechFieldVis_${owner}`); if (s) { const d = JSON.parse(s); if (d.paidAt === undefined) d.paidAt = true; return d; } } catch {}
-    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','status','paidAt'].forEach(k => d[k] = true); return d;
+    try { const s = localStorage.getItem(`rechFieldVis_${owner}`); if (s) { const d = JSON.parse(s); if (d.paidAt === undefined) d.paidAt = true; if (d.createdAt === undefined) d.createdAt = true; return d; } } catch {}
+    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','createdAt','status','paidAt'].forEach(k => d[k] = true); return d;
   });
   const [rechFieldConfigVisible, setRechFieldConfigVisible] = useState(false);
   // 充值记录搜索状态
@@ -310,6 +311,7 @@ const WithdrawalRecordPage: React.FC = () => {
     { key: 'bankName', label: '开户银行', width: 180 }, { key: 'bankAccountNo', label: '银行账号', width: 180 },
     { key: 'applicant', label: '申请人', width: 80 }, { key: 'operator', label: '操作人', width: 80 },
     { key: 'financePerson', label: '财务负责人', width: 100 },
+    { key: 'createdAt', label: '申请时间', width: 140 },
     { key: 'status', label: '状态', width: 90 },
     { key: 'paidAt', label: '充值日期', width: 140 },
   ];
@@ -435,6 +437,31 @@ const WithdrawalRecordPage: React.FC = () => {
       sessionStorage.removeItem('open_recharge_pay_key');
       setActiveTab('recharge');
       setPayRecord(rec); setPayBankKey(''); setRechDebit('销售费用'); setRechCredit('银行存款'); setPayVisible(true);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [owner]);
+
+  // 挂载时消费打印客户端弹窗深链：?openRechargePay=<key> 打开确认支付弹窗，?openRechargeReject=<key> 打开驳回弹窗
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const payKey = params.get('openRechargePay') || '';
+        const rejectKey = params.get('openRechargeReject') || '';
+        if (!payKey && !rejectKey) return;
+        // 先摘除深链参数，避免刷新重复打开
+        window.history.replaceState(null, '', window.location.pathname);
+        let list: any[] = [];
+        try { list = JSON.parse(localStorage.getItem(`recharge_record_${owner}`) || '[]'); } catch { list = []; }
+        const rec = list.find((r: any) => r.key === (payKey || rejectKey) && r.status === 'pending');
+        if (!rec) return;
+        setActiveTab('recharge');
+        if (payKey) {
+          setPayRecord(rec); setPayBankKey(''); setRechDebit('销售费用'); setRechCredit('银行存款'); setPayVisible(true);
+        } else {
+          setRejectRecord(rec); setRejectReason(''); setRejectVisible(true);
+        }
+      } catch { /* ignore */ }
     }, 400);
     return () => clearTimeout(t);
   }, [owner]);
@@ -656,6 +683,17 @@ const WithdrawalRecordPage: React.FC = () => {
           `${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
           { recordKey: applyEditKey, url: window.location.origin + '/purchaser/finance/shop-management' }
         );
+        // 打印客户端弹窗提醒（图2布局：店铺/申请人/金额+二维码+驳回/确认支付）
+        sendPrintClientPopup(applyFinancePerson, {
+          kind: 'recharge-approve',
+          recordKey: applyEditKey,
+          shopName: shop?.shopName || '',
+          applicant: getDisplayName(currentUser),
+          amount: applyAmount,
+          qrcode: applyQrcode || '',
+          payUrl: window.location.origin + '/finance/shop-management/withdrawal?openRechargePay=' + encodeURIComponent(applyEditKey),
+          rejectUrl: window.location.origin + '/finance/shop-management/withdrawal?openRechargeReject=' + encodeURIComponent(applyEditKey),
+        });
       }
       message.success(isRejected ? '已重新提交充值申请' : '充值记录已更新');
     } else {
@@ -686,6 +724,17 @@ const WithdrawalRecordPage: React.FC = () => {
           `申请充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
           { recordKey: rec.key, url: window.location.origin + '/purchaser/finance/shop-management' }
         );
+        // 打印客户端弹窗提醒（图2布局：店铺/申请人/金额+二维码+驳回/确认支付）
+        sendPrintClientPopup(applyFinancePerson, {
+          kind: 'recharge-approve',
+          recordKey: rec.key,
+          shopName: shop?.shopName || '',
+          applicant: getDisplayName(currentUser),
+          amount: applyAmount,
+          qrcode: applyQrcode || '',
+          payUrl: window.location.origin + '/finance/shop-management/withdrawal?openRechargePay=' + encodeURIComponent(rec.key),
+          rejectUrl: window.location.origin + '/finance/shop-management/withdrawal?openRechargeReject=' + encodeURIComponent(rec.key),
+        });
       }
       message.success('充值申请已提交');
     }
@@ -1744,6 +1793,7 @@ const WithdrawalRecordPage: React.FC = () => {
                   if (v === 'cancelled') return <Tag color="default">已取消</Tag>;
                   return <Tag color="warning">待审核</Tag>;
                 }},
+                createdAt: { title: '申请时间', dataIndex: 'createdAt', key: 'createdAt', width: 140, align: 'center' as const, render: (v: string) => v ? <Text type="secondary" style={{ fontSize: 12 }}>{v}</Text> : '—' },
                 paidAt: { title: '充值日期', dataIndex: 'paidAt', key: 'paidAt', width: 140, align: 'center' as const, render: (v: string) => v ? <Text type="secondary" style={{ fontSize: 12 }}>{v}</Text> : '—' },
               };
               return map[k];
@@ -1784,6 +1834,7 @@ const WithdrawalRecordPage: React.FC = () => {
             <Col span={12}>
               <Text style={{ display: 'block', marginBottom: 4 }}>店铺名称 <Text type="danger">*</Text></Text>
               <Select value={applyShop || undefined} onChange={v => setApplyShop(v)} style={{ width: '100%' }}
+                showSearch optionFilterProp="label"
                 options={myShops.map(s => ({ value: s.key, label: s.shopName }))} placeholder="选择店铺" />
             </Col>
             <Col span={12}>

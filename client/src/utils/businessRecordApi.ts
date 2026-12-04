@@ -371,7 +371,7 @@ async function fetchRecordSnapshotFromServer(
   while (hasMore) {
     const res = await fetchWithTimeout(
       `${API_BASE}/bizdata/${kind}/snapshot?owner=${encodeURIComponent(owner)}&limit=20000&offset=${offset}`,
-      { headers: authHeaders() },
+      { headers: authHeaders(), cache: 'no-store' },
       30000,
     );
     if (!res.ok) throw new Error(`bizdata ${kind} snapshot ${res.status}`);
@@ -425,7 +425,7 @@ async function fetchRecordChangesFromServer(
     const res = await fetchWithTimeout(
       `${API_BASE}/bizdata/${kind}/snapshot?owner=${encodeURIComponent(owner)}`
       + `&since=${encodeURIComponent(String(cursor))}&limit=20000&offset=${offset}`,
-      { headers: authHeaders() },
+      { headers: authHeaders(), cache: 'no-store' },
       30000,
     );
     if (!res.ok) throw new Error(`bizdata ${kind} changes ${res.status}`);
@@ -505,13 +505,15 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       const recKey = recordKeyOf(kind, record);
       return !!recKey && JSON.stringify(base!.byKey.get(recKey)) !== JSON.stringify(record);
     });
-    const deletes = Array.from(base.byKey.keys()).filter((recKey) => {
+    const rawDeletes = Array.from(base.byKey.keys()).filter((recKey) => {
       if (nextByKey.has(recKey)) return false;
       if (kind === 'orders' && crossTarget) return orderRecordOwnedByActor(base!.byKey.get(recKey));
       return true;
     });
     const authorizedIds = authorizedDeletionIds(key);
-    const deletionAuthorized = deletes.length > 0 && deletes.every(id => authorizedIds.has(id));
+    const deletes = rawDeletes.filter(id => authorizedIds.has(id));
+    const suppressedDeletes = rawDeletes.filter(id => !authorizedIds.has(id));
+    const deletionAuthorized = rawDeletes.length > 0 && suppressedDeletes.length === 0;
     if (list.length === 0 && baseRows > 0 && !deletionAuthorized) {
       // 初始空白/缓存缺失决不能解释成“删除全部记录”，且授权必须覆盖本次将删除的每个主键。
       // 清掉这个伪脏标记，后续水合会用服务器快照恢复页面；真正删除最后一条时由页面显式授权。
@@ -521,19 +523,47 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       console.warn('[bizdata] 已阻止未确认的整表清空', key);
       return false;
     }
-    const nextSignature = orderSignature(kind, list);
+    // 普通编辑只代表用户修改已知行，不能把“本机镜像暂时缺少的行”推断为删除。
+    // 例如另一个浏览器刚新增订单、本机尚未水合时保存一条旧订单，旧实现会把新订单一起提交成墓碑，
+    // 后续新增数据就会被服务端永久隐藏直到强制刷新。未被用户显式授权的缺失行一律按服务端基线并回。
+    let effectiveList = list;
+    if (suppressedDeletes.length > 0) {
+      const suppressed = new Set(suppressedDeletes);
+      const seen = new Set<string>();
+      const merged: any[] = [];
+      list.forEach((record) => {
+        const recKey = recordKeyOf(kind, record);
+        if (!recKey) return;
+        if (suppressed.has(recKey)) {
+          const previous = base!.byKey.get(recKey);
+          if (previous) merged.push(previous);
+        } else {
+          merged.push(record);
+        }
+        seen.add(recKey);
+      });
+      base!.byKey.forEach((record, recKey) => {
+        if (suppressed.has(recKey) && !seen.has(recKey)) merged.push(record);
+      });
+      effectiveList = normalizeList(kind, merged);
+    }
+    const nextSignature = orderSignature(kind, effectiveList);
     const order = nextSignature !== base.orderSignature
-      ? list.map(record => recordKeyOf(kind, record)).filter(Boolean)
+      ? effectiveList.map(record => recordKeyOf(kind, record)).filter(Boolean)
       : undefined;
     if (upserts.length === 0 && deletes.length === 0 && !order) {
-      setRecent(key, kind, list);
-      lastSeenValue.set(key, value);
+      setRecent(key, kind, effectiveList);
+      if (suppressedDeletes.length > 0) {
+        writeMirror(key, effectiveList, Date.now());
+        emitChanged();
+      }
+      lastSeenValue.set(key, JSON.stringify(effectiveList));
       return true;
     }
 
     const positions: Record<string, number> = {};
     const upsertKeys = new Set(upserts.map(record => recordKeyOf(kind, record)).filter(Boolean));
-    list.forEach((record, index) => {
+    effectiveList.forEach((record, index) => {
       const recKey = recordKeyOf(kind, record);
       if (recKey && upsertKeys.has(recKey)) positions[recKey] = index;
     });
@@ -550,8 +580,12 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       }
       if (order) rejected.push(...await postBatch(kind, owner, [], [], {}, order, baseTs, deletionAuthorized));
       if (rejected.length > 0) throw new PermanentBusinessRecordError(`bizdata ${kind} rejected ${rejected.length}`);
-      setRecent(key, kind, list);
-      lastSeenValue.set(key, value);
+      setRecent(key, kind, effectiveList);
+      if (suppressedDeletes.length > 0) {
+        writeMirror(key, effectiveList, baseTs);
+        emitChanged();
+      }
+      lastSeenValue.set(key, JSON.stringify(effectiveList));
       clearDirty(key);
       clearBusinessRecordDeletionAuthorization(key);
       return true;
@@ -641,6 +675,59 @@ export async function upsertBusinessRecords(
   }
 }
 
+export interface CreatedOrderRecord {
+  orderNo: string;
+  record: any;
+  updatedAt: number;
+}
+
+/**
+ * 新增订单由服务端分配正式 MC 编号。
+ * 客户端不得在保存前猜测编号，否则两个浏览器并发新增或网络延迟时会拿到相同订单号。
+ */
+export async function createOrderOnServer(
+  owner: string,
+  record: Record<string, any>,
+): Promise<CreatedOrderRecord | null> {
+  if (!owner || !record || owner !== getSessionOwner()) return null;
+  try {
+    const res = await fetchWithTimeout(`${API_BASE}/bizdata/orders/create`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ owner, record }),
+    }, 30000);
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    const created = body?.data;
+    if (body?.code !== 200 || !created?.record || !created?.orderNo) return null;
+    const key = legacyBusinessRecordKey('orders', owner);
+    const current = recent.get(key);
+    if (current) {
+      const createdKey = recordKeyOf('orders', created.record);
+      const rows = [
+        created.record,
+        ...Array.from(current.byKey.values()).filter(row => recordKeyOf('orders', row) !== createdKey),
+      ];
+      const sortOrders = Object.fromEntries(
+        rows.map((row, index) => [recordKeyOf('orders', row), index]).filter(([id]) => !!id),
+      );
+      const version = Number(created.updatedAt) || Date.now();
+      writeMirror(key, rows, version);
+      setRecent(key, 'orders', rows, sortOrders, version);
+      saveServerVersion(key, version);
+      lastSeenValue.set(key, JSON.stringify(rows));
+      emitChanged();
+    }
+    return {
+      orderNo: String(created.orderNo),
+      record: created.record,
+      updatedAt: Number(created.updatedAt) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function flushPending(key: string): Promise<void> {
   const item = pending.get(key);
   if (!item) return;
@@ -656,7 +743,14 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
     return Promise.resolve({ list: [], total: 0, updatedAt: 0, hasMore: false, sortOrders: {} });
   }
   const existing = loadInFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!force) return existing;
+    // 服务端通知可能在旧请求发起后才落库。强制刷新不能直接复用旧 in-flight，
+    // 否则这次通知会被旧请求“吞掉”，只能等下一轮 60 秒轮询。
+    return existing
+      .catch(() => null)
+      .then(() => hydrateBusinessRecord(key, true));
+  }
   const task = (async () => {
     let previous = recent.get(key);
     if (!previous) {
@@ -834,6 +928,9 @@ export async function flushBusinessRecordUploadAsync(key: string, value: string)
     ok = await pushValue(key, current);
     const next = pending.get(key);
     if (!next) return ok;
+    // pushValue 已把“本次相同内容”安排为延迟补传。旧实现会立刻删掉这个计时器并连续空转，
+    // 五次后彻底丢失自动重试，表现为提示“服务器尚未确认”，只有刷新页面才补传。
+    if (next.value === current) return ok;
     if (next.timer) clearTimeout(next.timer);
     pending.delete(key);
     current = next.value;

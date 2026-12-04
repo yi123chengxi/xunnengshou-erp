@@ -189,13 +189,15 @@ const InventoryOutboundPage: React.FC = () => {
   const resetForm = () => { setFormType('销售出库'); setFormItems([]); setFormRemark(''); setScanCode(''); setPickSearch(''); setPickQty({}); setCheckedTpl({}); };
 
   // 确认新增
-  const handleConfirmAdd = useCallback(() => {
+  const handleConfirmAdd = useCallback(async () => {
     if (formItems.length === 0) { message.warning('请至少添加一项商品'); return; }
     const invalid = formItems.find(i => !i.quantity || i.quantity <= 0);
     if (invalid) { message.warning(`商品 ${invalid.productCode} 的出库数量必须大于0`); return; }
     const overStock = formItems.find(i => i.quantity > i.currentStock);
     if (overStock) { message.warning(`商品 ${overStock.productCode} 出库数量(${overStock.quantity})超过当前库存(${overStock.currentStock})`); return; }
-    const docNo = generateDocNo('CK');
+    let docNo = '';
+    try { docNo = await generateDocNo('CK'); }
+    catch { message.error('服务器未返回出库单号，请检查网络后重试'); return; }
     const owner = getDataOwner();
     const now = new Date().toLocaleString('zh-CN');
     formItems.forEach(item => {

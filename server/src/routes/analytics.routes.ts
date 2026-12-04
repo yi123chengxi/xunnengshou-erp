@@ -3,6 +3,7 @@ import { verifyJWT, JWTPayload } from './auth.routes';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import {
   bossDashboard,
+  customerCreditSummary,
   loadAnalyticsSources,
   normalizeAnalyticsSourceNames,
   pageRows,
@@ -78,6 +79,26 @@ router.get('/sources', async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('[analytics] sources error:', error?.message || error);
     res.status(500).json({ code: 500, message: '统计数据源加载失败' });
+  }
+});
+
+router.get('/customer-credit', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await ownerOf(req);
+    const customerName = String(req.query.name || '').trim();
+    if (!owner || !customerName) {
+      res.status(400).json({ code: 400, message: '客户名称不能为空' });
+      return;
+    }
+    const data = await customerCreditSummary(owner, customerName);
+    if (!data) {
+      res.status(404).json({ code: 404, message: '未找到客户档案' });
+      return;
+    }
+    res.json({ code: 200, data });
+  } catch (error: any) {
+    console.error('[analytics] customer-credit error:', error?.message || error);
+    res.status(500).json({ code: 500, message: '客户剩余额度计算失败' });
   }
 });
 

@@ -118,9 +118,14 @@ export function pruneTombstonedBound(bound: any[], tombs: CustomerDelTomb[], ctx
     const bindMs = Date.parse(String(bp?.bindDate || '').replace(/-/g, '/')) || 0;
     const statusTs = Number(bp?.statusTs) || 0;
     const ms = Math.max(bindMs, statusTs);
-    const sameDayRecoop = !statusTs && bindMs > 0 && bp?.status === 'approved';
+    const approved = bp?.status === 'approved';
+    const sameDayRecoop = !statusTs && bindMs > 0 && approved;
     const active = hits.some(t => (!ms || ms <= t.deletedAt) && !(sameDayRecoop && localDay(bindMs) === localDay(t.deletedAt)));
-    if (!active) return true;
+    // 已解除/终止中的派生回流行不可能代表“删除后重新合作”：即使其日粒度 bindDate
+    // 因凌晨时区边界看起来晚于 deletedAt，也必须被活跃墓碑剪掉。
+    const regressed = bp?.status === 'terminated' || bp?.status === 'terminating';
+    const activeOrRegressed = active || regressed;
+    if (!activeOrRegressed) return true;
     removedKeys.push(String(bp?.key || ''), String(bp?.id || ''));
     return false;
   });

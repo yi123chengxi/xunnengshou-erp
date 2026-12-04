@@ -243,11 +243,13 @@ const PurchaseReceivingPage: React.FC = () => {
   }, [qtyFillTemplate, formItems]);
 
   // 确认新增
-  const handleConfirmAdd = useCallback(() => {
+  const handleConfirmAdd = useCallback(async () => {
     if (formItems.length === 0) { message.warning('请至少添加一项商品'); return; }
     const invalid = formItems.find(i => !i.quantity || i.quantity <= 0);
     if (invalid) { message.warning(`商品 ${invalid.productCode} 的数量必须大于0`); return; }
-    const docNo = generateDocNo('RK');
+    let docNo = '';
+    try { docNo = await generateDocNo('RK'); }
+    catch { message.error('服务器未返回入库单号，请检查网络后重试'); return; }
     const owner = getDataOwner();
     const now = new Date().toLocaleString('zh-CN');
     // 更新库存

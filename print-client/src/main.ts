@@ -397,6 +397,11 @@ function connectWebSocket() {
         }
         break;
       }
+
+      case 'notify_popup':
+        // 服务端推送的弹窗提醒（充值审批/收付待办）：以系统级弹窗呈现
+        handleNotifyPopup(msg.payload || {});
+        break;
     }
   });
 
@@ -609,6 +614,90 @@ async function handlePrintJob(msg: {
   }
 }
 
+// ============ 弹窗提醒（充值审批 / 收付待办） ============
+
+/** 同键去重：同一充值记录的弹窗未关时不重复弹 */
+const activePopups = new Map<string, BrowserWindow>();
+/** 弹窗页上下文（按 webContents 隔离）：按钮动作只认服务端下发的白名单 URL */
+const popupContexts = new WeakMap<Electron.WebContents, any>();
+
+function popupEsc(s: any): string {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => (({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }) as Record<string, string>)[c]);
+}
+
+const POPUP_STYLE = `
+  body{font-family:"Microsoft YaHei",sans-serif;margin:0;padding:14px;font-size:13px;color:#333;background:#fff}
+  h3{margin:0 0 10px;font-size:15px;color:#1e4a7e}
+  table{width:100%;border-collapse:collapse;margin-bottom:10px}
+  th,td{border:1px solid #8c8c8c;padding:6px 8px;text-align:left;font-size:13px}
+  th{width:76px;background:#f5f8fc;font-weight:600}
+  .imgbox{border:1px solid #8c8c8c;padding:8px;text-align:center;background:#fbfdff}
+  .imgbox img{max-width:100%;max-height:280px}
+  .btns{display:flex;margin-top:12px}
+  .btns button{flex:1;padding:9px 0;font-size:14px;border:1px solid #8c8c8c;background:#fff;cursor:pointer}
+  .btns button+button{border-left:none}
+  .btns button.primary{background:#1e4a7e;color:#fff;border-color:#1e4a7e}
+  .tip{margin-top:8px;font-size:11px;color:#8c8c8c}
+`;
+
+function buildPopupHtml(p: any): string {
+  if (p.kind === 'recharge-approve') {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${POPUP_STYLE}</style></head><body>
+<h3>充值申请审批</h3>
+<table>
+  <tr><th>申请店铺</th><td>${popupEsc(p.shopName)}</td></tr>
+  <tr><th>申请人</th><td>${popupEsc(p.applicant)}</td></tr>
+  <tr><th>申请金额</th><td>¥${popupEsc((Number(p.amount) || 0).toFixed(2))}</td></tr>
+</table>
+<div class="imgbox">${p.qrcode ? `<img src="${popupEsc(p.qrcode)}" alt="充值二维码"/>` : '<span style="color:#999">无二维码图片</span>'}</div>
+<div class="btns"><button id="act-reject">驳回</button><button id="act-pay" class="primary">确认支付</button></div>
+<div class="tip">点击按钮将在浏览器打开对应处理页（60 秒后自动关闭）</div>
+<script>
+document.getElementById('act-pay').onclick=function(){window.popupAPI.popupAct('pay')};
+document.getElementById('act-reject').onclick=function(){window.popupAPI.popupAct('reject')};
+</script></body></html>`;
+  }
+  const rows = (Array.isArray(p.items) ? p.items : []).map((it: any) =>
+    `<tr><th>${popupEsc(it.label)}</th><td>新增 ${popupEsc(it.count)} 笔${it.summary ? `：${popupEsc(it.summary)}` : ''}</td></tr>`).join('');
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${POPUP_STYLE}</style></head><body>
+<h3>收/付申请待处理提醒</h3>
+<table>${rows || '<tr><td>有新的待处理记录</td></tr>'}</table>
+<div class="btns"><button id="act-view" class="primary">查看</button></div>
+<div class="tip">点击按钮将在浏览器打开收/付申请页（60 秒后自动关闭）</div>
+<script>document.getElementById('act-view').onclick=function(){window.popupAPI.popupAct('view')};</script></body></html>`;
+}
+
+function handleNotifyPopup(payload: any) {
+  try {
+    const kind = String(payload?.kind || '');
+    const dedupeKey = kind === 'recharge-approve' ? `rech-${payload?.recordKey || ''}` : `todo-${Date.now()}`;
+    const exist = activePopups.get(dedupeKey);
+    if (exist && !exist.isDestroyed()) { exist.focus(); return; }
+    const win = new BrowserWindow({
+      width: 440,
+      height: kind === 'recharge-approve' ? 720 : 320,
+      resizable: false,
+      alwaysOnTop: true,
+      title: '讯能手提醒',
+      icon: nativeImage.createFromDataURL(APP_ICON_DATAURL),
+      webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    });
+    activePopups.set(dedupeKey, win);
+    popupContexts.set(win.webContents, payload);
+    win.once('closed', () => { if (activePopups.get(dedupeKey) === win) activePopups.delete(dedupeKey); });
+    // 弹窗页只读展示：阻断导航与新窗口，按钮动作一律经 IPC 回主进程
+    win.webContents.on('will-navigate', (e: any) => { e.preventDefault(); });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildPopupHtml(payload)));
+    // 60 秒自动关闭：提醒一次即可，不长期占据前台
+    setTimeout(() => { if (!win.isDestroyed()) win.close(); }, 60_000);
+    win.show();
+    console.log(`[popup] 弹窗提醒已展示: ${kind}`);
+  } catch (err: any) {
+    console.error('[popup] 弹窗创建失败:', err?.message || err);
+  }
+}
+
 // ============ IPC 通信 ============
 function setupIPC() {
   ipcMain.handle('login', handleLogin);
@@ -641,6 +730,17 @@ function setupIPC() {
 
   ipcMain.handle('check-update', () => {
     checkForUpdate();
+    return { ok: true };
+  });
+
+  // 弹窗按钮动作：仅接受服务端下发的白名单 URL，在默认浏览器打开对应处理页并关闭弹窗
+  ipcMain.handle('popup-act', (event: any, action: string) => {
+    const p = popupContexts.get(event.sender);
+    if (!p) return { ok: false, message: '弹窗不存在' };
+    const url = action === 'pay' ? p.payUrl : action === 'reject' ? p.rejectUrl : action === 'view' ? p.url : '';
+    if (url && /^https?:\/\//.test(String(url))) void shell.openExternal(String(url));
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) win.close();
     return { ok: true };
   });
 

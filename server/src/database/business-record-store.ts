@@ -64,12 +64,48 @@ async function ensureMySqlTables(): Promise<void> {
         INDEX idx_${table}_owner_version (owner, updated_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
     }
+    // 序号表是增强能力，初始化失败不能连带阻断商品/订单/账单核心查询。
+    try {
+      await pool.execute(`CREATE TABLE IF NOT EXISTS order_number_sequences (
+        owner VARCHAR(191) NOT NULL,
+        seq_value BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    } catch (err: any) {
+      console.error('[business-record-store] 订单序号表初始化失败:', err?.message || err);
+    }
+    try {
+      await pool.execute(`CREATE TABLE IF NOT EXISTS business_document_sequences (
+        owner VARCHAR(191) NOT NULL,
+        namespace VARCHAR(191) NOT NULL,
+        seq_value BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner, namespace)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    } catch (err: any) {
+      console.error('[business-record-store] 通用单据序号表初始化失败:', err?.message || err);
+    }
     mysqlReady = true;
   })().finally(() => {
     mysqlInflight = null;
   });
   return mysqlInflight;
 }
+
+// 订单号业务序号：MySQL/SQLite 都必须由数据库串行分配，不能由浏览器猜测。
+try {
+  sqliteDb.exec(`CREATE TABLE IF NOT EXISTS order_number_sequences (
+    owner TEXT PRIMARY KEY,
+    last_value INTEGER NOT NULL DEFAULT 0
+  )`);
+} catch { /* 首次读取时会再次暴露错误 */ }
+try {
+  sqliteDb.exec(`CREATE TABLE IF NOT EXISTS business_document_sequences (
+    owner TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    last_value INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, namespace)
+  )`);
+} catch { /* 首次读取时会再次暴露错误 */ }
 
 async function q(sql: string, params: any[] = []): Promise<any[]> {
   const [rows] = await pool.execute(sql, params);
@@ -168,6 +204,101 @@ export async function latestBusinessRecordVersion(kind: BusinessRecordKind, owne
     return Number(rows[0]?.ts) || 0;
   }
   return Number(sqliteStmt(`SELECT MAX(updated_at) AS ts FROM ${table} WHERE owner = ?`).get(owner)?.ts) || 0;
+}
+
+/**
+ * 原子分配订单业务序号。
+ * 初始值取 orders 历史最大 MC 编号；之后按 owner 串行递增，进程重启/多请求并发不会复用编号。
+ */
+export async function allocateOrderSequence(owner: string, initialValue: number): Promise<number> {
+  const initial = Math.max(1, Math.floor(Number(initialValue) || 1));
+  if (STORE_DRIVER === 'mysql') {
+    await ensureMySqlTables();
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.execute(
+        `INSERT IGNORE INTO order_number_sequences (owner, seq_value) VALUES (?, ?)`,
+        [owner, Math.max(0, initial - 1)],
+      );
+      await conn.execute(
+        `UPDATE order_number_sequences SET seq_value = LAST_INSERT_ID(GREATEST(seq_value + 1, ?)) WHERE owner = ?`,
+        [initial, owner],
+      );
+      const [rows] = await conn.execute('SELECT LAST_INSERT_ID() AS value');
+      await conn.commit();
+      const value = Number((rows as any[])[0]?.value);
+      if (Number.isFinite(value) && value > 0) return value;
+      throw new Error('订单序号分配失败');
+    } catch (err) {
+      try { await conn.rollback(); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+  const tx = sqliteDb.transaction(() => {
+    sqliteStmt(`INSERT OR IGNORE INTO order_number_sequences (owner, last_value) VALUES (?, 0)`).run(owner);
+    sqliteStmt(`UPDATE order_number_sequences SET last_value = MAX(last_value + 1, ?) WHERE owner = ?`).run(initial, owner);
+    return Number(sqliteStmt(`SELECT last_value FROM order_number_sequences WHERE owner = ?`).get(owner)?.last_value) || 0;
+  });
+  return tx();
+}
+
+/** 通用业务单据号原子预留，返回本次占用到的连续序号。 */
+export async function reserveBusinessDocumentSequence(
+  owner: string,
+  namespace: string,
+  count: number,
+  minLast: number,
+): Promise<number[]> {
+  const ns = String(namespace || '').trim();
+  if (!owner || !/^[a-zA-Z0-9_-]{1,120}$/.test(ns)) throw new Error('单据序号命名空间无效');
+  const amount = Math.max(1, Math.min(1000, Math.floor(Number(count) || 1)));
+  const minimum = Math.max(0, Math.floor(Number(minLast) || 0));
+  let end = 0;
+  if (STORE_DRIVER === 'mysql') {
+    await ensureMySqlTables();
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.execute(
+        `INSERT IGNORE INTO business_document_sequences (owner, namespace, seq_value) VALUES (?, ?, 0)`,
+        [owner, ns],
+      );
+      await conn.execute(
+        `UPDATE business_document_sequences
+         SET seq_value = LAST_INSERT_ID(GREATEST(seq_value + ?, ?))
+         WHERE owner = ? AND namespace = ?`,
+        [amount, minimum + amount, owner, ns],
+      );
+      const [rows] = await conn.execute('SELECT LAST_INSERT_ID() AS value');
+      await conn.commit();
+      end = Number((rows as any[])[0]?.value) || 0;
+    } catch (err) {
+      try { await conn.rollback(); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      conn.release();
+    }
+  } else {
+    const tx = sqliteDb.transaction(() => {
+      sqliteStmt(
+        `INSERT OR IGNORE INTO business_document_sequences (owner, namespace, last_value) VALUES (?, ?, 0)`,
+      ).run(owner, ns);
+      sqliteStmt(
+        `UPDATE business_document_sequences
+         SET last_value = MAX(last_value + ?, ?)
+         WHERE owner = ? AND namespace = ?`,
+      ).run(amount, minimum + amount, owner, ns);
+      return Number(sqliteStmt(
+        `SELECT last_value FROM business_document_sequences WHERE owner = ? AND namespace = ?`,
+      ).get(owner, ns)?.last_value) || 0;
+    });
+    end = tx();
+  }
+  if (end < amount) throw new Error('业务单据序号分配失败');
+  return Array.from({ length: amount }, (_, index) => end - amount + index + 1);
 }
 
 export async function listBusinessRecordOrder(

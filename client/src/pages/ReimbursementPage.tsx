@@ -23,6 +23,15 @@ import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOp
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { reserveDocumentSequences } from '../utils/documentSequence';
+import { canFn, usePermTick } from '../utils/perm';
+import { REIMBURSE_MENU_KEY, PURCHASER_REIMBURSE_MENU_KEY, FACTORY_REIMBURSE_MENU_KEY } from '../config/permRegistry';
+import type { PermScope } from '../config/permRegistry';
+
+// 页签 key → 子页面权限点 action（与 permRegistry REIMBURSE_TAB_FN 一一对应）
+const REIMBURSE_TAB_ACTION: Record<string, string> = {
+  my: 'tab-my', review: 'tab-review', payment: 'tab-payment', paid: 'tab-paid', analytics: 'tab-analytics',
+};
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -146,17 +155,17 @@ interface ReimbursementRecord {
 }
 
 // 生成报销编号：BX + 日期 + 序号
-const generateReimbursementNo = (list: ReimbursementRecord[]): string => {
+const generateReimbursementNo = async (list: ReimbursementRecord[]): Promise<string> => {
   const now = dayjs();
   const prefix = `BX${now.format('YYYYMMDD')}`;
-  // 找出当天已有的报销单，计算下一个序号
   const todayNos = list
     .filter(r => r.reimbursementNo && r.reimbursementNo.startsWith(prefix))
     .map(r => {
       const seq = parseInt(r.reimbursementNo.slice(-3), 10);
       return isNaN(seq) ? 0 : seq;
     });
-  const nextSeq = todayNos.length > 0 ? Math.max(...todayNos) + 1 : 1;
+  const minLast = todayNos.length > 0 ? Math.max(...todayNos) : 0;
+  const [nextSeq] = await reserveDocumentSequences(`reimbursement-${now.format('YYYYMMDD')}`, 1, minLast);
   return `${prefix}${String(nextSeq).padStart(3, '0')}`;
 };
 
@@ -181,6 +190,18 @@ const ReimbursementPage: React.FC = () => {
   const [analyticsServerRecords, setAnalyticsServerRecords] = useState<ReimbursementRecord[]>([]);
   const [payments, setPayments] = useState<PaymentBatch[]>([]);
   const [activeTab, setActiveTab] = useState('my');
+  // 子页面权限点门控：五个页签按 fn 点过滤（主账号 bypass，子账号走角色/覆写三态）；
+  // 被禁页签不渲染，且当前激活页签被禁时回退到第一个可见页签（防 URL/事件直达）
+  const permScope: PermScope = window.location.pathname.startsWith('/purchaser') ? 'purchaser' : window.location.pathname.startsWith('/factory') ? 'factory' : 'supplier';
+  const reimbMenuKey = permScope === 'purchaser' ? PURCHASER_REIMBURSE_MENU_KEY : permScope === 'factory' ? FACTORY_REIMBURSE_MENU_KEY : REIMBURSE_MENU_KEY;
+  usePermTick();
+  const tabAllowed = useCallback((k: string) => canFn(permScope, reimbMenuKey, REIMBURSE_TAB_ACTION[k] || ''), [permScope, reimbMenuKey]);
+  useEffect(() => {
+    if (!tabAllowed(activeTab)) {
+      const first = Object.keys(REIMBURSE_TAB_ACTION).find(tabAllowed);
+      if (first && first !== activeTab) setActiveTab(first);
+    }
+  }, [activeTab, tabAllowed]);
   const [searchInput, setSearchInput] = useState('');
   const [searchApplied, setSearchApplied] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -830,7 +851,7 @@ const ReimbursementPage: React.FC = () => {
     setApplyVisible(true);
   };
 
-  const handleApplySave = () => {
+  const handleApplySave = async () => {
     if (!formTitle.trim()) { message.warning('请输入报销标题'); return; }
     if (!formCategory) { message.warning('请选择费用分类'); return; }
     if (!formAmount || formAmount <= 0) { message.warning('请输入大于0的报销金额'); return; }
@@ -839,9 +860,14 @@ const ReimbursementPage: React.FC = () => {
     const recv = receivingAccounts.find((x: any) => x.key === formReceivingAccount)
       || allRecvAccounts.find((x: any) => x.key === formReceivingAccount);
     const keepSnapshot = !!editRecord && editRecord.receivingAccount === formReceivingAccount;
+    let reimbursementNo = editRecord?.reimbursementNo || '';
+    if (!reimbursementNo) {
+      try { reimbursementNo = await generateReimbursementNo(records); }
+      catch { message.error('服务器未返回报销编号，请检查网络后重试'); return; }
+    }
     const rec: ReimbursementRecord = {
       key: editRecord?.key || `reim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      reimbursementNo: editRecord?.reimbursementNo || generateReimbursementNo(records),
+      reimbursementNo,
       title: formTitle.trim(),
       category: formCategory,
       amount: Number(formAmount),
@@ -1544,7 +1570,7 @@ const ReimbursementPage: React.FC = () => {
         <Tabs
           activeKey={activeTab}
           onChange={v => { setActiveTab(v); setTimeout(calcTableScrollY, 80); }}
-          items={[
+          items={([
             {
               key: 'my',
               label: <span><FileTextOutlined /> 我的申请</span>,
@@ -1874,7 +1900,7 @@ const ReimbursementPage: React.FC = () => {
                 </div>
               ),
             },
-          ]}
+          ] as any[]).filter(it => tabAllowed(it.key))}
         />
       </Card>
 
