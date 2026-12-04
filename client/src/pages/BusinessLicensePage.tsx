@@ -98,7 +98,10 @@ const BusinessLicensePage: React.FC = () => {
   const { ref: licenseTableRef, scrollY: licenseTableScrollY } = useFillTableHeight<HTMLDivElement>();
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
-  const [searchText, setSearchText] = useState('');
+  // 搜索栏拆分：公司名称 / 纳税人识别码 / 法人代表 三个独立输入态
+  const [searchCompanyName, setSearchCompanyName] = useState('');
+  const [searchTaxCode, setSearchTaxCode] = useState('');
+  const [searchLegalPerson, setSearchLegalPerson] = useState('');
   const [invoiceRecords, setInvoiceRecords] = useState<any[]>([]);
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]); // 支持多月（季度）
   const [shops, setShops] = useState<any[]>([]);
@@ -221,7 +224,9 @@ const BusinessLicensePage: React.FC = () => {
   }, [storageKey, owner, acStorageKey]);
 
   // 查询按钮触发：只有点击查询后才应用筛选条件
-  const [appliedSearchText, setAppliedSearchText] = useState('');
+  const [appliedCompanyName, setAppliedCompanyName] = useState('');
+  const [appliedTaxCode, setAppliedTaxCode] = useState('');
+  const [appliedLegalPerson, setAppliedLegalPerson] = useState('');
   const [appliedSearchAcCompany, setAppliedSearchAcCompany] = useState('');
   const refreshKeys = useMemo(() => [
     storageKey,
@@ -235,14 +240,20 @@ const BusinessLicensePage: React.FC = () => {
   const handleSearch = useCallback(() => {
     // 重读存储：开票记录等在「开票记录」标签页的增改不会同步到本页状态，查询时强制刷新进项票/销项票合计；再拉服务端兼顾跨端新增
     reloadAfterPull(reload, refreshKeys);
-    setAppliedSearchText(searchText);
+    setAppliedCompanyName(searchCompanyName);
+    setAppliedTaxCode(searchTaxCode);
+    setAppliedLegalPerson(searchLegalPerson);
     setAppliedSearchAcCompany(searchAcCompany);
-  }, [searchText, searchAcCompany, reload, refreshKeys]);
+  }, [searchCompanyName, searchTaxCode, searchLegalPerson, searchAcCompany, reload, refreshKeys]);
   const handleReset = useCallback(() => {
-    setSearchText('');
+    setSearchCompanyName('');
+    setSearchTaxCode('');
+    setSearchLegalPerson('');
     setSearchAcCompany('');
     setSelectedMonths([]);
-    setAppliedSearchText('');
+    setAppliedCompanyName('');
+    setAppliedTaxCode('');
+    setAppliedLegalPerson('');
     setAppliedSearchAcCompany('');
   }, []);
   // 店铺明细弹窗
@@ -958,18 +969,23 @@ const BusinessLicensePage: React.FC = () => {
   // ===================== 过滤 =====================
   const filtered = useMemo(() => {
     let list = records;
-    if (appliedSearchText.trim()) {
-      const q = appliedSearchText.toLowerCase();
-      list = list.filter(r =>
-        r.companyName.toLowerCase().includes(q) ||
-        (r.taxpayerCode || '').toLowerCase().includes(q)
-      );
+    if (appliedCompanyName.trim()) {
+      const q = appliedCompanyName.trim().toLowerCase();
+      list = list.filter(r => r.companyName.toLowerCase().includes(q));
+    }
+    if (appliedTaxCode.trim()) {
+      const q = appliedTaxCode.trim().toLowerCase();
+      list = list.filter(r => (r.taxpayerCode || '').toLowerCase().includes(q));
+    }
+    if (appliedLegalPerson.trim()) {
+      const q = appliedLegalPerson.trim().toLowerCase();
+      list = list.filter(r => (r.legalPerson || '').toLowerCase().includes(q));
     }
     if (appliedSearchAcCompany) {
       list = list.filter(r => r.accountingCompany === appliedSearchAcCompany);
     }
     return list;
-  }, [records, appliedSearchText, appliedSearchAcCompany]);
+  }, [records, appliedCompanyName, appliedTaxCode, appliedLegalPerson, appliedSearchAcCompany]);
 
   // 列宽拖拽
   const { wrapColumns } = useResizableColumns<BusinessLicense>(`colWidths_bizLicense_${owner}`);
@@ -1172,10 +1188,18 @@ const BusinessLicensePage: React.FC = () => {
           </Col>
           <Col>
             <Space wrap>
-              <Input.Search placeholder="搜索公司名称/识别码" value={searchText}
-                onChange={e => setSearchText(e.target.value)}
+              <Input.Search placeholder="公司名称" value={searchCompanyName}
+                onChange={e => setSearchCompanyName(e.target.value)}
                 onPressEnter={handleSearch}
-                allowClear style={{ width: 220 }} />
+                allowClear style={{ width: 160 }} />
+              <Input.Search placeholder="纳税人识别码" value={searchTaxCode}
+                onChange={e => setSearchTaxCode(e.target.value)}
+                onPressEnter={handleSearch}
+                allowClear style={{ width: 170 }} />
+              <Input.Search placeholder="法人代表" value={searchLegalPerson}
+                onChange={e => setSearchLegalPerson(e.target.value)}
+                onPressEnter={handleSearch}
+                allowClear style={{ width: 120 }} />
               <Input
                 readOnly value={searchAcCompany} placeholder="代账公司筛选"
                 suffix={<SearchOutlined style={{ color: PRIMARY, cursor: 'pointer' }} />}
