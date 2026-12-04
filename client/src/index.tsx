@@ -22,6 +22,7 @@ import { startBankSyncWatcher } from './utils/supplierBankSync';
 import { startInviteConsumeWatcher } from './utils/inviteRegistry';
 import { scheduleCooperationUpload, installCooperationSync } from './utils/cooperationApi';
 import { scheduleCustomerUpload, installCustomerSync } from './utils/customerApi';
+import { scheduleFinanceWorkflowUpload, installFinanceWorkflowSync } from './utils/financeWorkflowApi';
 
 // 全局 localStorage 配额防护：任何 setItem 配额溢出时自动清理重试，杜绝未捕获 QuotaExceededError 崩溃
 installStorageQuotaGuard();
@@ -33,6 +34,8 @@ registerSetItemHook((key, value) => scheduleDatasetUpload(key, value));
 registerSetItemHook((key, value) => scheduleCooperationUpload(key, value));
 // 客户数据四键（档案/归档册/额度调整/欠款汇总）已退出全局同步，改走 /api/customer/* 专用通道
 registerSetItemHook((key, value) => scheduleCustomerUpload(key, value));
+// 财务审批工作流五组键（收付申请/负责人/报销/提现/充值）已退出全局同步，改走 /api/finance-workflow/* 服务端权威真表
+registerSetItemHook((key, value) => scheduleFinanceWorkflowUpload(key, value));
 // 待上传队列自动补传：断网/关页面期间未及上传的保存，联网、切回前台或每 30 秒自动重试
 installUploadQueueRetry();
 // 通用记录级同步：店铺/营业执照/月末盘点/银行账户等数组只上传变化行
@@ -61,6 +64,8 @@ startInviteConsumeWatcher();
 installCooperationSync();
 // 客户数据权威真表：首载补种 + 拉快照回灌镜像，并定时/可见性恢复时收敛
 installCustomerSync();
+// 财务审批工作流权威真表：首载补种 + 拉快照回灌镜像，并定时/可见性恢复时收敛
+installFinanceWorkflowSync();
 
 // 陈旧 bundle 提醒：本 tab 加载的 main chunk 与服务端最新 manifest 不一致时提示强刷
 //（救济已被浏览器缓存旧 index.html 的设备；nginx 已对 index.html 设 no-cache 杜绝新增缓存）

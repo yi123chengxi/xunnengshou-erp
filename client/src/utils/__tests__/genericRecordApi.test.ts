@@ -101,7 +101,8 @@ describe('genericRecordApi 记录级同步', () => {
     expect(api.isGenericRecordKey(`other_receivables_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`general_ledger_entries_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`inventory_check_${OWNER}`)).toBe(true);
-    expect(api.isGenericRecordKey(`reimbursement_${OWNER}`)).toBe(true);
+    // reimbursement_ 三键已迁 /api/finance-workflow/* 真表，差分上传由 financeWorkflowApi 接管
+    expect(api.isGenericRecordKey(`reimbursement_${OWNER}`)).toBe(false);
     expect(api.isGenericRecordKey(`basic_data_product_recycle_bin_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`reimbursement_managers_${OWNER}`)).toBe(false);
     expect(api.isGenericRecordKey(`month_end_check_task_status_${OWNER}`)).toBe(false);
