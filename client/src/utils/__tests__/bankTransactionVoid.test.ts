@@ -1,5 +1,5 @@
-// 银行账户明细联动单测：同户名多账户时定位必须以唯一键为准，作废回滚不能静默漏删
-import { pushBankTransaction, removeBankTransaction, hasBankAccount } from '../accountingBridge';
+// 银行账户明细联动单测：同户名多账户时定位必须以唯一键为准，作废是“保留行打标记”而不是删行
+import { pushBankTransaction, voidBankTransaction, hasBankAccount } from '../accountingBridge';
 
 const OWNER = 'lell';
 const KEY = `pageData_finance_bank-account_${OWNER}`;
@@ -37,35 +37,57 @@ describe('pushBankTransaction', () => {
   });
 });
 
-describe('removeBankTransaction', () => {
-  it('作废传 key：删除真正那条流水并回滚余额', () => {
+describe('voidBankTransaction', () => {
+  it('作废传 key：保留流水行并打标记，同时回滚余额', () => {
     pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
-    expect(removeBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(true);
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(true);
     const bas = read();
-    expect(bas[1].transactions).toHaveLength(0);
+    expect(bas[1].transactions).toHaveLength(1);
+    expect(bas[1].transactions[0].voided).toBe(true);
+    expect(bas[1].transactions[0].voidedAt).toBeTruthy();
     expect(bas[1].balance).toBe(131240);
     expect(bas[0].balance).toBe(100000);
   });
 
-  it('历史记录没存 key：按户名扫描同名账户，仍删掉含该流水的账户', () => {
+  it('历史记录没存 key：按户名扫描同名账户，仍标记真正含该流水的账户', () => {
     pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
-    expect(removeBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK)).toBe(true);
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK)).toBe(true);
     const bas = read();
     expect(bas[0].transactions).toHaveLength(0);
-    expect(bas[1].transactions).toHaveLength(0);
+    expect(bas[1].transactions[0].voided).toBe(true);
     expect(bas[1].balance).toBe(131240);
   });
 
-  it('流水不存在（已回滚过）时返回 false 且不动余额', () => {
-    expect(removeBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(false);
+  it('重复作废返回 false，且不会二次回滚余额', () => {
+    pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(true);
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(false);
+    expect(read()[1].balance).toBe(131240);
+  });
+
+  it('流水不存在（本就没写进去）时返回 false 且不动余额', () => {
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(false);
     expect(read().map((b: any) => b.balance)).toEqual([100000, 131240]);
   });
 
-  it('方向或金额不匹配时不误删', () => {
+  it('方向或金额不匹配时不误标已作废', () => {
     pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
-    expect(removeBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'out', 3433, REMARK, 'bank-B')).toBe(false);
-    expect(removeBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3434, REMARK, 'bank-B')).toBe(false);
-    expect(read()[1].transactions).toHaveLength(1);
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'out', 3433, REMARK, 'bank-B')).toBe(false);
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3434, REMARK, 'bank-B')).toBe(false);
+    const txns = read()[1].transactions;
+    expect(txns).toHaveLength(1);
+    expect(txns[0].voided).toBeFalsy();
+  });
+
+  it('只标最近一条未作废流水，同备注的历史作废行不受影响', () => {
+    pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
+    voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B');
+    pushBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'lell', undefined, 'bank-B');
+    expect(voidBankTransaction(OWNER, '瑞安市将登鞋业有限公司', 'in', 3433, REMARK, 'bank-B')).toBe(true);
+    const txns = read()[1].transactions;
+    expect(txns).toHaveLength(2);
+    expect(txns.every((t: any) => t.voided)).toBe(true);
+    expect(read()[1].balance).toBe(131240);
   });
 });
 

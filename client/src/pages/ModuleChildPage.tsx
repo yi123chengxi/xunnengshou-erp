@@ -8057,8 +8057,28 @@ const ModuleChildPage: React.FC = () => {
       orderId: t.orderId || '',
       person: t.person || '',
       remark: t.remark || '',
+      voided: !!t.voided,          // 已作废流水：保留行、划灰字、不计入任何合计
+      voidedAt: t.voidedAt || '',
     }));
   }, []);
+
+  // 已作废流水的统一呈现口径（与账单明细/日常记账作废样式同源）
+  const VOID_TXN_STYLE: React.CSSProperties = { color: '#999', textDecoration: 'line-through' };
+  const renderBankTxnType = (v: string, r: any) => r?.voided
+    ? <><Tag style={{ color: '#999', background: '#f5f5f5', borderColor: '#d9d9d9', marginRight: 0 }}>{v === 'in' ? '收入' : '支出'}</Tag><Tag style={{ color: '#999', background: '#fafafa', borderColor: '#d9d9d9', marginLeft: 4, marginRight: 0 }}>已作废</Tag></>
+    : (v === 'in'
+      ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
+      : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag>);
+  const renderBankTxnAmount = (v: number, r: any) => (
+    <Text strong style={r?.voided ? VOID_TXN_STYLE : { color: r?.type === 'in' ? '#3f8600' : '#cf1322' }}>
+      {r?.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}
+    </Text>
+  );
+  const renderBankTxBalance = (v: any, r: any) => (v === null || v === undefined || v === '')
+    ? '—'
+    : <span style={r?.voided ? VOID_TXN_STYLE : undefined}>¥{Number(v).toFixed(2)}</span>;
+  // 合计只取未作废流水（balance 为存储字段已同步回滚，作废物不应再计入收支）
+  const activeBankTxns = (list: any[]) => (list || []).filter((t: any) => !t?.voided);
 
   // 执行对账
   const handleReconcile = useCallback(() => {
@@ -8067,7 +8087,7 @@ const ModuleChildPage: React.FC = () => {
     const txns = normalizeBankTxns(reconcileTarget);
     const monthTxns = txns.filter((t: any) => {
       const d = dayjs(t.time || t.date);
-      return d.isValid() && d.format('YYYY-MM') === monthStr;
+      return d.isValid() && d.format('YYYY-MM') === monthStr && !t.voided;
     });
     const totalIn = monthTxns.filter((t: any) => t.type === 'in').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
     const totalOut = monthTxns.filter((t: any) => t.type === 'out').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
@@ -15154,8 +15174,10 @@ const handleBatchAttrsConfirm = () => {
             if (fkw(bankFlowApplied.remark)) filtered = filtered.filter(t => (t.remark || '').toLowerCase().includes(fkw(bankFlowApplied.remark)));
             if (bankFlowApplied.amountMin !== '' && !isNaN(Number(bankFlowApplied.amountMin))) filtered = filtered.filter(t => (Number(t.amount) || 0) >= Number(bankFlowApplied.amountMin));
             if (bankFlowApplied.amountMax !== '' && !isNaN(Number(bankFlowApplied.amountMax))) filtered = filtered.filter(t => (Number(t.amount) || 0) <= Number(bankFlowApplied.amountMax));
-            const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
-            const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            const shownTxns = activeBankTxns(filtered);   // 已作废流水保留可查但不计入合计
+            const totalIn = shownTxns.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            const totalOut = shownTxns.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            const voidedCount = filtered.length - shownTxns.length;
             const accountOptions = [
               { label: '全部账户', value: '' },
               ...Array.from(new Set((dataSource || []).map((a: any) => a.name).filter(Boolean))).map((n: any) => ({ label: n, value: n })),
@@ -15167,7 +15189,8 @@ const handleBatchAttrsConfirm = () => {
                   <span style={{ color: '#3f8600', fontWeight: 600 }}>总收入：+¥{totalIn.toFixed(2)}</span>
                   <span style={{ color: '#cf1322', fontWeight: 600 }}>总支出：-¥{totalOut.toFixed(2)}</span>
                   <span>净额：<b style={{ color: PRIMARY }}>¥{(totalIn - totalOut).toFixed(2)}</b></span>
-                  <span>交易笔数：<b>{filtered.length}</b> 笔</span>
+                  <span>交易笔数：<b>{shownTxns.length}</b> 笔</span>
+                  {voidedCount > 0 && <span style={{ color: '#999' }}>已作废：<b>{voidedCount}</b> 笔（不计入合计）</span>}
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 10 }}>
                   <Select size="small" style={{ width: 140 }} value={bankFlowAccountFilter} placeholder="全部账户"
@@ -15221,7 +15244,7 @@ const handleBatchAttrsConfirm = () => {
                       const headers = ['交易时间', '账户名称', '开户银行', '类型', '金额', '交易后余额', '交易对方', '关联单据', '操作人', '备注'];
                       const rows = filtered.map(r => [
                         r.time || '', r.accountName || '', `${r.bankName || ''}${r.branchName ? '(' + r.branchName + ')' : ''}`,
-                        r.type === 'in' ? '收入' : '支出',
+                        (r.type === 'in' ? '收入' : '支出') + (r.voided ? '（已作废）' : ''),
                         r.type === 'in' ? `+${(Number(r.amount) || 0).toFixed(2)}` : `-${(Number(r.amount) || 0).toFixed(2)}`,
                         r.balanceAfter != null && r.balanceAfter !== '' ? `¥${Number(r.balanceAfter).toFixed(2)}` : '',
                         r.counterparty || '', r.orderNo || '', resolveOperatorName(r.person || '') || '', (r.remark || '').replace(/,/g, '，'),
@@ -15235,11 +15258,11 @@ const handleBatchAttrsConfirm = () => {
                       message.success('导出成功');
                     }}>导出</Button>
                     <Button size="small" icon={<PrinterOutlined />} onClick={() => {
-                      const rowHtml = filtered.map(r => `<tr>
+                      const rowHtml = filtered.map(r => `<tr${r.voided ? ' class="voided-row"' : ''}>
                         <td>${r.time || ''}</td>
                         <td>${r.accountName || ''}</td>
                         <td>${r.bankName || ''}${r.branchName ? '(' + r.branchName + ')' : ''}</td>
-                        <td style="color:${r.type === 'in' ? '#3f8600' : '#cf1322'}">${r.type === 'in' ? '收入' : '支出'}</td>
+                        <td style="color:${r.voided ? '#999' : (r.type === 'in' ? '#3f8600' : '#cf1322')}">${r.type === 'in' ? '收入' : '支出'}${r.voided ? '（已作废）' : ''}</td>
                         <td style="text-align:right;color:${r.type === 'in' ? '#3f8600' : '#cf1322'}">${r.type === 'in' ? '+' : '-'}¥${(Number(r.amount) || 0).toFixed(2)}</td>
                         <td style="text-align:right">${r.balanceAfter != null && r.balanceAfter !== '' ? '¥' + Number(r.balanceAfter).toFixed(2) : '—'}</td>
                         <td>${r.counterparty || '—'}</td>
@@ -15254,6 +15277,7 @@ const handleBatchAttrsConfirm = () => {
                         table{width:100%;border-collapse:collapse}
                         th{background:#f0f5ff;border:1px solid #d9d9d9;padding:6px 8px;font-size:12px}
                         td{border:1px solid #d9d9d9;padding:5px 8px;font-size:12px}
+                        tr.voided-row td{color:#999;text-decoration:line-through}
                         @media print{body{padding:10px}}
                       </style></head><body>
                         <h2>银行流水报表</h2>
@@ -15262,7 +15286,7 @@ const handleBatchAttrsConfirm = () => {
                           <span>总收入：<b style="color:#3f8600">+¥${totalIn.toFixed(2)}</b></span>
                           <span>总支出：<b style="color:#cf1322">-¥${totalOut.toFixed(2)}</b></span>
                           <span>净额：<b>¥${(totalIn - totalOut).toFixed(2)}</b></span>
-                          <span>交易笔数：<b>${filtered.length}</b></span>
+                          <span>交易笔数：<b>${shownTxns.length}</b>${voidedCount > 0 ? `（另有 ${voidedCount} 笔已作废）` : ''}</span>
                         </div>
                         <table>
                           <thead><tr><th>交易时间</th><th>账户名称</th><th>开户银行</th><th>类型</th><th>金额</th><th>交易后余额</th><th>交易对方</th><th>操作人</th><th>备注</th></tr></thead>
@@ -15295,17 +15319,11 @@ const handleBatchAttrsConfirm = () => {
                     { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 120,
                       render: (v: string, r: any) => `${v || ''}${r.branchName ? '（' + r.branchName + '）' : ''}` },
                     { title: '类型', dataIndex: 'type', key: 'type', width: 80,
-                      render: (v: string) => v === 'in'
-                        ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                        : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
+                      render: (v: string, r: any) => renderBankTxnType(v, r) },
                     { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right' as const,
-                      render: (v: number, r: any) => (
-                        <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
-                          {r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}
-                        </Text>
-                      ) },
+                      render: (v: number, r: any) => renderBankTxnAmount(v, r) },
                     { title: '交易后余额', dataIndex: 'balanceAfter', key: 'balanceAfter', width: 110, align: 'right' as const,
-                      render: (v: any) => (v === null || v === undefined || v === '') ? '—' : `¥${Number(v).toFixed(2)}` },
+                      render: (v: any, r: any) => renderBankTxBalance(v, r) },
                     { title: '交易对方', dataIndex: 'counterparty', key: 'counterparty', width: 110, render: (v: string) => v || '—' },
                     { title: '关联单据', dataIndex: 'orderNo', key: 'orderNo', width: 110,
                       render: (v: string, r: any) => {
@@ -22097,9 +22115,10 @@ const handleBatchAttrsConfirm = () => {
             }
             return true;
           });
-          // 汇总随筛选范围联动
-          const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + t.amount, 0);
-          const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + t.amount, 0);
+          // 汇总随筛选范围联动（已作废流水保留可查但不计入收支）
+          const shownTxns = activeBankTxns(filtered);
+          const totalIn = shownTxns.filter(t => t.type === 'in').reduce((s, t) => s + t.amount, 0);
+          const totalOut = shownTxns.filter(t => t.type === 'out').reduce((s, t) => s + t.amount, 0);
 
           // 生成打印/导出HTML（按选中字段）
           const buildHtml = () => {
@@ -22108,7 +22127,7 @@ const handleBatchAttrsConfirm = () => {
             const tdHtml = (t: any) => selFields.map(f => {
               switch (f.key) {
                 case 'time': return `<td>${t.time || '—'}</td>`;
-                case 'type': return `<td>${t.type === 'in' ? '收入' : '支出'}</td>`;
+                case 'type': return `<td>${t.type === 'in' ? '收入' : '支出'}${t.voided ? '（已作废）' : ''}</td>`;
                 case 'amount': return `<td class="${t.type === 'in' ? 'amount-in' : 'amount-out'}">${t.type === 'in' ? '+' : '-'}¥${(Number(t.amount) || 0).toFixed(2)}</td>`;
                 case 'balanceAfter': return `<td>${t.balanceAfter !== null && t.balanceAfter !== undefined && t.balanceAfter !== '' ? `¥${Number(t.balanceAfter).toFixed(2)}` : '—'}</td>`;
                 case 'counterparty': return `<td>${t.counterparty || '—'}</td>`;
@@ -22135,6 +22154,7 @@ td { padding: 5px 8px; border: 1px solid #ddd; text-align: center; }
 tr:nth-child(even) { background: #f5f9ff; }
 .amount-in { color: #3f8600; font-weight: 600; }
 .amount-out { color: #cf1322; font-weight: 600; }
+tr.voided-row td { color: #999; text-decoration: line-through; }
 .footer { text-align: center; margin-top: 12px; font-size: 11px; color: #999; }
 @media print { body { padding: 0; } }
 </style></head><body>
@@ -22149,10 +22169,10 @@ tr:nth-child(even) { background: #f5f9ff; }
   <span class="in">总收入：+¥${totalIn.toFixed(2)}</span>
   <span class="out">总支出：-¥${totalOut.toFixed(2)}</span>
   <span>净额：¥${(totalIn - totalOut).toFixed(2)}</span>
-  <span>共 ${filtered.length} 条记录</span>
+  <span>共 ${shownTxns.length} 条记录${filtered.length > shownTxns.length ? `（另有 ${filtered.length - shownTxns.length} 条已作废）` : ''}</span>
 </div>
 <table><thead><tr>${thHtml}</tr></thead>
-<tbody>${filtered.map(t => `<tr>${tdHtml(t)}</tr>`).join('')}</tbody></table>
+<tbody>${filtered.map(t => `<tr${t.voided ? ' class="voided-row"' : ''}>${tdHtml(t)}</tr>`).join('')}</tbody></table>
 <div class="footer">打印时间：${new Date().toLocaleString('zh-CN')}</div>
 </body></html>`;
           };
@@ -22166,7 +22186,7 @@ tr:nth-child(even) { background: #f5f9ff; }
               selFields.forEach(f => {
                 const label = fieldMap[f.key] || f.label;
                 switch (f.key) {
-                  case 'type': row[label] = t.type === 'in' ? '收入' : '支出'; break;
+                  case 'type': row[label] = (t.type === 'in' ? '收入' : '支出') + (t.voided ? '（已作废）' : ''); break;
                   case 'amount': row[label] = t.amount; break;
                   case 'balanceAfter': row[label] = t.balanceAfter ?? ''; break;
                   case 'person': row[label] = resolveOperatorName(t.person || '') || ''; break;
@@ -22204,6 +22224,7 @@ tr:nth-child(even) { background: #f5f9ff; }
                   <Text style={{ color: '#3f8600', fontWeight: 600 }}>总收入：+¥{totalIn.toFixed(2)}</Text>
                   <Text style={{ color: '#cf1322', fontWeight: 600 }}>总支出：-¥{totalOut.toFixed(2)}</Text>
                   <Text type="secondary">净额：¥{(totalIn - totalOut).toFixed(2)}</Text>
+                  {filtered.length > shownTxns.length && <Text type="secondary" style={{ color: '#999' }}>已作废 {filtered.length - shownTxns.length} 条（不计入合计）</Text>}
                 </Space>
                 <Space size={8}>
                   <Popover
@@ -22256,13 +22277,9 @@ tr:nth-child(even) { background: #f5f9ff; }
                 locale={{ emptyText: <Empty description="暂无收支明细" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
                 columns={wrapBankDetailCols([
                   { title: '时间', dataIndex: 'time', key: 'time', width: 160, align: 'center' as const },
-                  { title: '类型', dataIndex: 'type', key: 'type', width: 80, align: 'center' as const, render: (v: string) => v === 'in'
-                    ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                    : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
-                  { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'center' as const, render: (v: number, r: any) => (
-                    <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>{r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}</Text>
-                  ) },
-                  { title: '交易后余额', dataIndex: 'balanceAfter', key: 'balanceAfter', width: 120, align: 'center' as const, render: (v: any) => (v === null || v === undefined || v === '') ? '—' : `¥${Number(v).toFixed(2)}` },
+                  { title: '类型', dataIndex: 'type', key: 'type', width: 80, align: 'center' as const, render: (v: string, r: any) => renderBankTxnType(v, r) },
+                  { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'center' as const, render: (v: number, r: any) => renderBankTxnAmount(v, r) },
+                  { title: '交易后余额', dataIndex: 'balanceAfter', key: 'balanceAfter', width: 120, align: 'center' as const, render: (v: any, r: any) => renderBankTxBalance(v, r) },
                   { title: '交易对方', dataIndex: 'counterparty', key: 'counterparty', width: 120, align: 'center' as const, render: (v: string) => v || '—' },
                   { title: '关联单据', dataIndex: 'orderNo', key: 'orderNo', width: 120, align: 'center' as const, render: (v: string) => v ? <Text code>{v}</Text> : '—' },
                   { title: '订单编号', dataIndex: 'orderId', key: 'orderId', width: 120, align: 'center' as const, render: (v: string, r: any) => {
@@ -22304,7 +22321,7 @@ tr:nth-child(even) { background: #f5f9ff; }
           const txns = normalizeBankTxns(reconcileTarget);
           const monthTxns = txns.filter((t: any) => {
             const d = dayjs(t.time || t.date);
-            return d.isValid() && d.format('YYYY-MM') === monthStr;
+            return d.isValid() && d.format('YYYY-MM') === monthStr && !t.voided;
           });
           const totalIn = monthTxns.filter((t: any) => t.type === 'in').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
           const totalOut = monthTxns.filter((t: any) => t.type === 'out').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
@@ -22356,9 +22373,10 @@ tr:nth-child(even) { background: #f5f9ff; }
           if (bankFlowFilter) filtered = filtered.filter(t => t.type === bankFlowFilter);
           if (bankFlowAccountFilter) filtered = filtered.filter(t => t.accountName === bankFlowAccountFilter);
 
-          // 汇总
-          const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
-          const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+          // 汇总（已作废流水不计入收支）
+          const shownTxns = activeBankTxns(filtered);
+          const totalIn = shownTxns.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+          const totalOut = shownTxns.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
 
           // 账户选项
           const accountOptions = [
@@ -22374,7 +22392,8 @@ tr:nth-child(even) { background: #f5f9ff; }
                 <span style={{ color: '#3f8600', fontWeight: 600 }}>总收入：+¥{totalIn.toFixed(2)}</span>
                 <span style={{ color: '#cf1322', fontWeight: 600 }}>总支出：-¥{totalOut.toFixed(2)}</span>
                 <span>净额：<b style={{ color: PRIMARY }}>¥{(totalIn - totalOut).toFixed(2)}</b></span>
-                <span>交易笔数：<b>{filtered.length}</b> 笔</span>
+                <span>交易笔数：<b>{shownTxns.length}</b> 笔</span>
+                {filtered.length > shownTxns.length && <span style={{ color: '#999' }}>已作废：<b>{filtered.length - shownTxns.length}</b> 笔（不计入合计）</span>}
               </div>
               {/* 筛选区 */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
@@ -22410,17 +22429,11 @@ tr:nth-child(even) { background: #f5f9ff; }
                   { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 120,
                     render: (v: string, r: any) => `${v || ''}${r.branchName ? '（' + r.branchName + '）' : ''}` },
                   { title: '类型', dataIndex: 'type', key: 'type', width: 80,
-                    render: (v: string) => v === 'in'
-                      ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                      : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
+                    render: (v: string, r: any) => renderBankTxnType(v, r) },
                   { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right' as const,
-                    render: (v: number, r: any) => (
-                      <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
-                        {r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}
-                      </Text>
-                    ) },
+                    render: (v: number, r: any) => renderBankTxnAmount(v, r) },
                   { title: '交易后余额', dataIndex: 'balanceAfter', key: 'balanceAfter', width: 110, align: 'right' as const,
-                    render: (v: any) => (v === null || v === undefined || v === '') ? '—' : `¥${Number(v).toFixed(2)}` },
+                    render: (v: any, r: any) => renderBankTxBalance(v, r) },
                   { title: '交易对方', dataIndex: 'counterparty', key: 'counterparty', width: 110,
                     render: (v: string) => v || '—' },
                   { title: '关联单据', dataIndex: 'orderNo', key: 'orderNo', width: 110,

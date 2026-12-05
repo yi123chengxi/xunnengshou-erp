@@ -18,7 +18,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { escapeHtml } from '../utils/printSafe';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
-import { removeBankTransaction, hasBankAccount } from '../utils/accountingBridge';
+import { voidBankTransaction, hasBankAccount } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
@@ -633,39 +633,39 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     return () => window.removeEventListener('ledger-period-saved', refresh);
   }, []);
 
-  // 回滚凭证对应的银行账户明细（按备注+金额+方向删除流水并回滚余额）
-  // 定位口径与写入时一致：账户唯一键 key 优先，户名兜底（同户名多账户时只按户名会命中错误账户而静默漏删）
-  const rollbackBankTransactions = (r: BookRecord): { removed: number; missed: number } => {
-    const removed = { removed: 0, missed: 0 };
+  // 作废凭证对应的银行账户明细（保留流水行只打 voided 标记，并回滚余额；展示侧划灰字）
+  // 定位口径与写入时一致：账户唯一键 key 优先，户名兜底（同户名多账户时只按户名会命中错误账户而静默漏作废）
+  const voidBankTransactions = (r: BookRecord): { voided: number; missed: number } => {
+    const res = { voided: 0, missed: 0 };
     const owner = getDataOwner();
     const amt = Math.abs(Number(r.amount) || 0);
-    if (!owner || amt <= 0) return removed;
+    if (!owner || amt <= 0) return res;
     const txRemark = r.reversalOf ? `冲红-${r.reversalOf}（凭证${r.voucherNo}）` : `日常记账-${r.category}${r.counterparty ? `-${r.counterparty}` : ''}（凭证${r.voucherNo}）`;
     const one = (accountName: string, accountKey: string | undefined, type: 'in' | 'out') => {
       if (!accountName && !accountKey) return;
-      // 账户不在银行账户列表（本人垫付的支付宝/收款码等）：本来就没写过流水，不算回滚失败
+      // 账户不在银行账户列表（本人垫付的支付宝/收款码等）：本来就没写过流水，不算作废失败
       if (!hasBankAccount(owner, accountName || '', accountKey)) return;
-      if (removeBankTransaction(owner, accountName || '', type, amt, txRemark, accountKey)) removed.removed++; else removed.missed++;
+      if (voidBankTransaction(owner, accountName || '', type, amt, txRemark, accountKey)) res.voided++; else res.missed++;
     };
-    // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均回滚
+    // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均作废
     one(r.recvAccount || '', r.recvAccountKey, 'in');
     one(r.payAccount || '', r.payAccountKey, 'out');
-    return removed;
+    return res;
   };
 
   // 作废记录：同步作废银行账户中对应明细
   const handleVoid = (r: BookRecord) => {
     const updated = records.map(rec => rec.key === r.key ? { ...rec, isVoided: true } : rec);
     save(updated);
-    const res = rollbackBankTransactions(r);
+    const res = voidBankTransactions(r);
     if (res.missed > 0) {
-      message.warning(`凭证 ${r.voucherNo || r.key} 已作废，但未在银行账户中找到对应明细，请核对该账户流水是否需手动删除`);
+      message.warning(`凭证 ${r.voucherNo || r.key} 已作废，但未在银行账户中找到对应明细，请核对该账户流水`);
     } else {
-      message.success(`凭证 ${r.voucherNo || r.key} 已作废${res.removed > 0 ? '，对应银行明细已同步作废' : ''}`);
+      message.success(`凭证 ${r.voucherNo || r.key} 已作废${res.voided > 0 ? '，对应银行明细已标记作废（保留可查）' : ''}`);
     }
   };
 
-  // 历史遗留自愈：修旧版本“只按户名定位账户”导致的作废后流水漏删（每次挂载只跑一次，幂等）
+  // 历史遗留自愈：修旧版本“只按户名定位账户”导致的作废后流水漏标（每次挂载只跑一次，幂等）
   const healedVoidRef = useRef(false);
   useEffect(() => {
     if (healedVoidRef.current || !records.length) return;
@@ -674,8 +674,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       const pending = records.filter(r => r.isVoided && !r.autoSourceKey && !closedMonths.includes((r.bookDate || '').substring(0, 7)));
       if (!pending.length) return;
       let fixed = 0;
-      pending.forEach(r => { fixed += rollbackBankTransactions(r).removed; });
-      if (fixed > 0) message.info(`已自动清理 ${fixed} 条作废凭证遗留的银行明细`);
+      pending.forEach(r => { fixed += voidBankTransactions(r).voided; });
+      if (fixed > 0) message.info(`已自动补标 ${fixed} 条作废凭证遗留的银行明细`);
     } catch { /* ignore */ }
   }, [records, closedMonths]);
 

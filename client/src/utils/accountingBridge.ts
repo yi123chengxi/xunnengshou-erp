@@ -207,10 +207,11 @@ export const pushBankTransaction = (
 };
 
 /**
- * 删除指定账户中匹配备注+金额+方向的最近一条明细并回退余额（撤回/作废场景）
+ * 作废指定账户中匹配备注+金额+方向的最近一条未作废明细（保留行仅打标记，同时回退余额）
  * 候选账户：key 命中优先，再按户名补充（历史记录无 key 且同户名多账户时，取真正含该流水的那个）
+ * balance 是账户上的存储字段而非由流水实时求和，所以作废仍须回滚余额，各统计出口另行排除 voided 行
  */
-export const removeBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, accountKey?: string): boolean => {
+export const voidBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, accountKey?: string): boolean => {
   const amt = Math.abs(Number(amount) || 0);
   if (amt <= 0) return false;
   const baKey = `pageData_finance_bank-account_${owner}`;
@@ -231,8 +232,11 @@ export const removeBankTransaction = (owner: string, accountName: string, type: 
   for (const i of cand) {
     const txs: any[] = bas[i].transactions || [];
     for (let j = txs.length - 1; j >= 0; j--) {
-      if (txs[j].type === type && Math.abs(Number(txs[j].amount) || 0) === amt && (txs[j].remark || '') === remark) {
-        txs.splice(j, 1);
+      const t: any = txs[j];
+      if (t?.voided) continue;
+      if (t?.type === type && Math.abs(Number(t.amount) || 0) === amt && (t.remark || '') === remark) {
+        t.voided = true;
+        t.voidedAt = new Date().toISOString();
         bas[i].transactions = txs;
         bas[i].balance = type === 'in' ? (Number(bas[i].balance) || 0) - amt : (Number(bas[i].balance) || 0) + amt;
         saveJson(baKey, bas);
