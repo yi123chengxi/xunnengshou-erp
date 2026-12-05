@@ -33,12 +33,10 @@ import {
   RocketOutlined,
   ShoppingOutlined,
   WechatOutlined,
-  RollbackOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
-import { isPrevUi, switchUiChannel, BUILD_ID } from '../utils/uiVersion';
 import KeepAliveOutlet from '../components/KeepAliveOutlet';
 import PageLoading from '../components/PageLoading';
 import RouteLoadBoundary from '../components/RouteLoadBoundary';
@@ -989,25 +987,6 @@ const MainLayout: React.FC = () => {
       case 'enterpriseCert':
         setEnterpriseCertVisible(true);
         break;
-      case 'uiVersion':
-        if (isPrevUi()) {
-          Modal.confirm({
-            title: '返回新版',
-            content: '将重新加载并切回最新版系统界面。',
-            okText: '返回新版',
-            cancelText: '取消',
-            onOk: () => switchUiChannel('current'),
-          });
-        } else {
-          Modal.confirm({
-            title: '返回旧版',
-            content: '若系统更新后遇到问题，可先返回旧版继续正式使用。返回后本浏览器将保持上一代界面，直到您手动返回新版；新旧版数据互通，不会丢失。',
-            okText: '返回旧版',
-            cancelText: '取消',
-            onOk: () => switchUiChannel('prev'),
-          });
-        }
-        break;
         case 'logout':
         Modal.confirm({
           title: '确认退出',
@@ -1040,8 +1019,6 @@ const MainLayout: React.FC = () => {
     { key: 'serviceOrders', icon: <ShoppingCartOutlined />, label: '服务订单' },
     { key: 'enterpriseCert', icon: <SafetyCertificateOutlined />, label: '企业认证' },
     { key: 'settings', icon: <SettingOutlined />, label: '系统设置' },
-    // 旧版回退通道：更新后有问题时租户自助切回上一代前端继续正式使用
-    { key: 'uiVersion', icon: <RollbackOutlined />, label: isPrevUi() ? '返回新版' : '返回旧版' },
     { type: 'divider' },
     { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
   ];
@@ -1827,17 +1804,6 @@ const MainLayout: React.FC = () => {
             </Dropdown>
           </div>
         </Header>
-
-        {/* 旧版回退通道横幅：提示当前处于上一代界面并提供一键返回新版 */}
-        {isPrevUi() && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ borderRadius: 0 }}
-            message={`当前处于旧版（构建号 ${BUILD_ID}）。数据与新版互通不受影响；确认问题修复后请尽快返回新版。`}
-            action={<Button size="small" type="primary" onClick={() => switchUiChannel('current')}>返回新版</Button>}
-          />
-        )}
 
         {/* 通知抽屉 */}
         <Drawer

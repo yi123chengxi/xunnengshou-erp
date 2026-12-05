@@ -134,18 +134,13 @@ const ReturnRegisterModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    setReturnNo('');
-    void generateDocNo('RT')
-      .then(value => { if (!cancelled) setReturnNo(value); })
-      .catch(() => { if (!cancelled) message.error('服务器未返回退货单号，请检查网络后重试'); });
+    setReturnNo(generateDocNo('RT'));
     setDate(dayjs());
     setCounterparty('');
     setLinked('');
     setReason('');
     setItems([emptyRow()]);
     setCheckedRows(new Set());
-    return () => { cancelled = true; };
   }, [open]);
 
   const updateItem = (idx: number, patch: Partial<ReturnRegisterItem>) => {

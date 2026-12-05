@@ -46,8 +46,6 @@ import cooperationRoutes from './routes/cooperation.routes';
 import customerDataRoutes from './routes/customerData.routes';
 import warehouseRoutes from './routes/warehouse.routes';
 import businessRecordRoutes from './routes/businessRecords.routes';
-import financeWorkflowRoutes from './routes/financeWorkflow.routes';
-import ledgerRoutes from './routes/ledger.routes';
 import { migrateLegacyMarketKey } from './services/market-listings';
 import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
@@ -81,19 +79,6 @@ app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 // 打印客户端更新源：latest.yml + 安装包（electron-updater generic provider，客户端登录后按 serverUrl/downloads/ 检查更新）
 app.use('/downloads', express.static(path.join(__dirname, '../downloads')));
 
-// 业务真表与兼容同步接口禁止条件缓存。即使客户端仍带 If-None-Match，
-// 也不能让 Express 返回 304 和旧 JSON；否则订单增量游标会永远停在旧版本。
-app.use(['/api/bizdata', '/api/sync'], (req, res, next) => {
-  if (req.method === 'GET') {
-    delete req.headers['if-none-match'];
-    delete req.headers['if-modified-since'];
-  }
-  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  next();
-});
-
 // API路由（先挂限流，再挂业务路由）
 app.use('/api/auth/login', rateLimit({ name: 'auth-login', windowMs: 5 * 60_000, max: 30, message: '登录尝试过于频繁，请稍后再试' }));
 app.use('/api/auth', rateLimit({ name: 'auth', windowMs: 60_000, max: 120 }));
@@ -120,10 +105,6 @@ app.use('/api/warehouse', rateLimit({ name: 'warehouse', windowMs: 60_000, max: 
 app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900, message: '商品、订单或账单数据请求过于频繁，请稍后再试' }));
 app.use('/api/records', rateLimit({ name: 'records', windowMs: 60_000, max: 1800, message: '记录同步请求过于频繁，请稍后再试' }));
 app.use('/api/analytics', rateLimit({ name: 'analytics', windowMs: 60_000, max: 600, message: '统计请求过于频繁，请稍后再试' }));
-// 财务审批工作流权威真表（收付申请/报销/提现充值五组键）：快照读 + 授权写入
-app.use('/api/finance-workflow', rateLimit({ name: 'finance-workflow', windowMs: 60_000, max: 600, message: '财务工作流请求过于频繁，请稍后再试' }));
-// 总账科目汇总服务端计算：只读接口
-app.use('/api/ledger', rateLimit({ name: 'ledger', windowMs: 60_000, max: 300, message: '科目汇总请求过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/wx', wxRoutes);
@@ -166,8 +147,6 @@ app.use('/api/cooperation', cooperationRoutes);
 app.use('/api/customer', customerDataRoutes);
 app.use('/api/warehouse', warehouseRoutes);
 app.use('/api/bizdata', businessRecordRoutes);
-app.use('/api/finance-workflow', financeWorkflowRoutes);
-app.use('/api/ledger', ledgerRoutes);
 app.use('/api/records', genericRecordRoutes);
 
 // 健康检查

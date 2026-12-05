@@ -15,8 +15,7 @@ import { verifyJWT, JWTPayload } from './auth.routes';
 import { readSyncUser } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { createJob, getJob } from '../ws/print-job-store';
-import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob, sendPrintClientPopup } from '../ws/print-ws';
-import { getTenantIdentity } from '../services/tenantIdentity';
+import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob } from '../ws/print-ws';
 
 const router = Router();
 
@@ -331,41 +330,6 @@ router.get('/printers', (req: Request, res: Response) => {
     code: 0,
     data: { printers, clientCount: getTenantClientCount(user.username) },
   });
-});
-
-/**
- * POST /api/print/notify
- * 向目标账号的在线打印客户端推送弹窗提醒（充值审批/收付待办）。
- * 租户隔离：请求者与目标必须同属一个公司主体；目标无在线客户端时回退推给其主账号的客户端。
- */
-router.post('/notify', async (req: Request, res: Response) => {
-  const user = (req as any).user as JWTPayload;
-  const target = String(req.body?.targetUsername || '').trim();
-  const payload = req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
-  if (!target) {
-    res.status(400).json({ code: 400, message: '缺少目标用户' });
-    return;
-  }
-  // 弹窗内容上限（含充值二维码图片 base64），防超大负载堵死 WS
-  const raw = JSON.stringify(payload);
-  if (raw.length > 800 * 1024) {
-    res.status(413).json({ code: 413, message: '提醒内容过大' });
-    return;
-  }
-  const ownerOf = (id: any, u: string) => (id && id.isSubAccount ? String(id.parentAccount || u) : u);
-  const [actorId, targetId] = await Promise.all([getTenantIdentity(user.username), getTenantIdentity(target)]);
-  if (ownerOf(actorId, user.username) !== ownerOf(targetId, target)) {
-    res.status(403).json({ code: 403, message: '不能向其他租户的用户发送提醒' });
-    return;
-  }
-  const full = { ...payload, _from: user.username };
-  let delivered = sendPrintClientPopup(target, full);
-  // 目标账号客户端不在线：回退到其公司主账号的客户端（同一财务电脑上常用主账号登录）
-  if (!delivered) {
-    const owner = ownerOf(targetId, target);
-    if (owner !== target) delivered = sendPrintClientPopup(owner, full);
-  }
-  res.json({ code: 0, delivered });
 });
 
 export default router;

@@ -32,7 +32,8 @@ const GENERIC_PREFIXES = [
   'customerReceipts_',
   'supplier_payments_',
   'bank_reconciliation_',
-  // reimbursement_ 三键已迁 /api/finance-workflow/* 服务端权威真表，差分上传由 financeWorkflowApi 接管
+  'reimbursement_payments_',
+  'reimbursement_',
   'inventory_check_',
   'inventory_outbound_',
   'purchase_receiving_',

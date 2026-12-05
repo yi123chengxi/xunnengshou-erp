@@ -58,14 +58,13 @@ let tokA = '', tokASub = '', tokB = '', tokC = '', tokDev = '';
 
 // HTTP 助手：用 node:http + agent:false + Connection:close，每请求即关连接，
 // 避免 fetch/undici 的 keep-alive 连接池挂留句柄阻止测试进程自然退出。
-function call(method: string, path: string, opts: { token?: string; body?: any; headers?: Record<string, string> } = {}): Promise<{ status: number; json: any; text: string; headers: { get: (k: string) => string } }> {
+function call(method: string, path: string, opts: { token?: string; body?: any } = {}): Promise<{ status: number; json: any; text: string; headers: { get: (k: string) => string } }> {
   return new Promise((resolve, reject) => {
     const u = new URL(base + path);
     const bodyStr = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
     const headers: Record<string, string> = { Connection: 'close' };
     if (bodyStr !== undefined) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = String(Buffer.byteLength(bodyStr)); }
     if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
-    Object.assign(headers, opts.headers || {});
     const req = http.request({ hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}`, method, headers, agent: false }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c));
@@ -169,127 +168,6 @@ test('analytics summary requires authentication and isolates tenant data', async
     (other.json?.data?.summary || []).some((row: any) => row.supplierName === '分析测试供应商'),
     false,
   );
-});
-
-test('customer credit analytics uses authoritative credit, receipts and occupied orders', async () => {
-  const name = '统一额度测试客户';
-  const customer = await POST('/api/customer/push', {
-    customers: { owner: A, rows: [{ id: 'credit-customer-a', name, credit: 60000 }] },
-    paySummary: {
-      owner: A,
-      rows: [{
-        key: name,
-        name,
-        purchaseTotal: 500000,
-        receivedTotal: 353800,
-        receivedCount: 1,
-        updatedAt: new Date().toISOString(),
-      }],
-    },
-  }, tokA);
-  assert.equal(customer.status, 200, JSON.stringify(customer.json));
-
-  const order = await POST('/api/bizdata/orders/sync', {
-    owner: A,
-    updatedAt: Date.now(),
-    upserts: [{
-      key: 'credit-order-a',
-      id: 'MC-credit-a',
-      customerName: name,
-      orderStatus: '部分付款',
-      payMethod: '余额支付',
-      productAmount: 1011,
-      auditStatus: '',
-    }],
-    deletes: [],
-  }, tokA);
-  assert.equal(order.status, 200, JSON.stringify(order.json));
-
-  const credit = await GET(`/api/analytics/customer-credit?name=${encodeURIComponent(name)}`, tokA);
-  assert.equal(credit.status, 200, JSON.stringify(credit.json));
-  assert.equal(credit.json?.data?.remainingCredit, 57527);
-  assert.equal(credit.json?.data?.orderOccupied, 1011);
-});
-
-test('server allocates unique order numbers for concurrent order creation', async () => {
-  const [first, second] = await Promise.all([
-    POST('/api/bizdata/orders/create', {
-      owner: A,
-      record: { customerName: '并发订单客户', orderStatus: '待付款', productAmount: 10 },
-    }, tokA),
-    POST('/api/bizdata/orders/create', {
-      owner: A,
-      record: { customerName: '并发订单客户', orderStatus: '待付款', productAmount: 20 },
-    }, tokA),
-  ]);
-  assert.equal(first.status, 200, JSON.stringify(first.json));
-  assert.equal(second.status, 200, JSON.stringify(second.json));
-  const firstNo = String(first.json?.data?.orderNo || '');
-  const secondNo = String(second.json?.data?.orderNo || '');
-  assert.match(firstNo, /^MC\d{6,}$/);
-  assert.match(secondNo, /^MC\d{6,}$/);
-  assert.notEqual(firstNo, secondNo);
-  assert.equal(first.json?.data?.record?.id, firstNo);
-  assert.equal(second.json?.data?.record?.id, secondNo);
-
-  const snapshot = await GET(`/api/bizdata/orders/snapshot?owner=${encodeURIComponent(A)}&limit=20&offset=0`, tokA);
-  assert.equal(snapshot.status, 200, JSON.stringify(snapshot.json));
-  const firstPageIds = (snapshot.json?.data?.list || []).map((row: any) => String(row.id || row.key || ''));
-  assert.ok(firstPageIds.slice(0, 2).includes(firstNo));
-  assert.ok(firstPageIds.slice(0, 2).includes(secondNo));
-});
-
-test('balance-paid order cannot remain in pending status', async () => {
-  const created = await POST('/api/bizdata/orders/create', {
-    owner: A,
-    record: {
-      customerName: '余额支付状态客户',
-      orderStatus: '待付款',
-      payMethod: '余额支付',
-      productAmount: 100,
-      freight: 0,
-      paidAmount: 100,
-      payTime: '2026-12-03 13:31:41',
-      orderLog: JSON.stringify([{ action: '创建订单' }, { action: '确认收款' }]),
-    },
-  }, tokA);
-  assert.equal(created.status, 200, JSON.stringify(created.json));
-  assert.equal(created.json?.data?.record?.orderStatus, '已付款');
-
-  const snapshot = await GET(`/api/bizdata/orders/snapshot?owner=${encodeURIComponent(A)}&limit=20&offset=0`, tokA);
-  const row = (snapshot.json?.data?.list || []).find((candidate: any) => candidate.id === created.json?.data?.orderNo);
-  assert.equal(row?.orderStatus, '已付款');
-});
-
-test('order snapshot ignores conditional cache headers and always returns fresh JSON', async () => {
-  const path = `/api/bizdata/orders/snapshot?owner=${encodeURIComponent(A)}&since=0&limit=20&offset=0`;
-  const first = await GET(path, tokA);
-  assert.equal(first.status, 200, JSON.stringify(first.json));
-  const etag = first.headers.get('etag');
-  assert.ok(etag);
-  const conditional = await call('GET', path, {
-    token: tokA,
-    headers: { 'If-None-Match': etag },
-  });
-  assert.equal(conditional.status, 200);
-  assert.match(conditional.headers.get('cache-control'), /no-store/);
-  assert.ok(Array.isArray(conditional.json?.data?.list));
-});
-
-test('server reserves unique sequential numbers for other business documents', async () => {
-  const [first, second] = await Promise.all([
-    POST('/api/bizdata/sequences/reserve', {
-      owner: A, namespace: 'inventory-rk', count: 1, minLast: 0,
-    }, tokA),
-    POST('/api/bizdata/sequences/reserve', {
-      owner: A, namespace: 'inventory-rk', count: 1, minLast: 0,
-    }, tokA),
-  ]);
-  assert.equal(first.status, 200, JSON.stringify(first.json));
-  assert.equal(second.status, 200, JSON.stringify(second.json));
-  const values = [first.json?.data?.values?.[0], second.json?.data?.values?.[0]].sort((a, b) => a - b);
-  assert.equal(values[0], 1);
-  assert.equal(values[1], 2);
 });
 
 test('cooperation integrity blocks one-sided mirrors and repairs unverified active relationships', async () => {

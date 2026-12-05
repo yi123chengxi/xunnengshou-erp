@@ -186,8 +186,8 @@ export const pushBankTransaction = (
   return true;
 };
 
-/** 作废指定账户中匹配备注+金额+方向的最近一条明细：明细保留仅打 voided 标记并回退余额（作废场景） */
-export const voidBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string): boolean => {
+/** 删除指定账户中匹配备注+金额+方向的最近一条明细并回退余额（撤回场景） */
+export const removeBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string): boolean => {
   const amt = Math.abs(Number(amount) || 0);
   const baKey = `pageData_finance_bank-account_${owner}`;
   const bas = loadJson(baKey);
@@ -195,9 +195,8 @@ export const voidBankTransaction = (owner: string, accountName: string, type: 'i
   if (i < 0) return false;
   const txs: any[] = bas[i].transactions || [];
   for (let j = txs.length - 1; j >= 0; j--) {
-    if (!txs[j].voided && txs[j].type === type && Math.abs(Number(txs[j].amount) || 0) === amt && (txs[j].remark || '') === remark) {
-      txs[j].voided = true;
-      txs[j].voidedAt = new Date().toISOString();
+    if (txs[j].type === type && Math.abs(Number(txs[j].amount) || 0) === amt && (txs[j].remark || '') === remark) {
+      txs.splice(j, 1);
       bas[i].transactions = txs;
       bas[i].balance = type === 'in' ? (Number(bas[i].balance) || 0) - amt : (Number(bas[i].balance) || 0) + amt;
       saveJson(baKey, bas);

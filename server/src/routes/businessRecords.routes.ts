@@ -9,7 +9,6 @@ import {
   deleteBusinessRecordsBulk,
   getBusinessRecord,
   countBusinessRecords,
-  reserveBusinessDocumentSequence,
 } from '../database/business-record-store';
 import {
   businessRecordSnapshot,
@@ -18,7 +17,6 @@ import {
   normalizeBusinessRows,
   recordReferencesRoot,
   businessRecordBelongsToActor,
-  createBusinessOrder,
   reorderBusinessRecords,
   reserveBusinessRecordVersion,
 } from '../services/business-records';
@@ -83,11 +81,6 @@ async function canWriteTarget(
 /** GET /api/bizdata/:kind/snapshot?owner=&limit=&offset= */
 router.get('/:kind/snapshot', async (req: Request, res: Response) => {
   try {
-    // 商品/订单/账单是实时权威数据，禁止浏览器、代理或 CDN 把旧快照作为 304 继续复用。
-    // 否则一端刚保存后，另一端可能持续拿到旧 ETag 对应的缓存副本，直到整页刷新才更新。
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
     const kind = kindOf(req);
     if (!kind) { res.status(404).json({ code: 404, message: '未知业务数据类型' }); return; }
     const actor = actorOf(req);
@@ -113,64 +106,6 @@ router.get('/:kind/snapshot', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error(`[bizdata] ${req.params.kind} snapshot error:`, err?.message || err);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
-  }
-});
-
-/** POST /api/bizdata/orders/create：服务端原子分配 MC 编号并创建订单。 */
-router.post('/orders/create', async (req: Request, res: Response) => {
-  try {
-    const actor = actorOf(req);
-    const actorOwner = await marketOwnerOf(actor);
-    if (!actorOwner) {
-      res.status(401).json({ code: 401, message: '未认证' });
-      return;
-    }
-    const requestedOwner = String(req.body?.owner || actorOwner);
-    const targetOwner = await marketOwnerOf(requestedOwner);
-    if (roleOf(req) !== 'dev' && targetOwner !== actorOwner) {
-      res.status(403).json({ code: 403, message: '只能在当前租户创建订单' });
-      return;
-    }
-    await ensureBusinessRecordsMigrated('orders', targetOwner);
-    const created = await createBusinessOrder(targetOwner, req.body?.record);
-    const legacyKey = `${LEGACY_KEYS.orders}${targetOwner}`;
-    try {
-      touchMetaCache(legacyKey, created.updatedAt);
-      notifyDatasetUpdated([targetOwner], legacyKey);
-    } catch { /* 记录轮询兜底 */ }
-    res.json({ code: 200, data: created });
-  } catch (err: any) {
-    const status = Number(err?.status) || 500;
-    console.error('[bizdata] orders create error:', err?.message || err);
-    res.status(status).json({ code: status, message: status === 500 ? '订单创建失败' : err.message });
-  }
-});
-
-/** POST /api/bizdata/sequences/reserve：为租户业务单据原子预留连续序号。 */
-router.post('/sequences/reserve', async (req: Request, res: Response) => {
-  try {
-    const actorOwner = await marketOwnerOf(actorOf(req));
-    if (!actorOwner) {
-      res.status(401).json({ code: 401, message: '未认证' });
-      return;
-    }
-    const requestedOwner = String(req.body?.owner || actorOwner);
-    const targetOwner = await marketOwnerOf(requestedOwner);
-    if (roleOf(req) !== 'dev' && targetOwner !== actorOwner) {
-      res.status(403).json({ code: 403, message: '只能为当前租户分配单据编号' });
-      return;
-    }
-    const values = await reserveBusinessDocumentSequence(
-      targetOwner,
-      String(req.body?.namespace || ''),
-      Number(req.body?.count) || 1,
-      Number(req.body?.minLast) || 0,
-    );
-    res.json({ code: 200, data: { values } });
-  } catch (err: any) {
-    const status = Number(err?.status) || 400;
-    console.error('[bizdata] sequence reserve error:', err?.message || err);
-    res.status(status).json({ code: status, message: err?.message || '单据编号分配失败' });
   }
 });
 

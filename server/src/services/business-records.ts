@@ -15,7 +15,6 @@ import {
   deleteBusinessRecordsBulk,
   getBusinessRecord,
   setBusinessRecordOrder,
-  allocateOrderSequence,
 } from '../database/business-record-store';
 import { filterLedgerRows } from './deleteLedger';
 
@@ -74,27 +73,7 @@ export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Ar
   for (const original of Array.isArray(rows) ? rows : []) {
     if (!original || typeof original !== 'object') continue;
     const key = recordKeyOf(kind, original);
-    let record = key ? original : { ...original, key: autoRecordKey(kind, original) };
-    if (kind === 'orders') {
-      const payMethod = String(record.payMethod || '');
-      const tags = `${String(record.orderTag || '')},${String(record.orderTags || '')}`;
-      const isBalancePay = payMethod === '余额支付' || tags.includes('余额支付');
-      const status = String(record.orderStatus || '');
-      const total = (Number(record.productAmount) || 0) + (Number(record.freight) || 0);
-      const paid = Number(record.paidAmount) || 0;
-      const hasReceipt = Boolean(record.payTime || record.payConfirmed)
-        || String(record.orderLog || '').includes('确认收款');
-      // 收款是业务事实，状态是它的派生结果。成熟 ERP 不会允许“已收满但仍待付款”的订单长期存在；
-      // 这里仅纠正待付款/部分付款，不覆盖已发货、已完成、已取消等后续人工流程状态。
-      if (isBalancePay && (status === '待付款' || status === '部分付款')
-        && total > 0 && paid + 0.01 >= total && hasReceipt) {
-        record = {
-          ...record,
-          orderStatus: '已付款',
-          payTime: record.payTime || new Date().toLocaleString('zh-CN'),
-        };
-      }
-    }
+    const record = key ? original : { ...original, key: autoRecordKey(kind, original) };
     const actualKey = key || String(record.key || '');
     if (actualKey) byKey.set(actualKey, { key: actualKey, record });
   }
@@ -189,74 +168,15 @@ export function reserveBusinessRecordVersion(
   });
 }
 
-/** 服务端创建订单并分配不可重复的 MC 编号。 */
-export async function createBusinessOrder(owner: string, input: any) {
-  if (!owner || !input || typeof input !== 'object' || Array.isArray(input)) {
-    throw Object.assign(new Error('订单内容无效'), { status: 400 });
-  }
-  const normalized = normalizeBusinessRows('orders', [input])[0];
-  if (!normalized) throw Object.assign(new Error('订单内容无效'), { status: 400 });
-  const normalizedInput = normalized.record;
-  let maxExisting = 0;
-  let minSortOrder: number | null = null;
-  let offset = 0;
-  while (true) {
-    const rows = await listBusinessRecords('orders', owner, {
-      includeDeleted: true,
-      limit: 20000,
-      offset,
-    });
-    for (const row of rows) {
-      const sortOrder = Number(row.sort_order);
-      if (Number.isFinite(sortOrder)) {
-        minSortOrder = minSortOrder === null ? sortOrder : Math.min(minSortOrder, sortOrder);
-      }
-      const candidates = [row.rec_key];
-      try {
-        const rec = JSON.parse(row.record_json);
-        candidates.push(rec?.id, rec?.key);
-      } catch { /* ignore bad historical row */ }
-      candidates.forEach(value => {
-        const match = /^MC(\d+)/i.exec(String(value || '').trim());
-        if (match) maxExisting = Math.max(maxExisting, Number(match[1]) || 0);
-      });
-    }
-    if (rows.length < 20000) break;
-    offset += rows.length;
-  }
-  const sequence = await allocateOrderSequence(owner, maxExisting + 1);
-  const orderNo = `MC${String(sequence).padStart(6, '0')}`;
-  const updatedAt = await reserveBusinessRecordVersion('orders', owner, 1, Date.now());
-  const record = {
-    ...normalizedInput,
-    key: orderNo,
-    id: orderNo,
-    orderNo,
-    updatedAtTs: updatedAt,
-  };
-  await upsertBusinessRecordsBulk('orders', owner, [{
-    recKey: orderNo,
-    recordJson: JSON.stringify(record),
-    updatedAt,
-    // 订单列表按 sort_order 升序。新订单必须排到第一页顶部；历史实现写入毫秒时间戳，
-    // 会让新订单同步一次后被排到列表末尾，表现为“新增后刷新才偶尔看到”。
-    sortOrder: minSortOrder === null ? -1 : minSortOrder - 1,
-  }]);
-  return { orderNo, record, updatedAt };
-}
-
-function rowsToRecords(kind: BusinessRecordKind, rows: Array<{ rec_key?: string; record_json: string }>): any[] {
+function rowsToRecords(rows: Array<{ record_json: string }>): any[] {
   const out: any[] = [];
   for (const row of rows) {
     try {
       const record = JSON.parse(row.record_json);
-      if (record && typeof record === 'object') {
-        if (!record.key && row.rec_key) record.key = row.rec_key;
-        out.push(record);
-      }
+      if (record && typeof record === 'object') out.push(record);
     } catch { /* 坏行不阻断整表 */ }
   }
-  return normalizeBusinessRows(kind, out).map(row => row.record);
+  return out;
 }
 
 export async function businessRecordSnapshot(
@@ -273,7 +193,7 @@ export async function businessRecordSnapshot(
     latestBusinessRecordVersion(kind, owner),
   ]);
   return {
-    list: rowsToRecords(kind, rows),
+    list: rowsToRecords(rows),
     total,
     updatedAt,
     hasMore: offset + rows.length < total,
@@ -304,7 +224,7 @@ export async function businessRecordChanges(
   ]);
   const activeRows = rows.filter(row => !row.deleted);
   return {
-    list: rowsToRecords(kind, activeRows),
+    list: rowsToRecords(activeRows),
     deletes: rows.filter(row => row.deleted).map(row => String(row.rec_key)),
     sortOrders: Object.fromEntries(
       activeRows.map(row => [row.rec_key, Number(row.sort_order) || 0]),
@@ -331,7 +251,7 @@ async function allBusinessRecordRows(kind: BusinessRecordKind, owner: string): P
 
 export async function allBusinessRecordList(kind: BusinessRecordKind, owner: string): Promise<any[]> {
   await ensureBusinessRecordsMigrated(kind, owner);
-  return rowsToRecords(kind, await allBusinessRecordRows(kind, owner));
+  return rowsToRecords(await allBusinessRecordRows(kind, owner));
 }
 
 export async function businessRecordVersion(kind: BusinessRecordKind, owner: string): Promise<number> {

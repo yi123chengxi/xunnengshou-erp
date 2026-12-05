@@ -26,7 +26,6 @@ import {
   flushBusinessRecordUpload,
   flushBusinessRecordUploadAsync,
   hydrateBusinessRecord,
-  authorizeBusinessRecordDeletion,
 } from './businessRecordApi';
 import {
   isGenericRecordKey,
@@ -43,10 +42,10 @@ export { declareShrink } from './shrinkRegistry';
 // （customer_pay_summary_ 已迁服务端权威真表 /api/customer/*，行级 updatedAt 防陈旧，见 EXCLUDE_PREFIXES）
 const SYNC_PREFIXES = [
   // ==== 原有业务数据 ====（molds_ 已迁服务端权威真表 /api/molds/*，退出全局键同步，本地仅 IndexedDB 只读缓存）
-  'pageData_', 'custom_', 'warehouses_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'shop_info_', 'shop_profit_', 'month_end_check_', 'dev_', 'hr_', 'newstyle_', 'brandauth_', 'published_credit_', 'notification_settings_', 'print_template_', 'price_strategy_', 'user_notice_', 'invoice_record_', 'invoice_apply_requests_', 'purchaser_bills_', 'recon_db_', 'roles_', 'preset_role_overrides_', 'role_permsettings_', 'preset_acct_deny_rev_', 'user_perm_overrides_', 'supplier_payments_', 'customerReceipts_', 'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_', 'sales_outbound_',
+  'pageData_', 'custom_', 'warehouses_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'shop_info_', 'shop_profit_', 'month_end_check_', 'withdrawal_record_', 'dev_', 'hr_', 'newstyle_', 'brandauth_', 'published_credit_', 'payment_requests_', 'payment_request_managers_', 'notification_settings_', 'print_template_', 'price_strategy_', 'user_notice_', 'invoice_record_', 'invoice_apply_requests_', 'purchaser_bills_', 'recon_db_', 'roles_', 'preset_role_overrides_', 'role_permsettings_', 'preset_acct_deny_rev_', 'user_perm_overrides_', 'supplier_payments_', 'customerReceipts_', 'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_', 'sales_outbound_',
   'basic_data_product_recycle_bin_',
   // ==== 财务/账务（此前仅存本机，换电脑即丢）====
-  // reimbursement_ 三键已迁 /api/finance-workflow/* 服务端权威真表，退出全局键同步
+  'reimbursement_',            // 报销单 + 报销付款 + 报销负责人（三者同前缀）
   'receiving_accounts_',       // 报销/日常记账-本人垫付收款账户库（键后缀为登录账号，子账号各自独立）
   'daily_bookkeeping_',        // 日常记账流水
   'daily_book_categories_',    // 日常记账支出分类
@@ -139,10 +138,7 @@ const EXCLUDE_PREFIXES = ['prodImg_', 'thumb_', 'payShot_', 'mold_img_',
   'purchaser_suppliers_', 'boundPurchasers_', 'cooperation_applications',
   // 客户数据四键已迁服务端权威真表 /api/customer/*（行级存储 + 授权跨租户代写），
   // 退出全局键同步；本地同名键退化为只读镜像，由 customerApi 水合/推送
-  'customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_',
-  // 财务审批工作流五组键已迁服务端权威真表 /api/finance-workflow/*（行级存储），
-  // 退出全局键同步；本地同名键退化为只读镜像，由 financeWorkflowApi 水合/推送
-  'payment_requests_', 'payment_request_managers_', 'reimbursement_', 'recharge_record_', 'withdrawal_record_'];
+  'customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'];
 // 仅上传不拉取的键前缀（这类键有独立的恢复机制，避免 pullAllDatasets 的宽限期竞态覆盖本地新数据）
 // （credit_adjustments_ 已迁 /api/customer/* 权威真表，退出本名单）
 const UPLOAD_ONLY_PREFIXES: string[] = [];
@@ -161,18 +157,18 @@ const SALVAGE_UNION_PREFIXES = ['purchaser_bills_', 'pageData_customer_bill-deta
 const NEVER_SHRINK_PREFIXES = [
   'basic_data_product_recycle_bin_',
   'purchaser_bills_', 'pageData_customer_bill-detail_', 'pageData_sales_order-manage_',
-  'accounts_', 'pageData_finance_bank-account_',
+  'accounts_', 'reimbursement_', 'pageData_finance_bank-account_',
   // 营业执照由主账号和多个子账号共同维护；陈旧整表上传不得抹掉其他账号新增的行。
   'business_license_', 'sales_stats_',
   // 店铺列表多人维护；旧页面不得用缩水快照删除其他端新增店铺。
   'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
-  'shop_profit_', 'invoice_record_',
+  'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
   // 财务总账/简易账的关键账务数据同样只允许显式删除，不能被陈旧空快照覆盖。
   'general_ledger_',
   'ledger_summary_sources_', 'ledger_auto_subjects_', 'ledger_period_amounts_',
   'other_payables_', 'other_receivables_', 'daily_bookkeeping_', 'receiving_accounts_',
   'daily_book_categories_', 'daily_book_main_categories_', 'bank_reconciliation_',
-  'customerReceipts_', 'supplier_payments_',
+  'payment_requests_', 'customerReceipts_', 'supplier_payments_',
   // 其他业务表格/独立页面统一启用防缩水；删除必须由操作点申报 removedIds。
   'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_',
   'sales_outbound_', 'warehouses_', 'hr_', 'newstyle_', 'brandauth_', 'ws_',
@@ -202,10 +198,8 @@ export function isUploadOnlyKey(key: string): boolean {
 // 在线端收到即做一次增量拉取，不再等 30/60 秒轮询。
 const TODO_NOTIFY_PREFIXES = [
   'pageData_basic-data_',
-  // recharge_record_/withdrawal_record_ 已迁 /api/finance-workflow/* 真表，
-  // 实时新鲜改由 financeWorkflowApi 水合通道（ws dataset_updated → hydrate）承担
-  'month_end_check_', 'month_end_ship_', 'month_end_return_',
-  'withdrawal_task_status_',
+  'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'withdrawal_record_', 'withdrawal_task_status_',
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
 ];
@@ -1224,9 +1218,9 @@ export async function repairStrandedOwnerBuckets(meta?: Record<string, number> |
           }
         } catch { /* 单键失败不影响其余 */ }
       }
-      // 订单桶自愈：完全重复行去重 + key/id 分裂行归一 + 同号撞号去重（每会话一次，幂等）。
-      // 重复行来自历史会话 owner 翻转/多次落地的 concat；MC 编号由服务端原子分配，
-      // 本地不再重编号（本地 nextFree 看不到已发号，重编号会与新单撞号）。
+      // 订单桶自愈：完全重复行去重 + 编号撞号重编号（每会话一次，幂等）。
+      // 重复行来自历史会话 owner 翻转/多次落地的 concat；撞号来自主账号本地视图
+      // 缺失子账号订单时取号重启（MC 号是查找回写主键，必须唯一）
       if (family === 'pageData_sales_order-manage_') {
         try {
           let cur: any[] = [];
@@ -1240,13 +1234,8 @@ export async function repairStrandedOwnerBuckets(meta?: Record<string, number> |
               try { saveDataset(canonical, json); } catch { /* ignore */ }
               // 重复行删除必须申报，否则服务端永不缩水并集会把它们复活
               if (rep.removedKeys.length > 0) declareShrink(canonical, rep.removedKeys);
-              // 墓碑同时作用于 bizdata 记录级通道：否则 hydrate 会把 rec_key 为历史
-              // 草稿键的双生行从服务端真表拉回，pushValue 删除抑制还会把它并回本地镜像
-              authorizeBusinessRecordDeletion(
-                `pageData_sales-order-manage_${canonical.slice('pageData_sales_order-manage_'.length)}`,
-                rep.removedKeys,
-              );
               flushDatasetUpload(canonical, json);
+              rep.renumbered.forEach(x => console.warn('[sync] 订单编号撞号已重编号', x.from, '→', x.to));
               moved++;
             }
           }

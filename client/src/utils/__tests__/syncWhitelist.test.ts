@@ -5,7 +5,7 @@
 import { isNeverShrinkKey, isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
 
 const FINANCE_KEYS = [
-  'receiving_accounts_owner1',
+  'reimbursement_owner1', 'receiving_accounts_owner1',
   'daily_bookkeeping_owner1', 'daily_book_categories_owner1', 'daily_book_main_categories_owner1',
   'general_ledger_subjects_owner1', 'general_ledger_entries_owner1', 'general_ledger_closed_periods_owner1',
   'ledger_summary_sources_owner1', 'ledger_auto_subjects_owner1', 'ledger_mode_owner1', 'ledger_period_amounts_owner1',
@@ -42,14 +42,6 @@ describe('财务域同步白名单', () => {
     expect(isSyncKey('customer_del_tomb_owner1')).toBe(true);
   });
 
-  it('财务审批工作流五组键已迁 /api/finance-workflow 权威真表，退出全局键同步（financeWorkflowApi 专用通道接管）', () => {
-    expect(isSyncKey('payment_requests_owner1')).toBe(false);
-    expect(isSyncKey('payment_request_managers_owner1')).toBe(false);
-    expect(isSyncKey('reimbursement_owner1')).toBe(false);
-    expect(isSyncKey('recharge_record_owner1')).toBe(false);
-    expect(isSyncKey('withdrawal_record_owner1')).toBe(false);
-  });
-
   it('仓库统计各存储键必须纳入跨端同步白名单（历史缺陷：只存本机致他端看不到新增）', () => {
     const WAREHOUSE_KEYS = [
       'ws_stock_owner1', 'ws_urgent_owner1', 'ws_pick_owner1',
@@ -69,8 +61,8 @@ describe('财务域同步白名单', () => {
     // 客户端 isTodoNotifyKey 与服务端 sync.routes 的 TODO_NOTIFY_PREFIXES 成对登记，
     // 服务端写入后走 WebSocket 广播，在线端收到就做整表增量拉取
     const TODO_KEYS = [
-      'month_end_check_owner1', 'month_end_check_task_status_owner1',
-      'withdrawal_task_status_owner1',
+      'recharge_record_owner1', 'month_end_check_owner1', 'month_end_check_task_status_owner1',
+      'withdrawal_record_owner1', 'withdrawal_task_status_owner1',
       'shop_info_owner1', 'shop_profit_owner1', 'business_license_owner1',
       'accounting_companies_owner1', 'sales_stats_owner1', 'sales_task_status_owner1',
       'platform_labor_pricing_owner1',
@@ -93,7 +85,7 @@ describe('财务域同步白名单', () => {
   it('店铺管理其余记录型数据集均启用防缩水和显式删除', () => {
     [
       'month_end_ship_owner1', 'month_end_return_owner1', 'shop_profit_owner1',
-      'invoice_record_owner1',
+      'withdrawal_record_owner1', 'recharge_record_owner1', 'invoice_record_owner1',
     ].forEach(key => expect(isNeverShrinkKey(key)).toBe(true));
   });
 });

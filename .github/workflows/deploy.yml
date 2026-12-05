@@ -113,8 +113,6 @@ jobs:
           # 超大 bundle 在 runner 默认堆内存下易 OOM；关闭 sourcemap 降低内存与耗时
           NODE_OPTIONS: '--max-old-space-size=6144'
           GENERATE_SOURCEMAP: 'false'
-          # 构建号注入：旧版回退通道横幅展示当前产物归属的提交，便于租户报障与取证
-          REACT_APP_BUILD_ID: ${{ github.sha }}
 
       - name: 失败时回传前端构建日志供诊断
         if: steps.build_fe.outcome == 'failure'

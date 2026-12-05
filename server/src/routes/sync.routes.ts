@@ -5,9 +5,6 @@
  */
 import express, { Router, Request, Response } from 'express';
 import { store, STORE_DRIVER } from '../database/store';
-import {
-  isWorkflowDatasetKey, listWorkflowRows, upsertWorkflowRow, deleteWorkflowRow,
-} from '../database/finance-workflow-store';
 import { sendPushToUser } from './push.routes';
 import {
   applyUsageDeltaForWrite, getCompanyUsageBytes, getAllUsageBytesByCompany, recomputeUsage, getDatasetJson,
@@ -396,11 +393,6 @@ router.get('/meta', async (req: Request, res: Response) => {
 /** 获取单个数据集 */
 router.get('/dataset', async (req: Request, res: Response) => {
   try {
-    // 兼容旧标签页的整键读取也必须实时；订单等已迁记录表的数据会在这里从权威表组装。
-    // 禁止 304 复用旧 JSON，避免旧前端长期停留在修改前列表。
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
     const key = String(req.query.key || '');
     if (!key) { res.status(400).json({ error: 'missing key' }); return; }
     const user = currentSyncUser(req);
@@ -426,19 +418,6 @@ router.get('/dataset', async (req: Request, res: Response) => {
       return;
     }
     const genericTarget = await canonicalGenericTarget(key);
-    if (!genericTarget && isWorkflowDatasetKey(key)) {
-      // 旧版回退通道桥接：财务工作流六组键已迁服务端权威真表，旧版客户端仍经本接口整键读，
-      // 必须从真表组装返回（dataset_store 副本可能滞后），保证回退期间新旧版读同一份数据
-      const wfOwner = extractOwner(key);
-      const wfRows = wfOwner ? await listWorkflowRows(wfOwner, key) : [];
-      if (wfRows.length > 0) {
-        const records = wfRows.map(r => { try { return JSON.parse(r.record_json); } catch { return null; } })
-          .filter((r: any) => r && typeof r === 'object');
-        const wfTs = wfRows.reduce((m, r) => Math.max(m, Number(r.updated_at) || 0), 0);
-        res.json({ key, json: JSON.stringify(records), updatedAt: wfTs });
-        return;
-      }
-    }
     if (genericTarget) {
       if (user && user.role !== 'dev') {
         const idx = await companyIndex();
@@ -614,30 +593,6 @@ router.put('/dataset', async (req: Request, res: Response) => {
       if (res.statusCode < 400) {
         notifyPermDatasetChanged(key, user);
         notifySyncDatasetChanged(key, user, familySuffix || undefined);
-        // 旧版回退通道桥接：旧版客户端整键写入落库后镜像回财务工作流真表，
-        // 与新版经 /api/finance-workflow/push 的写入双向收敛（删除只认本次显式申报）
-        if (isWorkflowDatasetKey(key)) {
-          void (async () => {
-            try {
-              const savedRow = await store.getDataset(key);
-              if (!savedRow) return;
-              const parsed = JSON.parse(savedRow.dataset_json || '[]');
-              if (!Array.isArray(parsed)) return;
-              const wfOwner = extractOwner(key);
-              const wfTs = savedRow.updated_at || Date.now();
-              let i = 0;
-              for (const rec of parsed) {
-                const rk = String(rec?.key || rec?.id || '');
-                if (!rec || !rk) continue;
-                await upsertWorkflowRow(wfOwner, key, rk, JSON.stringify(rec), wfTs + (i++));
-              }
-              const removed: string[] = Array.isArray(req.body.removedIds) ? req.body.removedIds : [];
-              for (const rk of removed) { if (rk) await deleteWorkflowRow(wfOwner, key, String(rk)); }
-            } catch (err: any) {
-              console.warn('[sync] workflow 桥接回写真表失败:', key, err?.message || err);
-            }
-          })();
-        }
         if (key === 'registeredUsers') {
           void refreshTenantIdentities().catch((err: any) => {
             console.warn('[tenantIdentity] registeredUsers 变更后同步失败:', err?.message || err);

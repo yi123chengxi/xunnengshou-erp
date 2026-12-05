@@ -16,7 +16,6 @@ import {
   isBusinessRecordKey,
 } from './utils/businessRecordApi';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
-import { isFinanceWorkflowKey, hydrateFinanceWorkflow } from './utils/financeWorkflowApi';
 import { isKeyInPathScope } from './utils/syncScope';
 import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
 import { startNewVersionWatch } from './utils/newVersionWatch';
@@ -287,20 +286,12 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // 服务端经 WebSocket 广播 dataset_updated → 这里立即增量拉取（无需刷新，也不等 30/60 秒轮询）
   React.useEffect(() => {
     let timer: any = null;
-    let wfTimer: any = null;
     const pendingKeys = new Set<string>();
     const onRemoteUpdate = (e: Event) => {
       const key = String((e as CustomEvent)?.detail?.key || '');
       const isPerm = isPermSyncKey(key);
       const isBusiness = isBusinessRecordKey(key);
       if (!key) return;
-      // 财务工作流权威真表键：不走整表增量拉取，直接水合专用通道快照
-      // （不受路由范围限制，保证审批/待办跨页实时新鲜）
-      if (isFinanceWorkflowKey(key)) {
-        if (wfTimer) clearTimeout(wfTimer);
-        wfTimer = setTimeout(() => { wfTimer = null; void hydrateFinanceWorkflow(true); }, 600);
-        return;
-      }
       // 服务端现在会对所有成功落库的业务数据集广播；这里仍按当前路由范围过滤，
       // 只刷新用户正打开页面会消费的数据，其他页面等进入时再强制回源。
       if (!isKeyInPathScope(key, routeRef.current, {
@@ -325,7 +316,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         if (permissionChanged) void pullPermDatasets();
         if (genericKeys.length > 0) void pullDatasetsForKeys(genericKeys, { force: true });
         if (businessKeys.length > 0) {
-          void Promise.all(businessKeys.map(key => hydrateBusinessRecord(key, true).catch(() => null)));
+          void Promise.all(businessKeys.map(key => hydrateBusinessRecord(key).catch(() => null)));
         }
       }, 600);
     };
@@ -333,7 +324,6 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     return () => {
       window.removeEventListener(REMOTE_UPDATE_EVENT, onRemoteUpdate);
       if (timer) clearTimeout(timer);
-      if (wfTimer) clearTimeout(wfTimer);
     };
   }, []);
 

@@ -148,18 +148,7 @@ rsync -a --delete \
   "$SRC/server/" "$APP/server/"
 
 echo "[2/6] 同步前端构建产物..."
-# 旧版回退通道：覆盖前把当前版整体移为 build-prev（nginx 按 cookie fm_ui=prev 服务该目录），
-# 租户更新后遇到问题可自助返回旧版继续正式使用；只保留一代，再上一次部署时被替换。
-if [ -d "$APP/client/build" ]; then
-  rm -rf "$APP/client/build-prev"
-  mv "$APP/client/build" "$APP/client/build-prev"
-  mkdir -p "$APP/client/build"
-fi
 rsync -a --delete "$SRC/client/build/" "$APP/client/build/"
-# 首次部署或目录缺失时以新产物充作旧版通道，保证 nginx map 的 prev 分支恒有产物可服务
-if [ ! -d "$APP/client/build-prev" ]; then
-  cp -a "$APP/client/build" "$APP/client/build-prev"
-fi
 
 echo "[3/6] 同步配置..."
 cp "$SRC/ecosystem.config.js" "$APP/"

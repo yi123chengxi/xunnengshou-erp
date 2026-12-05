@@ -1,5 +1,5 @@
 import { store } from '../database/store';
-import { listCustomerCreditAdj, listCustomerPaySummary, listCustomerProfiles } from '../database/customer-store';
+import { listCustomerPaySummary, listCustomerProfiles } from '../database/customer-store';
 import { readBusinessRecordsForLegacyKey } from './business-records';
 import { isGenericRecordKey, readGenericRecordsAsLegacy } from './generic-sync';
 
@@ -341,98 +341,6 @@ export async function supplierDashboard(owner: string) {
       value: orders.filter((row: any) => String(row.orderStatus || '') === name).length,
     })),
     recentOrders: recentOrders.slice(0, 8),
-  };
-}
-
-/**
- * 单个客户的剩余额度服务端汇总。
- *
- * 客户档案/额度调整/欠款汇总来自 /api/customer 权威真表，订单占用来自商品订单记录表。
- * 订单弹窗直接使用返回值，不再以本机 customer_pay_summary 或订单缓存自行拼接。
- */
-export async function customerCreditSummary(owner: string, requestedName: string) {
-  const wanted = String(requestedName || '').trim();
-  if (!wanted) return null;
-  const [profileRows, adjustmentRows, summaryRows, sources] = await Promise.all([
-    listCustomerProfiles(owner),
-    listCustomerCreditAdj(owner),
-    listCustomerPaySummary(owner),
-    loadAnalyticsSources(owner, ['orders']),
-  ]);
-  const parseRecord = (raw: string): any | null => {
-    try {
-      const value = JSON.parse(raw);
-      return value && typeof value === 'object' ? value : null;
-    } catch {
-      return null;
-    }
-  };
-  const profiles = profileRows.map(row => ({ row, record: parseRecord(row.record_json) })).filter(item => !!item.record);
-  const profileHit = profiles.find(item => {
-    const r: any = item.record;
-    return [r.name, r.id, r.purchaserUsername, r.companyNo, r.purchaserNo]
-      .map(value => String(value || '').trim())
-      .filter(Boolean)
-      .includes(wanted);
-  });
-  if (!profileHit) return null;
-  const profile: any = profileHit.record;
-  const aliases = new Set<string>([
-    wanted,
-    profile.name,
-    profile.id,
-    profile.purchaserUsername,
-    profile.companyNo,
-    profile.purchaserNo,
-  ].map(value => String(value || '').trim()).filter(Boolean));
-  const matchesRow = (row: any, nameFields: string[], idFields: string[] = []): boolean =>
-    nameFields.some(field => aliases.has(String(row?.[field] || '').trim()))
-    || idFields.some(field => aliases.has(String(row?.[field] || '').trim()));
-
-  const baseCredit = num(profile.credit);
-  const netAdjust = adjustmentRows.reduce((sum, row) => {
-    const rec = parseRecord(row.record_json);
-    if (!rec) return sum;
-    if (String(rec.customerId || '') !== String(profile.id || '') && !aliases.has(String(rec.customerName || '').trim())) return sum;
-    return sum + (rec.type === 'increase' ? num(rec.amount) : -num(rec.amount));
-  }, 0);
-  const credit = Math.round((baseCredit + netAdjust) * 100) / 100;
-
-  let summary: any = null;
-  for (const row of summaryRows) {
-    const rec = parseRecord(row.record_json);
-    if (!rec) continue;
-    if (aliases.has(String(row.rec_key || '').trim()) || aliases.has(String(rec.name || rec.key || '').trim())) {
-      summary = rec;
-      break;
-    }
-  }
-  const purchaseTotal = num(summary?.purchaseTotal) / 100;
-  const receivedPayment = num(summary?.receivedTotal) / 100;
-  const orders: any[] = sources.orders || [];
-  const orderOccupied = orders.reduce((sum: number, order: any) => {
-    if (!order || String(order.auditStatus || '').trim() === '已取消') return sum;
-    const status = String(order.orderStatus || '').trim();
-    if (!status || ['待付款', '已发货', '已完成', '已取消'].includes(status)) return sum;
-    const balancePay = String(order.payMethod || '').trim() === '余额支付'
-      || String(order.orderTags || '').includes('余额支付')
-      || String(order.orderTag || '').includes('余额支付');
-    if (!balancePay) return sum;
-    if (!matchesRow(order, ['customerName'], ['customerUsername', 'customerNo'])) return sum;
-    return sum + num(order.productAmount);
-  }, 0);
-  const remainingCredit = Math.round(
-    (credit + receivedPayment - purchaseTotal - orderOccupied) * 100,
-  ) / 100;
-  return {
-    customerName: String(profile.name || wanted),
-    customerId: String(profile.id || ''),
-    credit,
-    purchaseTotal: Math.round(purchaseTotal * 100) / 100,
-    receivedPayment: Math.round(receivedPayment * 100) / 100,
-    orderOccupied: Math.round(orderOccupied * 100) / 100,
-    remainingCredit,
-    generatedAt: new Date().toISOString(),
   };
 }
 

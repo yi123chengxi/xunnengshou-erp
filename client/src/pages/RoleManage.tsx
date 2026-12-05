@@ -120,8 +120,7 @@ const RoleManage: React.FC = () => {
       editForm.resetFields();
       setEditingRole(null);
     });
-    // roleTriDraft 必须入依赖：否则闭包停留在开弹窗时的快照，弹窗内三态修改保存时被静默丢弃
-  }, [editForm, editingRole, customRoles, allRoles, saveCustomRoles, roleTriDraft]);
+  }, [editForm, editingRole, customRoles, allRoles, saveCustomRoles]);
 
   // 删除角色
   const handleDelete = useCallback((record: RoleRecord) => {

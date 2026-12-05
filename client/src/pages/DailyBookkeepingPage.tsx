@@ -18,7 +18,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { escapeHtml } from '../utils/printSafe';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
-import { voidBankTransaction } from '../utils/accountingBridge';
+import { removeBankTransaction } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
@@ -364,12 +364,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       if (sPersonApplied && !(r.person || '').toLowerCase().includes(sPersonApplied.toLowerCase())) return false;
       if (sRemarkApplied && !(r.remark || '').toLowerCase().includes(sRemarkApplied.toLowerCase())) return false;
       return true;
-    }).slice().sort((a, b) => {
-      // 按创建时间倒序（最近创建的排最前）；存量缺 createdAt 的旧记录回退按记账日期倒序
-      const c = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
-      if (c !== 0) return c;
-      return (b.bookDate || '').localeCompare(a.bookDate || '');
-    });
+    }).slice().sort((a, b) => (b.bookDate || '').localeCompare(a.bookDate || ''));
   }, [records, searchApplied, typeApplied, rangeApplied, sMainCatApplied, sSubCatApplied, sAmountApplied, sRecvBankApplied, sPayBankApplied, sPersonApplied, sRemarkApplied]);
 
   // 汇总（排除作废记录）；负债类分类（其他应付款/其他应收款/保证金退回）属现金流非损益，不计入收入/支出合计
@@ -631,7 +626,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     return () => window.removeEventListener('ledger-period-saved', refresh);
   }, []);
 
-  // 作废记录：同步作废银行账户中对应明细（按备注+金额+方向打 voided 标记并回滚余额，明细保留不删除）
+  // 作废记录：同步作废银行账户中对应明细（按备注+金额+方向删除流水并回滚余额）
   const handleVoid = (r: BookRecord) => {
     const updated = records.map(rec => rec.key === r.key ? { ...rec, isVoided: true } : rec);
     save(updated);
@@ -640,8 +635,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       const txRemark = r.reversalOf ? `冲红-${r.reversalOf}（凭证${r.voucherNo}）` : `日常记账-${r.category}${r.counterparty ? `-${r.counterparty}` : ''}（凭证${r.voucherNo}）`;
       const amt = Math.abs(Number(r.amount) || 0);
       // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均回滚
-      if (r.recvAccount) voidBankTransaction(owner, r.recvAccount, 'in', amt, txRemark);
-      if (r.payAccount) voidBankTransaction(owner, r.payAccount, 'out', amt, txRemark);
+      if (r.recvAccount) removeBankTransaction(owner, r.recvAccount, 'in', amt, txRemark);
+      if (r.payAccount) removeBankTransaction(owner, r.payAccount, 'out', amt, txRemark);
     } catch { /* ignore */ }
     message.success(`凭证 ${r.voucherNo || r.key} 已作废，对应银行明细已同步作废`);
   };

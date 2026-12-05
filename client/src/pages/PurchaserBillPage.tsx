@@ -1175,9 +1175,8 @@ const PurchaserBillPage: React.FC = () => {
   const [returnVisible, setReturnVisible] = useState(false);
   const returnCounterpartyOptions = useMemo(() => {
     if (!returnVisible) return [];
-    // 全部供应商列表：purchaser_suppliers_ 全量条目（不限合作状态，账号优先用条目上的
-    // supplierUsername，缺失时按公司名反查）+ 采购账单出现过的供应商补遗（记录自带
-    // supplierUsername 优先）；退货登记需能对任意有往来供应商发起，不以已合作为门槛。
+    // 仅当前租户的供应商：取本采购商供应商列表（purchaser_suppliers_<owner>），
+    // 账号优先用条目上的 supplierUsername，缺失时按公司名反查（同名账号用绑定关系消歧）
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
@@ -1202,27 +1201,9 @@ const PurchaserBillPage: React.FC = () => {
         seen.add(un);
         out.push({ value: un, label: String(s.supplierName || un) });
       });
-      // 账单出现过的供应商补遗：手工新建账单选过的供应商可能不在合作镜像里
-      bills.forEach((b: any) => {
-        const name = String(b?.supplier || '').trim();
-        if (!name || out.some(o => o.label === name)) return;
-        let un = String(b?.supplierUsername || '').trim();
-        if (!un) {
-          const cands = users.filter((u: any) => String(u?.companyName || '').trim() === name);
-          un = (cands.length === 1 ? cands[0] : cands.find((c: any) => {
-            try {
-              const bb: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
-              return bb.some((bp: any) => bp.purchaserUsername === owner);
-            } catch { return false; }
-          }))?.username || '';
-        }
-        if (!un || seen.has(un)) return;
-        seen.add(un);
-        out.push({ value: un, label: name });
-      });
     } catch { /* ignore */ }
     return out;
-  }, [returnVisible, bills]);
+  }, [returnVisible]);
   const returnLinkedOptions = useMemo(() => bills.filter(b => (b as any).docType !== 'return' && b.outboundNo).map(b => ({
     value: b.outboundNo,
     label: `${b.outboundNo}（${b.supplier || '-'} ¥${Number(b.totalAmount || 0).toFixed(2)}）`,

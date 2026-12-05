@@ -58,26 +58,3 @@ export async function fetchAnalyticsSources<T extends Partial<Record<AnalyticsSo
   }
   return response.data.data.sources as T;
 }
-
-export interface CustomerCreditSummary {
-  customerName: string;
-  customerId: string;
-  credit: number;
-  purchaseTotal: number;
-  receivedPayment: number;
-  orderOccupied: number;
-  remainingCredit: number;
-  generatedAt: string;
-}
-
-/** 服务端权威口径：有效额度 + 已收 - 采购 - 占用中余额订单。 */
-export async function fetchCustomerCreditSummary(customerName: string): Promise<CustomerCreditSummary | null> {
-  const name = String(customerName || '').trim();
-  if (!name) return null;
-  const response = await request.get('/analytics/customer-credit', {
-    params: { name },
-    timeout: 20000,
-  });
-  if (response.data?.code !== 200 || !response.data?.data) return null;
-  return response.data.data as CustomerCreditSummary;
-}

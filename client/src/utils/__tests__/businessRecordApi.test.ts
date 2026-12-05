@@ -27,21 +27,6 @@ beforeEach(() => {
   snapshotCalls = [];
   (global as any).fetch = async (url: string, init?: any) => {
     const text = String(url);
-    if (text.includes('/bizdata/orders/create') && init?.method === 'POST') {
-      const body = JSON.parse(init.body || '{}');
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          code: 200,
-          data: {
-            orderNo: 'MC000101',
-            updatedAt: 3000,
-            record: { ...body.record, key: 'MC000101', id: 'MC000101', orderNo: 'MC000101' },
-          },
-        }),
-      } as any;
-    }
     if (text.includes('/batch') || text.includes('/sync')) {
       if (!batchOk) return { ok: false, status: 503, json: async () => ({}) } as any;
       batches.push(JSON.parse(init?.body || '{}'));
@@ -114,34 +99,6 @@ describe('businessRecordApi 记录级同步', () => {
     expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p1', 'p2']);
   });
 
-  it('新增订单直接采用服务端分配的编号', async () => {
-    const created = await api.createOrderOnServer(OWNER, {
-      customerName: '服务端编号客户',
-      orderStatus: '待付款',
-      productAmount: 88,
-    });
-    expect(created?.orderNo).toBe('MC000101');
-    expect(created?.record?.id).toBe('MC000101');
-    expect(created?.record?.key).toBe('MC000101');
-  });
-
-  it('服务端通知遇到进行中的旧刷新时，会排队再拉一次最新增量', async () => {
-    snapshotPages.products = [[{ key: 'p1', shortName: '商品1' }]];
-    deltaData = {
-      list: [{ key: 'p2', shortName: '商品2' }],
-      deletes: [],
-      sortOrders: { p1: 0, p2: 1 },
-      updatedAt: 2000,
-    };
-    deltaTotal = 2;
-    const first = api.hydrateBusinessRecord(PRODUCT_KEY, true);
-    const notified = api.hydrateBusinessRecord(PRODUCT_KEY, true);
-    await first;
-    const latest = await notified;
-    expect(latest.list.map(row => row.key)).toEqual(['p1', 'p2']);
-    expect(snapshotCalls.length).toBeGreaterThanOrEqual(2);
-  });
-
   it('缺少 key/id 的旧记录会生成稳定内部键，不会在迁移时静默丢失', async () => {
     snapshotPages.products = [[{ productCode: 'NO-KEY', shortName: '无主键商品' }]];
     const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
@@ -206,7 +163,6 @@ describe('businessRecordApi 记录级同步', () => {
       { key: 'p4', shortName: '商品4', actualStock: 4 },
       { key: 'p3', shortName: '商品3', actualStock: 3 },
     ];
-    api.authorizeBusinessRecordDeletion(PRODUCT_KEY, ['p2']);
     localStorage.setItem(PRODUCT_KEY, JSON.stringify(next));
     const ok = await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next));
     expect(ok).toBe(true);
@@ -223,28 +179,6 @@ describe('businessRecordApi 记录级同步', () => {
     expect(Array.from(deletedKeys)).toEqual(['p2']);
     expect(order).toEqual(['p1', 'p4', 'p3']);
     expect(batches.some(body => (body.upserts || []).some((row: any) => row.key === 'p3'))).toBe(false);
-  });
-
-  it('普通编辑不会把本机未水合的新增订单误判成删除，并会从服务端基线并回', async () => {
-    snapshotPages.orders = [[
-      { key: 'MC000001', id: 'MC000001', orderNo: 'MC000001', orderStatus: '待付款' },
-      { key: 'MC000002', id: 'MC000002', orderNo: 'MC000002', orderStatus: '待付款' },
-    ]];
-    await api.hydrateBusinessRecord(ORDER_KEY, true);
-
-    const editedOnly = [
-      { key: 'MC000001', id: 'MC000001', orderNo: 'MC000001', orderStatus: '已付款' },
-    ];
-    localStorage.setItem(ORDER_KEY, JSON.stringify(editedOnly));
-    const ok = await api.flushBusinessRecordUploadAsync(ORDER_KEY, JSON.stringify(editedOnly));
-    expect(ok).toBe(true);
-
-    const upsertKeys = batches.flatMap(body => (body.upserts || []).map((row: any) => row.key));
-    const deletedKeys = batches.flatMap(body => body.deletes || []);
-    expect(upsertKeys).toContain('MC000001');
-    expect(deletedKeys).not.toContain('MC000002');
-    expect(JSON.parse(localStorage.getItem(ORDER_KEY) || '[]').map((row: any) => row.key))
-      .toEqual(['MC000001', 'MC000002']);
   });
 
   it('本地刚清空但时间戳更新时，只有明确删除授权才把整表删除同步到服务端', async () => {
@@ -278,7 +212,7 @@ describe('businessRecordApi 记录级同步', () => {
     expect(snap.list.map(row => row.key)).toEqual(['raw-1', 'raw-2']);
   });
 
-  it('上传失败保留本地镜像，并自动使用保留的补传计时器重试', async () => {
+  it('上传失败保留本地镜像，后续再次 flush 会重试', async () => {
     snapshotPages.products = [[{ key: 'p1', actualStock: 1 }]];
     await api.hydrateBusinessRecord(PRODUCT_KEY, true);
     const next = [{ key: 'p1', actualStock: 9 }];
@@ -288,7 +222,7 @@ describe('businessRecordApi 记录级同步', () => {
     expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]')).toEqual(next);
     expect(localStorage.getItem(`bizdata_dirty_v1_${PRODUCT_KEY}`)).toBe('1');
     batchOk = true;
-    await new Promise(resolve => setTimeout(resolve, 3200));
+    expect(await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next))).toBe(true);
     expect(batches.some(body => (body.upserts || []).some((row: any) => row.actualStock === 9))).toBe(true);
     expect(localStorage.getItem(`bizdata_dirty_v1_${PRODUCT_KEY}`)).toBeNull();
   });

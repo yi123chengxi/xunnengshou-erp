@@ -1,5 +1,3 @@
-import { reserveDocumentSequences } from './documentSequence';
-
 /**
  * 库存变化日志工具函数
  * 共享存储键: stock_change_log_${owner}
@@ -93,8 +91,9 @@ export const updateProductStock = (
   appendStockLog(entry, o);
 };
 
-/** 生成服务端原子唯一单据号；网络失败时调用方不得保存单据。 */
-export const generateDocNo = async (prefix: string): Promise<string> => {
-  const [sequence] = await reserveDocumentSequences(`inventory-${String(prefix || 'DOC').toLowerCase()}`, 1, 0);
-  return `${prefix}-${String(sequence).padStart(6, '0')}`;
+/** 生成唯一单据号 */
+export const generateDocNo = (prefix: string): string => {
+  const ts = Date.now().toString().slice(-6);
+  const rnd = Math.floor(Math.random() * 1000).toString().padStart(3, '0');
+  return `${prefix}-${ts}${rnd}`;
 };

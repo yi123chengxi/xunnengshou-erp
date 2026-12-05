@@ -169,13 +169,11 @@ const ProdInboundStatsPage: React.FC = () => {
   }, [dataSource, productList, saveData, owner]);
 
   // ============ 手动补录 ============
-  const handleAdd = useCallback(async () => {
+  const handleAdd = useCallback(() => {
     if (!formProduct) { message.warning('请选择入库商品'); return; }
     if (!formQty || formQty <= 0) { message.warning('入库数量必须大于 0'); return; }
     const prod = productList.find(p => p.productCode === formProduct);
-    let docNo = '';
-    try { docNo = await generateDocNo('RK'); }
-    catch { message.error('服务器未返回入库单号，请检查网络后重试'); return; }
+    const docNo = generateDocNo('RK');
     const before = Number(prod?.actualStock) || 0;
     updateProductStock(formProduct, before + formQty, {
       type: '入库', changeQty: formQty, beforeStock: before,

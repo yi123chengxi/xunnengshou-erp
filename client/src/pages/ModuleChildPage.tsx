@@ -114,13 +114,7 @@ import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProd
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
-import {
-  authorizeBusinessRecordDeletion,
-  createOrderOnServer,
-  flushBusinessRecordUploadAsync,
-  hydrateBusinessRecord,
-  isBusinessRecordKey,
-} from '../utils/businessRecordApi';
+import { authorizeBusinessRecordDeletion, hydrateBusinessRecord, isBusinessRecordKey } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
 import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
@@ -155,10 +149,7 @@ import FieldConfigModal from '../components/FieldConfigModal';
 import ImageSlot from '../components/ImageSlot';
 import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
-import { buildOrderOccupiedMap, createOccupiedAmountResolver, syncOrderReserved } from '../utils/orderOccupied';
-import { calculateRemainingCredit } from '../utils/creditBalance';
-import { fetchCustomerCreditSummary } from '../utils/analyticsApi';
-import { normalizeOrderPaymentState } from '../utils/orderPaymentState';
+import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
 import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon,
   resolveBillAmountFields, deriveReconState, isOrderDerived,
@@ -1220,21 +1211,9 @@ const ModuleChildPage: React.FC = () => {
         totalPurchase = toYuan(entry?.purchaseTotal || 0);
         receivedPayment = toYuan(computeCustomerReceivedCents(owner, customerName, idNameMap));
       } catch { /* ignore */ }
-      const occupied = createOccupiedAmountResolver(owner);
-      if (!occupied.loaded) return null;
-      const orderOccupied = occupied.of(customerName, c.name);
-      return calculateRemainingCredit({ credit, totalPurchase, receivedPayment, orderOccupied });
+      return Math.round((credit - (totalPurchase - receivedPayment)) * 100) / 100;
     } catch { return null; }
   }, []);
-  // 订单弹窗和保存校验优先使用服务端汇总；本地函数只在离线/接口不可用时兜底。
-  const queryCustomerCreditFromServer = useCallback(async (customerName: string): Promise<number | null> => {
-    if (!customerName) return null;
-    try {
-      const summary = await fetchCustomerCreditSummary(customerName);
-      if (summary) return summary.remainingCredit;
-    } catch { /* 网络异常回退本机快照 */ }
-    return queryCustomerCredit(customerName);
-  }, [queryCustomerCredit]);
   const [orderTagsModalVisible, setOrderTagsModalVisible] = useState(false);
   const [orderTagMaintainVisible, setOrderTagMaintainVisible] = useState(false);
 
@@ -1612,9 +1591,6 @@ const ModuleChildPage: React.FC = () => {
   // 已由「权威提交通道」(commitProductList) 落盘并上传过的清单 JSON：
   // 通用持久化 effect 遇到同一份内容直接跳过，避免同一份大表重复整键上传
   const justCommittedJsonRef = useRef<string>('');
-  // 建单在途闸：双击保存会并发两次 POST /bizdata/orders/create 发出两张单，
-  // await 期间禁用重入（2026-12 真实事故：同秒双生订单）
-  const createOrderInFlightRef = useRef(false);
 
   // localStorage 持久化 key
   const getImgKey = useCallback((recordKey: string) => {
@@ -2049,9 +2025,8 @@ const ModuleChildPage: React.FC = () => {
   };
   const appendBankLog = (rec: Record<string, any> | null, action: string, detail = '') => {
     if (!rec) return;
-    // 操作记录只保存尾号。完整账号本来就在银行账户业务记录里，
+    // 本机操作记录只保存尾号。完整账号本来就在银行账户业务记录里，
     // 不再复制到日志键，避免遮罩后的敏感信息在 localStorage 多存一份。
-    // 日志键已迁 /api/finance-workflow/* 服务端权威真表，跨端可见。
     const bankAccountTail = String(rec.bankAccountNo || '').replace(/\s/g, '').slice(-4);
     const entry = {
       key: `blog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2065,7 +2040,7 @@ const ModuleChildPage: React.FC = () => {
     try { localStorage.setItem(bankLogKey(), JSON.stringify([entry, ...loadBankLog()].slice(0, 500))); } catch { /* ignore */ }
   };
   const openBankLog = (rec: Record<string, any>) => {
-    setBankLogTitle(`操作记录 - ${rec.name || '—'}`);
+    setBankLogTitle(`本机操作记录 - ${rec.name || '—'}`);
     setBankLogData(loadBankLog().filter(x => x.recordKey === rec.key));
     setBankLogVisible(true);
   };
@@ -2502,13 +2477,9 @@ const ModuleChildPage: React.FC = () => {
     setSelectedProvince(customer.province || '');
     setSelectedCity(customer.city || '');
     setSelectedDistrict(customer.district || '');
-    if (editForm.getFieldValue('payMethod') === '余额支付') {
-      setOrderBalanceCredit(null);
-      void queryCustomerCreditFromServer(String(customer.name || '').trim()).then(setOrderBalanceCredit);
-    }
     setCustomerSelectVisible(false);
     message.success(`已选择客户：${customer.name}`);
-  }, [editForm, customerSelectMode, queryCustomerCreditFromServer]);
+  }, [editForm, customerSelectMode]);
 
   // ============ 省市区级联选择 ============
   const provinceOptions = Object.keys(CHINA_REGIONS).map(p => ({ label: p, value: p }));
@@ -3382,8 +3353,8 @@ const ModuleChildPage: React.FC = () => {
   const [returnRegVisible, setReturnRegVisible] = useState(false);
   const returnRegCounterpartyOptions = useMemo(() => {
     if (!returnRegVisible) return [];
-    // 全部客户列表：客户基础信息全量（记录自带 purchaserUsername 优先）+ 已绑定采购商 +
-    // 账单明细出现过的客户补遗；退货登记需能对任意客户发起，不再以绑定/合作凭证为门槛。
+    // 仅当前租户的对应采购商：已绑定采购商（boundPurchasers_<owner>，带明确账号）优先，
+    // 再补本租户账单明细/客户信息中出现的客户（同名账号用绑定关系消歧，唯一公司名直接命中）
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
@@ -3396,6 +3367,12 @@ const ModuleChildPage: React.FC = () => {
       const bound: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${owner}`) || '[]');
       bound.forEach((bp: any) => push(String(bp.purchaserUsername || ''), String(bp.purchaserName || bp.purchaserUsername || '')));
     } catch { /* ignore */ }
+    const names = new Set<string>();
+    dataSource.forEach((r: any) => { if (r && r.customerName) names.add(String(r.customerName)); });
+    try {
+      const cust: any[] = JSON.parse(localStorage.getItem(`pageData_customer_customer-info_${owner}`) || '[]');
+      cust.forEach((c: any) => { if (c && c.name) names.add(String(c.name)); });
+    } catch { /* ignore */ }
     let users: any[] = [];
     try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = [] }
     const ownCompany = getOwnCompanyName(owner);
@@ -3403,10 +3380,10 @@ const ModuleChildPage: React.FC = () => {
     const myNo = String(meRec?.companyNo || meRec?.companyShortName || '').trim();
     // 名称档只在全库唯一主体命中时放行：同名两家公司时不得把别家的绑定关系当成我司的
     const ownNameUnique = !!uniqueCompanyRootByName(ownCompany);
-    // 公司名→账号解析：绑定凭证 > 唯一主体归一 > 注册表唯一命中（不再强制要求绑定凭证）
-    const resolveName = (n: string): string => {
+    names.forEach(n => {
+      if (out.some(o => o.label === n)) return;
       const cands = users.filter((u: any) => String(u?.companyName || '').trim() === n);
-      if (cands.length === 0) return '';
+      if (cands.length === 0) return;
       const hit = cands.find((c: any) => {
         try {
           const b: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
@@ -3417,32 +3394,12 @@ const ModuleChildPage: React.FC = () => {
             return ownNameUnique && String(bp.purchaserName || '') === String(ownCompany || '');
           });
         } catch { return false; }
-      });
-      if (hit) return String(hit.username || '');
-      const root = uniqueCompanyRootByName(n);
-      if (root) {
-        const ru = users.find((u: any) => String(u?.username || '') === root);
-        if (ru) return String(ru.username || '');
-      }
-      if (cands.length === 1) return String(cands[0].username || '');
-      return '';
-    };
-    // 1) 客户基础信息全量（全部客户列表）
-    try {
-      const cust: any[] = JSON.parse(localStorage.getItem(`pageData_customer_customer-info_${owner}`) || '[]');
-      cust.forEach((c: any) => {
-        const name = String(c?.name || '').trim();
-        if (!name) return;
-        const un = String(c?.purchaserUsername || '').trim() || resolveName(name);
-        if (un) push(un, name);
-      });
-    } catch { /* ignore */ }
-    // 2) 账单明细出现过但尚未入客户档案的客户补遗
-    dataSource.forEach((r: any) => {
-      const n = String(r?.customerName || '').trim();
-      if (!n || out.some(o => o.label === n)) return;
-      const un = resolveName(n);
-      if (un) push(un, n);
+      }) || (() => {
+        // 名称唯一主体命中（主/子账号归一）才兜底，同名两家独立公司时不猜
+        const root = uniqueCompanyRootByName(n);
+        return root ? users.find((u: any) => String(u?.username || '') === root) : null;
+      })();
+      if (hit) push(hit.username, n);
     });
     return out;
   }, [returnRegVisible, dataSource, getDataOwner]);
@@ -5227,10 +5184,14 @@ const ModuleChildPage: React.FC = () => {
     }));
   }, [pageConfig?.title, dataSource, getDataOwner]);
 
-  // 账单明细新增弹窗：直接复用订单/客户列表同一剩余额度函数，避免漏减订单占用。
+  // 账单明细新增弹窗：选中客户的剩余额度（与客户基础信息口径一致：信用额度 - 应收欠款）
   const billAddCreditLeft = useMemo(() => {
-    return billAddCustomer ? queryCustomerCredit(billAddCustomer) : null;
-  }, [billAddCustomer, queryCustomerCredit, dataSource]);
+    if (!billAddCustomer) return null;
+    const cust = loadAllCustomersFromStorage().find((c: any) => c.name === billAddCustomer);
+    if (!cust) return null;
+    const debt = (Number(cust.totalPurchase) || 0) - (Number(cust.receivedPayment) || 0);
+    return Math.round(((Number(cust.credit) || 0) - debt) * 100) / 100;
+  }, [billAddCustomer]);
 
   // 账单明细新增/编辑弹窗：保存单据（billAddEditKey 非空时为编辑更新）
   const handleBillAddSave = useCallback(() => {
@@ -5779,25 +5740,6 @@ const ModuleChildPage: React.FC = () => {
     }, 1500);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [isProductList, sharedDataKey, getImgKey, getDataOwner, healActualStockFromLogs]);
-
-  // 订单页实时通知之外的短周期兜底：WebSocket 偶发断线时也从记录表增量校准，
-  // 避免新订单/状态变更一直等到全站 60 秒轮询。
-  React.useEffect(() => {
-    if (pageConfig?.title !== '订单管理' || !sharedDataKey) return;
-    let cancelled = false;
-    const sync = () => {
-      if (cancelled || document.visibilityState !== 'visible') return;
-      void hydrateBusinessRecord(sharedDataKey, true).catch(() => null);
-    };
-    const timer = window.setInterval(sync, 10000);
-    const onVisible = () => { if (document.visibilityState === 'visible') sync(); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [pageConfig?.title, sharedDataKey]);
 
   // 服务端为主通用对账（生产工序 / 打印模板 / 图片空间绑定表）：挂载时裁决服务端与本机，
   // 采纳服务端副本并失效陈旧缓存；离线时提示当前为本地缓存
@@ -7113,46 +7055,27 @@ const ModuleChildPage: React.FC = () => {
   const hideHeaderBanner = true;
 
   // 更新订单数据到localStorage（用于货品明细弹窗等场景的持久化）
-  const patchOrderInStorage = useCallback(async (orderId: string, updates: Record<string, any>): Promise<boolean> => {
+  const patchOrderInStorage = useCallback((orderId: string, updates: Record<string, any>) => {
     const owner = getDataOwner();
     const omKey = `pageData_sales_order-manage_${owner}`;
-    const bizKey = `pageData_sales-order-manage_${owner}`;
-    let nextList: any[] = [];
-    let updatedRecord: any = null;
     try {
       const saved = localStorage.getItem(omKey);
-      let data: any[] = [];
-      try { data = saved ? JSON.parse(saved) : []; } catch { data = []; }
-      if (!Array.isArray(data) || data.length === 0) data = dataSourceRef.current;
-      const updatedAt = new Date().toISOString();
-      nextList = data.map((r: any) => {
-        if (String(r.id || r.key) !== String(orderId)) return r;
-        updatedRecord = { ...r, ...updates, updatedAt };
-        return updatedRecord;
-      });
-      if (!updatedRecord) return false;
-      const json = JSON.stringify(nextList);
-      // 整表只作为本机镜像；服务端由记录级 API 对 diff 后的目标订单行做增量更新。
-      cacheDataset(omKey, json);
-      saveDataset(omKey, json);
-      safeSetItem(`${omKey}_ts`, String(Date.now()));
-      // 双键桥接：补丁同写连字符 bizdata 镜像，并给下划线全键通道即时补传；
-      // 旧实现把下划线键传给记录级 flush（键不匹配恒失败），补丁两条通道都到不了服务端。
-      safeSetItem(bizKey, json);
-      saveDataset(bizKey, json);
-      void flushDatasetUploadAsync(omKey, json).catch(() => false);
-      window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner, key: omKey, orderId } }));
+      if (saved) {
+        const data = JSON.parse(saved);
+        const updated = data.map((r: any) => r.id === orderId ? { ...r, ...updates, updatedAt: new Date().toLocaleString('zh-CN') } : r);
+        const json = JSON.stringify(updated);
+        safeSetItem(omKey, json);
+        saveDataset(omKey, json);
+        safeSetItem(`${omKey}_ts`, String(Date.now()));
+        // 同标签页内通知账单明细等同步监听者（带 orderId 供订单页只刷新该单）
+        window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner, key: omKey, orderId } }));
+      }
     } catch { /* ignore */ }
     // 同步内存数据
-    setDataSource(prev => prev.map(r => String(r.id || r.key) === String(orderId) ? { ...r, ...updates, ...(updatedRecord || {}) } : r));
-    setSelectedRecord((prev: any) => (prev && String(prev.id || prev.key) === String(orderId)
-      ? { ...prev, ...updates, ...(updatedRecord || {}) }
+    setDataSource(prev => prev.map(r => r.id === orderId ? { ...r, ...updates, updatedAt: new Date().toLocaleString('zh-CN') } : r));
+    setSelectedRecord((prev: any) => (prev && prev.id === orderId
+      ? { ...prev, ...updates, updatedAt: new Date().toLocaleString('zh-CN') }
       : prev));
-    const uploaded = await flushBusinessRecordUploadAsync(bizKey, JSON.stringify(nextList)).catch(() => false);
-    if (!uploaded) {
-      message.warning(`订单 ${orderId} 已保存在本机并进入补传队列，服务器尚未确认`, 8);
-    }
-    return uploaded;
   }, [getDataOwner]);
 
   // 读取订单最新落盘数据：列表 record 可能是打开页面时的快照，
@@ -7345,12 +7268,6 @@ const ModuleChildPage: React.FC = () => {
     safeSetItem(omKey, json);
     saveDataset(omKey, json);
     safeSetItem(`${omKey}_ts`, String(Date.now()));
-    // 出库单号补齐同属订单字段变更：双键同写同传，避免 bizdata 通道缺出库单号。
-    const outBizKey = `pageData_sales-order-manage_${owner}`;
-    safeSetItem(outBizKey, json);
-    saveDataset(outBizKey, json);
-    void flushBusinessRecordUploadAsync(outBizKey, json).catch(() => false);
-    void flushDatasetUploadAsync(omKey, json).catch(() => false);
     setDataSource(prev => prev.map((r: any) => {
       const hit = updated.find((o: any) => o.id === r.id);
       return hit ? { ...r, ...hit } : r;
@@ -7367,24 +7284,6 @@ const ModuleChildPage: React.FC = () => {
       safeSetItem(key, json);
       saveDataset(key, json);
       safeSetItem(`${key}_ts`, String(Date.now()));
-      // 订单双键桥接：下划线键（dataset_store 全键通道，日志/小程序读源）与连字符键
-      // （bizdata 记录级权威通道）必须同写同传，缺写的一侧会让读它的入口看到旧行。
-      if (key.startsWith('pageData_sales_order-manage_')) {
-        const bridgeBizKey = `pageData_sales-order-manage_${key.slice('pageData_sales_order-manage_'.length)}`;
-        safeSetItem(bridgeBizKey, json);
-        saveDataset(bridgeBizKey, json);
-        void flushBusinessRecordUploadAsync(bridgeBizKey, json).catch(() => false);
-        void flushDatasetUploadAsync(key, json).catch(() => false);
-      } else if (key.startsWith('pageData_sales-order-manage_')) {
-        const bridgeLegacyKey = `pageData_sales_order-manage_${key.slice('pageData_sales-order-manage_'.length)}`;
-        safeSetItem(bridgeLegacyKey, json);
-        saveDataset(bridgeLegacyKey, json);
-        safeSetItem(`${bridgeLegacyKey}_ts`, String(Date.now()));
-        void flushDatasetUploadAsync(bridgeLegacyKey, json).catch(() => false);
-      } else if (isBusinessRecordKey(key)) {
-        // 订单/账单/商品记录级键：跨页面注入后立即提交目标变化行，不等待 Storage 钩子的防抖。
-        void flushBusinessRecordUploadAsync(key, json).catch(() => false);
-      }
       // 订单管理数据变更时通知同标签页内的账单明细
       if (key.includes('sales_order-manage')) {
         window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { key } }));
@@ -7590,7 +7489,7 @@ const ModuleChildPage: React.FC = () => {
   }, [orderItemsRecord, getDataOwner, pushRecordToPage, appendPoLog]);
 
   // 订单管理-货品明细弹窗：点击保存后才持久化草稿（写回订单的 orderItems/productDetail/palletCount），保存成功关闭弹窗
-  const handleSaveOrderItems = useCallback(async () => {
+  const handleSaveOrderItems = useCallback(() => {
     if (!orderItemsRecord) return;
     const oid = orderItemsRecord.orderId || orderItemsRecord.id;
     // 保存前先判断订单状态：仅待付款/已付款且未进入审核流程的订单允许保存货品明细
@@ -7623,7 +7522,7 @@ const ModuleChildPage: React.FC = () => {
     const newTotalAmt = productAmount + freight;
     if (isBalancePay) {
       const cn = latestOrder?.customerName || '';
-      const credit = await queryCustomerCreditFromServer(cn);
+      const credit = queryCustomerCredit(cn);
       if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
       if (st === '已付款') {
         const increase = productAmount - originalAmt;
@@ -7743,13 +7642,6 @@ const ModuleChildPage: React.FC = () => {
       safeSetItem(omKey, json);
       saveDataset(omKey, json);
       safeSetItem(`${omKey}_ts`, String(Date.now()));
-      // 双键桥接：日志同写 bizdata 权威表镜像与 dataset_store 全键通道并即时补传，
-      // 只写一侧会让另一侧读源（列表水合/小程序）永远缺这条日志。
-      const bizKey = `pageData_sales-order-manage_${owner}`;
-      safeSetItem(bizKey, json);
-      saveDataset(bizKey, json);
-      void flushBusinessRecordUploadAsync(bizKey, json).catch(() => false);
-      void flushDatasetUploadAsync(omKey, json).catch(() => false);
       // 同步内存
       setDataSource(prev => prev.map(r => (r.id === orderId || r.key === orderId) ? { ...r, orderLog: JSON.stringify(logs) } : r));
     } catch { /* ignore */ }
@@ -8153,7 +8045,6 @@ const ModuleChildPage: React.FC = () => {
       orderId: t.orderId || '',
       person: t.person || '',
       remark: t.remark || '',
-      voided: !!t.voided,
     }));
   }, []);
 
@@ -8164,7 +8055,7 @@ const ModuleChildPage: React.FC = () => {
     const txns = normalizeBankTxns(reconcileTarget);
     const monthTxns = txns.filter((t: any) => {
       const d = dayjs(t.time || t.date);
-      return !t.voided && d.isValid() && d.format('YYYY-MM') === monthStr;
+      return d.isValid() && d.format('YYYY-MM') === monthStr;
     });
     const totalIn = monthTxns.filter((t: any) => t.type === 'in').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
     const totalOut = monthTxns.filter((t: any) => t.type === 'out').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
@@ -8180,8 +8071,6 @@ const ModuleChildPage: React.FC = () => {
     const updated = { ...reconcileResults, [`${reconcileTarget.key}_${monthStr}`]: result };
     setReconcileResults(updated);
     safeSetItem(reconcileKey, JSON.stringify(updated));
-    // 对账结果同步记入账户操作日志（月份/期初期末/收支/笔数）
-    appendBankLog(reconcileTarget, '银行对账', `对账月份 ${monthStr}：月初余额 ¥${startBalance.toFixed(2)}、月末余额 ¥${currentBalance.toFixed(2)}、收入 ¥${totalIn.toFixed(2)}、支出 ¥${totalOut.toFixed(2)}、交易 ${txnCount} 笔`);
     setReconcileModalVisible(false);
     setReconcileTarget(null);
     setReconcileMonth(null);
@@ -9738,8 +9627,9 @@ const ModuleChildPage: React.FC = () => {
     }
     // 订单管理：自动生成订单编号（MC前缀 + 递增序号）
     if (pageConfig?.title === '订单管理') {
-      // 正式编号由服务端创建接口原子分配，客户端不再预生成。
-      addForm.setFieldsValue({ id: '', createTime: new Date().toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-'), person: getCurrentUserDisplayName() });
+      // 取号必须覆盖「当前列表 + 全量落盘数据」，否则筛选/分页态下会取到重号（MC 号是订单主键）
+      const orderId = nextOrderIdFrom(collectOrderIdsForAlloc(getDataOwner(), dataSource.map(d => String(d.id || ''))));
+      addForm.setFieldsValue({ id: orderId, createTime: new Date().toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-'), person: getCurrentUserDisplayName() });
     }
     setEditMode(false);
     setAddVisible(true);
@@ -9953,9 +9843,10 @@ const ModuleChildPage: React.FC = () => {
     setEditMode(false);
     setSelectedRecord(null);
     editForm.resetFields();
+    // 取号覆盖「当前列表 + 全量落盘数据」，避免筛选/分页态下取到重号（MC 号是订单主键）
+    const orderId = nextOrderIdFrom(collectOrderIdsForAlloc(getDataOwner(), dataSource.map(d => String(d.id || ''))));
     editForm.setFieldsValue({
-      // 保存时由服务端原子分配，避免多浏览器/排队上传时重复编号。
-      id: '',
+      id: orderId,
       orderStatus: '待付款',
       createTime: new Date().toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-'),
       person: getCurrentUserDisplayName(),
@@ -9983,11 +9874,10 @@ const ModuleChildPage: React.FC = () => {
   const handleEdit = useCallback((sourceRecord: Record<string, any>, asOrderDetail?: boolean) => {
     if (!fnOk('edit')) { message.warning('无编辑权限'); return; }
     // 订单管理：优先使用最新落盘数据，避免跨页面确认收款后仍用列表旧快照
-    const orderCtx = pageConfig?.title === '订单管理' || !!asOrderDetail;
-    const latestRecord = pageConfig?.title === '订单管理' ? readOrderLatest(sourceRecord) : sourceRecord;
-    const record = orderCtx ? normalizeOrderPaymentState(latestRecord) : latestRecord;
+    const record = pageConfig?.title === '订单管理' ? readOrderLatest(sourceRecord) : sourceRecord;
     setPickOrderDetailMode(!!asOrderDetail);
     // 订单上下文：参数优先（避免 useCallback 旧闭包读到未更新的 pickOrderDetailMode）
+    const orderCtx = pageConfig?.title === '订单管理' || !!asOrderDetail;
     // 账单明细：编辑直接复用自定义新增弹窗（编辑模式回填数据）
     if (pageConfig?.title === '账单明细') {
       setBillAddEditKey(record.key || '');
@@ -10045,8 +9935,8 @@ const ModuleChildPage: React.FC = () => {
     }
     // 余额支付：打开编辑时自动查询剩余额度
     if (record.payMethod === '余额支付') {
-      setOrderBalanceCredit(null);
-      void queryCustomerCreditFromServer(record.customerName || '').then(setOrderBalanceCredit);
+      const credit = queryCustomerCredit(record.customerName || '');
+      setOrderBalanceCredit(credit);
     } else {
       setOrderBalanceCredit(null);
     }
@@ -10203,58 +10093,16 @@ const ModuleChildPage: React.FC = () => {
       message.warning('当前订单状态不允许编辑');
       return;
     }
-    editForm.validateFields().then(async values => {
+    editForm.validateFields().then(values => {
       // 开户日期：DatePicker 返回 dayjs 对象，统一转换为 YYYY-MM-DD 字符串（编辑模式同样适用）
       if (values.openDate && typeof values.openDate === 'object' && typeof (values.openDate as any).format === 'function') {
         values.openDate = (values.openDate as any).format('YYYY-MM-DD');
       }
-      // 银行账户：保存编辑记入操作日志（谁编辑了账户信息 + 变更字段与编辑前内容）
-      if (pageConfig?.title === '银行账户' && selectedRecord) {
-        const BANK_EDIT_FIELDS: [string, string][] = [
-          ['name', '账户名称'], ['shortName', '账户简称'], ['bankName', '开户银行'], ['branchName', '支行名称'],
-          ['bankAccountNo', '银行账号'], ['accountType', '账户类型'], ['balance', '账户余额'], ['status', '账户状态'],
-          ['openDate', '开户日期'], ['person', '负责人'], ['uShieldPwd', 'U盾密码'], ['withdrawPwd', '取款密码'],
-          ['openingPermit', '开户许可证'], ['remark', '备注'],
-        ];
-        const showVal = (k: string, v: any): string => {
-          const s = v === undefined || v === null ? '' : String(v);
-          if (!s) return '—';
-          // 敏感字段不落明文：账号遮罩、密码仅记有无、图片仅记有无
-          if (k === 'bankAccountNo') return maskBankAcct(s);
-          if (k === 'uShieldPwd' || k === 'withdrawPwd') return '******';
-          if (k === 'openingPermit') return '有图片';
-          return s;
-        };
-        const diffs = BANK_EDIT_FIELDS
-          .filter(([k]) => k in values)
-          .map(([k, label]) => {
-            const oldV = (selectedRecord as any)[k];
-            const newV = (values as any)[k];
-            const norm = (v: any) => (v === undefined || v === null ? '' : String(v));
-            if (norm(oldV) === norm(newV)) return null;
-            return `${label}：${showVal(k, oldV)} → ${showVal(k, newV)}`;
-          })
-          .filter(Boolean) as string[];
-        appendBankLog(selectedRecord, '编辑账户信息', diffs.length ? diffs.join('；') : '保存账户编辑（无字段变化）');
-      }
+      // 银行账户：保存编辑记入操作日志（谁编辑了账户信息）
+      if (pageConfig?.title === '银行账户' && selectedRecord) appendBankLog(selectedRecord, '编辑账户信息', '保存账户编辑');
       // 分段付款映射：付款方式「分段付款」→ payPlan=installment；其他方式回归一次性全额
       if ((values as any).payMethod === '分段付款') (values as any).payPlan = 'installment';
       else if ((values as any).payMethod) (values as any).payPlan = 'full';
-      if (pageConfig?.title === '订单管理' && (values as any).payMethod === '余额支付') {
-        const due = Math.round((
-          orderEditItems.reduce((sum, it) => sum + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0)
-          + (Number((values as any).freight) || 0)
-        ) * 100) / 100;
-        const paid = Number((values as any).paidAmount) || 0;
-        const currentStatus = String((values as any).orderStatus || selectedRecord?.orderStatus || '');
-        const hasReceipt = Boolean((values as any).payTime || selectedRecord?.payTime || payConfirmedPending);
-        // 余额支付已经收满时，状态由收款事实决定，不能继续被旧表单值覆盖回“待付款”。
-        if (due > 0 && paid + 0.01 >= due && hasReceipt
-          && (currentStatus === '待付款' || currentStatus === '部分付款')) {
-          (values as any).orderStatus = '已付款';
-          if (!(values as any).payTime) (values as any).payTime = new Date().toLocaleString('zh-CN');
-        }
-      }
       // 银行转账/分段付款映射后：银行转账收款账户必选（分段付款在登记本期收款时必选）
       if ((values as any).payMethod === '银行转账' && !(values as any).payAccount) {
         message.error('付款方式为银行转账时，收款账户为必选项');
@@ -10278,7 +10126,7 @@ const ModuleChildPage: React.FC = () => {
         // 余额支付校验：剩余额度不足或为空时不允许保存
         if (values.payMethod === '余额支付') {
           const cn = values.customerName || '';
-          const credit = await queryCustomerCreditFromServer(cn);
+          const credit = queryCustomerCredit(cn);
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           if (credit - productAmt < 0) { message.error(`剩余额度 ¥${credit} 不足以支付货品总额 ¥${productAmt.toFixed(2)}，无法保存`); return; }
@@ -10332,46 +10180,14 @@ const ModuleChildPage: React.FC = () => {
           logs.push({ time: new Date().toLocaleString('zh-CN'), action: '确认收款', operator: getCurrentUserDisplayName(), detail: `余额支付自动确认收款，已付金额 ¥${newRecord.paidAmount}` });
           newRecord.orderLog = JSON.stringify(logs);
         }
-        // 正式 MC 编号由服务端原子分配；失败时保留弹窗，不能退回客户端猜号。
-        if (createOrderInFlightRef.current) return;
-        createOrderInFlightRef.current = true;
-        const { key: _draftKey, id: _draftId, ...orderPayload } = newRecord;
-        const created = await createOrderOnServer(getDataOwner(), orderPayload);
-        createOrderInFlightRef.current = false;
-        if (!created) {
-          message.error('订单创建失败：服务器未确认订单编号，请检查网络后重试');
-          return;
-        }
-        // 同号双生行一并过滤：历史修复留下的 key/id 分裂行可能以 orderNo 命中新号，
-        // 不过滤会把旧单内容顶成新单的第二行（列表同号多行）。
-        const nextOrders = [
-          created.record,
-          ...dataSourceRef.current.filter((row: any) =>
-            String(row.id || row.key) !== String(created.orderNo)
-            && String(row.orderNo || '') !== String(created.orderNo)),
-        ];
-        setDataSource(nextOrders);
-        loadedIdsRef.current = rowIdSnapshot(nextOrders);
+        // 银行转账订单：新增时不自动进入审核流程，需用户手动点击“审核”按钮
+        setDataSource(prev => [newRecord, ...prev]);
         setEditVisible(false);
-        message.success(`订单 ${created.orderNo} 创建成功`);
-        // 同步写下划线 dataset 镜像：appendOrderLog/getOrderLogs 与列表回源以这份为读基，
-        // 不先写则日志 RMW 读到缺新订单的旧表并回传覆盖。
-        const commitKey = `pageData_sales_order-manage_${getDataOwner()}`;
-        const commitJson = JSON.stringify(nextOrders);
-        safeSetItem(commitKey, commitJson);
-        safeSetItem(`${commitKey}_ts`, String(Date.now()));
-        saveDataset(commitKey, commitJson);
-        // 创建后权威提交确认：提交落盘后立即上传订单键并等服务端确认，
-        // 避免其他电脑只能等创建机刷新才补传看到新订单。
+        message.success('新增成功');
+        // 确保创建日志同时落盘到 localStorage/IDB（内联 orderLog + patchOrderInStorage 双保险）
         setTimeout(() => {
-          try {
-            const finalJson = localStorage.getItem(commitKey);
-            if (!finalJson) return;
-            void flushDatasetUploadAsync(commitKey, finalJson).then(ok => {
-              if (!ok) message.warning(`订单 ${created.orderNo} 已保存在本机并进入补传队列，服务器尚未确认`, 6);
-            });
-          } catch { /* ignore */ }
-        }, 0);
+          if (newRecord.id) patchOrderInStorage(newRecord.id, { orderLog: newRecord.orderLog });
+        }, 300);
         return;
       }
       // 银行账户创建模式：新增账户（与编辑同一表单组件）
@@ -10420,7 +10236,7 @@ const ModuleChildPage: React.FC = () => {
         const isBalancePay = values.payMethod === '余额支付' || selectedRecord?.payMethod === '余额支付' || String(selectedRecord?.orderTag || '').includes('余额支付');
         if (isBalancePay) {
           const cn = values.customerName || selectedRecord?.customerName || '';
-          const credit = await queryCustomerCreditFromServer(cn);
+          const credit = queryCustomerCredit(cn);
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           // 已付款状态：仅校验增加的金额是否有足够额度；待付款：校验全额
@@ -10436,16 +10252,9 @@ const ModuleChildPage: React.FC = () => {
           }
         }
       }
-      // 先基于当前内存快照生成完整的新列表，再把同一份数据用于界面、镜像和即时上传。
-      // 不能在 setDataSource 之后用 setTimeout 读取 dataSourceRef：React 尚未提交时这里仍是旧值，
-      // 会把没有状态变化的旧列表上传，表现为编辑端刷新后才补传、另一浏览器一直看不到。
-      const selectedIdentities = new Set(rowIdentities(selectedRecord));
-      let matchedEditedRow = false;
-      const nextDataSource = dataSourceRef.current.map(item => {
-          // 服务端生成订单与历史订单可能只有 key 或只有 id。旧实现只比较 key，
-          // 匹配不到时会显示“编辑成功”并写入日志，但状态、金额等字段全部不变。
-          if (!rowIdentities(item).some(id => selectedIdentities.has(id))) return item;
-          matchedEditedRow = true;
+      setDataSource(prev =>
+        prev.map(item => {
+          if (item.key !== selectedRecord?.key) return item;
           const updated = { ...item, ...values };
           // 采购申请单合并单据：明细级字段始终由 items 汇总生成，避免编辑表单拼接值造成不同步
           if (Array.isArray((item as any).items)) {
@@ -10561,33 +10370,8 @@ const ModuleChildPage: React.FC = () => {
             }
           }
           return updated;
-      });
-      if (selectedIdentities.size > 0 && !matchedEditedRow) {
-        message.error('未找到要修改的订单，请刷新后重新打开再保存');
-        return;
-      }
-      setDataSource(nextDataSource);
-      if (pageConfig?.title === '订单管理' && selectedRecord?.id) {
-        const orderKey = `pageData_sales-order-manage_${getDataOwner()}`;
-        const legacyKey = `pageData_sales_order-manage_${getDataOwner()}`;
-        const latestJson = JSON.stringify(nextDataSource);
-        // 同步写入双份镜像：连字符键喂 bizdata 记录级权威通道；下划线键是 appendOrderLog/
-        // getOrderLogs/小程序与列表回源的读基（dataset_store 全键通道）。只写连字符键时
-        // 日志补写会读到陈旧下划线读基，「旧字段+新日志」经全键上传并集合并后反压显示源，
-        // 表现为「保存只有日志变化、字段还是原样」。
-        safeSetItem(orderKey, latestJson);
-        safeSetItem(`${orderKey}_ts`, String(Date.now()));
-        saveDataset(orderKey, latestJson);
-        safeSetItem(legacyKey, latestJson);
-        safeSetItem(`${legacyKey}_ts`, String(Date.now()));
-        saveDataset(legacyKey, latestJson);
-        window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner: getDataOwner(), key: legacyKey, orderId: selectedRecord.id } }));
-        // 直接提交这份已包含新状态的确切快照，不等待 state/持久化 effect 或上传防抖。
-        void flushBusinessRecordUploadAsync(orderKey, latestJson).then(uploaded => {
-          if (!uploaded) message.warning(`订单 ${selectedRecord.id} 已保存在本机并进入补传队列，服务器尚未确认`, 8);
-        });
-        void flushDatasetUploadAsync(legacyKey, latestJson).catch(() => false);
-      }
+        })
+      );
       setEditVisible(false);
       message.success('编辑成功');
       // 记录订单日志（含具体变更明细）
@@ -13735,7 +13519,7 @@ const handleBatchAttrsConfirm = () => {
                 items: [
                   { key: 'view', icon: <EyeOutlined />, label: '查看' },
                   { key: 'reconcile', icon: <AuditOutlined />, label: '对账' },
-                  { key: 'log', icon: <FileTextOutlined />, label: '操作记录' },
+                  { key: 'log', icon: <FileTextOutlined />, label: '本机操作记录' },
                   { type: 'divider' as const },
                   {
                     key: 'delete', icon: <DeleteOutlined />, danger: true, disabled: bankDelDisabled,
@@ -15358,8 +15142,8 @@ const handleBatchAttrsConfirm = () => {
             if (fkw(bankFlowApplied.remark)) filtered = filtered.filter(t => (t.remark || '').toLowerCase().includes(fkw(bankFlowApplied.remark)));
             if (bankFlowApplied.amountMin !== '' && !isNaN(Number(bankFlowApplied.amountMin))) filtered = filtered.filter(t => (Number(t.amount) || 0) >= Number(bankFlowApplied.amountMin));
             if (bankFlowApplied.amountMax !== '' && !isNaN(Number(bankFlowApplied.amountMax))) filtered = filtered.filter(t => (Number(t.amount) || 0) <= Number(bankFlowApplied.amountMax));
-            const totalIn = filtered.filter(t => t.type === 'in' && !t.voided).reduce((s, t) => s + (Number(t.amount) || 0), 0);
-            const totalOut = filtered.filter(t => t.type === 'out' && !t.voided).reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+            const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
             const accountOptions = [
               { label: '全部账户', value: '' },
               ...Array.from(new Set((dataSource || []).map((a: any) => a.name).filter(Boolean))).map((n: any) => ({ label: n, value: n })),
@@ -15425,7 +15209,7 @@ const handleBatchAttrsConfirm = () => {
                       const headers = ['交易时间', '账户名称', '开户银行', '类型', '金额', '交易后余额', '交易对方', '关联单据', '操作人', '备注'];
                       const rows = filtered.map(r => [
                         r.time || '', r.accountName || '', `${r.bankName || ''}${r.branchName ? '(' + r.branchName + ')' : ''}`,
-                        r.voided ? (r.type === 'in' ? '收入(已作废)' : '支出(已作废)') : (r.type === 'in' ? '收入' : '支出'),
+                        r.type === 'in' ? '收入' : '支出',
                         r.type === 'in' ? `+${(Number(r.amount) || 0).toFixed(2)}` : `-${(Number(r.amount) || 0).toFixed(2)}`,
                         r.balanceAfter != null && r.balanceAfter !== '' ? `¥${Number(r.balanceAfter).toFixed(2)}` : '',
                         r.counterparty || '', r.orderNo || '', resolveOperatorName(r.person || '') || '', (r.remark || '').replace(/,/g, '，'),
@@ -15439,11 +15223,11 @@ const handleBatchAttrsConfirm = () => {
                       message.success('导出成功');
                     }}>导出</Button>
                     <Button size="small" icon={<PrinterOutlined />} onClick={() => {
-                      const rowHtml = filtered.map(r => `<tr${r.voided ? ' style="color:#999;text-decoration:line-through"' : ''}>
+                      const rowHtml = filtered.map(r => `<tr>
                         <td>${r.time || ''}</td>
                         <td>${r.accountName || ''}</td>
                         <td>${r.bankName || ''}${r.branchName ? '(' + r.branchName + ')' : ''}</td>
-                        <td style="color:${r.voided ? '#999' : (r.type === 'in' ? '#3f8600' : '#cf1322')}">${r.type === 'in' ? '收入' : '支出'}${r.voided ? '(已作废)' : ''}</td>
+                        <td style="color:${r.type === 'in' ? '#3f8600' : '#cf1322'}">${r.type === 'in' ? '收入' : '支出'}</td>
                         <td style="text-align:right;color:${r.type === 'in' ? '#3f8600' : '#cf1322'}">${r.type === 'in' ? '+' : '-'}¥${(Number(r.amount) || 0).toFixed(2)}</td>
                         <td style="text-align:right">${r.balanceAfter != null && r.balanceAfter !== '' ? '¥' + Number(r.balanceAfter).toFixed(2) : '—'}</td>
                         <td>${r.counterparty || '—'}</td>
@@ -15499,12 +15283,12 @@ const handleBatchAttrsConfirm = () => {
                     { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 120,
                       render: (v: string, r: any) => `${v || ''}${r.branchName ? '（' + r.branchName + '）' : ''}` },
                     { title: '类型', dataIndex: 'type', key: 'type', width: 80,
-                      render: (v: string, r: any) => (<Space size={2}>{r.voided && <Tag color="default" style={{ marginRight: 0, color: '#999' }}>已作废</Tag>}{v === 'in'
+                      render: (v: string) => v === 'in'
                         ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                        : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag>}</Space>) },
+                        : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
                     { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right' as const,
                       render: (v: number, r: any) => (
-                        <Text strong style={r.voided ? { color: '#999', textDecoration: 'line-through' } : { color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
+                        <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
                           {r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}
                         </Text>
                       ) },
@@ -17105,7 +16889,7 @@ const handleBatchAttrsConfirm = () => {
                         <Row gutter={16}>
                           <Col span={6}>
                             <Form.Item name="id" label={<span style={{ fontSize: 12 }}>订单编号</span>}>
-                              <Input size="small" disabled style={{ color: '#000' }} placeholder="保存后由服务器生成" suffix={
+                              <Input size="small" disabled style={{ color: '#000' }} suffix={
                                 <CopyOutlined style={{ color: PRIMARY, cursor: 'pointer' }} onClick={() => {
                                   const val = editForm.getFieldValue('id') || '';
                                   if (val) { copyText(val).then(ok => (ok ? message.success('已复制订单编号') : message.error('复制失败，请手动复制'))); }
@@ -17556,8 +17340,8 @@ const handleBatchAttrsConfirm = () => {
                                 const pm = e.target.value;
                                 if (pm === '余额支付') {
                                   const cn = editForm.getFieldValue('customerName') || '';
-                                  setOrderBalanceCredit(null);
-                                  void queryCustomerCreditFromServer(cn).then(setOrderBalanceCredit);
+                                  const credit = queryCustomerCredit(cn);
+                                  setOrderBalanceCredit(credit);
                                 } else {
                                   setOrderBalanceCredit(null);
                                 }
@@ -17645,7 +17429,7 @@ const handleBatchAttrsConfirm = () => {
                               disabled={payConfirmLocked}
                               style={{ background: '#52c41a', borderColor: '#52c41a', color: '#fff', fontWeight: 600 }}
                               icon={<CheckCircleOutlined />}
-                              onClick={async () => {
+                              onClick={() => {
                                 const payMethod = editForm.getFieldValue('payMethod');
                                 const payScreenshot = editForm.getFieldValue('payScreenshot');
                                 const payAccount = editForm.getFieldValue('payAccount');
@@ -17659,7 +17443,7 @@ const handleBatchAttrsConfirm = () => {
                                 // 余额支付：校验剩余额度是否足够
                                 if (payMethod === '余额支付') {
                                   const cn = editForm.getFieldValue('customerName') || selectedRecord?.customerName || '';
-                                  const credit = await queryCustomerCreditFromServer(cn);
+                                  const credit = queryCustomerCredit(cn);
                                   if (credit === null) { 
                                     showCenterMessage('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息', 'error'); 
                                     return; 
@@ -18027,12 +17811,12 @@ const handleBatchAttrsConfirm = () => {
         <Table
           size="small" bordered rowKey="key" dataSource={bankLogData}
           pagination={{ pageSize: 10, showTotal: (t: number) => `共 ${t} 条` }}
-          locale={{ emptyText: '暂无操作记录' }}
+          locale={{ emptyText: '暂无本机操作记录' }}
           columns={[
             { title: '时间', dataIndex: 'time', key: 'time', width: 160 },
             { title: '操作人', dataIndex: 'operator', key: 'operator', width: 120 },
             { title: '操作', dataIndex: 'action', key: 'action', width: 120, align: 'center' as const,
-              render: (v: string) => <Tag color={v === '查看银行账号' ? 'blue' : v === '复制银行信息' ? 'cyan' : v === '银行对账' ? 'green' : 'orange'}>{v}</Tag> },
+              render: (v: string) => <Tag color={v === '查看银行账号' ? 'blue' : v === '复制银行信息' ? 'cyan' : 'orange'}>{v}</Tag> },
             { title: '银行账号', dataIndex: 'bankAccountTail', key: 'bankAccountTail', width: 150,
               render: (v: string) => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{v ? `尾号 ${v}` : '—'}</span> },
             { title: '说明', dataIndex: 'detail', key: 'detail', render: (v: string) => v || '—' },
@@ -18585,8 +18369,8 @@ const handleBatchAttrsConfirm = () => {
                               const pm = e.target.value;
                               if (pm === '余额支付') {
                                 const cn = addForm.getFieldValue('customerName') || '';
-                                setOrderBalanceCredit(null);
-                                void queryCustomerCreditFromServer(cn).then(setOrderBalanceCredit);
+                                const credit = queryCustomerCredit(cn);
+                                setOrderBalanceCredit(credit);
                               } else {
                                 setOrderBalanceCredit(null);
                               }
@@ -22302,8 +22086,8 @@ const handleBatchAttrsConfirm = () => {
             return true;
           });
           // 汇总随筛选范围联动
-          const totalIn = filtered.filter(t => t.type === 'in' && !t.voided).reduce((s, t) => s + t.amount, 0);
-          const totalOut = filtered.filter(t => t.type === 'out' && !t.voided).reduce((s, t) => s + t.amount, 0);
+          const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + t.amount, 0);
+          const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + t.amount, 0);
 
           // 生成打印/导出HTML（按选中字段）
           const buildHtml = () => {
@@ -22312,7 +22096,7 @@ const handleBatchAttrsConfirm = () => {
             const tdHtml = (t: any) => selFields.map(f => {
               switch (f.key) {
                 case 'time': return `<td>${t.time || '—'}</td>`;
-                case 'type': return `<td>${t.type === 'in' ? '收入' : '支出'}${t.voided ? '(已作废)' : ''}</td>`;
+                case 'type': return `<td>${t.type === 'in' ? '收入' : '支出'}</td>`;
                 case 'amount': return `<td class="${t.type === 'in' ? 'amount-in' : 'amount-out'}">${t.type === 'in' ? '+' : '-'}¥${(Number(t.amount) || 0).toFixed(2)}</td>`;
                 case 'balanceAfter': return `<td>${t.balanceAfter !== null && t.balanceAfter !== undefined && t.balanceAfter !== '' ? `¥${Number(t.balanceAfter).toFixed(2)}` : '—'}</td>`;
                 case 'counterparty': return `<td>${t.counterparty || '—'}</td>`;
@@ -22339,7 +22123,6 @@ td { padding: 5px 8px; border: 1px solid #ddd; text-align: center; }
 tr:nth-child(even) { background: #f5f9ff; }
 .amount-in { color: #3f8600; font-weight: 600; }
 .amount-out { color: #cf1322; font-weight: 600; }
-.voided-row td { color: #999; text-decoration: line-through; }
 .footer { text-align: center; margin-top: 12px; font-size: 11px; color: #999; }
 @media print { body { padding: 0; } }
 </style></head><body>
@@ -22357,7 +22140,7 @@ tr:nth-child(even) { background: #f5f9ff; }
   <span>共 ${filtered.length} 条记录</span>
 </div>
 <table><thead><tr>${thHtml}</tr></thead>
-<tbody>${filtered.map(t => `<tr${t.voided ? ' class="voided-row"' : ''}>${tdHtml(t)}</tr>`).join('')}</tbody></table>
+<tbody>${filtered.map(t => `<tr>${tdHtml(t)}</tr>`).join('')}</tbody></table>
 <div class="footer">打印时间：${new Date().toLocaleString('zh-CN')}</div>
 </body></html>`;
           };
@@ -22371,7 +22154,7 @@ tr:nth-child(even) { background: #f5f9ff; }
               selFields.forEach(f => {
                 const label = fieldMap[f.key] || f.label;
                 switch (f.key) {
-                  case 'type': row[label] = t.voided ? (t.type === 'in' ? '收入(已作废)' : '支出(已作废)') : (t.type === 'in' ? '收入' : '支出'); break;
+                  case 'type': row[label] = t.type === 'in' ? '收入' : '支出'; break;
                   case 'amount': row[label] = t.amount; break;
                   case 'balanceAfter': row[label] = t.balanceAfter ?? ''; break;
                   case 'person': row[label] = resolveOperatorName(t.person || '') || ''; break;
@@ -22461,11 +22244,11 @@ tr:nth-child(even) { background: #f5f9ff; }
                 locale={{ emptyText: <Empty description="暂无收支明细" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
                 columns={wrapBankDetailCols([
                   { title: '时间', dataIndex: 'time', key: 'time', width: 160, align: 'center' as const },
-                  { title: '类型', dataIndex: 'type', key: 'type', width: 80, align: 'center' as const, render: (v: string, r: any) => (<Space size={2}>{r.voided && <Tag color="default" style={{ marginRight: 0, color: '#999' }}>已作废</Tag>}{v === 'in'
+                  { title: '类型', dataIndex: 'type', key: 'type', width: 80, align: 'center' as const, render: (v: string) => v === 'in'
                     ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                    : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag>}</Space>) },
+                    : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
                   { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'center' as const, render: (v: number, r: any) => (
-                    <Text strong style={r.voided ? { color: '#999', textDecoration: 'line-through' } : { color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>{r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}</Text>
+                    <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>{r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}</Text>
                   ) },
                   { title: '交易后余额', dataIndex: 'balanceAfter', key: 'balanceAfter', width: 120, align: 'center' as const, render: (v: any) => (v === null || v === undefined || v === '') ? '—' : `¥${Number(v).toFixed(2)}` },
                   { title: '交易对方', dataIndex: 'counterparty', key: 'counterparty', width: 120, align: 'center' as const, render: (v: string) => v || '—' },
@@ -22509,7 +22292,7 @@ tr:nth-child(even) { background: #f5f9ff; }
           const txns = normalizeBankTxns(reconcileTarget);
           const monthTxns = txns.filter((t: any) => {
             const d = dayjs(t.time || t.date);
-            return !t.voided && d.isValid() && d.format('YYYY-MM') === monthStr;
+            return d.isValid() && d.format('YYYY-MM') === monthStr;
           });
           const totalIn = monthTxns.filter((t: any) => t.type === 'in').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
           const totalOut = monthTxns.filter((t: any) => t.type === 'out').reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
@@ -22562,8 +22345,8 @@ tr:nth-child(even) { background: #f5f9ff; }
           if (bankFlowAccountFilter) filtered = filtered.filter(t => t.accountName === bankFlowAccountFilter);
 
           // 汇总
-          const totalIn = filtered.filter(t => t.type === 'in' && !t.voided).reduce((s, t) => s + (Number(t.amount) || 0), 0);
-          const totalOut = filtered.filter(t => t.type === 'out' && !t.voided).reduce((s, t) => s + (Number(t.amount) || 0), 0);
+          const totalIn = filtered.filter(t => t.type === 'in').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+          const totalOut = filtered.filter(t => t.type === 'out').reduce((s, t) => s + (Number(t.amount) || 0), 0);
 
           // 账户选项
           const accountOptions = [
@@ -22615,12 +22398,12 @@ tr:nth-child(even) { background: #f5f9ff; }
                   { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 120,
                     render: (v: string, r: any) => `${v || ''}${r.branchName ? '（' + r.branchName + '）' : ''}` },
                   { title: '类型', dataIndex: 'type', key: 'type', width: 80,
-                    render: (v: string, r: any) => (<Space size={2}>{r.voided && <Tag color="default" style={{ marginRight: 0, color: '#999' }}>已作废</Tag>}{v === 'in'
+                    render: (v: string) => v === 'in'
                       ? <Tag color="success" icon={<ArrowUpOutlined />}>收入</Tag>
-                      : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag>}</Space>) },
+                      : <Tag color="error" icon={<ArrowDownOutlined />}>支出</Tag> },
                   { title: '金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right' as const,
                     render: (v: number, r: any) => (
-                      <Text strong style={r.voided ? { color: '#999', textDecoration: 'line-through' } : { color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
+                      <Text strong style={{ color: r.type === 'in' ? '#3f8600' : '#cf1322' }}>
                         {r.type === 'in' ? '+' : '-'}¥{(Number(v) || 0).toFixed(2)}
                       </Text>
                     ) },

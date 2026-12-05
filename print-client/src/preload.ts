@@ -81,8 +81,3 @@ contextBridge.exposeInMainWorld('printAPI', {
   installUpdate: () => ipcRenderer.invoke('install-update'),
   setSharedPrinters: (names: string[]) => ipcRenderer.invoke('set-shared-printers', names),
 } satisfies PrintAPI);
-
-/** 弹窗页（data: URL）专用桥：把用户点击的动作回传主进程（打开浏览器处理页/关窗） */
-contextBridge.exposeInMainWorld('popupAPI', {
-  popupAct: (action: string) => ipcRenderer.invoke('popup-act', action),
-});

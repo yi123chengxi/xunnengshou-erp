@@ -13,10 +13,9 @@ import DailyBookkeepingPage from './DailyBookkeepingPage';
 import OtherReceivablesPanel from '../components/OtherReceivablesPanel';
 import OtherPayablesPanel from '../components/OtherPayablesPanel';
 import { getLedgerMode, setLedgerMode, loadAutoSubjectNames, type LedgerMode } from '../utils/accountingBridge';
-import { readFreshDataset } from '../utils/dataStore';
+import { readFreshDataset, readProductListSync } from '../utils/dataStore';
 import useResizableColumns from '../hooks/useResizableColumns';
-import { fetchLedgerSubjectSummary, invalidateLedgerSummaryCache } from '../utils/ledgerSummaryApi';
-import type { LedgerSummaryPayload } from '../utils/ledgerSummaryApi';
+import { loadSupplierSummary, ensureSupplierSummaryBuilt, loadCustomerSummary, ensureCustomerSummaryBuilt, toYuan } from '../utils/paySummary';
 import { safeSetItem } from '../utils/storageQuota';
 import { copyText } from '../utils/clipboard';
 import { declareShrink } from '../utils/serverSync';
@@ -149,6 +148,13 @@ interface BalanceRow {
   periodCredit: number;    // 本期贷方发生额
   closingBalance: number;  // 期末余额
 }
+
+/** 日常记账记录分类取主分类（存储格式“主分类-子分类”或仅主分类） */
+const dailyMainOf = (cat: string): string => {
+  const s = String(cat || '');
+  const i = s.indexOf('-');
+  return i > 0 ? s.slice(0, i) : s;
+};
 
 const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) => {
   const owner = useMemo(() => getDataOwner(), []);
@@ -332,7 +338,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   const handleClosePeriod = () => {
     // 简易模式：期末结转 = 保存本期金额快照（下月期初由此取数）；不写结转分录、不锁定期间
     if (simple) {
-      if (!serverSummary) { message.error('服务端汇总结果未取到，无法结转，请稍后重试'); return; }
       const monthStr = selectedPeriod.format('YYYY-MM');
       const snap: Record<string, number> = {};
       periodBalanceRows.forEach(r => { snap[r.subjectCode] = sourceAmountMap[r.subjectCode] || 0; });
@@ -351,7 +356,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     }
 
     // 获取当前期间的损益类科目余额
-    if (!serverSummary) { message.error('服务端汇总结果未取到，无法结转，请稍后重试'); return; }
     const periodRows = periodBalanceRows.filter(r => r.category === 'revenue' || r.category === 'expense');
     if (periodRows.length === 0 || periodRows.every(r => Math.abs(r.closingBalance) < 0.01)) {
       message.warning('当前期间无损益类科目发生额，无需结转');
@@ -790,19 +794,121 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     return list.sort((a, b) => b.date.localeCompare(a.date));
   }, [entries, filterCategory, filterSubject, searchText, dateRange]);
 
-  // 余额表计算：统一由服务端 /api/ledger/subject-summary 计算，本地只消费返回结果，
-  // 不用本地缓存数据自算（用户定调口径，与剩余额度同源改造同构）；
-  // 服务端不可达时保留上一次结果并报错，绝不回退本地计算。
-  const [serverSummary, setServerSummary] = useState<LedgerSummaryPayload | null>(null);
-  const [summaryLoading, setSummaryLoading] = useState(false);
+  // 余额表计算：从分录中增量推导每个科目在每个期间的期初/发生/期末余额
+  const balanceMap = useMemo(() => {
+    // 收集所有期间（YYYY-MM）
+    const periodSet = new Set<string>();
+    entries.forEach(e => { if (e.date) periodSet.add(e.date.substring(0, 7)); });
+    const allPeriods = Array.from(periodSet).sort();
 
-  // 会计账薄余额表行（服务端计算结果；服务端不可达时空表且已报错提示）
+    const result = new Map<string, Map<string, { openD: number; openC: number; pD: number; pC: number }>>();
+
+    subjects.forEach(sub => {
+      const periodsMap = new Map<string, { openD: number; openC: number; pD: number; pC: number }>();
+      allPeriods.forEach(period => {
+        periodsMap.set(period, { openD: 0, openC: 0, pD: 0, pC: 0 });
+      });
+      result.set(sub.code, periodsMap);
+    });
+
+    // 按期间累积
+    const sortedPeriods = allPeriods;
+    for (let i = 0; i < sortedPeriods.length; i++) {
+      const period = sortedPeriods[i];
+      // 从前期结转
+      if (i > 0) {
+        const prevPeriod = sortedPeriods[i - 1];
+        subjects.forEach(sub => {
+          const prev = result.get(sub.code)?.get(prevPeriod);
+          const curr = result.get(sub.code)?.get(period);
+          if (prev && curr) {
+            curr.openD = prev.openD + prev.pD;
+            curr.openC = prev.openC + prev.pC;
+          }
+        });
+      }
+      // 累加本期分录
+      entries.forEach(e => {
+        const ePeriod = e.date?.substring(0, 7);
+        if (ePeriod === period && result.has(e.subjectCode)) {
+          const m = result.get(e.subjectCode)?.get(period);
+          if (m) {
+            m.pD += e.debitAmount || 0;
+            m.pC += e.creditAmount || 0;
+          }
+        }
+      });
+    }
+    return result;
+  }, [entries, subjects]);
+
+  // 当前选择期间的余额表（显示所有科目）
   const periodBalanceRows: BalanceRow[] = useMemo(() => {
-    const rows = serverSummary?.accounting?.rows;
-    if (!Array.isArray(rows)) return [];
-    // 服务端 direction 为 string，收窄到 BalanceRow 的联合类型
-    return rows.map(r => ({ ...r, direction: (r.direction === 'credit' ? 'credit' : 'debit') as 'debit' | 'credit' }));
-  }, [serverSummary]);
+    const period = selectedPeriod.format('YYYY-MM');
+    // 如果当前期间在 balanceMap 中没有数据，从上期结转
+    const hasData = balanceMap.size > 0 && Array.from(balanceMap.values()).some(pm => pm.has(period));
+
+    if (!hasData) {
+      // 查找最近一期有数据的期间的期末余额作为本期期初
+      const allPeriods = new Set<string>();
+      balanceMap.forEach(pm => pm.forEach((_, p) => allPeriods.add(p)));
+      const sortedPrevPeriods = Array.from(allPeriods).filter(p => p < period).sort();
+
+      if (sortedPrevPeriods.length > 0) {
+        // 找最近一期有数据的期间，累积其期末余额
+        // 需要从最近一期累积到当前期间之前的所有期间
+        const lastKnownPeriod = sortedPrevPeriods[sortedPrevPeriods.length - 1];
+        // 先取最后一期的期末余额
+        const baseBalances = new Map<string, { openD: number; openC: number }>();
+        subjects.forEach(sub => {
+          const data = balanceMap.get(sub.code)?.get(lastKnownPeriod);
+          if (data) {
+            baseBalances.set(sub.code, {
+              openD: data.openD + data.pD,
+              openC: data.openC + data.pC,
+            });
+          }
+        });
+
+        return subjects.map(sub => {
+          const base = baseBalances.get(sub.code);
+          const openD = base?.openD || 0;
+          const openC = base?.openC || 0;
+          const openingBalance = sub.direction === 'debit' ? openD - openC : openC - openD;
+          return {
+            subjectCode: sub.code,
+            subjectName: sub.name,
+            category: sub.category,
+            direction: sub.direction,
+            openingBalance,
+            periodDebit: 0,
+            periodCredit: 0,
+            closingBalance: openingBalance,
+          };
+        }).sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+      }
+    }
+
+    return subjects.map(sub => {
+      const data = balanceMap.get(sub.code)?.get(period);
+      const openD = data?.openD || 0;
+      const openC = data?.openC || 0;
+      const pD = data?.pD || 0;
+      const pC = data?.pC || 0;
+      const openingBalance = sub.direction === 'debit' ? openD - openC : openC - openD;
+      const closingBalance = sub.direction === 'debit' ? (openD + pD) - (openC + pC) : (openC + pC) - (openD + pD);
+      return {
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        category: sub.category,
+        direction: sub.direction,
+        openingBalance,
+        periodDebit: pD,
+        periodCredit: pC,
+        closingBalance,
+      };
+    }).sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+  }, [subjects, balanceMap, selectedPeriod]);
 
   // 分录汇总（会计分录标签页用）
   const summary = useMemo(() => {
@@ -811,8 +917,15 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     return { totalDebit, totalCredit, balance: totalDebit - totalCredit };
   }, [filteredEntries]);
 
-  // 按类别汇总（服务端计算的期末余额口径）
-  const categoryTotals = useMemo<Record<string, number>>(() => serverSummary?.accounting?.categoryTotals || {}, [serverSummary]);
+  // 按类别汇总（余额表期末余额）
+  const categoryTotals = useMemo(() => {
+    const result: Record<string, number> = {};
+    ACCOUNT_CATEGORIES.forEach(c => { result[c.key] = 0; });
+    periodBalanceRows.forEach(r => {
+      result[r.category] = (result[r.category] || 0) + r.closingBalance;
+    });
+    return result;
+  }, [periodBalanceRows]);
 
   // 科目名称底色：与科目表类别同色实底 + 统一白色文字
   const renderSubjectName = (v: string, category?: string) => {
@@ -1045,18 +1158,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   const [srcDraft, setSrcDraft] = useState<Record<string, { source: string; manualAmount?: number; manualMonths?: Record<string, number> }>>({});
   // 刷新计数：点击刷新键强制重算数据源金额
   const [refreshTick, setRefreshTick] = useState(0);
-  // 拉取服务端计算好的科目汇总：切月份/分录与科目变化/刷新键均重拉（force 绕过客户端 30s 缓存）
-  useEffect(() => {
-    let cancelled = false;
-    setSummaryLoading(true);
-    fetchLedgerSubjectSummary(selectedPeriod.format('YYYY-MM'), true).then(d => {
-      if (cancelled) return;
-      setServerSummary(d);
-      setSummaryLoading(false);
-      if (!d) message.error('科目汇总获取失败：服务器未返回计算结果，请检查网络后点击刷新重试');
-    });
-    return () => { cancelled = true; };
-  }, [selectedPeriod, entries, subjects, refreshTick]);
   // 期末结转快照（简易模式）：按月份保存各科目本期金额；下月期初余额由此取数
   const periodSnapKey = `ledger_period_amounts_${getDataOwner()}`;
   const [periodAmountSnaps, setPeriodAmountSnaps] = useState<Record<string, Record<string, number>>>(() => {
@@ -1069,26 +1170,84 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     setSummarySources(next);
     safeSetItem(sourcesKey, JSON.stringify(next));
     setSrcDraft(prev => { const n = { ...prev }; delete n[code]; return n; });
-    // 配置落库后须服务端重算：失效客户端缓存并触发重拉
-    invalidateLedgerSummaryCache();
-    setRefreshTick(t => t + 1);
     message.success('数据源已保存');
   };
-  // 本期金额：以服务端计算结果为唯一真值；仅手动输入数据源用本表未保存草稿覆写（录入值非计算值）
+  // 按数据源计算本期金额（平台资金/应付工资取当前选择月份）
   const sourceAmountMap = useMemo(() => {
-    const map: Record<string, number> = { ...(serverSummary?.simple?.amounts || {}) };
-    periodBalanceRows.forEach(r => {
-      const draft = srcDraft[r.subjectCode];
-      if (draft?.source === 'manual') {
-        map[r.subjectCode] = Number(draft.manualMonths?.[summaryMonthStr]) || 0;
+    const owner = getDataOwner();
+    const monthStr = selectedPeriod.format('YYYY-MM');
+    const calc = (src: string): number => {
+      switch (src) {
+        case 'bank': {
+          try { const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]'); return (Array.isArray(bas) ? bas : []).reduce((s, b) => s + (Number(b.balance) || 0), 0); } catch { return 0; }
+        }
+        case 'inventory': {
+          // 成品列表口径：productType === '成品' 的实际库存 × 成本价总和
+          try { return readProductListSync(owner).filter((p: any) => p.productType === '成品').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
+        }
+        case 'raw': {
+          try { return readProductListSync(owner).filter((p: any) => p.productType === '原材料').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
+        }
+        case 'semi': {
+          try { return readProductListSync(owner).filter((p: any) => p.productType === '半成品').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
+        }
+        case 'receivable': {
+          // 未收余额口径：应收金额 − 已收金额
+          try { const rs: any[] = JSON.parse(localStorage.getItem(`other_receivables_${owner}`) || '[]'); return (Array.isArray(rs) ? rs : []).reduce((s, r) => s + ((Number(r.amount) || 0) - (Number(r.receivedAmount) || 0)), 0); } catch { return 0; }
+        }
+        case 'payable': {
+          // 未付余额口径：应付金额 − 已付金额
+          try { const ps: any[] = JSON.parse(localStorage.getItem(`other_payables_${owner}`) || '[]'); return (Array.isArray(ps) ? ps : []).reduce((s, r) => s + ((Number(r.amount) || 0) - (Number(r.paidAmount) || 0)), 0); } catch { return 0; }
+        }
+        case 'platform': {
+          try { const cs: any[] = JSON.parse(localStorage.getItem(`month_end_check_${owner}`) || '[]'); return (Array.isArray(cs) ? cs : []).filter(r => r.calcMonth === monthStr).reduce((s, r) => s + (Number(r.currentBalance) || 0) + (Number(r.pendingAmount) || 0) + (Number(r.adFunds) || 0) + (Number(r.deposit) || 0), 0); } catch { return 0; }
+        }
+        case 'ar': {
+          // 与客户基础信息口径一致：应收欠款取 customer_pay_summary 快照（采购−已收），记录字段为陈旧遗留
+          try { void ensureCustomerSummaryBuilt(owner, {}); const m = loadCustomerSummary(owner); return Object.values(m).reduce((s: number, e: any) => s + toYuan((e?.purchaseTotal || 0) - (e?.receivedTotal || 0)), 0); } catch { return 0; }
+        }
+        case 'ap': {
+          try { void ensureSupplierSummaryBuilt(owner); const m = loadSupplierSummary(owner); return Object.values(m).reduce((s: number, e: any) => s + toYuan((e?.purchaseTotal || 0) - (e?.paidTotal || 0)), 0); } catch { return 0; }
+        }
+        case 'salary': {
+          try { const ss: any[] = JSON.parse(localStorage.getItem(`hr_salary_${owner}`) || '[]'); return (Array.isArray(ss) ? ss : []).filter(r => r.month === monthStr).reduce((s, r) => s + (Number(r.netPay) || 0), 0); } catch { return 0; }
+        }
+        default: return 0;
       }
+    };
+    const cache: Record<string, number> = {};
+    const map: Record<string, number> = {};
+    periodBalanceRows.forEach(r => {
+      const eff = srcDraft[r.subjectCode] ?? summarySources[r.subjectCode];
+      if (!eff || !eff.source) { map[r.subjectCode] = 0; return; }
+      if (eff.source === 'manual') { map[r.subjectCode] = Number(eff.manualMonths?.[monthStr]) || 0; return; }
+      if (eff.source === 'daily') {
+        // 日常记账数据源：仅收入/费用类别科目可选；按科目名称匹配日常记账主分类、收支类型匹配科目类别
+        const wantType = r.category === 'revenue' ? '收入' : r.category === 'expense' ? '支出' : '';
+        if (!wantType) { map[r.subjectCode] = 0; return; }
+        const ck = `daily|${wantType}|${r.subjectName}`;
+        if (cache[ck] === undefined) {
+          let sum = 0;
+          try {
+            const bs: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${owner}`) || '[]');
+            sum = (Array.isArray(bs) ? bs : []).filter(b => !b.isVoided && b.bookType === wantType && String(b.bookDate || '').slice(0, 7) === monthStr && dailyMainOf(b.category) === r.subjectName)
+              .reduce((s, b) => s + (Number(b.amount) || 0), 0);
+          } catch { sum = 0; }
+          cache[ck] = sum;
+        }
+        map[r.subjectCode] = cache[ck];
+        return;
+      }
+      if (cache[eff.source] === undefined) cache[eff.source] = calc(eff.source);
+      map[r.subjectCode] = cache[eff.source];
     });
     return map;
-  }, [serverSummary, srcDraft, summaryMonthStr, periodBalanceRows]);
-  // 简易模式上期金额：取服务端计算的上月期末结转快照（ledger_period_amounts_ 同源）；未结转则为 0
+  }, [srcDraft, summarySources, selectedPeriod, periodBalanceRows, refreshTick]);
+  // 简易模式上期金额：取上月期末结转保存的本期金额快照；未结转则为 0
+  const prevMonthStr = selectedPeriod.subtract(1, 'month').format('YYYY-MM');
   const simpleBalanceRows: BalanceRow[] = useMemo(() => (simple
-    ? periodBalanceRows.map(r => ({ ...r, openingBalance: serverSummary?.simple?.openings?.[r.subjectCode] ?? 0 }))
-    : periodBalanceRows), [simple, periodBalanceRows, serverSummary]);
+    ? periodBalanceRows.map(r => ({ ...r, openingBalance: periodAmountSnaps[prevMonthStr]?.[r.subjectCode] ?? 0 }))
+    : periodBalanceRows), [simple, periodBalanceRows, periodAmountSnaps, prevMonthStr]);
   const [pageSizeEntry, setPageSizeEntry] = useState(20);
   const [pageSizeSubject, setPageSizeSubject] = useState(30);
   const [pageSizeSummary, setPageSizeSummary] = useState(15);
@@ -1129,21 +1288,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
               <span style={{ fontSize: 12, color: '#8c8c8c' }}>{simple ? '开启简易账薄（关闭会计账薄）' : '开启会计账薄（关闭简易账薄）'}</span>
             </Space>
           </Col>
-          {simple && (
-          <Col>
-            {/* 简易账薄：四个页签按键置于开关行右侧 */}
-            <Space size={6}>
-              <Button size="small" type={activeTab === 'entry' ? 'primary' : 'default'}
-                icon={<BookOutlined />} onClick={() => setActiveTab('entry')} style={activeTab === 'entry' ? { color: '#fff' } : undefined}>日常记账</Button>
-              <Button size="small" type={activeTab === 'receivable' ? 'primary' : 'default'}
-                icon={<WalletOutlined />} onClick={() => setActiveTab('receivable')} style={activeTab === 'receivable' ? { color: '#fff' } : undefined}>其他应收款</Button>
-              <Button size="small" type={activeTab === 'payable' ? 'primary' : 'default'}
-                icon={<WalletOutlined />} onClick={() => setActiveTab('payable')} style={activeTab === 'payable' ? { color: '#fff' } : undefined}>其他应付款</Button>
-              <Button size="small" type={activeTab === 'summary' ? 'primary' : 'default'}
-                icon={<DownloadOutlined />} onClick={() => setActiveTab('summary')} style={activeTab === 'summary' ? { color: '#fff' } : undefined}>科目汇总</Button>
-            </Space>
-          </Col>
-          )}
           {!simple && (
           <Col>
             <Space wrap>
@@ -1170,9 +1314,8 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
         </Row>
       </Card>
 
-      {/* 标签页切换：会计账薄页内原行渲染；简易账薄按键已置于顶部开关行右侧 */}
+      {/* 标签页切换 */}
       <Card style={{ borderRadius: 8, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }} styles={{ body: { padding: '0 0 16px', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' } }}>
-        {!simple && (
         <div style={{ padding: '12px 24px 0', display: 'flex', gap: 8, borderBottom: '1px solid #f0f0f0' }}>
           <Button type={activeTab === 'entry' ? 'primary' : 'default'}
             icon={<BookOutlined />} onClick={() => setActiveTab('entry')} style={activeTab === 'entry' ? { color: '#fff' } : undefined}>{simple ? '日常记账' : '会计分录'}</Button>
@@ -1191,7 +1334,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
           <Button type={activeTab === 'summary' ? 'primary' : 'default'}
             icon={<DownloadOutlined />} onClick={() => setActiveTab('summary')} style={activeTab === 'summary' ? { color: '#fff' } : undefined}>科目汇总</Button>
         </div>
-      )}
 
         <div style={{ padding: simple && activeTab === 'entry' ? 0 : '16px 24px' }}>
           {activeTab === 'entry' && (simple ? <DailyBookkeepingPage flush /> : (
@@ -1332,7 +1474,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
                     {simple && <Button icon={<ReloadOutlined />} onClick={() => {
                       try { setSummarySources(JSON.parse(localStorage.getItem(sourcesKey) || '{}')); } catch { /* ignore */ }
                       loadData();
-                      invalidateLedgerSummaryCache();
                       setRefreshTick(t => t + 1);
                       message.success('数据已刷新');
                     }}>刷新</Button>}
@@ -1350,7 +1491,6 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
               </Row>
               <Table
                 bordered
-                loading={summaryLoading}
                 columns={wrapSummaryCols(summaryColumns)}
                 dataSource={simpleBalanceRows}
                 rowKey="subjectCode"

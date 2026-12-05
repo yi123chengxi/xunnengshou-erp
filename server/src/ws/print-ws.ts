@@ -124,24 +124,6 @@ export function cancelPrintJob(tenantId: string, jobId: string): boolean {
   return false;
 }
 
-/**
- * 向指定账号的在线打印客户端推送弹窗提醒（充值审批/收付待办等）。
- * 返回是否至少送达一个客户端；无在线客户端时返回 false（调用方可回退到其主账号连接池）。
- */
-export function sendPrintClientPopup(targetUsername: string, payload: Record<string, any>): boolean {
-  const clients = tenantConnections.get(targetUsername);
-  if (!clients || clients.size === 0) return false;
-  const msg = JSON.stringify({ type: 'notify_popup', payload });
-  let sent = false;
-  for (const c of clients) {
-    if (c.ws.readyState === WebSocket.OPEN) {
-      c.ws.send(msg);
-      sent = true;
-    }
-  }
-  return sent;
-}
-
 /** 向租户内全部在线客户端广播打印机快照（按接收方分离：自己的全量 + 其他电脑手动共享的） */
 function snapshotFor(target: PrintClientMeta): PrinterInfo[] {
   const clients = tenantConnections.get(target.tenantId);

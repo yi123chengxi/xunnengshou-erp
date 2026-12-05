@@ -20,12 +20,10 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import { accountRootOf } from '../utils/dataOwner';
 import { sumPayRecords, installmentStatusOf } from '../utils/receiptWrite';
 import { isNotificationTypeEnabled } from '../utils/pushNotification';
-import { sendPrintClientPopup } from '../utils/printClientNotify';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
-import { reserveDocumentSequences } from '../utils/documentSequence';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -92,13 +90,11 @@ interface PaymentRequestRec {
 }
 
 // 生成申请编号：FK + 日期 + 序号
-const generateRequestNo = async (list: PaymentRequestRec[]): Promise<string> => {
+const generateRequestNo = (list: PaymentRequestRec[]): string => {
   const prefix = `FK${dayjs().format('YYYYMMDD')}`;
   const seqs = list.filter(r => r.requestNo && r.requestNo.startsWith(prefix))
     .map(r => parseInt(r.requestNo.slice(-3), 10) || 0);
-  const minLast = seqs.length ? Math.max(...seqs) : 0;
-  const [sequence] = await reserveDocumentSequences(`payment-request-${dayjs().format('YYYYMMDD')}`, 1, minLast);
-  return `${prefix}${String(sequence).padStart(3, '0')}`;
+  return `${prefix}${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
 };
 
 const getDisplayName = (): string => {
@@ -303,17 +299,6 @@ const PaymentRequestPage: React.FC = () => {
       const newPayments = pendingPayments.filter(r => !notifiedSet.has(r.key));
 
       if (newReceipts.length + newReviews.length + newPayments.length === 0) return;
-      // 打印客户端弹窗提醒：每条新记录仅提醒一次（与网页通知共用 notifiedKey 去重）；
-      // 独立于 Web Push 订阅状态——订阅存在时网页侧不再 Notification，但客户端弹窗仍应送达
-      sendPrintClientPopup(username, {
-        kind: 'payment-todo',
-        items: [
-          ...(newReceipts.length ? [{ tab: 'receipt', label: '收款确认', count: newReceipts.length, summary: `${(newReceipts[0] as any).payerName || newReceipts[0].description || ''} ¥${Number(newReceipts[0].amount).toFixed(2)}` }] : []),
-          ...(newReviews.length ? [{ tab: 'review', label: '付款审核', count: newReviews.length, summary: `${newReviews[0].description || ''} ¥${Number(newReviews[0].amount).toFixed(2)}` }] : []),
-          ...(newPayments.length ? [{ tab: 'pay', label: '待支付', count: newPayments.length, summary: `${newPayments[0].description || ''} ¥${Number(newPayments[0].amount).toFixed(2)}` }] : []),
-        ],
-        url: window.location.origin + '/finance/payment-request?tab=' + (newReceipts.length ? 'receipt' : newReviews.length ? 'review' : 'pay'),
-      });
       // 已订阅 Web Push：服务端统一推送系统通知（关闭浏览器也能弹），页内仅记账去重
       if (pushSubRef.current === true) {
         const allNewKeys0 = [...newReceipts, ...newReviews, ...newPayments].map(r => r.key);
@@ -511,19 +496,16 @@ const PaymentRequestPage: React.FC = () => {
   }, [tabManagers]);
 
   // ========== 提交申请 ==========
-  const handleApplySave = async () => {
+  const handleApplySave = () => {
     if (formAmount === null || !(formAmount > 0)) { message.warning('请输入大于0的申请金额'); return; }
     if (!formMainCat || !formSubCat) { message.warning('请选择支出主分类与子分类'); return; }
     if (!formDesc.trim()) { message.warning('请输入付款说明'); return; }
     if (!formRecvName.trim()) { message.warning('请输入收款账户名称'); return; }
     if (formRecvType === 'bank' && !formRecvAccount.trim()) { message.warning('请输入收款银行账户'); return; }
     if (formRecvType === 'qrcode' && !formRecvQrcode) { message.warning('请上传收款码图片'); return; }
-    let requestNo = '';
-    try { requestNo = await generateRequestNo(records); }
-    catch { message.error('服务器未返回付款申请编号，请检查网络后重试'); return; }
     const rec: PaymentRequestRec = {
       key: `payreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      requestNo,
+      requestNo: generateRequestNo(records),
       amount: Number(formAmount),
       category: `${formMainCat}-${formSubCat}`,
       description: formDesc.trim(),
