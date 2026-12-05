@@ -677,7 +677,6 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       pending.forEach(r => { fixed += rollbackBankTransactions(r).removed; });
       if (fixed > 0) message.info(`已自动清理 ${fixed} 条作废凭证遗留的银行明细`);
     } catch { /* ignore */ }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [records, closedMonths]);
 
   // 冲红自动填充
