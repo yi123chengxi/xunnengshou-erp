@@ -10,6 +10,19 @@ import { updateProductStock } from './stockUtils';
 import { appendRowsToRemoteKey } from './serverSync';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 
+/**
+ * 退货登记下拉值编码：对方（直接客户 / 裸供应商条目）没有注册账号时，用 # 前缀合成一个
+ * 唯一非空值占位（下拉必须靠 value 区分选项），提交时由 accountOfValue 还原为空账号——
+ * 退货行只按名称落库，对方侧库存联动因账号为空自动跳过。
+ */
+export const NO_ACCOUNT_PREFIX = '#';
+/** 由「账号 + 名称」得到下拉 value：有账号用账号，无账号合成 #名称 */
+export const optionValueOf = (username: string, label: string): string =>
+  String(username || '').trim() || `${NO_ACCOUNT_PREFIX}${String(label || '').trim()}`;
+/** 由下拉 value 还原真实账号：合成值返回空串 */
+export const accountOfValue = (value: string): string =>
+  String(value || '').startsWith(NO_ACCOUNT_PREFIX) ? '' : String(value || '').trim();
+
 /** 按公司名称反查注册账号 username（registeredUsers 全量账号池） */
 export const resolveUsernameByCompany = (companyName: string): string => {
   const name = String(companyName || '').trim();

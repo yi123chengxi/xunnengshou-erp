@@ -21,7 +21,7 @@ import { downloadBillExportCsv, BillItemExportRow, loadExportFieldCfg, loadProdu
 import BillExportFieldModal from '../components/BillExportFieldModal';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
-import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
+import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, appendRowsToRemoteKey, flushDatasetUploadAsync, serverDatasetNewerThanLocal, pullDatasetsForKeys } from '../utils/serverSync';
@@ -1177,19 +1177,27 @@ const PurchaserBillPage: React.FC = () => {
     if (!returnVisible) return [];
     // 全部供应商列表：purchaser_suppliers_ 全量条目（不限合作状态，账号优先用条目上的
     // supplierUsername，缺失时按公司名反查）+ 采购账单出现过的供应商补遗（记录自带
-    // supplierUsername 优先）；退货登记需能对任意有往来供应商发起，不以已合作为门槛。
+    // supplierUsername 优先）；退货登记需能对任意有往来供应商发起，不以已合作为门槛，
+    // 没有注册账号的供应商条目同样入选项（以 #名称 合成值占位，落库只按供应商名）。
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
+    const push = (un: string, label: string) => {
+      if (!label) return;
+      const value = optionValueOf(un, label);
+      if (!value || seen.has(value) || out.some(o => o.label === label)) return;
+      seen.add(value);
+      out.push({ value, label });
+    };
     try {
       const list: any[] = JSON.parse(localStorage.getItem(`purchaser_suppliers_${owner}`) || '[]');
       const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
       list.forEach((s: any) => {
         if (!s) return;
-        let un = String(s.supplierUsername || '');
+        const name = String(s.supplierName || '').trim();
+        if (!name) return;
+        let un = String(s.supplierUsername || '').trim();
         if (!un) {
-          const name = String(s.supplierName || '');
-          if (!name) return;
           const cands = users.filter((u: any) => String(u.companyName || '') === name);
           un = (cands.length === 1 ? cands[0] : cands.find((c: any) => {
             try {
@@ -1198,14 +1206,12 @@ const PurchaserBillPage: React.FC = () => {
             } catch { return false; }
           }))?.username || '';
         }
-        if (!un || seen.has(un)) return;
-        seen.add(un);
-        out.push({ value: un, label: String(s.supplierName || un) });
+        push(un, name);
       });
       // 账单出现过的供应商补遗：手工新建账单选过的供应商可能不在合作镜像里
       bills.forEach((b: any) => {
         const name = String(b?.supplier || '').trim();
-        if (!name || out.some(o => o.label === name)) return;
+        if (!name) return;
         let un = String(b?.supplierUsername || '').trim();
         if (!un) {
           const cands = users.filter((u: any) => String(u?.companyName || '').trim() === name);
@@ -1216,9 +1222,7 @@ const PurchaserBillPage: React.FC = () => {
             } catch { return false; }
           }))?.username || '';
         }
-        if (!un || seen.has(un)) return;
-        seen.add(un);
-        out.push({ value: un, label: name });
+        push(un, name);
       });
     } catch { /* ignore */ }
     return out;

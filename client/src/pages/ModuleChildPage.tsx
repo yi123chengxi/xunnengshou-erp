@@ -119,7 +119,7 @@ import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycl
 import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
-import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName } from '../utils/returnRegister';
+import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
@@ -3353,20 +3353,19 @@ const ModuleChildPage: React.FC = () => {
   const [returnRegVisible, setReturnRegVisible] = useState(false);
   const returnRegCounterpartyOptions = useMemo(() => {
     if (!returnRegVisible) return [];
-    // 全部客户列表：客户基础信息全量（记录自带 purchaserUsername 优先）+ 已绑定采购商 +
-    // 账单明细出现过的客户补遗；退货登记需能对任意客户发起，不再以绑定/合作凭证为门槛。
+    // 候选源＝客户基础信息「客户列表」全量（直接客户 + 已绑定采购商，与客户列表页同口径）
+    // + 账单明细出现过的客户补遗；退货登记需能对任意客户发起，不再以绑定/合作凭证为门槛，
+    // 没有注册账号的直接客户同样入选项（以 #名称 合成值占位，落库只按客户名）。
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
     const push = (un: string, label: string) => {
-      if (!un || !label || seen.has(un)) return;
-      seen.add(un);
-      out.push({ value: un, label });
+      if (!label) return;
+      const value = optionValueOf(un, label);
+      if (!value || seen.has(value) || out.some(o => o.label === label)) return;
+      seen.add(value);
+      out.push({ value, label });
     };
-    try {
-      const bound: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${owner}`) || '[]');
-      bound.forEach((bp: any) => push(String(bp.purchaserUsername || ''), String(bp.purchaserName || bp.purchaserUsername || '')));
-    } catch { /* ignore */ }
     let users: any[] = [];
     try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = [] }
     const ownCompany = getOwnCompanyName(owner);
@@ -3398,22 +3397,21 @@ const ModuleChildPage: React.FC = () => {
       if (cands.length === 1) return String(cands[0].username || '');
       return '';
     };
-    // 1) 客户基础信息全量（全部客户列表）
+    // 1) 客户基础信息全量（直接客户无注册账号也在内；已绑定采购商行自带 purchaserUsername）
     try {
-      const cust: any[] = JSON.parse(localStorage.getItem(`pageData_customer_customer-info_${owner}`) || '[]');
-      cust.forEach((c: any) => {
+      loadAllCustomersFromStorage().forEach((c: any) => {
         const name = String(c?.name || '').trim();
         if (!name) return;
         const un = String(c?.purchaserUsername || '').trim() || resolveName(name);
-        if (un) push(un, name);
+        push(un, name);
       });
     } catch { /* ignore */ }
     // 2) 账单明细出现过但尚未入客户档案的客户补遗
     dataSource.forEach((r: any) => {
       const n = String(r?.customerName || '').trim();
-      if (!n || out.some(o => o.label === n)) return;
+      if (!n) return;
       const un = resolveName(n);
-      if (un) push(un, n);
+      push(un, n);
     });
     return out;
   }, [returnRegVisible, dataSource, getDataOwner]);

@@ -18,6 +18,7 @@ import { generateDocNo } from '../utils/stockUtils';
 import { getDataOwner } from '../utils/brandAuth';
 import { loadProductMasterMap, resolveItemColorSpec } from '../utils/billItemsExport';
 import { loadSupplierFinishedProducts } from '../utils/supplierProducts';
+import { accountOfValue } from '../utils/returnRegister';
 import ProductPickModal from './ProductPickModal';
 
 const { Text } = Typography;
@@ -131,6 +132,9 @@ const ReturnRegisterModal: React.FC<{
   };
 
   const counterpartyLabel = side === 'supplier' ? '采购商' : '供应商';
+  // 下拉 value 可能是「无账号直接客户」的合成值（#名称），取真实账号要还原：账号为空时
+  // 不加载对方货品、落库只按名称，对方侧库存联动自动跳过
+  const counterpartyAccount = useMemo(() => accountOfValue(counterparty), [counterparty]);
 
   useEffect(() => {
     if (!open) return;
@@ -162,8 +166,8 @@ const ReturnRegisterModal: React.FC<{
     if (pickSelected.length === 0) { message.warning('请选择至少一个商品'); return; }
     // 供应商货品模式：用供应商成品列表解析名称/颜色/规格/建议价；否则用本方商品主数据
     let master: Map<string, any>;
-    if (pickSource === 'supplier' && counterparty) {
-      const supProds = await loadSupplierFinishedProducts(counterparty);
+    if (pickSource === 'supplier' && counterpartyAccount) {
+      const supProds = await loadSupplierFinishedProducts(counterpartyAccount);
       master = new Map((Array.isArray(supProds) ? supProds : []).map((p: any) => [String(p.productCode || ''), p]));
     } else {
       master = loadProductMasterMap(owner);
@@ -237,7 +241,7 @@ const ReturnRegisterModal: React.FC<{
     onSubmit({
       returnNo,
       date: date ? date.format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD'),
-      counterpartyUsername: counterparty,
+      counterpartyUsername: counterpartyAccount,
       counterpartyName: cp?.label || '',
       linkedOutboundNo: linked,
       reason: reason.trim(),
@@ -373,7 +377,7 @@ const ReturnRegisterModal: React.FC<{
 
       {/* 添加商品：本租户商品主数据多选；采购商侧可切换“供应商货品”加载对应供应商成品列表 */}
       <ProductPickModal open={pickVisible} title="选择商品编码（可多选）" mode="code" owner={owner}
-        supplierUsername={side === 'purchaser' ? counterparty : undefined}
+        supplierUsername={side === 'purchaser' ? counterpartyAccount : undefined}
         onSourceChange={setPickSource}
         selected={pickSelected} setSelected={setPickSelected}
         search={pickSearch} setSearch={setPickSearch}
