@@ -2,7 +2,7 @@
 // 并覆盖已入账行金额锁定（批次2）与行状态自愈两条容易被订单重建破坏的规则
 import {
   RECON_BOOKED, RECON_IN_FLIGHT, RECON_PENDING, reconStateOf, isBookedRow, isOrderDerived,
-  orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon,
+  orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState,
 } from '../reconState';
 
@@ -92,6 +92,18 @@ describe('按钮可见性', () => {
     const r = bill({ reconResult: RECON_PENDING });
     expect(canWithdrawRecon(r, true)).toBe(true);
     expect(canWithdrawRecon(bill({ reconResult: '对账完成' }), true)).toBe(false);
+  });
+
+  it('撤回确认：仅本端单方「确认无误」可撤销，在途与两个合意终态都不放行', () => {
+    // 状态阶梯：确认无误 →（撤回确认）→ 已发起对账 →（撤回对账）→ 待对账
+    expect(canRevertConfirm(bill({ reconResult: '确认无误' }))).toBe(true);
+    expect(canRevertConfirm(bill({ reconResult: RECON_IN_FLIGHT }))).toBe(false);
+    expect(canRevertConfirm(bill({ reconResult: RECON_PENDING }))).toBe(false);
+    expect(canRevertConfirm(bill({ reconResult: '对账完成' }))).toBe(false);
+    expect(canRevertConfirm(bill({ reconResult: '按采方入账' }))).toBe(false);
+    expect(canRevertConfirm(bill({ reconResult: '不相符' }))).toBe(false);
+    // 空状态归一为待对账后同样不放行
+    expect(canRevertConfirm({})).toBe(false);
   });
 });
 

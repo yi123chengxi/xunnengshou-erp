@@ -151,7 +151,7 @@ import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
 import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
 import {
-  RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon,
+  RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState, isOrderDerived,
 } from '../utils/reconState';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -5375,25 +5375,22 @@ const ModuleChildPage: React.FC = () => {
     message.success(`单据 ${no} 已保存`);
   }, [billAddNo, billAddCustomer, billAddDate, billAddItems, billAddEditKey, billAddImage]);
 
-  // 账单明细：撤回对账（删除对账管理中的对应记录，账单恢复待对账）
-  const handleWithdrawRecon = useCallback((record: Record<string, any>) => {
-    // 自动发起对账开启时，撤回后账单回到“待对账”会被执行器在到期后重新自动发起，故提示先关开关
-    const autoReconOn = loadAutoReconSettings(getDataOwner()).enabled;
-    Modal.confirm({
-      title: '撤回对账',
-      content: (
-        <div>
-          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
-          {autoReconOn && (
-            <div style={{ marginTop: 8, color: '#fa8c16', fontWeight: 600 }}>
-              注意：当前已开启“自动发起对账设置”，撤回后该账单恢复为“待对账”将被系统自动重新发起对账。请先关闭自动发起对账设置开关，再撤回对账。
-            </div>
-          )}
-        </div>
-      ),
-      okText: '确认撤回',
-      cancelText: '取消',
-      onOk: () => {
+  // 账单明细：对账库存活记录（未撤销）的单据编号集合——行状态滞后时作为「已发出去」的兜底真值源
+  // 行内撤回/作废判据与批量撤回共用同一取数源，避免多处各写一套
+  const getBillAliveReconIds = useCallback((): Set<string> => {
+    const ids = new Set<string>();
+    try {
+      loadRoleRecords('supplier', getDataOwner())
+        .filter((r: any) => r.source === 'bill' && r.orderNo)
+        .forEach((r: any) => ids.add(String(r.orderNo)));
+    } catch { /* ignore */ }
+    return ids;
+  }, [getDataOwner]);
+
+  // 账单明细：撤回对账核心逻辑（删除对账管理中的对应记录并墓碑化、回滚采购商侧镜像、账单恢复待对账）
+  // silent=true 时不弹单项提示，返回 { ok, reason } 供批量撤回汇总
+  const withdrawReconCore = useCallback((record: Record<string, any>, silent?: boolean): { ok: boolean; reason: string } => {
+    const run = (): { ok: boolean; reason: string } => {
         try {
           const uname0 = localStorage.getItem('username') || '';
           const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || uname0) : uname0;
@@ -5403,8 +5400,9 @@ const ModuleChildPage: React.FC = () => {
           const matchedAlive = list.filter((r: any) => r.source === 'bill' && r.orderNo === record.id && !r.delisted);
           const doneByCp = matchedAlive.find((r: any) => String(r.reconResult || '') === 'matched' || !!r.confirmedAt || String(r.purResult || '').trim() !== '');
           if (doneByCp) {
-            message.error('采购商已完成/确认该对账，无法撤回；请刷新后按对账完成结果处理');
-            return;
+            const reason = '采购商已完成/确认该对账，无法撤回；请刷新后按对账完成结果处理';
+            if (!silent) message.error(reason);
+            return { ok: false, reason };
           }
           const tombRecs: any[] = [];
           const nextList = list.map((r: any) => {
@@ -5464,10 +5462,138 @@ const ModuleChildPage: React.FC = () => {
           }
         } catch { /* ignore */ }
         setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
-        message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回`);
+        if (!silent) message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回`);
+        return { ok: true, reason: '' };
+    };
+    return run();
+  }, [getDataOwner, setDataSource]);
+
+  // 账单明细：行内撤回对账（先弹确认；自动发起对账开启时提示需先关开关，否则撤回后会被重新自动发起）
+  const handleWithdrawRecon = useCallback((record: Record<string, any>) => {
+    const autoReconOn = loadAutoReconSettings(getDataOwner()).enabled;
+    Modal.confirm({
+      title: '撤回对账',
+      content: (
+        <div>
+          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
+          {autoReconOn && (
+            <div style={{ marginTop: 8, color: '#fa8c16', fontWeight: 600 }}>
+              注意：当前已开启“自动发起对账设置”，撤回后该账单恢复为“待对账”将被系统自动重新发起对账。请先关闭自动发起对账设置开关，再撤回对账。
+            </div>
+          )}
+        </div>
+      ),
+      okText: '确认撤回',
+      cancelText: '取消',
+      onOk: () => { withdrawReconCore(record); },
+    });
+  }, [getDataOwner, withdrawReconCore]);
+
+  // 账单明细：撤回确认（只抹掉本端的「确认无误」，对账单仍留在采购商平台，故回到「已发起对账」；
+  // 从未发起过对账（直接从待对账确认）时无存活记录，回到「待对账」）
+  const handleRevertConfirm = useCallback((record: Record<string, any>) => {
+    if (!canRevertConfirm(record)) {
+      message.warning(`账单当前对账状态为“${reconStateOf(record)}”，仅“确认无误”可撤回确认`);
+      return;
+    }
+    const hasAlive = getBillAliveReconIds().has(String(record.id));
+    const back = hasAlive ? '已发起对账' : '待对账';
+    Modal.confirm({
+      title: '撤回确认',
+      content: (
+        <div>
+          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的“确认无误”吗？对账单仍在采购商平台，账单恢复为“${back}”。`}</div>
+          <div style={{ marginTop: 8, color: '#8c8c8c' }}>如需把对账单从采购商平台撤下，请在恢复后继续使用「撤回对账」。</div>
+        </div>
+      ),
+      okText: '确认撤回',
+      cancelText: '取消',
+      onOk: () => {
+        let newBillLog = record.billLog;
+        try { newBillLog = appendBillLogEntry(newBillLog, '撤回确认', undefined, `账单 ${record.id} 撤回确认无误，恢复为“${back}”`); } catch { /* ignore */ }
+        // 解除在途对账记录上的「供应商已确认」闭环标记（采购商侧同步回退为未确认）
+        try {
+          const live = loadRoleRecords('supplier', getDataOwner()).filter((x: any) => (record.id && x.orderNo === record.id) || (record.outboundNo && String(x.docNo || '').trim() === String(record.outboundNo).trim()));
+          if (live.length) upsertRecords(live.map((x: any) => { const c = { ...x }; delete c.supplierConfirmed; delete c.supplierConfirmedBy; delete c.supplierConfirmedAt; return c; }));
+        } catch { /* ignore */ }
+        // 状态还原必须逐字段落库：buildBillDetailRows 按 prev.reconResult 回填，只改内存会被同步往返读回陈旧终态
+        try {
+          const storageKey = `pageData_customer_bill-detail_${getDataOwner()}`;
+          const saved = localStorage.getItem(storageKey);
+          if (saved) {
+            const data = JSON.parse(saved);
+            const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
+            if (idx >= 0) {
+              data[idx].reconResult = back;
+              data[idx].diffDesc = '';
+              data[idx].supplierReconciler = '';
+              data[idx].supplierReconPerson = '';
+              data[idx].purchaserReconPerson = '';
+              data[idx].confirmTime = '';
+              data[idx].billLog = newBillLog;
+              // 回到非终态后金额不再锁定，订单漂移标记随之失效
+              delete data[idx]._orderAmount;
+              delete data[idx]._orderDiff;
+              localStorage.setItem(storageKey, JSON.stringify(data));
+            }
+          }
+        } catch { /* ignore */ }
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        message.success(`账单 ${record.outboundNo || record.id} 已撤回确认，恢复为“${back}”`);
       },
     });
-  }, [getDataOwner]);
+  }, [getDataOwner, getBillAliveReconIds, setDataSource]);
+
+  // 账单明细：批量撤回对账（勾选多条已发起的账单一键撤回，入口在工具栏「批量发起对账」右侧的下拉箭头）
+  const handleBatchWithdrawRecon = useCallback(() => {
+    if (selectedRowKeys.length === 0) { message.warning('请先勾选要撤回对账的账单'); return; }
+    const aliveIds = getBillAliveReconIds();
+    const targets = dataSource.filter(r => selectedRowKeys.includes(r.key) && canWithdrawRecon(r, aliveIds.has(String(r.id))));
+    if (targets.length === 0) {
+      message.warning('勾选的账单中没有可撤回的在途对账（仅「已发起对账 / 确认无误」或已发出未落库的行可撤回）');
+      return;
+    }
+    Modal.confirm({
+      title: '批量撤回对账',
+      content: (
+        <div>
+          <div>{`确定撤回勾选的 ${targets.length} 条账单的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
+          {loadAutoReconSettings(getDataOwner()).enabled && (
+            <div style={{ marginTop: 8, color: '#fa8c16', fontWeight: 600 }}>
+              注意：当前已开启“自动发起对账设置”，撤回后这些账单将被系统重新自动发起对账。请先关闭开关再撤回。
+            </div>
+          )}
+        </div>
+      ),
+      okText: '确认撤回',
+      cancelText: '取消',
+      width: 460,
+      centered: true,
+      onOk: () => {
+        const fails: { name: string; reason: string }[] = [];
+        let okCount = 0;
+        targets.forEach(r => {
+          const res = withdrawReconCore(r, true);
+          if (res.ok) okCount++;
+          else fails.push({ name: `${r.id || ''}${r.customerName ? `（${r.customerName}）` : ''}`, reason: res.reason });
+        });
+        if (okCount > 0) message.success(`已撤回 ${okCount} 条账单的对账，均恢复为“待对账”`);
+        if (fails.length > 0) {
+          Modal.warning({
+            title: `部分账单未撤回（${fails.length} 条）`,
+            content: (
+              <div style={{ maxHeight: 300, overflowY: 'auto' }}>
+                {fails.map((f, i) => (<div key={i} style={{ marginBottom: 6 }}>• {f.name}：{f.reason}</div>))}
+              </div>
+            ),
+            centered: true,
+            width: 420,
+            okText: '知道了',
+          });
+        }
+      },
+    });
+  }, [selectedRowKeys, dataSource, getBillAliveReconIds, withdrawReconCore, getDataOwner]);
 
   // 初始化数据（优先从 localStorage 读取）
   // 跨浏览器后台同步：服务器新数据落本地后重新加载页面数据
@@ -12256,15 +12382,8 @@ const handleBatchAttrsConfirm = () => {
     const occupiedMap = isProductList ? buildOrderOccupiedMap(getDataOwner()) : {};
     // 订单快照缺失时回退存储占用字段，不渲染 0（防“一会 0 一会占用数”抖动）
     const ordersSnapshotMissing = isProductList ? localStorage.getItem(`pageData_sales_order-manage_${getDataOwner()}`) === null : false;
-    // 账单明细：对账库存活记录（未撤销）id 集合——行状态滞后时作为“已发出去”的兜底真值源
-    const billAliveReconIds = new Set<string>();
-    if (pageConfig?.title === '账单明细') {
-      try {
-        loadRoleRecords('supplier', getDataOwner())
-          .filter((r: any) => r.source === 'bill' && r.orderNo)
-          .forEach((r: any) => billAliveReconIds.add(String(r.orderNo)));
-      } catch { /* ignore */ }
-    }
+    // 账单明细：对账库存活记录（未撤销）id 集合——行状态滞后时作为“已发出去”的兜底真值源（与行内撤回、批量撤回同源取数）
+    const billAliveReconIds = pageConfig?.title === '账单明细' ? getBillAliveReconIds() : new Set<string>();
     // 生产订单：物料清单/加工清单生成状态——按 poId 反查采购申请单/加工订单存储（poListGenVersion 变化时重算）
     const poGenCgsqIds = new Set<string>();
     const poGenJgIds = new Set<string>();
@@ -13610,7 +13729,7 @@ const handleBatchAttrsConfirm = () => {
                 style={{ color: '#52c41a', fontWeight: 500 }}>审核</Button>
             </Tooltip>
           )}
-          {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
+          {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回确认/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
           {pageConfig?.title === '账单明细' && (() => {
             const billReconState = reconStateOf(record);
             return (
@@ -13628,6 +13747,7 @@ const handleBatchAttrsConfirm = () => {
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
                 items: [
                   ...(canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
+                  ...(canRevertConfirm(record) ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
                   ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
                   // 作废：已进入对账流程的行不开放（需先撤回对账），已作废的行仍保留「取消作废」入口
@@ -13635,6 +13755,7 @@ const handleBatchAttrsConfirm = () => {
                 ],
                 onClick: ({ key }) => {
                   if (key === 'initRecon') initReconCore(record);
+                  else if (key === 'revertConfirm') handleRevertConfirm(record);
                   else if (key === 'withdrawRecon') handleWithdrawRecon(record);
                   else if (key === 'edit') handleEdit(record);
                   else if (key === 'void') {
@@ -13648,7 +13769,7 @@ const handleBatchAttrsConfirm = () => {
                   }
                 },
               }}>
-                <Tooltip title="发起对账 / 撤回对账 / 编辑 / 作废">
+                <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
                   <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
                 </Tooltip>
               </Dropdown>
@@ -14573,6 +14694,16 @@ const handleBatchAttrsConfirm = () => {
           <Tooltip title="对勾选的账单批量发起对账，发送至采购商平台对账管理">
             <Button icon={<SwapOutlined />} onClick={handleBatchInitRecon} style={{ color: '#722ed1', fontWeight: 500 }}>批量发起对账</Button>
           </Tooltip>
+          <Dropdown trigger={['click']} placement="bottomRight" menu={{
+            items: [
+              { key: 'batchWithdraw', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '批量撤回对账', disabled: isViewOnly },
+            ],
+            onClick: ({ key }) => { if (key === 'batchWithdraw') handleBatchWithdrawRecon(); },
+          }}>
+            <Tooltip title="批量撤回：一次性撤回多个勾选的已发起对账单">
+              <Button icon={<DownOutlined />} style={{ color: '#722ed1' }} />
+            </Tooltip>
+          </Dropdown>
           <Dropdown trigger={['click']} menu={{
             items: [
               { key: 'product', label: '按商品编码导出', icon: <FileExcelOutlined /> },
