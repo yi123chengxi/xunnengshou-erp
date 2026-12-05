@@ -3353,8 +3353,8 @@ const ModuleChildPage: React.FC = () => {
   const [returnRegVisible, setReturnRegVisible] = useState(false);
   const returnRegCounterpartyOptions = useMemo(() => {
     if (!returnRegVisible) return [];
-    // 仅当前租户的对应采购商：已绑定采购商（boundPurchasers_<owner>，带明确账号）优先，
-    // 再补本租户账单明细/客户信息中出现的客户（同名账号用绑定关系消歧，唯一公司名直接命中）
+    // 全部客户列表：客户基础信息全量（记录自带 purchaserUsername 优先）+ 已绑定采购商 +
+    // 账单明细出现过的客户补遗；退货登记需能对任意客户发起，不再以绑定/合作凭证为门槛。
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
@@ -3367,12 +3367,6 @@ const ModuleChildPage: React.FC = () => {
       const bound: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${owner}`) || '[]');
       bound.forEach((bp: any) => push(String(bp.purchaserUsername || ''), String(bp.purchaserName || bp.purchaserUsername || '')));
     } catch { /* ignore */ }
-    const names = new Set<string>();
-    dataSource.forEach((r: any) => { if (r && r.customerName) names.add(String(r.customerName)); });
-    try {
-      const cust: any[] = JSON.parse(localStorage.getItem(`pageData_customer_customer-info_${owner}`) || '[]');
-      cust.forEach((c: any) => { if (c && c.name) names.add(String(c.name)); });
-    } catch { /* ignore */ }
     let users: any[] = [];
     try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = [] }
     const ownCompany = getOwnCompanyName(owner);
@@ -3380,10 +3374,10 @@ const ModuleChildPage: React.FC = () => {
     const myNo = String(meRec?.companyNo || meRec?.companyShortName || '').trim();
     // 名称档只在全库唯一主体命中时放行：同名两家公司时不得把别家的绑定关系当成我司的
     const ownNameUnique = !!uniqueCompanyRootByName(ownCompany);
-    names.forEach(n => {
-      if (out.some(o => o.label === n)) return;
+    // 公司名→账号解析：绑定凭证 > 唯一主体归一 > 注册表唯一命中（不再强制要求绑定凭证）
+    const resolveName = (n: string): string => {
       const cands = users.filter((u: any) => String(u?.companyName || '').trim() === n);
-      if (cands.length === 0) return;
+      if (cands.length === 0) return '';
       const hit = cands.find((c: any) => {
         try {
           const b: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
@@ -3394,12 +3388,32 @@ const ModuleChildPage: React.FC = () => {
             return ownNameUnique && String(bp.purchaserName || '') === String(ownCompany || '');
           });
         } catch { return false; }
-      }) || (() => {
-        // 名称唯一主体命中（主/子账号归一）才兜底，同名两家独立公司时不猜
-        const root = uniqueCompanyRootByName(n);
-        return root ? users.find((u: any) => String(u?.username || '') === root) : null;
-      })();
-      if (hit) push(hit.username, n);
+      });
+      if (hit) return String(hit.username || '');
+      const root = uniqueCompanyRootByName(n);
+      if (root) {
+        const ru = users.find((u: any) => String(u?.username || '') === root);
+        if (ru) return String(ru.username || '');
+      }
+      if (cands.length === 1) return String(cands[0].username || '');
+      return '';
+    };
+    // 1) 客户基础信息全量（全部客户列表）
+    try {
+      const cust: any[] = JSON.parse(localStorage.getItem(`pageData_customer_customer-info_${owner}`) || '[]');
+      cust.forEach((c: any) => {
+        const name = String(c?.name || '').trim();
+        if (!name) return;
+        const un = String(c?.purchaserUsername || '').trim() || resolveName(name);
+        if (un) push(un, name);
+      });
+    } catch { /* ignore */ }
+    // 2) 账单明细出现过但尚未入客户档案的客户补遗
+    dataSource.forEach((r: any) => {
+      const n = String(r?.customerName || '').trim();
+      if (!n || out.some(o => o.label === n)) return;
+      const un = resolveName(n);
+      if (un) push(un, n);
     });
     return out;
   }, [returnRegVisible, dataSource, getDataOwner]);
