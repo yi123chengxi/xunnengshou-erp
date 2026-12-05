@@ -3449,6 +3449,11 @@ const ModuleChildPage: React.FC = () => {
 
   // 账单明细：确认无误
   const handleBillConfirm = useCallback((record: Record<string, any>) => {
+    // 已作废的账单不进入对账确认（与「发起对账」入口同口径）
+    if (record.voided) {
+      message.warning('账单已作废，无法确认无误');
+      return;
+    }
     // 与按钮渲染同源判据：订单来源账单需已发货/已完成，且已发起对账的行不可本端单方确认
     if (!canConfirmBill(record)) {
       message.warning(orderStatusOkForRecon(record)
@@ -3544,6 +3549,12 @@ const ModuleChildPage: React.FC = () => {
   // silent=true 时不弹单项提示（批量/自动场景），返回 { ok, reason } 供汇总
   const initReconCore = useCallback((record: Record<string, any>, silent?: boolean): { ok: boolean; reason: string } => {
     const owner = getDataOwner();
+    // 已作废的账单不进入对账流程（行内「发起对账」按键同步隐藏，此处兜底批量与自动发起入口）
+    if (record.voided) {
+      const reason = '账单已作废，无法发起对账';
+      if (!silent) message.warning(reason);
+      return { ok: false, reason };
+    }
     // 客户名称为空时不能发起对账
     if (!record.customerName || !String(record.customerName).trim()) {
       const reason = '客户名称为空，无法发起对账';
@@ -13604,14 +13615,14 @@ const handleBatchAttrsConfirm = () => {
                   onClick={() => { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }}
                   style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>查看</Button>
               </Tooltip>
-              <Tooltip title={canConfirmBill(record) ? '确认该账单对账无误' : `确认该账单对账无误（当前对账状态为“${billReconState}”，点击会提示不可确认的原因）`}>
+              <Tooltip title={record.voided ? '账单已作废，无法确认无误' : canConfirmBill(record) ? '确认该账单对账无误' : `确认该账单对账无误（当前对账状态为“${billReconState}”，点击会提示不可确认的原因）`}>
                 <Button type="link" size="small" icon={<CheckCircleOutlined />}
                   onClick={() => handleBillConfirm(record)}
                   style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
               </Tooltip>
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
                 items: [
-                  ...(canInitRecon(record) ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
+                  ...(canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
                   ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
                   ...(!isViewOnly ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
