@@ -13511,9 +13511,8 @@ const handleBatchAttrsConfirm = () => {
     if (pageConfig?.title !== '订单管理' && pageConfig?.title !== '生产订单' && pageConfig?.title !== '打单拣货') {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
-      // 账单明细：操作列宽度贴合当前页实际按键数（查看 [+ 确认] + 更多），每个按键 58px + 单元格左右内边距 16px + 两侧各留 1 个中文字 14px
-      const billActionsWidth = (2 + (filteredData.some(r => canConfirmBill(r)) ? 1 : 0)) * 58 + 16 + 28;
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? billActionsWidth : hasBomFeature ? 320 : 200);
+      // 账单明细：操作列固定三个按键（查看 + 确认 + 更多），每个按键 58px + 单元格左右内边距 16px + 两侧各留 1 个中文字 14px
+      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 3 * 58 + 16 + 28 : hasBomFeature ? 320 : 200);
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13595,32 +13594,30 @@ const handleBatchAttrsConfirm = () => {
                 style={{ color: '#52c41a', fontWeight: 500 }}>审核</Button>
             </Tooltip>
           )}
-          {/* 账单明细：默认只展示「查看 + 确认」，其余动作（查看/发起对账/撤回对账/编辑/作废）收进右侧「更多」下拉 */}
-          {pageConfig?.title === '账单明细' && (
+          {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
+          {pageConfig?.title === '账单明细' && (() => {
+            const billReconState = reconStateOf(record);
+            return (
             <span style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'nowrap' }}>
               <Tooltip title="查看该账单的货品明细">
                 <Button type="link" size="small" icon={<EyeOutlined />}
                   onClick={() => { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }}
                   style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>查看</Button>
               </Tooltip>
-              {canConfirmBill(record) && (
-                <Tooltip title="确认该账单对账无误">
-                  <Button type="link" size="small" icon={<CheckCircleOutlined />}
-                    onClick={() => handleBillConfirm(record)}
-                    style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
-                </Tooltip>
-              )}
+              <Tooltip title={canConfirmBill(record) ? '确认该账单对账无误' : `确认该账单对账无误（当前对账状态为“${billReconState}”，点击会提示不可确认的原因）`}>
+                <Button type="link" size="small" icon={<CheckCircleOutlined />}
+                  onClick={() => handleBillConfirm(record)}
+                  style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
+              </Tooltip>
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
                 items: [
-                  { key: 'view', icon: <EyeOutlined />, label: '查看' },
-                  ...(canInitRecon(record) ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账' }] : []),
+                  ...(canInitRecon(record) ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
-                  ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(record.reconResult) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
+                  ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
                   ...(!isViewOnly ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
                 ],
                 onClick: ({ key }) => {
-                  if (key === 'view') { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }
-                  else if (key === 'initRecon') initReconCore(record);
+                  if (key === 'initRecon') initReconCore(record);
                   else if (key === 'withdrawRecon') handleWithdrawRecon(record);
                   else if (key === 'edit') handleEdit(record);
                   else if (key === 'void') {
@@ -13634,12 +13631,13 @@ const handleBatchAttrsConfirm = () => {
                   }
                 },
               }}>
-                <Tooltip title="查看 / 编辑 / 作废 / 对账相关操作">
+                <Tooltip title="发起对账 / 撤回对账 / 编辑 / 作废">
                   <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
                 </Tooltip>
               </Dropdown>
             </span>
-          )}
+            );
+          })()}
           {/* 财务审核：通过/驳回 */}
           {pageConfig?.title === '财务审核' && record.status === 'pending' && (
             <>
