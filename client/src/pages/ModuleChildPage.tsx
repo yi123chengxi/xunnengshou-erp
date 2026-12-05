@@ -1612,6 +1612,9 @@ const ModuleChildPage: React.FC = () => {
   // 已由「权威提交通道」(commitProductList) 落盘并上传过的清单 JSON：
   // 通用持久化 effect 遇到同一份内容直接跳过，避免同一份大表重复整键上传
   const justCommittedJsonRef = useRef<string>('');
+  // 建单在途闸：双击保存会并发两次 POST /bizdata/orders/create 发出两张单，
+  // await 期间禁用重入（2026-12 真实事故：同秒双生订单）
+  const createOrderInFlightRef = useRef(false);
 
   // localStorage 持久化 key
   const getImgKey = useCallback((recordKey: string) => {
@@ -10316,13 +10319,23 @@ const ModuleChildPage: React.FC = () => {
           newRecord.orderLog = JSON.stringify(logs);
         }
         // 正式 MC 编号由服务端原子分配；失败时保留弹窗，不能退回客户端猜号。
+        if (createOrderInFlightRef.current) return;
+        createOrderInFlightRef.current = true;
         const { key: _draftKey, id: _draftId, ...orderPayload } = newRecord;
         const created = await createOrderOnServer(getDataOwner(), orderPayload);
+        createOrderInFlightRef.current = false;
         if (!created) {
           message.error('订单创建失败：服务器未确认订单编号，请检查网络后重试');
           return;
         }
-        const nextOrders = [created.record, ...dataSourceRef.current.filter((row: any) => String(row.id || row.key) !== String(created.orderNo))];
+        // 同号双生行一并过滤：历史修复留下的 key/id 分裂行可能以 orderNo 命中新号，
+        // 不过滤会把旧单内容顶成新单的第二行（列表同号多行）。
+        const nextOrders = [
+          created.record,
+          ...dataSourceRef.current.filter((row: any) =>
+            String(row.id || row.key) !== String(created.orderNo)
+            && String(row.orderNo || '') !== String(created.orderNo)),
+        ];
         setDataSource(nextOrders);
         loadedIdsRef.current = rowIdSnapshot(nextOrders);
         setEditVisible(false);

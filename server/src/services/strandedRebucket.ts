@@ -22,7 +22,9 @@ const rowTsOf = (r: any): number => {
   const p = Date.parse(s.replace(/-/g, '/'));
   return Number.isFinite(p) ? p : 0;
 };
-/** 完全重复行（同 key）去重 + MC 编号撞号重编号（最近更新者保留原号） */
+/** 完全重复行（同 key）去重 + key/id 分裂行归一 + 同号（同 id）撞号去重（保留最近更新者）。
+ *  MC 编号由 /api/bizdata/orders/create 服务端原子分配，此处不做本地重编号：
+ *  本地 nextFree 看不到已发号，重编号会把旧单改派成新单号造成多行同号（2026-12 真实事故）。 */
 export function repairOrderBucket(rows: any[]): { rows: any[]; removedKeys: string[]; renumbered: { key: string; from: string; to: string }[] } {
   const removedKeys: string[] = [];
   const renumbered: { key: string; from: string; to: string }[] = [];
@@ -35,29 +37,34 @@ export function repairOrderBucket(rows: any[]): { rows: any[]; removedKeys: stri
     if (k) seen.add(k);
     deduped.push(r);
   });
-  const taken = new Set<string>();
-  deduped.forEach((r) => { if (r && r.id) taken.add(String(r.id)); });
-  const nextFree = (): string => {
-    let max = 0;
-    taken.forEach((id) => { const m = id.match(/^MC(\d+)$/); if (m) max = Math.max(max, Number(m[1])); });
-    let cand = `MC${String(max + 1).padStart(6, '0')}`;
-    while (taken.has(cand)) { max += 1; cand = `MC${String(max + 1).padStart(6, '0')}`; }
-    taken.add(cand);
-    return cand;
-  };
+  // 身份归一：key/id 均为 MC 号但不一致的行，id 归回 key（key 为 rec_key 口径）
+  const MC_SHAPE = /^MC\d+(-\d+)?$/;
+  deduped.forEach((r) => {
+    const k = String(r?.key || '');
+    const id = String(r?.id || '');
+    if (k && id && k !== id && MC_SHAPE.test(k) && MC_SHAPE.test(id)) r.id = k;
+  });
+  // 同号（同 id）撞号：保留最近更新行，其余报 removedKeys
   const byId = new Map<string, any[]>();
   deduped.forEach((r) => {
     const id = r && r.id ? String(r.id) : '';
-    if (!id || !/^MC\d+$/.test(id)) return;
+    if (!id) return;
     const g = byId.get(id);
     if (g) g.push(r); else byId.set(id, [r]);
   });
-  byId.forEach((group, id) => {
-    if (group.length < 2) return;
+  const kept = new Set<any>();
+  byId.forEach((group) => {
+    if (group.length < 2) { kept.add(group[0]); return; }
     group.sort((a, b) => rowTsOf(b) - rowTsOf(a));
-    group.slice(1).forEach((r) => { const to = nextFree(); renumbered.push({ key: rowKeyOf(r), from: id, to }); r.id = to; });
+    kept.add(group[0]);
+    group.slice(1).forEach((r) => removedKeys.push(rowKeyOf(r)));
   });
-  return { rows: deduped, removedKeys, renumbered };
+  const out = deduped.filter((r) => {
+    const id = r && r.id ? String(r.id) : '';
+    if (!id) return true;
+    return kept.has(r);
+  });
+  return { rows: out, removedKeys, renumbered };
 }
 
 export async function migrateStrandedOwnerDatasets(): Promise<number> {

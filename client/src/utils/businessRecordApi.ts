@@ -706,7 +706,10 @@ export async function createOrderOnServer(
       const createdKey = recordKeyOf('orders', created.record);
       const rows = [
         created.record,
-        ...Array.from(current.byKey.values()).filter(row => recordKeyOf('orders', row) !== createdKey),
+        // 同号双生行（key/id 分裂行以 orderNo 命中新号）一并剔除，避免镜像里新单出现两行
+        ...Array.from(current.byKey.values()).filter(row =>
+          recordKeyOf('orders', row) !== createdKey
+          && String(row?.orderNo || '') !== String(created.orderNo)),
       ];
       const sortOrders = Object.fromEntries(
         rows.map((row, index) => [recordKeyOf('orders', row), index]).filter(([id]) => !!id),

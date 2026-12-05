@@ -26,6 +26,7 @@ import {
   flushBusinessRecordUpload,
   flushBusinessRecordUploadAsync,
   hydrateBusinessRecord,
+  authorizeBusinessRecordDeletion,
 } from './businessRecordApi';
 import {
   isGenericRecordKey,
@@ -1223,9 +1224,9 @@ export async function repairStrandedOwnerBuckets(meta?: Record<string, number> |
           }
         } catch { /* 单键失败不影响其余 */ }
       }
-      // 订单桶自愈：完全重复行去重 + 编号撞号重编号（每会话一次，幂等）。
-      // 重复行来自历史会话 owner 翻转/多次落地的 concat；撞号来自主账号本地视图
-      // 缺失子账号订单时取号重启（MC 号是查找回写主键，必须唯一）
+      // 订单桶自愈：完全重复行去重 + key/id 分裂行归一 + 同号撞号去重（每会话一次，幂等）。
+      // 重复行来自历史会话 owner 翻转/多次落地的 concat；MC 编号由服务端原子分配，
+      // 本地不再重编号（本地 nextFree 看不到已发号，重编号会与新单撞号）。
       if (family === 'pageData_sales_order-manage_') {
         try {
           let cur: any[] = [];
@@ -1239,8 +1240,13 @@ export async function repairStrandedOwnerBuckets(meta?: Record<string, number> |
               try { saveDataset(canonical, json); } catch { /* ignore */ }
               // 重复行删除必须申报，否则服务端永不缩水并集会把它们复活
               if (rep.removedKeys.length > 0) declareShrink(canonical, rep.removedKeys);
+              // 墓碑同时作用于 bizdata 记录级通道：否则 hydrate 会把 rec_key 为历史
+              // 草稿键的双生行从服务端真表拉回，pushValue 删除抑制还会把它并回本地镜像
+              authorizeBusinessRecordDeletion(
+                `pageData_sales-order-manage_${canonical.slice('pageData_sales_order-manage_'.length)}`,
+                rep.removedKeys,
+              );
               flushDatasetUpload(canonical, json);
-              rep.renumbered.forEach(x => console.warn('[sync] 订单编号撞号已重编号', x.from, '→', x.to));
               moved++;
             }
           }

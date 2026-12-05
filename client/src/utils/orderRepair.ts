@@ -2,10 +2,13 @@
  * 订单桶修复（纯函数，客户端/服务端同口径）：
  * 1) 完全重复行（同 key）去重：历史会话在 owner 翻转/多次落地时把同一行 concat 进同一桶，
  *    表现为「同一个订单莫名多了一条」；
- * 2) 订单编号撞号重编号：主账号本地视图缺失子账号订单时取号会从 MC000002 重新开始，
- *    与既有订单撞号（MC 号是 patchOrderInStorage/账单重建的查找主键，必须唯一）。
- *    规则：最近更新的一行保留原编号，其余改派下一个空闲编号（仅处理 MC<数字> 标准号，
- *    MC000006-1 这类缺货拆分派生号不参与）。
+ * 2) 身份归一：历史修复只改 id 不改 key，留下 key/id 不一致的分裂行（列表编号列渲染 id、
+ *    并集去重看 key||id，分裂后两侧都去不掉，表现为多行同号）；统一把 id 归回 key
+ *    （key 是服务端 rec_key 口径 recordKeyOf=key||id）；
+ * 3) 同号（同 id）撞号：保留最近更新行，其余报 removedKeys 由调用方申报删除并授权墓碑。
+ *    MC 编号现已由服务端原子分配（/api/bizdata/orders/create），客户端本地 nextFree 看不到
+ *    服务端已发号，重编号反而会与新订单撞号（2026-12 真实事故：旧单被改派成新单号、
+ *    列表多行同号），故永久停止本地重编号；renumbered 字段保留恒空以兼容调用方。
  */
 export interface OrderRepairResult {
   rows: any[];
@@ -39,36 +42,34 @@ export const repairOrderBucket = (rows: any[]): OrderRepairResult => {
     deduped.push(r);
   });
 
-  // 2) 编号撞号：同 id 不同 key 的多行 → 最近更新者保留编号，其余改派空闲号
-  const taken = new Set<string>();
-  deduped.forEach((r) => { if (r && r.id) taken.add(String(r.id)); });
-  const nextFree = (): string => {
-    let max = 0;
-    taken.forEach((id) => { const m = id.match(/^MC(\d+)$/); if (m) max = Math.max(max, Number(m[1])); });
-    let cand = `MC${String(max + 1).padStart(6, '0')}`;
-    while (taken.has(cand)) {
-      max += 1;
-      cand = `MC${String(max + 1).padStart(6, '0')}`;
-    }
-    taken.add(cand);
-    return cand;
-  };
+  // 2) 身份归一：key/id 均为 MC 号但不一致的行，id 归回 key（key 为服务端行身份口径）
+  const MC_SHAPE = /^MC\d+(-\d+)?$/;
+  deduped.forEach((r) => {
+    const k = String(r?.key || '');
+    const id = String(r?.id || '');
+    if (k && id && k !== id && MC_SHAPE.test(k) && MC_SHAPE.test(id)) r.id = k;
+  });
+
+  // 3) 同号（同 id）撞号：保留最近更新行，其余报 removedKeys（不再本地重编号）
   const byId = new Map<string, any[]>();
   deduped.forEach((r) => {
     const id = r && r.id ? String(r.id) : '';
-    if (!id || !/^MC\d+$/.test(id)) return;
+    if (!id) return;
     const g = byId.get(id);
     if (g) g.push(r); else byId.set(id, [r]);
   });
-  byId.forEach((group, id) => {
-    if (group.length < 2) return;
+  const kept = new Set<any>();
+  byId.forEach((group) => {
+    if (group.length < 2) { kept.add(group[0]); return; }
     group.sort((a, b) => rowTsOf(b) - rowTsOf(a));
-    group.slice(1).forEach((r) => {
-      const to = nextFree();
-      renumbered.push({ key: rowKeyOf(r), from: id, to });
-      r.id = to;
-    });
+    kept.add(group[0]);
+    group.slice(1).forEach((r) => removedKeys.push(rowKeyOf(r)));
+  });
+  const out = deduped.filter((r) => {
+    const id = r && r.id ? String(r.id) : '';
+    if (!id) return true;
+    return kept.has(r);
   });
 
-  return { rows: deduped, removedKeys, renumbered };
+  return { rows: out, removedKeys, renumbered };
 };
