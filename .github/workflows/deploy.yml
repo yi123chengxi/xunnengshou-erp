@@ -182,6 +182,8 @@ jobs:
   # 2）部署到测试服务器：push 到 main 即自动执行（生产不受影响）
   #    与生产共用同一份 factory-deploy.tar.gz 产物，杜绝「测的和上线的不是同一份代码」
   #    作业名用下划线而非连字符：GitHub 表达式里 needs.xxx 的点号访问不支持带 - 的 id
+  #    未配置 TEST_HOST / TEST_PASSWORD 时关键步骤全部 skip，job 记 success 但不碰任何机器，
+  #    因此 deploy_prod 的放行条件无需区分「跳过」与「未接入」
   # ============================================================
   deploy_test:
     needs: build
@@ -189,10 +191,9 @@ jobs:
     concurrency:
       group: deploy-machine-test
       cancel-in-progress: false
-    # 未配置 TEST_HOST / TEST_PASSWORD 时整个 job 跳过（结果记为 skipped），
-    # 不影响后续生产部署——新环境接入前流水线行为与拆分前完全一致
-    if: ${{ secrets.TEST_HOST != '' && secrets.TEST_PASSWORD != '' }}
     runs-on: ubuntu-latest
+    # secrets 上下文既不能用于 job 级也不能用于 step 级 if:（违反即整个 workflow 被判
+    # Invalid workflow file，run 秒败且 job 数为 0），故先映射到 job 级 env 再供条件使用
     env:
       TEST_HOST: ${{ secrets.TEST_HOST }}
       TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
@@ -204,12 +205,14 @@ jobs:
           fetch-depth: 1
 
       - name: 取回本次构建产物
+        if: ${{ env.TEST_HOST != '' && env.TEST_PASSWORD != '' }}
         uses: actions/download-artifact@v4
         with:
           name: factory-deploy
 
       - name: 部署到测试服务器
         id: deploy_test
+        if: ${{ env.TEST_HOST != '' && env.TEST_PASSWORD != '' }}
         continue-on-error: true
         run: |
           set -o pipefail
@@ -235,6 +238,10 @@ jobs:
       - name: 部署失败判定
         if: steps.deploy_test.outcome == 'failure'
         run: exit 1
+
+      - name: 未配置测试机密钥提示
+        if: ${{ env.TEST_HOST == '' || env.TEST_PASSWORD == '' }}
+        run: echo "未配置 TEST_HOST / TEST_PASSWORD, 本次跳过测试机部署。"
 
   # ============================================================
   # 3）部署到生产：必须先在 Actions 页面点 Approve（Environment protection）
