@@ -151,7 +151,7 @@ import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
 import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
 import {
-  RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon,
+  RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState, isOrderDerived,
 } from '../utils/reconState';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -5488,6 +5488,61 @@ const ModuleChildPage: React.FC = () => {
       onOk: () => { withdrawReconCore(record); },
     });
   }, [getDataOwner, withdrawReconCore]);
+
+  // 账单明细：撤回确认（只抹掉本端的「确认无误」，对账单仍留在采购商平台，故回到「已发起对账」；
+  // 从未发起过对账（直接从待对账确认）时无存活记录，回到「待对账」）
+  const handleRevertConfirm = useCallback((record: Record<string, any>) => {
+    if (!canRevertConfirm(record)) {
+      message.warning(`账单当前对账状态为“${reconStateOf(record)}”，仅“确认无误”可撤回确认`);
+      return;
+    }
+    const hasAlive = getBillAliveReconIds().has(String(record.id));
+    const back = hasAlive ? '已发起对账' : '待对账';
+    Modal.confirm({
+      title: '撤回确认',
+      content: (
+        <div>
+          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的“确认无误”吗？对账单仍在采购商平台，账单恢复为“${back}”。`}</div>
+          <div style={{ marginTop: 8, color: '#8c8c8c' }}>如需把对账单从采购商平台撤下，请在恢复后继续使用「撤回对账」。</div>
+        </div>
+      ),
+      okText: '确认撤回',
+      cancelText: '取消',
+      onOk: () => {
+        let newBillLog = record.billLog;
+        try { newBillLog = appendBillLogEntry(newBillLog, '撤回确认', undefined, `账单 ${record.id} 撤回确认无误，恢复为“${back}”`); } catch { /* ignore */ }
+        // 解除在途对账记录上的「供应商已确认」闭环标记（采购商侧同步回退为未确认）
+        try {
+          const live = loadRoleRecords('supplier', getDataOwner()).filter((x: any) => (record.id && x.orderNo === record.id) || (record.outboundNo && String(x.docNo || '').trim() === String(record.outboundNo).trim()));
+          if (live.length) upsertRecords(live.map((x: any) => { const c = { ...x }; delete c.supplierConfirmed; delete c.supplierConfirmedBy; delete c.supplierConfirmedAt; return c; }));
+        } catch { /* ignore */ }
+        // 状态还原必须逐字段落库：buildBillDetailRows 按 prev.reconResult 回填，只改内存会被同步往返读回陈旧终态
+        try {
+          const storageKey = `pageData_customer_bill-detail_${getDataOwner()}`;
+          const saved = localStorage.getItem(storageKey);
+          if (saved) {
+            const data = JSON.parse(saved);
+            const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
+            if (idx >= 0) {
+              data[idx].reconResult = back;
+              data[idx].diffDesc = '';
+              data[idx].supplierReconciler = '';
+              data[idx].supplierReconPerson = '';
+              data[idx].purchaserReconPerson = '';
+              data[idx].confirmTime = '';
+              data[idx].billLog = newBillLog;
+              // 回到非终态后金额不再锁定，订单漂移标记随之失效
+              delete data[idx]._orderAmount;
+              delete data[idx]._orderDiff;
+              localStorage.setItem(storageKey, JSON.stringify(data));
+            }
+          }
+        } catch { /* ignore */ }
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        message.success(`账单 ${record.outboundNo || record.id} 已撤回确认，恢复为“${back}”`);
+      },
+    });
+  }, [getDataOwner, getBillAliveReconIds, setDataSource]);
 
   // 账单明细：批量撤回对账（勾选多条已发起的账单一键撤回，入口在工具栏「批量发起对账」右侧的下拉箭头）
   const handleBatchWithdrawRecon = useCallback(() => {
@@ -13674,7 +13729,7 @@ const handleBatchAttrsConfirm = () => {
                 style={{ color: '#52c41a', fontWeight: 500 }}>审核</Button>
             </Tooltip>
           )}
-          {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
+          {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回确认/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
           {pageConfig?.title === '账单明细' && (() => {
             const billReconState = reconStateOf(record);
             return (
@@ -13692,6 +13747,7 @@ const handleBatchAttrsConfirm = () => {
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
                 items: [
                   ...(canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
+                  ...(canRevertConfirm(record) ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
                   ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
                   // 作废：已进入对账流程的行不开放（需先撤回对账），已作废的行仍保留「取消作废」入口
@@ -13699,6 +13755,7 @@ const handleBatchAttrsConfirm = () => {
                 ],
                 onClick: ({ key }) => {
                   if (key === 'initRecon') initReconCore(record);
+                  else if (key === 'revertConfirm') handleRevertConfirm(record);
                   else if (key === 'withdrawRecon') handleWithdrawRecon(record);
                   else if (key === 'edit') handleEdit(record);
                   else if (key === 'void') {
@@ -13712,7 +13769,7 @@ const handleBatchAttrsConfirm = () => {
                   }
                 },
               }}>
-                <Tooltip title="发起对账 / 撤回对账 / 编辑 / 作废">
+                <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
                   <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
                 </Tooltip>
               </Dropdown>
