@@ -1311,3 +1311,77 @@ test('24. 供应关系以采购商主体+供应商主体唯一成行，并向双
     '关系表必须由数据库唯一主体对约束，而不是靠客户端数组去重',
   );
 });
+
+// ============ 登录后补绑设备凭证 /api/sms/bind-device（信任网络内签发，不开登录权限） ============
+let boundTokenB = '';
+
+test('bind-device 无 JWT 一律 401：补绑不得成为登录前的匿名自助通道', async () => {
+  const r = await POST('/api/sms/bind-device', { deviceToken: 'a'.repeat(64) });
+  assert.equal(r.status, 401, `无令牌应 401，实际 ${r.status}`);
+});
+
+test('bind-device 仅信任网络可签发：陌生 IP 返回 bound=false 且不落下 90 天凭证', async () => {
+  // C 账号本轮未做任何短信验证，sys_trusted_ips_carolmain 不存在
+  await store.deleteDataset('sys_trusted_ips_' + C).catch(() => undefined);
+  await store.deleteDataset('sys_trusted_devices_' + C).catch(() => undefined);
+  const r = await POST('/api/sms/bind-device', { deviceToken: '' }, tokC);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.code, 0);
+  assert.equal(r.json.data.bound, false, '陌生网络不得补绑');
+  assert.ok(!r.json.data.deviceToken, '陌生网络不得返回设备凭证');
+  const dev = await store.getDataset('sys_trusted_devices_' + C);
+  assert.ok(!dev || JSON.parse(dev.dataset_json || '[]').length === 0, '陌生网络不得写入受信设备名单');
+});
+
+test('bind-device 在已短信验证过的网络内签发 64 位十六进制凭证，且服务端只存 sha256 摘要', async () => {
+  const now = Date.now();
+  // 测试进程的请求源地址随栈而异：三种回环写法全部预置为「已验证网络」
+  await store.forceUpsertDataset('sys_trusted_ips_' + B, JSON.stringify([
+    { ip: '127.0.0.1', until: now + 30 * 24 * 3600_000 },
+    { ip: '::1', until: now + 30 * 24 * 3600_000 },
+    { ip: '::ffff:127.0.0.1', until: now + 30 * 24 * 3600_000 },
+  ]), '', now);
+  await store.deleteDataset('sys_trusted_devices_' + B).catch(() => undefined);
+
+  const r = await POST('/api/sms/bind-device', { deviceToken: '' }, tokB);
+  assert.equal(r.status, 200);
+  const tk = String(r.json?.data?.deviceToken || '');
+  assert.ok(/^[0-9a-f]{64}$/.test(tk), `应签发 64 位十六进制凭证，实际 ${tk.slice(0, 12)}...`);
+  boundTokenB = tk;
+  const dev = await store.getDataset('sys_trusted_devices_' + B);
+  const rows = JSON.parse(dev?.dataset_json || '[]');
+  assert.equal(rows.length, 1);
+  assert.notEqual(rows[0].id, tk, '服务端不得存明文凭证');
+  assert.equal(rows[0].id, require('crypto').createHash('sha256').update(tk).digest('hex'), '存的就是 token 的 sha256 摘要');
+
+  // 签发的凭证立即可用于免验证判定（与登录链路同一入口），且未签发过的自造 token 不被接受
+  const ok = await POST('/api/sms/check-device-trust', { username: B, deviceToken: tk });
+  assert.equal(ok.json?.data?.trusted, true, '刚签发的凭证应命中设备锚点');
+  const forged = await POST('/api/sms/check-device-trust', { username: B, deviceToken: 'b'.repeat(64) });
+  assert.equal(forged.json?.data?.trusted, false, '自造 token 不得命中');
+});
+
+test('bind-device 对已受信凭证只刷新不轮换：避免频繁登录把名单刷满误逐其他设备', async () => {
+  assert.ok(/^[0-9a-f]{64}$/.test(boundTokenB), '依赖上一用例签发的凭证');
+  const dev0 = await store.getDataset('sys_trusted_devices_' + B);
+  const rows0 = JSON.parse(dev0?.dataset_json || '[]');
+  assert.equal(rows0.length, 1);
+  const until0 = Number(rows0[0].until);
+  const r = await POST('/api/sms/bind-device', { deviceToken: boundTokenB }, tokB);
+  assert.equal(r.status, 200);
+  assert.equal(r.json?.data?.bound, true);
+  assert.equal(r.json?.data?.refreshed, true, '给定 token 已受信时应只刷新，不再下发新凭证');
+  assert.ok(!r.json?.data?.deviceToken, '已受信不得轮换凭证');
+  const dev1 = await store.getDataset('sys_trusted_devices_' + B);
+  const rows1 = JSON.parse(dev1?.dataset_json || '[]');
+  assert.equal(rows1.length, 1, '不得因补绑追加第二条记录');
+  assert.equal(Number(rows1[0].until), until0, '信任期不得被续期（90 天硬轮回）');
+});
+
+test('bind-device 自报的 deviceToken 不属于本人时不得借他人网络免验证', async () => {
+  // 用 C 的令牌 + B 的受信凭证：C 从未验证过网络，不得因为携带了别人的凭证就拿到新凭证
+  const r = await POST('/api/sms/bind-device', { deviceToken: boundTokenB }, tokC);
+  assert.equal(r.status, 200);
+  assert.equal(r.json?.data?.bound, false, '凭证归属由 JWT 账号决定，陌生网络仍不得补绑');
+  assert.ok(!r.json?.data?.deviceToken);
+});

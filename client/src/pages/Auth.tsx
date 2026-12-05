@@ -9,6 +9,7 @@ import { UserOutlined, LockOutlined, ShopOutlined, BankOutlined, PhoneOutlined, 
 import { useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo';
 import { safeSetItem } from '../utils/storageQuota';
+import { getDeviceToken, saveDeviceToken } from '../utils/deviceTrust';
 import { FREE_PERIOD } from '../utils/billingPolicy';
 import { fetchServerDataset, flushDatasetUpload, flushDatasetUploadAsync, takeRegisteredUsersRejections, reloadAfterPull, pullBootstrapDatasets } from '../utils/serverSync';
 import { readOwnerFromToken, syncOwnerFromToken } from '../utils/dataOwner';
@@ -149,58 +150,76 @@ const recordLoginLog = (username: string, success: boolean, detail?: string) => 
 
 // === 新设备验证工具函数 ===
 // 信任判定为「双锚点 OR」，任一命中即免短信验证码：
-// 1) 设备凭证（主锚点）：验证通过时服务端签发随机 deviceToken，浏览器按账号存 localStorage，
+// 1) 设备凭证（主锚点）：验证通过时服务端签发随机 deviceToken，浏览器按账号双写 localStorage + Cookie，
 //    服务端只留 sha256 摘要（sys_trusted_devices_<账号>），90 天硬轮回 —— 出口 IP 变动不影响；
 // 2) 出口 IP 信任期（兜底）：sys_trusted_ips_<账号>，30 天硬轮回，清缓存/换浏览器时仍能免验证。
 // 两者均存服务端且 sys_ 前缀对客户端禁读写，客户端无法自封可信。都 miss 才弹验证窗，验证后双写。
-const deviceTokenKeyOf = (username: string) => `login_device_token_${username}`;
+// 凭证为何要双写：本系统 localStorage 常年被业务数据（图片块/页面缓存）逼近配额，写满时 setItem
+// 会静默失败；而 Cookie 与 localStorage 是两套独立配额与清理路径。只存一份时一旦丢失就只剩
+// 「出口 IP 精确匹配」这一弱锚点，表现为「同一台电脑同一个浏览器，昨天验证过今天又要验证码」。
+// 凭证的本机持久化（localStorage + Cookie 双写双读）见 utils/deviceTrust.ts，此处只负责信任判定
 
-const getDeviceToken = (username: string): string => {
-  try { return String(localStorage.getItem(deviceTokenKeyOf(username)) || ''); } catch { return ''; }
+// 信任查询：单次网络抖动（域名侧 TLS 重建、代理超时）不应直接判定本机不可信，
+// 失败重试一次仍失败才按 fail-closed 走验证流程；error 同时供弹窗如实说明原因
+const postTrustCheck = async (path: string, payload: any): Promise<{ trusted: boolean; error: boolean }> => {
+  let error = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(`${SMS_API_BASE}/sms/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      // 服务端明确回了非 0：这是可信度判定结果，不是链路故障，不再重试
+      if (data && typeof data.code === 'number') return { trusted: data.code === 0 && data.data?.trusted === true, error: false };
+      error = true;
+    } catch { error = true; }
+    if (attempt === 0) await new Promise(r => setTimeout(r, 500));
+  }
+  return { trusted: false, error };
 };
 
-// 落盘服务端下发的设备凭证；写失败（配额/隐私模式）仅降级为靠 IP 信任，不阻断登录
-const saveDeviceToken = (username: string, token: unknown) => {
-  const tk = String(token || '').trim();
-  if (!username || !tk) return;
-  try { safeSetItem(deviceTokenKeyOf(username), tk); } catch { /* ignore */ }
-};
-
-const checkIpTrust = async (username: string): Promise<boolean> => {
-  try {
-    const resp = await fetch(`${SMS_API_BASE}/sms/check-ip-trust`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username }),
-    });
-    const data = await resp.json();
-    if (data.code !== 0) return false;
-    return data.data?.trusted === true;
-  } catch { return false; } // 查询失败按不可信处理（fail-closed，走验证流程）
-};
-
-const checkDeviceTrust = async (username: string, token: string): Promise<boolean> => {
-  if (!token) return false;
-  try {
-    const resp = await fetch(`${SMS_API_BASE}/sms/check-device-trust`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, deviceToken: token }),
-    });
-    const data = await resp.json();
-    if (data.code !== 0) return false;
-    return data.data?.trusted === true;
-  } catch { return false; } // 同样 fail-closed
-};
+export interface LoginTrustDetail {
+  trusted: boolean;
+  hasToken: boolean;
+  viaDevice: boolean;
+  viaIp: boolean;
+  error: boolean;
+}
 
 // 两个锚点并发查（延迟等同单次），任一可信即免验证
-const checkLoginTrust = async (username: string): Promise<boolean> => {
+const checkLoginTrust = async (username: string): Promise<LoginTrustDetail> => {
   const token = getDeviceToken(username);
-  const [devTrusted, ipTrusted] = await Promise.all([
-    checkDeviceTrust(username, token),
-    checkIpTrust(username),
+  const [dev, ip] = await Promise.all([
+    token ? postTrustCheck('check-device-trust', { username, deviceToken: token }) : Promise.resolve({ trusted: false, error: false }),
+    postTrustCheck('check-ip-trust', { username }),
   ]);
-  return devTrusted || ipTrusted;
+  return { trusted: dev.trusted || ip.trusted, hasToken: !!token, viaDevice: dev.trusted, viaIp: ip.trusted, error: dev.error || ip.error };
+};
+
+// 弹验证窗时如实说明原因（仅描述现状，不开放任何绕过）：用户能自己判断是“换电脑”还是“本机没记住”
+const describeTrustMiss = (t: LoginTrustDetail): string => {
+  if (t.error) return '无法连接验证服务确认本机状态（网络异常），为安全请完成一次短信验证';
+  if (!t.hasToken) return '本机未记住设备凭证（浏览器存储被清理或写入失败），且当前网络不在 30 天信任期内';
+  return '本机设备凭证已超过 90 天信任期，且当前网络不在 30 天信任期内';
+};
+
+// 用本次登录的 JWT 静默补绑本机：仅用于「靠 IP 信任进来、但本机没有设备凭证」的场景，
+// 服务端还会再校一次出口 IP 是否在信任名单内；失败不影响登录，下次换 IP 最多再验证一次
+const bindCurrentDevice = async (username: string) => {
+  if (!username) return;
+  try {
+    const jwt = String(localStorage.getItem('token') || '').trim();
+    if (!jwt) return;
+    const resp = await fetch(`${SMS_API_BASE}/sms/bind-device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}` },
+      body: JSON.stringify({ deviceToken: getDeviceToken(username) }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (data?.code === 0 && data?.data?.deviceToken) saveDeviceToken(username, data.data.deviceToken);
+  } catch { /* 补绑失败仅退化为继续依 IP 信任，不阻断登录 */ }
 };
 
 // 内存登录候选（初始为空：演示账号已取消；注册成功后临时追加便于同会话登录，真值源为 registeredUsers）
@@ -287,6 +306,8 @@ const Auth: React.FC = () => {
   const deviceCountdownRef = useRef<NodeJS.Timeout | null>(null);
   const [pendingLoginUser, setPendingLoginUser] = useState<any>(null); // 待登录用户（等待设备验证）
   const [pendingIsViewOnly, setPendingIsViewOnly] = useState(false);
+  // 本次为何要求验证（本机无凭证/凭证到期/查询失败），如实展示便于用户与运维定位根因
+  const [deviceVerifyReason, setDeviceVerifyReason] = useState('');
 
   // 页面加载时清除所有登录锁定（解决重启后账号被误锁的问题）
   useEffect(() => {
@@ -640,10 +661,13 @@ const Auth: React.FC = () => {
         return;
       }
       if (!pendingLoginUser) return;
-      saveDeviceToken(String(pendingLoginUser.username || ''), data.data?.deviceToken);
+      const saved = saveDeviceToken(String(pendingLoginUser.username || ''), data.data?.deviceToken);
       setDeviceVerifyVisible(false);
       completeLogin(pendingLoginUser, pendingIsViewOnly);
-      message.success('验证通过，本机 90 天内免验证登录（换网络也不会再要求验证码）');
+      // 落盘失败不再谎报“已记住本机”：否则用户下次又被拦却不知原因（现靠 IP 信任兼底）
+      message.success(saved
+        ? '验证通过，本机 90 天内免验证登录（换网络也不会再要求验证码）'
+        : '验证通过，但本机无法记住设备凭证（浏览器存储受限或禁写了 Cookie），换网络后可能仍需验证');
     } catch {
       message.error('网络异常，验证失败，请稍后重试');
     }
@@ -865,19 +889,26 @@ const Auth: React.FC = () => {
     // === 安全检查：未信任设备验证（设备凭证 90 天 / 出口 IP 30 天，均由服务端裁决） ===
     // 短信验证码登录已验证手机号身份，跳过；开发环境也跳过
     const isProduction = process.env.NODE_ENV === 'production';
-    if (loginMethod !== 'sms' && isProduction && !(await checkLoginTrust(foundUser.username))) {
-      // 本机无有效设备凭证且出口 IP 陌生，需要验证
-      setPendingLoginUser(foundUser);
-      setPendingIsViewOnly(isViewOnly);
-      setDeviceVerifyStep(0);
-      setDeviceVerifyMethod('phone');
-      setDeviceVerifyCode('');
-      setDeviceVerifyInput('');
-      setDeviceVerifyCountdown(0);
-      setDeviceVerifyVisible(true);
-      recordLoginLog(foundUser.username, true, '未信任设备登录，等待短信验证');
-      setLoading(false);
-      return;
+    if (loginMethod !== 'sms' && isProduction) {
+      const trust = await checkLoginTrust(foundUser.username);
+      if (!trust.trusted) {
+        // 本机无有效设备凭证且出口 IP 陌生，需要验证
+        setDeviceVerifyReason(describeTrustMiss(trust));
+        setPendingLoginUser(foundUser);
+        setPendingIsViewOnly(isViewOnly);
+        setDeviceVerifyStep(0);
+        setDeviceVerifyMethod('phone');
+        setDeviceVerifyCode('');
+        setDeviceVerifyInput('');
+        setDeviceVerifyCountdown(0);
+        setDeviceVerifyVisible(true);
+        recordLoginLog(foundUser.username, true, `未信任设备登录，等待短信验证（${describeTrustMiss(trust)}）`);
+        setLoading(false);
+        return;
+      }
+      // 本次是靠出口 IP 进来的、但本机没有设备凭证（写盘失败/被清理/历史上从未签过）：
+      // 用已拿到的 JWT 静默补绑一次，此后该浏览器不再依赖会天天变的出口 IP
+      if (!trust.viaDevice && !trust.hasToken) void bindCurrentDevice(foundUser.username);
     }
 
     // 信任 IP，直接登录
@@ -2408,6 +2439,7 @@ const Auth: React.FC = () => {
           setDeviceVerifyStep(0);
           setDeviceVerifyInput('');
           setDeviceVerifyCountdown(0);
+          setDeviceVerifyReason('');
           setLoading(false);
           message.info('已取消新设备验证，如需登录请重新输入密码');
         }}
@@ -2419,6 +2451,15 @@ const Auth: React.FC = () => {
         {/* 步骤0：选择验证方式 */}
         {deviceVerifyStep === 0 && (
           <>
+            {deviceVerifyReason ? (
+              <Alert
+                message="为什么需要验证"
+                description={deviceVerifyReason}
+                type="info"
+                showIcon
+                style={{ marginBottom: 20 }}
+              />
+            ) : null}
             <div style={{ marginBottom: 20 }}>
               <Text strong style={{ display: 'block', marginBottom: 12 }}>请选择验证方式：</Text>
               <Radio.Group

@@ -170,7 +170,9 @@ export function emergencyFreeSpace(protectKey?: string): void {
   // 绝对不可删除的认证/关键键（写入失败留痕也必须保住，否则取证链路本身会被清理掉）
   const CRITICAL = new Set(['username', 'isSubAccount', 'parentAccount', 'registeredUsers', WRITE_FAIL_LOG_KEY]);
   // prodImgUrl_ 是「图片键 → 云端 url」绑定表：本身不是图片块、删了本机就找不到跨机取图入口，必须保护
-  const isProtected = (k: string) => CRITICAL.has(k) || k === protectKey || k === `${protectKey}_ts` || k.startsWith('credit_adjustments_') || k.startsWith('prodImgUrl_');
+  // login_device_token_ 是登录免验证的本机设备凭证：当前兜底删除只碰 >100KB 的键（它只有 64 字节），
+  // 但清掉它等于让这台电脑下次登录重新弹短信验证码，代价与腾出的空间完全不成比例，故显式豁免
+  const isProtected = (k: string) => CRITICAL.has(k) || k === protectKey || k === `${protectKey}_ts` || k.startsWith('credit_adjustments_') || k.startsWith('prodImgUrl_') || k.startsWith('login_device_token_');
   try {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {

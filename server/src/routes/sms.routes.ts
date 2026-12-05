@@ -5,6 +5,7 @@
  * POST /api/sms/login      { phone, code }  — 验证码校验通过后返回对应账号 username
  * POST /api/sms/check-ip-trust      { username }                  — 出口 IP 是否在 30 天信任期
  * POST /api/sms/check-device-trust  { username, deviceToken }     — 设备凭证是否在 90 天信任期
+ * POST /api/sms/bind-device         { deviceToken }  (需 JWT)     — 登录后补绑本机设备凭证（仅信任网络内可用）
  *
  * 验证码 5 分钟有效、最多错 5 次；服务端内存存储（重启即失效，属预期）。
  * 未配置阿里云短信（.env 缺 AccessKey/签名/模板）时 send-code 返回 devMode+devCode 便于联调。
@@ -14,6 +15,7 @@ import { createHash, randomBytes } from 'crypto';
 import { isSmsConfigured, sendSmsCode } from '../services/aliyunSms';
 import { businessDateDash } from '../utils/businessDate';
 import { store } from '../database/store';
+import { readSyncUser } from '../middleware/syncGuard';
 import { issueToken, isCredentialAccountDisabled } from './auth.routes';
 
 const router = Router();
@@ -292,6 +294,38 @@ router.post('/send-device-code', async (req: Request, res: Response) => {
     codeStore.set(phone, { code, expiresAt: now + 5 * 60_000, attempts: 0 });
     sendThrottle.set(phone, { last: now, day, count: (th && th.day === day ? th.count : 0) + 1 });
     res.json({ code: 0, message: '验证码已发送' });
+  } catch (err: any) {
+    res.status(500).json({ code: 500, message: err.message });
+  }
+});
+
+/**
+ * 登录后补绑本机设备凭证（必须携带本次登录签发的 JWT）。
+ * 为什么需要：设备凭证是主锚点，但它只存在浏览器里；本系统 localStorage 极易被业务数据占满
+ * 导致写入静默失败，或用户换浏览器/清数据，凭证一丢就只剩「出口 IP 精确匹配」这一弱锚点，
+ * 而宽带重拨与 NAT 池轮换让 IP 每天变化 —— 表现为「同一台电脑同一个浏览器，昨天验证过今天还要验证码」。
+ * 安全强度不变的理由：本端点不开通任何登录权限（调用方已经通过密码校验并持有 JWT），
+ * 且仅当**当前出口 IP 已在该账号的 30 天短信验证信任名单内**时才签发，即“网络本身已用短信证过”。
+ * 与已被否决的「check-ip-trust 命中即补发」区别在于：那个端点登录前免鉴权、可被任意人反复调用，
+ * 会给陌生设备免费颁发 90 天长效凭证；此处必须以已认证会话为前置条件。
+ * 已受信凭证不轮换（仅刷新 lastSeenAt），避免频繁登录把 DEVICE_MAX_ROWS 刷满而误逐其他设备。
+ */
+router.post('/bind-device', async (req: Request, res: Response) => {
+  try {
+    const user = readSyncUser(req);
+    if (!user) { res.status(401).json({ code: 401, message: '未登录或登录已过期，无法绑定本机' }); return; }
+    const username = String(user.username || '').trim();
+    const given = String(req.body?.deviceToken || '').trim();
+    if (given && await isDeviceTrustedFor(username, given, req)) {
+      res.json({ code: 0, data: { deviceToken: '', bound: true, refreshed: true } });
+      return;
+    }
+    if (!await isIpTrustedFor(username, req)) {
+      res.json({ code: 0, data: { deviceToken: '', bound: false }, message: '当前网络不在信任期内，本次登录需短信验证后才能绑定本机' });
+      return;
+    }
+    const deviceToken = await issueDeviceToken(username, req);
+    res.json({ code: 0, data: { deviceToken, bound: !!deviceToken } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
