@@ -568,7 +568,9 @@ const PaymentRequestPage: React.FC = () => {
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const res = recordSupplierPayment({
         owner, supplierName: payTarget.supplierName, amountYuan: payTarget.amount,
-        bankAccount: bank.name, screenshot: payShot, operator: payerName,
+        // 必须带 key：同户名多账户时只传户名会被 paySummary 按 find-first 命中另一个账户
+        bankAccount: bank.name, bankAccountKey: String(bank.key || ''),
+        screenshot: payShot, operator: payerName,
       });
       if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
     } else {

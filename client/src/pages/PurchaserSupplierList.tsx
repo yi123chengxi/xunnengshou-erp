@@ -688,6 +688,10 @@ const PurchaserSupplierList: React.FC = () => {
     if (!payTarget) return;
     if (payAmount === null || !(payAmount > 0)) { message.warning('请输入大于 0 的付款金额'); return; }
     if (!payBank) { message.warning('请选择付款银行账户'); return; }
+    // 下拉 value 存账户 key（同户名多账户时按户名反查会 find-first 落到另一个账户）
+    const payAcc = bankAccounts.find((b: any) => String(b.key || '') === payBank);
+    const payBankName = String(payAcc?.name || payAcc?.shortName || '');
+    if (!payAcc) { message.error('未找到付款银行账户'); return; }
     let operator = username;
     try {
       const u = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).find(x => x.username === username);
@@ -695,14 +699,14 @@ const PurchaserSupplierList: React.FC = () => {
     } catch { /* ignore */ }
     const res = recordSupplierPayment({
       owner: getDataOwner(), supplierName: payTarget.supplierName, amountYuan: payAmount,
-      bankAccount: payBank, screenshot: payShot, operator,
+      bankAccount: payBankName, bankAccountKey: payBank, screenshot: payShot, operator,
     });
     if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
     // 付款成功：同步投递到供应商「客户基础信息-客户列表-新增收款」待登记（与收/付申请支付链路同一口径）
     const shotRaw = payShot;
     const paidTarget = payTarget;
     const paidAmount = payAmount;
-    const paidBank = payBank;
+    const paidBank = payBankName;
     void (async () => {
       let shot = shotRaw;
       try { if (shot) shot = await recompressDataUrl(shot, 1400, 0.78, 300000); } catch { /* 压缩失败用原图兜底 */ }
@@ -2499,7 +2503,7 @@ const PurchaserSupplierList: React.FC = () => {
             <Text strong style={{ display: 'block', marginBottom: 6 }}>付款银行账户 *</Text>
             <Select showSearch style={{ width: '100%' }} placeholder="选择付款银行账户（输入可检索）" value={payBank || undefined}
               onChange={(v) => setPayBank(v)} filterOption={filterBankAccountOption}
-              options={buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || ''))}
+              options={buildBankAccountOptions(bankAccounts, bank => String(bank.key || ''))}
             />
           </div>
           {isAccountingMode(getDataOwner()) && (

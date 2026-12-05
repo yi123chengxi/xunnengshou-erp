@@ -233,13 +233,15 @@ export const verifySupplierSummary = async (owner: string, names: string[]): Pro
 // 付货款原子写入：台账追加 + 快照增量 + 银行账户出账明细，任一步异常整体回滚
 export interface SupplierPaymentInput {
   owner: string; supplierName: string; amountYuan: number; bankAccount: string;
+  /** 选中银行账户的唯一 key：同户名多账户是常态，只按户名 find-first 会把出账明细落到别的账户 */
+  bankAccountKey?: string;
   screenshot?: string; operator?: string;
 }
 export const recordSupplierPayment = (input: SupplierPaymentInput): { ok: boolean; msg?: string; key?: string } => {
   const cents = toCents(input.amountYuan);
   if (cents <= 0) return { ok: false, msg: '付款金额必须大于 0' };
   if (!trimName(input.supplierName)) return { ok: false, msg: '供应商缺失' };
-  if (!trimName(input.bankAccount)) return { ok: false, msg: '请选择付款银行账户' };
+  if (!trimName(input.bankAccount) && !trimName(input.bankAccountKey)) return { ok: false, msg: '请选择付款银行账户' };
   // 快照键缺失时先做一次性迁移构建，避免增量写入创建 purchaseTotal=0 的空条目
   void ensureSupplierSummaryBuilt(input.owner);
   const payKey = supplierPaymentsKey(input.owner);
@@ -254,14 +256,22 @@ export const recordSupplierPayment = (input: SupplierPaymentInput): { ok: boolea
   try {
     const pays: any[] = readJson(payKey, []) || [];
     const banks: any[] = readJson(bk, []) || [];
-    const acc = banks.find((b: any) => trimName(b?.name || b?.shortName) === trimName(input.bankAccount));
+    // 出账账户定位：key 优先 > 完整账号 > 户名兑底（旧调用方只传户名）
+    const wantName = trimName(input.bankAccount);
+    const wantKey = trimName(input.bankAccountKey);
+    const acc = (wantKey ? banks.find((b: any) => trimName(b?.key) === wantKey) : null)
+      || (wantName ? banks.find((b: any) => trimName(b?.bankAccountNo).replace(/\s+/g, '') === wantName.replace(/\s+/g, '')) : null)
+      || banks.find((b: any) => trimName(b?.name || b?.shortName) === wantName);
+    // 台账展示名以命中的账户为准（调用方传户名可能与账户实名不一致）
+    const shownBank = wantName || trimName(acc?.name || acc?.shortName);
     const now = new Date();
     const rec = {
       key: `pay-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
       supplierName: trimName(input.supplierName),
       amountCents: cents,
       amount: toYuan(cents),
-      bankAccount: trimName(input.bankAccount),
+      bankAccount: shownBank,
+      bankAccountKey: wantKey || trimName(acc?.key),
       // 开户银行/银行账号随台账留存（明细弹窗展示用，账号显示时脱敏）
       bankName: acc?.bankName || '',
       bankAccountNo: acc?.bankAccountNo || '',
