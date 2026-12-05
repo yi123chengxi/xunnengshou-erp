@@ -13511,7 +13511,7 @@ const handleBatchAttrsConfirm = () => {
     if (pageConfig?.title !== '订单管理' && pageConfig?.title !== '生产订单' && pageConfig?.title !== '打单拣货') {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : hasBomFeature ? 320 : 200);
+      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 220 : hasBomFeature ? 320 : 200);
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13593,38 +13593,50 @@ const handleBatchAttrsConfirm = () => {
                 style={{ color: '#52c41a', fontWeight: 500 }}>审核</Button>
             </Tooltip>
           )}
-          {/* 账单明细：查看明细 + 确认无误 同一行显示（不可换行组合，缩短行高） */}
+          {/* 账单明细：默认只展示「查看 + 确认」，其余动作（查看/发起对账/撤回对账/编辑/作废）收进右侧「更多」下拉 */}
           {pageConfig?.title === '账单明细' && (
             <span style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'nowrap' }}>
               <Tooltip title="查看该账单的货品明细">
                 <Button type="link" size="small" icon={<EyeOutlined />}
                   onClick={() => { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }}
-                  style={{ color: PRIMARY, fontWeight: 500 }}>查看明细</Button>
+                  style={{ color: PRIMARY, fontWeight: 500 }}>查看</Button>
               </Tooltip>
               {canConfirmBill(record) && (
                 <Tooltip title="确认该账单对账无误">
                   <Button type="link" size="small" icon={<CheckCircleOutlined />}
                     onClick={() => handleBillConfirm(record)}
-                    style={{ color: '#52c41a', fontWeight: 500 }}>确认无误</Button>
+                    style={{ color: '#52c41a', fontWeight: 500 }}>确认</Button>
                 </Tooltip>
               )}
+              <Dropdown trigger={['click']} placement="bottomRight" menu={{
+                items: [
+                  { key: 'view', icon: <EyeOutlined />, label: '查看' },
+                  ...(canInitRecon(record) ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账' }] : []),
+                  ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
+                  ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(record.reconResult) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
+                  ...(!isViewOnly ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
+                ],
+                onClick: ({ key }) => {
+                  if (key === 'view') { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }
+                  else if (key === 'initRecon') initReconCore(record);
+                  else if (key === 'withdrawRecon') handleWithdrawRecon(record);
+                  else if (key === 'edit') handleEdit(record);
+                  else if (key === 'void') {
+                    Modal.confirm({
+                      title: record.voided ? '确认取消作废' : '确认作废',
+                      content: record.voided ? '取消作废后该行将重新计入统计，确定取消作废吗？' : '作废后该行保留但不再计入统计，确定作废吗？',
+                      okText: '确定', cancelText: '取消',
+                      okButtonProps: record.voided ? undefined : { danger: true },
+                      onOk: () => voidBillDetail(record, !record.voided),
+                    });
+                  }
+                },
+              }}>
+                <Tooltip title="查看 / 编辑 / 作废 / 对账相关操作">
+                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500 }}>更多</Button>
+                </Tooltip>
+              </Dropdown>
             </span>
-          )}
-          {/* 账单明细：行内发起对账（与 initReconCore 校验同源：订单来源账单需已发货/已完成，已发起/已入账行隐藏） */}
-          {pageConfig?.title === '账单明细' && canInitRecon(record) && (
-            <Tooltip title="发起对账：账单发送至采购商平台对账管理，按单据编号自动匹配核对">
-              <Button type="link" size="small" icon={<SwapOutlined />}
-                onClick={() => initReconCore(record)}
-                style={{ color: '#722ed1', fontWeight: 500 }}>发起对账</Button>
-            </Tooltip>
-          )}
-          {/* 账单明细：已发起对账/确认无误（或行状态滞后但对账库仍有存活记录）后显示撤回（编辑/删除隐藏） */}
-          {pageConfig?.title === '账单明细' && canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) && (
-            <Tooltip title="撤回该账单的对账，对账管理中对应记录将被删除">
-              <Button type="link" size="small" icon={<RollbackOutlined />}
-                onClick={() => handleWithdrawRecon(record)}
-                style={{ color: '#fa8c16', fontWeight: 500 }}>撤回对账</Button>
-            </Tooltip>
           )}
           {/* 财务审核：通过/驳回 */}
           {pageConfig?.title === '财务审核' && record.status === 'pending' && (
@@ -13864,8 +13876,8 @@ const handleBatchAttrsConfirm = () => {
                   <Button type="link" size="small" icon={<StarOutlined />} onClick={() => { setRateRec(record); rateForm.resetFields(); }} style={{ color: '#faad14', fontWeight: 500 }}>评分</Button>
                 </Tooltip>
               )}
-              {/* 账单明细：已发起对账/确认无误/对账完成/按采方入账后隐藏编辑/删除；财务审核：不显示编辑/删除；采购申请单已拆分或已完成或已取消：隐藏；加工订单已拆分：隐藏 */}
-              {(pageConfig?.title !== '账单明细' || !['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(record.reconResult)) && pageConfig?.title !== '财务审核' && !(pageConfig?.title === '采购申请单' && ['已拆分', '已完成', '已取消'].includes(record.status)) && !(pageConfig?.title === '加工订单' && record.status === '已拆分') && (
+              {/* 财务审核：不显示编辑/删除；采购申请单已拆分或已完成或已取消：隐藏；加工订单已拆分：隐藏；账单明细的编辑已收进「更多」下拉 */}
+              {pageConfig?.title !== '账单明细' && pageConfig?.title !== '财务审核' && !(pageConfig?.title === '采购申请单' && ['已拆分', '已完成', '已取消'].includes(record.status)) && !(pageConfig?.title === '加工订单' && record.status === '已拆分') && (
                 <Tooltip title="编辑">
                   <Button
                     type="link"
@@ -13986,33 +13998,7 @@ const handleBatchAttrsConfirm = () => {
                 </Tooltip>
               </Popconfirm>
               )}
-              {/* 账单明细：作废/取消作废（不删除，仅不计入统计；商品总额/数量划线灰字） */}
-              {pageConfig?.title === '账单明细' && !isViewOnly && (record.voided ? (
-                <Popconfirm
-                  title="确认取消作废"
-                  description="取消作废后该行将重新计入统计，确定取消作废吗？"
-                  onConfirm={() => voidBillDetail(record, false)}
-                  okText="确定"
-                  cancelText="取消"
-                >
-                  <Tooltip title="取消作废，恢复计入统计">
-                    <Button type="link" size="small" icon={<RollbackOutlined />}>取消作废</Button>
-                  </Tooltip>
-                </Popconfirm>
-              ) : (
-                <Popconfirm
-                  title="确认作废"
-                  description="作废后该行保留但不再计入统计，确定作废吗？"
-                  onConfirm={() => voidBillDetail(record, true)}
-                  okText="确定"
-                  cancelText="取消"
-                  okType="danger"
-                >
-                  <Tooltip title="作废（不删除，仅不计入统计）">
-                    <Button type="link" size="small" danger icon={<StopOutlined />}>作废</Button>
-                  </Tooltip>
-                </Popconfirm>
-              ))}
+              {/* 账单明细：作废/取消作废已收进操作列「更多」下拉（仍走 voidBillDetail，不删除行、不计入统计） */}
             </>
           )}
           {/* 订单管理：编辑按钮（已取消订单禁用） */}
