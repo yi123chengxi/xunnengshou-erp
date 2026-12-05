@@ -64,6 +64,15 @@ describe('按钮可见性', () => {
     expect(canWithdrawRecon(r)).toBe(true);
   });
 
+  it('作废门槛：在途/已确认必须先撤回，待对账与已闭环终态可直接作废（判据与 canWithdrawRecon 同源）', () => {
+    expect(canWithdrawRecon(bill())).toBe(false);
+    expect(canWithdrawRecon(bill({ reconResult: RECON_IN_FLIGHT }))).toBe(true);
+    expect(canWithdrawRecon(bill({ reconResult: '确认无误' }))).toBe(true);
+    expect(canWithdrawRecon(bill({ reconResult: '对账完成' }))).toBe(false);
+    // 行状态滞后但对账库仍有存活记录时同样拦截，防止绕过撤回直接作废
+    expect(canWithdrawRecon(bill({ reconResult: RECON_PENDING }), true)).toBe(true);
+  });
+
   it('撤回后行退回待对账且订单已完成时仍可再次发起', () => {
     // 回归：旧渲染判据只认「已发货」，撤回后按钮永久隐藏
     const r = bill({ reconResult: RECON_PENDING, orderStatus: '已完成' });

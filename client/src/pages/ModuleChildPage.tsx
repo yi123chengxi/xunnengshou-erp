@@ -10712,7 +10712,12 @@ const ModuleChildPage: React.FC = () => {
   // 账单明细作废/取消作废：不删除行，仅打/清 voided 标记；作废行不计入商品总额/数量统计并划线灰字。
   // 账单明细行由 buildBillDetailRows 从订单派生重建，故除 setDataSource 外必须手工落库（LS+IDB+服务端），
   // 且重建处已显式保留 voided，保证刷新后作废标记不丢。
-  const voidBillDetail = useCallback((record: Record<string, any>, next: boolean) => {
+  const voidBillDetail = useCallback((record: Record<string, any>, next: boolean, aliveRecon?: boolean) => {
+    // 已进入对账流程（已发起对账 / 确认无误 / 对账库仍有存活记录）的账单不可直接作废，必须先撤回对账
+    if (next && canWithdrawRecon(record, !!aliveRecon)) {
+      message.warning(`账单已发起对账（当前对账结果为“${reconStateOf(record)}”），请先撤回对账再作废`);
+      return;
+    }
     const owner = getDataOwner();
     const storageKey = `pageData_customer_bill-detail_${owner}`;
     const nowIso = new Date().toISOString();
@@ -13625,7 +13630,8 @@ const handleBatchAttrsConfirm = () => {
                   ...(canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
                   ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
-                  ...(!isViewOnly ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
+                  // 作废：已进入对账流程的行不开放（需先撤回对账），已作废的行仍保留「取消作废」入口
+                  ...(!isViewOnly && (record.voided || !canWithdrawRecon(record, billAliveReconIds.has(String(record.id)))) ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
                 ],
                 onClick: ({ key }) => {
                   if (key === 'initRecon') initReconCore(record);
@@ -13637,7 +13643,7 @@ const handleBatchAttrsConfirm = () => {
                       content: record.voided ? '取消作废后该行将重新计入统计，确定取消作废吗？' : '作废后该行保留但不再计入统计，确定作废吗？',
                       okText: '确定', cancelText: '取消',
                       okButtonProps: record.voided ? undefined : { danger: true },
-                      onOk: () => voidBillDetail(record, !record.voided),
+                      onOk: () => voidBillDetail(record, !record.voided, billAliveReconIds.has(String(record.id))),
                     });
                   }
                 },
