@@ -7099,6 +7099,7 @@ const ModuleChildPage: React.FC = () => {
   const patchOrderInStorage = useCallback(async (orderId: string, updates: Record<string, any>): Promise<boolean> => {
     const owner = getDataOwner();
     const omKey = `pageData_sales_order-manage_${owner}`;
+    const bizKey = `pageData_sales-order-manage_${owner}`;
     let nextList: any[] = [];
     let updatedRecord: any = null;
     try {
@@ -7117,6 +7118,12 @@ const ModuleChildPage: React.FC = () => {
       // 整表只作为本机镜像；服务端由记录级 API 对 diff 后的目标订单行做增量更新。
       cacheDataset(omKey, json);
       saveDataset(omKey, json);
+      safeSetItem(`${omKey}_ts`, String(Date.now()));
+      // 双键桥接：补丁同写连字符 bizdata 镜像，并给下划线全键通道即时补传；
+      // 旧实现把下划线键传给记录级 flush（键不匹配恒失败），补丁两条通道都到不了服务端。
+      safeSetItem(bizKey, json);
+      saveDataset(bizKey, json);
+      void flushDatasetUploadAsync(omKey, json).catch(() => false);
       window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner, key: omKey, orderId } }));
     } catch { /* ignore */ }
     // 同步内存数据
@@ -7124,7 +7131,7 @@ const ModuleChildPage: React.FC = () => {
     setSelectedRecord((prev: any) => (prev && String(prev.id || prev.key) === String(orderId)
       ? { ...prev, ...updates, ...(updatedRecord || {}) }
       : prev));
-    const uploaded = await flushBusinessRecordUploadAsync(omKey, JSON.stringify(nextList)).catch(() => false);
+    const uploaded = await flushBusinessRecordUploadAsync(bizKey, JSON.stringify(nextList)).catch(() => false);
     if (!uploaded) {
       message.warning(`订单 ${orderId} 已保存在本机并进入补传队列，服务器尚未确认`, 8);
     }
@@ -7321,6 +7328,12 @@ const ModuleChildPage: React.FC = () => {
     safeSetItem(omKey, json);
     saveDataset(omKey, json);
     safeSetItem(`${omKey}_ts`, String(Date.now()));
+    // 出库单号补齐同属订单字段变更：双键同写同传，避免 bizdata 通道缺出库单号。
+    const outBizKey = `pageData_sales-order-manage_${owner}`;
+    safeSetItem(outBizKey, json);
+    saveDataset(outBizKey, json);
+    void flushBusinessRecordUploadAsync(outBizKey, json).catch(() => false);
+    void flushDatasetUploadAsync(omKey, json).catch(() => false);
     setDataSource(prev => prev.map((r: any) => {
       const hit = updated.find((o: any) => o.id === r.id);
       return hit ? { ...r, ...hit } : r;
@@ -7337,8 +7350,22 @@ const ModuleChildPage: React.FC = () => {
       safeSetItem(key, json);
       saveDataset(key, json);
       safeSetItem(`${key}_ts`, String(Date.now()));
-      // 订单/账单/商品记录级键：跨页面注入后立即提交目标变化行，不等待 Storage 钩子的防抖。
-      if (isBusinessRecordKey(key)) {
+      // 订单双键桥接：下划线键（dataset_store 全键通道，日志/小程序读源）与连字符键
+      // （bizdata 记录级权威通道）必须同写同传，缺写的一侧会让读它的入口看到旧行。
+      if (key.startsWith('pageData_sales_order-manage_')) {
+        const bridgeBizKey = `pageData_sales-order-manage_${key.slice('pageData_sales_order-manage_'.length)}`;
+        safeSetItem(bridgeBizKey, json);
+        saveDataset(bridgeBizKey, json);
+        void flushBusinessRecordUploadAsync(bridgeBizKey, json).catch(() => false);
+        void flushDatasetUploadAsync(key, json).catch(() => false);
+      } else if (key.startsWith('pageData_sales-order-manage_')) {
+        const bridgeLegacyKey = `pageData_sales_order-manage_${key.slice('pageData_sales-order-manage_'.length)}`;
+        safeSetItem(bridgeLegacyKey, json);
+        saveDataset(bridgeLegacyKey, json);
+        safeSetItem(`${bridgeLegacyKey}_ts`, String(Date.now()));
+        void flushDatasetUploadAsync(bridgeLegacyKey, json).catch(() => false);
+      } else if (isBusinessRecordKey(key)) {
+        // 订单/账单/商品记录级键：跨页面注入后立即提交目标变化行，不等待 Storage 钩子的防抖。
         void flushBusinessRecordUploadAsync(key, json).catch(() => false);
       }
       // 订单管理数据变更时通知同标签页内的账单明细
@@ -7699,6 +7726,13 @@ const ModuleChildPage: React.FC = () => {
       safeSetItem(omKey, json);
       saveDataset(omKey, json);
       safeSetItem(`${omKey}_ts`, String(Date.now()));
+      // 双键桥接：日志同写 bizdata 权威表镜像与 dataset_store 全键通道并即时补传，
+      // 只写一侧会让另一侧读源（列表水合/小程序）永远缺这条日志。
+      const bizKey = `pageData_sales-order-manage_${owner}`;
+      safeSetItem(bizKey, json);
+      saveDataset(bizKey, json);
+      void flushBusinessRecordUploadAsync(bizKey, json).catch(() => false);
+      void flushDatasetUploadAsync(omKey, json).catch(() => false);
       // 同步内存
       setDataSource(prev => prev.map(r => (r.id === orderId || r.key === orderId) ? { ...r, orderLog: JSON.stringify(logs) } : r));
     } catch { /* ignore */ }
@@ -10293,11 +10327,17 @@ const ModuleChildPage: React.FC = () => {
         loadedIdsRef.current = rowIdSnapshot(nextOrders);
         setEditVisible(false);
         message.success(`订单 ${created.orderNo} 创建成功`);
+        // 同步写下划线 dataset 镜像：appendOrderLog/getOrderLogs 与列表回源以这份为读基，
+        // 不先写则日志 RMW 读到缺新订单的旧表并回传覆盖。
+        const commitKey = `pageData_sales_order-manage_${getDataOwner()}`;
+        const commitJson = JSON.stringify(nextOrders);
+        safeSetItem(commitKey, commitJson);
+        safeSetItem(`${commitKey}_ts`, String(Date.now()));
+        saveDataset(commitKey, commitJson);
         // 创建后权威提交确认：提交落盘后立即上传订单键并等服务端确认，
         // 避免其他电脑只能等创建机刷新才补传看到新订单。
         setTimeout(() => {
           try {
-            const commitKey = `pageData_sales_order-manage_${getDataOwner()}`;
             const finalJson = localStorage.getItem(commitKey);
             if (!finalJson) return;
             void flushDatasetUploadAsync(commitKey, finalJson).then(ok => {
@@ -10502,17 +10542,24 @@ const ModuleChildPage: React.FC = () => {
       setDataSource(nextDataSource);
       if (pageConfig?.title === '订单管理' && selectedRecord?.id) {
         const orderKey = `pageData_sales-order-manage_${getDataOwner()}`;
+        const legacyKey = `pageData_sales_order-manage_${getDataOwner()}`;
         const latestJson = JSON.stringify(nextDataSource);
-        // 同步写入兼容镜像，后续 appendOrderLog 读取时也能拿到本次修改后的订单状态，
-        // 不会用旧状态加新日志覆盖服务端。
+        // 同步写入双份镜像：连字符键喂 bizdata 记录级权威通道；下划线键是 appendOrderLog/
+        // getOrderLogs/小程序与列表回源的读基（dataset_store 全键通道）。只写连字符键时
+        // 日志补写会读到陈旧下划线读基，「旧字段+新日志」经全键上传并集合并后反压显示源，
+        // 表现为「保存只有日志变化、字段还是原样」。
         safeSetItem(orderKey, latestJson);
         safeSetItem(`${orderKey}_ts`, String(Date.now()));
         saveDataset(orderKey, latestJson);
-        window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner: getDataOwner(), key: orderKey, orderId: selectedRecord.id } }));
+        safeSetItem(legacyKey, latestJson);
+        safeSetItem(`${legacyKey}_ts`, String(Date.now()));
+        saveDataset(legacyKey, latestJson);
+        window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner: getDataOwner(), key: legacyKey, orderId: selectedRecord.id } }));
         // 直接提交这份已包含新状态的确切快照，不等待 state/持久化 effect 或上传防抖。
         void flushBusinessRecordUploadAsync(orderKey, latestJson).then(uploaded => {
           if (!uploaded) message.warning(`订单 ${selectedRecord.id} 已保存在本机并进入补传队列，服务器尚未确认`, 8);
         });
+        void flushDatasetUploadAsync(legacyKey, latestJson).catch(() => false);
       }
       setEditVisible(false);
       message.success('编辑成功');
