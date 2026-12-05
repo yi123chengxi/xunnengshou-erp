@@ -15710,7 +15710,7 @@ const handleBatchAttrsConfirm = () => {
           ) : effectivePageConfig?.filters && effectivePageConfig.filters.length > 0 ? (
             // 使用配置的筛选器
             effectivePageConfig.filters.map((f, i) => (
-              <Col xs={12} sm={8} md={pageConfig?.title === '账单明细' ? 4 : pageConfig?.title === '财务审核' ? 4 : pageConfig?.title === '订单管理' ? 2 : isFieldSplitFilter ? 4 : 5} key={i}>
+              <Col xs={12} sm={8} md={pageConfig?.title === '账单明细' ? (f.type === 'numberRange' ? 3 : 2) : pageConfig?.title === '财务审核' ? 4 : pageConfig?.title === '订单管理' ? 2 : isFieldSplitFilter ? 4 : 5} key={i}>
                 {f.type === 'input' ? (
                   pageConfig?.title === '订单管理' && (f.label === '款式编码' || f.label === '商品编码') ? (
                     // 款式/商品编码：点击弹窗从商品列表多选，已选编码逗号拼接显示（不完备自动省略）
