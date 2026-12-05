@@ -167,15 +167,35 @@ export const removeAutoEntries = (owner: string, sourceKey: string): boolean => 
 
 // ==================== 银行账户明细写入 ====================
 
+/**
+ * 定位银行账户：唯一键 key 优先，户名兜底。
+ * 同一公司名下常有多个银行账户（户名完全相同、账号不同），只按户名 find-first 会命中列表第一条，
+ * 导致明细写入/删除落到错误账户，因此调用方有 key 时必须传 key。
+ */
+const findBankIndex = (bas: any[], accountName: string, accountKey?: string): number => {
+  const key = String(accountKey || '').trim();
+  if (key) {
+    const i = bas.findIndex((b: any) => String(b.key || b.id || '') === key);
+    if (i >= 0) return i;
+  }
+  const name = String(accountName || '').trim();
+  if (!name) return -1;
+  return bas.findIndex((b: any) => (b.name || b.shortName || '') === name);
+};
+
+/** 银行账户是否存在（key 优先，其次户名）：用于区分“本就不该有流水”与“流水回滚失败” */
+export const hasBankAccount = (owner: string, accountName: string, accountKey?: string): boolean =>
+  findBankIndex(loadJson(`pageData_finance_bank-account_${owner}`), accountName, accountKey) >= 0;
+
 /** 向银行账户追加一条收支明细并更新余额（账户不存在时返回 false） */
 export const pushBankTransaction = (
-  owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, person?: string, time?: string,
+  owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, person?: string, time?: string, accountKey?: string,
 ): boolean => {
   const amt = Math.abs(Number(amount) || 0);
-  if (!accountName || amt <= 0) return false;
+  if ((!accountName && !accountKey) || amt <= 0) return false;
   const baKey = `pageData_finance_bank-account_${owner}`;
   const bas = loadJson(baKey);
-  const i = bas.findIndex((b: any) => (b.name || b.shortName || '') === accountName);
+  const i = findBankIndex(bas, accountName, accountKey);
   if (i < 0) return false;
   const bal = Number(bas[i].balance) || 0;
   const nb = type === 'in' ? bal + amt : bal - amt;
@@ -186,21 +206,38 @@ export const pushBankTransaction = (
   return true;
 };
 
-/** 删除指定账户中匹配备注+金额+方向的最近一条明细并回退余额（撤回场景） */
-export const removeBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string): boolean => {
+/**
+ * 删除指定账户中匹配备注+金额+方向的最近一条明细并回退余额（撤回/作废场景）
+ * 候选账户：key 命中优先，再按户名补充（历史记录无 key 且同户名多账户时，取真正含该流水的那个）
+ */
+export const removeBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, accountKey?: string): boolean => {
   const amt = Math.abs(Number(amount) || 0);
+  if (amt <= 0) return false;
   const baKey = `pageData_finance_bank-account_${owner}`;
   const bas = loadJson(baKey);
-  const i = bas.findIndex((b: any) => (b.name || b.shortName || '') === accountName);
-  if (i < 0) return false;
-  const txs: any[] = bas[i].transactions || [];
-  for (let j = txs.length - 1; j >= 0; j--) {
-    if (txs[j].type === type && Math.abs(Number(txs[j].amount) || 0) === amt && (txs[j].remark || '') === remark) {
-      txs.splice(j, 1);
-      bas[i].transactions = txs;
-      bas[i].balance = type === 'in' ? (Number(bas[i].balance) || 0) - amt : (Number(bas[i].balance) || 0) + amt;
-      saveJson(baKey, bas);
-      return true;
+  const key = String(accountKey || '').trim();
+  const name = String(accountName || '').trim();
+  const cand: number[] = [];
+  if (key) {
+    const i = bas.findIndex((b: any) => String(b.key || b.id || '') === key);
+    if (i >= 0) cand.push(i);
+  }
+  if (name) {
+    bas.forEach((b: any, i: number) => {
+      if ((b.name || b.shortName || '') === name && !cand.includes(i)) cand.push(i);
+    });
+  }
+  if (!cand.length) return false;
+  for (const i of cand) {
+    const txs: any[] = bas[i].transactions || [];
+    for (let j = txs.length - 1; j >= 0; j--) {
+      if (txs[j].type === type && Math.abs(Number(txs[j].amount) || 0) === amt && (txs[j].remark || '') === remark) {
+        txs.splice(j, 1);
+        bas[i].transactions = txs;
+        bas[i].balance = type === 'in' ? (Number(bas[i].balance) || 0) - amt : (Number(bas[i].balance) || 0) + amt;
+        saveJson(baKey, bas);
+        return true;
+      }
     }
   }
   return false;

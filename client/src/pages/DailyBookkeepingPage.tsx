@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, DatePicker,
@@ -18,7 +18,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { escapeHtml } from '../utils/printSafe';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
-import { removeBankTransaction } from '../utils/accountingBridge';
+import { removeBankTransaction, hasBankAccount } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
@@ -196,6 +196,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const [formRemark, setFormRemark] = useState('');
   const [formPayAccount, setFormPayAccount] = useState('');
   const [formRecvAccount, setFormRecvAccount] = useState('');
+  const [formCreatedAt, setFormCreatedAt] = useState('');  // 创建时间：新增时打开弹窗即固定，编辑时沿用原值
   // 自定义分类（持久化 daily_book_categories_<owner>）
   const [customCategories, setCustomCategories] = useState<string[]>([]);
   const [catAddMode, setCatAddMode] = useState(false);
@@ -364,7 +365,13 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       if (sPersonApplied && !(r.person || '').toLowerCase().includes(sPersonApplied.toLowerCase())) return false;
       if (sRemarkApplied && !(r.remark || '').toLowerCase().includes(sRemarkApplied.toLowerCase())) return false;
       return true;
-    }).slice().sort((a, b) => (b.bookDate || '').localeCompare(a.bookDate || ''));
+    }).slice().sort((a, b) => {
+      // 按创建时间倒序（最近创建排最前）；无创建时间的历史记录回退记账日期倒序
+      const ca = String(a.createdAt || ''), cb = String(b.createdAt || '');
+      if (ca && cb && ca !== cb) return cb.localeCompare(ca);
+      if (!!ca !== !!cb) return ca ? -1 : 1;
+      return (b.bookDate || '').localeCompare(a.bookDate || '');
+    });
   }, [records, searchApplied, typeApplied, rangeApplied, sMainCatApplied, sSubCatApplied, sAmountApplied, sRecvBankApplied, sPayBankApplied, sPersonApplied, sRemarkApplied]);
 
   // 汇总（排除作废记录）；负债类分类（其他应付款/其他应收款/保证金退回）属现金流非损益，不计入收入/支出合计
@@ -626,20 +633,52 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     return () => window.removeEventListener('ledger-period-saved', refresh);
   }, []);
 
-  // 作废记录：同步作废银行账户中对应明细（按备注+金额+方向删除流水并回滚余额）
+  // 回滚凭证对应的银行账户明细（按备注+金额+方向删除流水并回滚余额）
+  // 定位口径与写入时一致：账户唯一键 key 优先，户名兜底（同户名多账户时只按户名会命中错误账户而静默漏删）
+  const rollbackBankTransactions = (r: BookRecord): { removed: number; missed: number } => {
+    const removed = { removed: 0, missed: 0 };
+    const owner = getDataOwner();
+    const amt = Math.abs(Number(r.amount) || 0);
+    if (!owner || amt <= 0) return removed;
+    const txRemark = r.reversalOf ? `冲红-${r.reversalOf}（凭证${r.voucherNo}）` : `日常记账-${r.category}${r.counterparty ? `-${r.counterparty}` : ''}（凭证${r.voucherNo}）`;
+    const one = (accountName: string, accountKey: string | undefined, type: 'in' | 'out') => {
+      if (!accountName && !accountKey) return;
+      // 账户不在银行账户列表（本人垫付的支付宝/收款码等）：本来就没写过流水，不算回滚失败
+      if (!hasBankAccount(owner, accountName || '', accountKey)) return;
+      if (removeBankTransaction(owner, accountName || '', type, amt, txRemark, accountKey)) removed.removed++; else removed.missed++;
+    };
+    // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均回滚
+    one(r.recvAccount || '', r.recvAccountKey, 'in');
+    one(r.payAccount || '', r.payAccountKey, 'out');
+    return removed;
+  };
+
+  // 作废记录：同步作废银行账户中对应明细
   const handleVoid = (r: BookRecord) => {
     const updated = records.map(rec => rec.key === r.key ? { ...rec, isVoided: true } : rec);
     save(updated);
-    try {
-      const owner = getDataOwner();
-      const txRemark = r.reversalOf ? `冲红-${r.reversalOf}（凭证${r.voucherNo}）` : `日常记账-${r.category}${r.counterparty ? `-${r.counterparty}` : ''}（凭证${r.voucherNo}）`;
-      const amt = Math.abs(Number(r.amount) || 0);
-      // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均回滚
-      if (r.recvAccount) removeBankTransaction(owner, r.recvAccount, 'in', amt, txRemark);
-      if (r.payAccount) removeBankTransaction(owner, r.payAccount, 'out', amt, txRemark);
-    } catch { /* ignore */ }
-    message.success(`凭证 ${r.voucherNo || r.key} 已作废，对应银行明细已同步作废`);
+    const res = rollbackBankTransactions(r);
+    if (res.missed > 0) {
+      message.warning(`凭证 ${r.voucherNo || r.key} 已作废，但未在银行账户中找到对应明细，请核对该账户流水是否需手动删除`);
+    } else {
+      message.success(`凭证 ${r.voucherNo || r.key} 已作废${res.removed > 0 ? '，对应银行明细已同步作废' : ''}`);
+    }
   };
+
+  // 历史遗留自愈：修旧版本“只按户名定位账户”导致的作废后流水漏删（每次挂载只跑一次，幂等）
+  const healedVoidRef = useRef(false);
+  useEffect(() => {
+    if (healedVoidRef.current || !records.length) return;
+    healedVoidRef.current = true;
+    try {
+      const pending = records.filter(r => r.isVoided && !r.autoSourceKey && !closedMonths.includes((r.bookDate || '').substring(0, 7)));
+      if (!pending.length) return;
+      let fixed = 0;
+      pending.forEach(r => { fixed += rollbackBankTransactions(r).removed; });
+      if (fixed > 0) message.info(`已自动清理 ${fixed} 条作废凭证遗留的银行明细`);
+    } catch { /* ignore */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [records, closedMonths]);
 
   // 冲红自动填充
   const handleReversalFill = () => {
@@ -664,6 +703,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
 
   const openAdd = () => {
     setEditRecord(null);
+    setFormCreatedAt(new Date().toISOString());
     setFormDate(dayjs());
     setFormType('');
     setFormCategory('');
@@ -692,6 +732,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   };
   const openEdit = (r: BookRecord) => {
     setEditRecord(r);
+    setFormCreatedAt(r.createdAt || '');
     setFormDate(r.bookDate ? dayjs(r.bookDate) : dayjs());
     // 内部转账记录单独识别为“内部转账”类型
     if (r.category === '内部转账') {
@@ -864,7 +905,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       linkedReimbursementKey: editRecord?.linkedReimbursementKey || '',
       reversalOf: isReversal ? formReversalVoucherNo.trim() : undefined,
       department: formType === '支出' ? formDepartment : '',
-      createdAt: editRecord?.createdAt || new Date().toISOString(),
+      createdAt: editRecord?.createdAt || formCreatedAt || new Date().toISOString(),
     };
     // 本人垫付：自动生成报销申请单
     if (formIsAdvance && !editRecord) {
@@ -910,7 +951,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
 
   // 导出CSV
   const handleExport = () => {
-    const headers = ['记账日期', '收支类型', '分类', '金额', '收支对方', '账户名称', '开户银行', '银行账号', '部门', '记账说明', '记账人'];
+    const headers = ['记账日期', '创建时间', '收支类型', '分类', '金额', '收支对方', '账户名称', '开户银行', '银行账号', '部门', '记账说明', '记账人'];
     const rows = filtered.map(r => {
       const accountKey = r.bookType === '收入' ? r.recvAccountKey : r.payAccountKey;
       const accountName = r.bookType === '收入' ? (r.recvAccount || '') : (r.payAccount || '');
@@ -918,7 +959,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       // 优先按唯一键解析；历史记录回退账户名称+开户银行
       const bankAcc = findBankAccountForRecord(accountKey, accountName, bankName);
       const bankAccountNo = bankAcc?.bankAccountNo || '';
-      return [r.bookDate, r.bookType, r.category, String(r.amount), r.counterparty, accountName, bankName, bankAccountNo, r.department || '', r.remark, r.person];
+      return [r.bookDate, r.createdAt ? dayjs(r.createdAt).format('YYYY-MM-DD HH:mm:ss') : '', r.bookType, r.category, String(r.amount), r.counterparty, accountName, bankName, bankAccountNo, r.department || '', r.remark, r.person];
     });
     const csv = '\ufeff' + [headers, ...rows].map(line => line.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -939,6 +980,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       return <span style={{ fontSize: 11, color: r.isVoided ? '#bbb' : '#595959', fontFamily: 'monospace' }}>{v}</span>;
     } },
     { title: '记账日期', dataIndex: 'bookDate', key: 'bookDate', width: 100, align: 'center' },
+    { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 130, align: 'center', sorter: (a: BookRecord, b: BookRecord) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')), render: (v: string) => (
+      <span style={{ fontSize: 11, color: '#8c8c8c', fontFamily: 'monospace' }}>{v ? dayjs(v).format('MM-DD HH:mm') : '—'}</span>
+    ) },
     { title: '收支类型', dataIndex: 'bookType', key: 'bookType', width: 90, align: 'center', render: (v: string, r: BookRecord) => {
       if (r.reversalOf) return <Tag color="orange" style={{ marginRight: 0 }}>冲红</Tag>;
       return <Tag color={v === '收入' ? 'green' : 'red'} style={{ marginRight: 0 }}>{v}</Tag>;
@@ -1436,7 +1480,10 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
             )}
           </div>
         </div>
-        <div style={{ marginTop: 12, fontSize: 12, color: '#999' }}>记账人：{editRecord?.person || getDisplayName()}（自动记录）</div>
+        <div style={{ marginTop: 12, fontSize: 12, color: '#999', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <span>记账人：{editRecord?.person || getDisplayName()}（自动记录）</span>
+          <span>创建时间：{formCreatedAt ? dayjs(formCreatedAt).format('YYYY-MM-DD HH:mm:ss') : '保存时自动生成'}</span>
+        </div>
       </Modal>
 
       {/* 新增/编辑收款账户弹窗（本人垫付） */}
