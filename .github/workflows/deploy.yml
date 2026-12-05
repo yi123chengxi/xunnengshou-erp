@@ -18,12 +18,14 @@ on:
 # （npm ci 先删后装 + pm2 reload），已实测导致 gyp "deps/common.gypi not found" 与
 # ENOTEMPTY rename，部署步骤失败且线上依赖树停在半安装状态（进程一重启即起不来）。
 # cancel-in-progress: false 让后到的 run 排队而不是被取消，保证最后一次提交一定被部署。
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
+# 注：串行锁开在两个部署 job 上（每台机器一组）而不是 workflow 级：生产 job 停在
+# “等待人工批准”时，后续 push 仍能正常构建并部署到测试机，不会整条流水线被空等卡住。
 
 jobs:
-  build-and-deploy:
+  # ============================================================
+  # 1) 构建：只做门禁 + 产出部署包，不碰任何服务器
+  # ============================================================
+  build:
     runs-on: ubuntu-latest
     # secrets 上下文不能用于 step 级 if:，先在 job 级映射到 env 再供条件与脚本使用
     env:
@@ -176,6 +178,95 @@ jobs:
           path: factory-deploy.tar.gz
           retention-days: 7
 
+  # ============================================================
+  # 2）部署到测试服务器：push 到 main 即自动执行（生产不受影响）
+  #    与生产共用同一份 factory-deploy.tar.gz 产物，杜绝「测的和上线的不是同一份代码」
+  #    作业名用下划线而非连字符：GitHub 表达式里 needs.xxx 的点号访问不支持带 - 的 id
+  # ============================================================
+  deploy_test:
+    needs: build
+    # 同一台测试机串行：rsync + npm ci + pm2 reload 不是并发安全的（见顶部说明）
+    concurrency:
+      group: deploy-machine-test
+      cancel-in-progress: false
+    # 未配置 TEST_HOST / TEST_PASSWORD 时整个 job 跳过（结果记为 skipped），
+    # 不影响后续生产部署——新环境接入前流水线行为与拆分前完全一致
+    if: ${{ secrets.TEST_HOST != '' && secrets.TEST_PASSWORD != '' }}
+    runs-on: ubuntu-latest
+    env:
+      TEST_HOST: ${{ secrets.TEST_HOST }}
+      TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
+    steps:
+      - name: 检出代码（仅用于失败时回传日志）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.rollback_ref || 'main' }}
+          fetch-depth: 1
+
+      - name: 取回本次构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-deploy
+
+      - name: 部署到测试服务器
+        id: deploy_test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq sshpass
+            sshpass -p "$TEST_PASSWORD" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null factory-deploy.tar.gz root@${TEST_HOST}:/root/factory-deploy.tar.gz
+            sshpass -p "$TEST_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${TEST_HOST} "mkdir -p /root/factory-deploy && tar -xzf /root/factory-deploy.tar.gz -C /root/factory-deploy && bash /root/factory-deploy/server-update.sh"
+          } 2>&1 | sed -E 's#(sshpass -p )[^ ]+#\1***#g' | tee ci-logs/deploy_test.log
+
+      - name: 部署失败时回传测试部署日志供诊断
+        if: steps.deploy_test.outcome == 'failure'
+        run: |
+          mkdir -p ci-logs
+          if [ -f ci-logs/deploy_test.log ]; then :; else echo "deploy_test.log missing" > ci-logs/deploy_test.log; fi
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -f ci-logs/deploy_test.log
+          git commit -m "chore: 回传测试部署失败日志 [skip ci]" || true
+          git push origin HEAD:main || true
+
+      - name: 部署失败判定
+        if: steps.deploy_test.outcome == 'failure'
+        run: exit 1
+
+  # ============================================================
+  # 3）部署到生产：必须先在 Actions 页面点 Approve（Environment protection）
+  #    安全边界：deploy_test 失败即不进入本 job；本 job 只会部署上面那一份产物
+  # ============================================================
+  deploy_prod:
+    needs: [build, deploy_test]
+    # 生产机串行，且后到的 run 排队不取消：避免两次部署互踩 node_modules 致 502
+    concurrency:
+      group: deploy-machine-prod
+      cancel-in-progress: false
+    # skipped 也要放行：测试服务器尚未接入（未配 Secrets）时生产部署链路不能因此断掉
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.deploy_test.result == 'success' || needs.deploy_test.result == 'skipped') }}
+    # 仓库 Settings → Environments → production → Required reviewers 勾选自己后，
+    # 本 job 会停在 Waiting，直到人工批准才开始部署生产
+    environment: production
+    runs-on: ubuntu-latest
+    env:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      SERVER_PASSWORD: ${{ secrets.SERVER_PASSWORD }}
+    steps:
+      - name: 检出代码（仅用于失败时回传日志）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.rollback_ref || 'main' }}
+          fetch-depth: 1
+
+      - name: 取回本次构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-deploy
+
       - name: 部署到阿里云 ECS
         id: deploy
         if: ${{ env.SERVER_HOST != '' && env.SERVER_PASSWORD != '' }}
@@ -196,6 +287,7 @@ jobs:
         if: steps.deploy.outcome == 'failure'
         run: |
           mkdir -p ci-logs
+          if [ -f ci-logs/deploy.log ]; then :; else echo "deploy.log missing" > ci-logs/deploy.log; fi
           git config user.name "ci-bot"
           git config user.email "ci-bot@users.noreply.github.com"
           git add -f ci-logs/deploy.log
