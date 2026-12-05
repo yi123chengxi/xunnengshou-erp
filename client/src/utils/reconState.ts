@@ -56,13 +56,6 @@ export const canWithdrawRecon = (row: any, hasAliveRecon = false): boolean => {
   return !!hasAliveRecon && !RECON_BOOKED.includes(st);
 };
 
-/**
- * 可撤回确认：仅本端单方「确认无误」可撤销，只抹掉本端的确认动作（对账单仍在对方手上，回到在途），
- * 不等于撤回对账。
- * 「对账完成 / 按采方入账」是双方已达成合意的终态，不在此列——本端不得单方抹掉入账结果。
- */
-export const canRevertConfirm = (row: any): boolean => reconStateOf(row) === '确认无误';
-
 /** 订单当前值（重建账单行时由订单算出），用于与已锁定行金额比对得出差额 */
 export interface BillDerivedAmounts {
   totalCount: number;
