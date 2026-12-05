@@ -13511,7 +13511,9 @@ const handleBatchAttrsConfirm = () => {
     if (pageConfig?.title !== '订单管理' && pageConfig?.title !== '生产订单' && pageConfig?.title !== '打单拣货') {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 220 : hasBomFeature ? 320 : 200);
+      // 账单明细：操作列宽度贴合当前页实际按键数（查看 [+ 确认] + 更多），每个按键 58px + 单元格左右内边距 16px + 两侧各留 1 个中文字 14px
+      const billActionsWidth = (2 + (filteredData.some(r => canConfirmBill(r)) ? 1 : 0)) * 58 + 16 + 28;
+      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? billActionsWidth : hasBomFeature ? 320 : 200);
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13599,13 +13601,13 @@ const handleBatchAttrsConfirm = () => {
               <Tooltip title="查看该账单的货品明细">
                 <Button type="link" size="small" icon={<EyeOutlined />}
                   onClick={() => { setBillDetailRecord(record); setBillDetailItemView('productCode'); setBillDetailVisible(true); }}
-                  style={{ color: PRIMARY, fontWeight: 500 }}>查看</Button>
+                  style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>查看</Button>
               </Tooltip>
               {canConfirmBill(record) && (
                 <Tooltip title="确认该账单对账无误">
                   <Button type="link" size="small" icon={<CheckCircleOutlined />}
                     onClick={() => handleBillConfirm(record)}
-                    style={{ color: '#52c41a', fontWeight: 500 }}>确认</Button>
+                    style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
                 </Tooltip>
               )}
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
@@ -13633,7 +13635,7 @@ const handleBatchAttrsConfirm = () => {
                 },
               }}>
                 <Tooltip title="查看 / 编辑 / 作废 / 对账相关操作">
-                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500 }}>更多</Button>
+                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
                 </Tooltip>
               </Dropdown>
             </span>
