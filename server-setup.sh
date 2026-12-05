@@ -34,6 +34,18 @@ else
   echo "  .env 已随包携带"
 fi
 
+echo "[5.5/8] 初始化数据库表结构..."
+# 必须显式建表：registered_users / dataset_store 等业务表只由 dist/database/init.js 创建，
+# 而运行期代码（store.ts）对这两张表只读不建，空库首装会表现为「服务启动正常、
+# /api/ready 返回 ready，但一登录就 500 / 前端提示服务器暂时繁忙」。
+# SQLite 驱动不需要（由代码自身建库），故只在 DB_DRIVER=mysql 时执行。
+cd "$APP_DIR/server"
+if grep -qE '^[[:space:]]*DB_DRIVER=mysql' .env 2>/dev/null; then
+  node -e "require('./dist/database/init.js').initDatabase().then(()=>{console.log('  表结构初始化完成');process.exit(0)}).catch(e=>{console.error('FATAL: 表结构初始化失败:',e.message);process.exit(1)})"
+else
+  echo "  DB_DRIVER 非 mysql，跳过建表"
+fi
+
 echo "[6/8] 配置 Nginx..."
 cp "$APP_DIR/nginx/factory-management.conf" /etc/nginx/sites-available/factory-management
 ln -sf /etc/nginx/sites-available/factory-management /etc/nginx/sites-enabled/factory-management
