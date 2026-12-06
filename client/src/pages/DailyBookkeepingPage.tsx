@@ -20,6 +20,7 @@ import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { voidBankTransaction, hasBankAccount } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync } from '../utils/bankAccountSource';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -325,6 +326,50 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   // 组合存储分类值
   const buildCategoryValue = (main: string, sub: string): string => main ? `${main}-${sub}` : sub;
 
+  // 收款/付款银行筛选下拉与记账表单同源：一律用银行账户唯一键作为 value。
+  // 早期筛选下拉用「账户名称」作 value，同名（或名称为空）的多个账户 value 完全重复，
+  // antd 按 value 反查首个匹配项回显，表现为「选任意银行，框里显示的都是同一个账号」。
+  // 声明必须早于 filtered（渲染期求值的 useMemo 引用后置 const 会 TDZ 报错）。
+  const bankFilterTargets = useMemo(() => {
+    const lower = (v: unknown) => String(v || '').trim().toLowerCase();
+    const map = new Map<string, { names: string[]; banks: string[] }>();
+    (Array.isArray(bankAccounts) ? bankAccounts : []).forEach((bank: any, index: number) => {
+      const bankName = lower(bank?.bankName);
+      const branch = lower(bank?.branchName);
+      map.set(bankAccountOptionValue(bank, index), {
+        names: Array.from(new Set([lower(bank?.name), lower(bank?.shortName)].filter(Boolean))),
+        banks: Array.from(new Set([
+          bankName,
+          bankName && branch ? `${bankName}(${branch})` : '',
+          bankName && branch ? `${bankName} ${branch}` : '',
+          branch,
+        ].filter(Boolean))),
+      });
+    });
+    return map;
+  }, [bankAccounts]);
+
+  // 记账记录的银行命中判定：新记录按账户唯一键精确命中，历史记录只存户名/开户银行则回退匹配
+  const matchBankFilter = useCallback((
+    value: string,
+    accountKey: string | undefined,
+    accountName: string | undefined,
+    recordBank: string | undefined,
+  ): boolean => {
+    if (!value) return true;
+    if (accountKey && accountKey === value) return true;
+    const name = String(accountName || '').trim().toLowerCase();
+    const bank = String(recordBank || '').trim().toLowerCase();
+    const target = bankFilterTargets.get(value);
+    if (target) {
+      if (name && target.names.includes(name)) return true;
+      if (bank && target.banks.some(t => bank === t || bank.includes(t))) return true;
+      return false;
+    }
+    // 已删除账户或旧版本持久化的筛选值（旧值就是账户名称串）：按名称包含匹配兜底
+    return `${name} ${bank}`.includes(value.trim().toLowerCase());
+  }, [bankFilterTargets]);
+
   // 组合筛选
   const filtered = useMemo(() => {
     const kw = searchApplied.trim().toLowerCase();
@@ -359,9 +404,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         if (amtMin !== null && amt < amtMin) return false;
         if (amtMax !== null && amt > amtMax) return false;
       }
-      // 收款/付款银行筛选：下拉值为账户名称，需同时匹配账户名与开户银行（任选其一命中即可）
-      if (sRecvBankApplied && !`${r.recvAccount || ''} ${r.recvBank || ''}`.toLowerCase().includes(sRecvBankApplied.toLowerCase())) return false;
-      if (sPayBankApplied && !`${r.payAccount || ''} ${r.payBank || ''}`.toLowerCase().includes(sPayBankApplied.toLowerCase())) return false;
+      // 收款/付款银行筛选：下拉值为银行账户唯一键，历史记录回退按户名/开户银行匹配
+      if (sRecvBankApplied && !matchBankFilter(sRecvBankApplied, r.recvAccountKey, r.recvAccount, r.recvBank)) return false;
+      if (sPayBankApplied && !matchBankFilter(sPayBankApplied, r.payAccountKey, r.payAccount, r.payBank)) return false;
       if (sPersonApplied && !(r.person || '').toLowerCase().includes(sPersonApplied.toLowerCase())) return false;
       if (sRemarkApplied && !(r.remark || '').toLowerCase().includes(sRemarkApplied.toLowerCase())) return false;
       return true;
@@ -372,7 +417,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       if (!!ca !== !!cb) return ca ? -1 : 1;
       return (b.bookDate || '').localeCompare(a.bookDate || '');
     });
-  }, [records, searchApplied, typeApplied, rangeApplied, sMainCatApplied, sSubCatApplied, sAmountApplied, sRecvBankApplied, sPayBankApplied, sPersonApplied, sRemarkApplied]);
+  }, [records, searchApplied, typeApplied, rangeApplied, sMainCatApplied, sSubCatApplied, sAmountApplied, sRecvBankApplied, sPayBankApplied, sPersonApplied, sRemarkApplied, matchBankFilter]);
 
   // 汇总（排除作废记录）；负债类分类（其他应付款/其他应收款/保证金退回）属现金流非损益，不计入收入/支出合计
   const totals = useMemo(() => {
@@ -385,18 +430,18 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
 
   const loadBankAccounts = useCallback(() => {
     try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]')); } catch { setBankAccounts([]); }
+    // 本地缓存为空时回源（IndexedDB 主存 → 服务器数据库）：未打开过银行账户页时下拉不至于无数据
+    void loadBankAccountsAsync(getDataOwner()).then(list => {
+      if (Array.isArray(list) && list.length > 0) setBankAccounts(list);
+    }).catch(() => { /* 保留本地值 */ });
   }, []);
-  // 页面加载时读取银行账户（表格收款/付款银行列回退解析用）
+  // 页面加载、打开记账弹窗时刷新银行账户（新建账户后无需刷新页面）
   useEffect(() => { loadBankAccounts(); }, [loadBankAccounts]);
+  useEffect(() => { if (modalVisible) loadBankAccounts(); }, [modalVisible, loadBankAccounts]);
 
-  // 列表筛选仍按账户名称匹配历史记账数据
-  const bankFilterOptions = useMemo(
-    () => buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || '')),
-    [bankAccounts],
-  );
-
-  // 记账表单必须用银行账户唯一键作为 value：同名账户不能再共用“账户名称”值
-  const formBankAccountOptions = useMemo(
+  // 银行账户下拉统一选项（筛选栏 + 记账表单共用）：必须用银行账户唯一键作为 value，
+  // 同名账户不能再共用“账户名称”值，否则选中项回显与筛选结果都会错位
+  const bankAccountOptions = useMemo(
     () => buildBankAccountOptions(bankAccounts, bankAccountOptionValue),
     [bankAccounts],
   );
@@ -1113,14 +1158,16 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
             options={searchSubCategories.map(n => ({ label: n, value: n }))} disabled={!sMainCat} />
           <Input placeholder="金额(如100-500)" allowClear style={{ width: 130 }} value={sAmount}
             onChange={e => setSAmount(e.target.value)} />
-          <Select placeholder="收款银行" allowClear showSearch style={{ width: 160 }} value={sRecvBank || undefined}
+          <Select placeholder="收款银行" allowClear showSearch style={{ width: 200 }} value={sRecvBank || undefined}
+            popupMatchSelectWidth={false}
             onChange={v => setSRecvBank(v || '')}
             filterOption={filterBankAccountOption}
-            options={bankFilterOptions} />
-          <Select placeholder="付款银行" allowClear showSearch style={{ width: 160 }} value={sPayBank || undefined}
+            options={bankAccountOptions} />
+          <Select placeholder="付款银行" allowClear showSearch style={{ width: 200 }} value={sPayBank || undefined}
+            popupMatchSelectWidth={false}
             onChange={v => setSPayBank(v || '')}
             filterOption={filterBankAccountOption}
-            options={bankFilterOptions} />
+            options={bankAccountOptions} />
           <Input placeholder="记账人" allowClear style={{ width: 100 }} value={sPerson}
             onChange={e => setSPerson(e.target.value)} />
           <Input placeholder="记账说明" allowClear style={{ width: 130 }} value={sRemark}
@@ -1433,16 +1480,16 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>收款账户 <span style={{ color: '#ff4d4f' }}>*</span></div>
             <Select style={{ width: '100%' }} value={formRecvAccount || undefined} placeholder="点击选择收款账户（可输入检索）"
-              showSearch filterOption={filterBankAccountOption}
-              onChange={v => setFormRecvAccount(v)} options={formBankAccountOptions} />
+              showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false}
+              onChange={v => setFormRecvAccount(v)} options={bankAccountOptions} />
           </div>
         )}
         {actualNeedPay && (
           <div style={{ marginTop: 12 }}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>付款账户 {payRequired ? <span style={{ color: '#ff4d4f' }}>*</span> : <span style={{ fontSize: 11, color: '#999' }}>（可选）</span>}</div>
             <Select style={{ width: '100%' }} value={formPayAccount || undefined} placeholder="点击选择付款账户（可输入检索）"
-              showSearch filterOption={filterBankAccountOption}
-              onChange={v => setFormPayAccount(v)} options={formBankAccountOptions} />
+              showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false}
+              onChange={v => setFormPayAccount(v)} options={bankAccountOptions} />
           </div>
         )}
         <div style={{ marginTop: 12 }}>
