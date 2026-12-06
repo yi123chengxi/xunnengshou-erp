@@ -112,7 +112,8 @@ import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
-import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
+import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
 import { authorizeBusinessRecordDeletion, hydrateBusinessRecord, isBusinessRecordKey } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
@@ -1897,16 +1898,50 @@ const ModuleChildPage: React.FC = () => {
   // 客户选择弹窗用途：orderEdit=回填订单编辑表单；billSearch=回填账单明细客户名称搜索；pickFilter=回填打单拣货客户名称搜索
   const [customerSelectMode, setCustomerSelectMode] = useState<'orderEdit' | 'billSearch' | 'pickFilter'>('orderEdit');
 
-  // 收款账户下拉选项（财务管理-银行账户，可按名称/开户银行/账号/类型检索）
-  const getBankAccountOptions = useCallback(() => {
+  // 银行账户列表（财务管理-银行账户）统一数据源，口径与「财务管理-其他应付款」新增窗口的
+  // 收款银行账户一致：本地缓存作首帧，为空则依次回源本机主存（IndexedDB）与服务器数据库并回填，
+  // 解决「没打开过银行账户页时缓存为空 → 收款账户下拉暂无数据」
+  const [bankAccountList, setBankAccountList] = useState<any[]>(() => readLocalBankAccounts(getDataOwner()));
+  const refreshBankAccountList = useCallback(() => {
     const owner = getDataOwner();
-    let banks: any[] = [];
-    try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]'); } catch { /* ignore */ }
-    return buildBankAccountOptions(
-      banks,
-      bank => String(bank.name || bank.accountName || bank.id || ''),
-    ).map((option, index) => ({ ...option, bank: banks[index] }));
+    setBankAccountList(readLocalBankAccounts(owner));
+    const apply = (list: any[]) => { if (Array.isArray(list) && list.length > 0) setBankAccountList(list); };
+    loadBankAccountsAsync(owner).then(apply).catch(() => { /* keep 本地值 */ });
+    void readFreshDataset(bankAccountKey(owner)).then(json => {
+      if (!json) return;
+      try { apply(JSON.parse(json)); } catch { /* keep 本地值 */ }
+    }).catch(() => { /* keep 本地值 */ });
   }, [getDataOwner]);
+  useEffect(() => { refreshBankAccountList(); }, [refreshBankAccountList]);
+  // 打开订单弹窗时重拉一次：在「财务管理-银行账户」里新增/修改过账户后，不必刷新页面就能直接搜到
+  useEffect(() => {
+    if (editVisible || addVisible) refreshBankAccountList();
+  }, [editVisible, addVisible, refreshBankAccountList]);
+
+  // 收款账户下拉选项（检索字段：账户名称/账户简称/银行账号），值为账户名称（新增订单弹窗沿用）
+  const getBankAccountOptions = useCallback(() => {
+    return buildBankAccountOptions(
+      bankAccountList,
+      bank => String(bank.name || bank.accountName || bank.id || ''),
+    ).map((option, index) => ({ ...option, bank: bankAccountList[index] }));
+  }, [bankAccountList]);
+
+  // 订单编辑「收款账户」专属选项：下拉值改用银行账户唯一键，与账户资料列表同源同显示方式。
+  // 同户名多账户时账户名称不是唯一值，会选一个回显成另一个，必须按唯一键取值。
+  const orderBankOptions = useMemo(
+    () => buildBankAccountOptions(bankAccountList, bankAccountUniqueValue),
+    [bankAccountList],
+  );
+
+  // 订单编辑「收款账户」输入检索：不走 rc-select 内部过滤，直接按检索词预筛选项。
+  // 检索字段与全站统一（bankAccountSearchText：账户名称 + 账户简称 + 银行账号），
+  // 开户银行/支行/账户类型只展示不参与匹配。
+  const [payAccountSearch, setPayAccountSearch] = useState('');
+  const payAccountOptions = useMemo(() => {
+    const q = payAccountSearch.trim().toLowerCase();
+    if (!q) return orderBankOptions;
+    return orderBankOptions.filter((o: any) => String(o.searchText || '').includes(q));
+  }, [orderBankOptions, payAccountSearch]);
 
   // 银行账户收支明细弹窗状态
   const [bankDetailVisible, setBankDetailVisible] = useState(false);
@@ -8090,12 +8125,14 @@ const ModuleChildPage: React.FC = () => {
     const skPrefix = `SK${dayjs().format('YYYYMMDD')}`;
     const seqs = prList.filter((r: any) => String(r.requestNo || '').startsWith(skPrefix)).map((r: any) => parseInt(String(r.requestNo).slice(-3), 10) || 0);
     const requestNo = `${skPrefix}${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
-    // 收款账户：优先按采购商填写的付款账户名称匹配，其次仅有一个启用账户时默认选中（否则由财务确认时选择）
+    // 收款账户：优先按订单落库的账户唯一键匹配（同户名多账户不会串号），
+    // 其次按采购商填写的付款账户名称匹配，再次仅有一个启用账户时默认选中（否则由财务确认时选择）
     let recvBankKey = '';
     try {
       const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
       const active = (Array.isArray(bas) ? bas : []).filter((b: any) => !b.status || b.status !== 'disabled');
-      const hit = active.find((b: any) => (b.name || b.shortName || '') === String(order.payAccount || ''));
+      const hit = active.find((b: any) => b.key && b.key === String(order.payAccountKey || ''))
+        || active.find((b: any) => (b.name || b.shortName || '') === String(order.payAccount || ''));
       recvBankKey = (hit || (active.length === 1 ? active[0] : null))?.key || '';
     } catch { /* ignore */ }
     const un = localStorage.getItem('username') || '';
@@ -8150,6 +8187,9 @@ const ModuleChildPage: React.FC = () => {
     if (!selectedRecord?.id) return;
     const payAccount = editForm.getFieldValue('payAccount');
     if (!payAccount) { showCenterMessage('请选择收款账户', 'warning'); return; }
+    // 下拉值是账户唯一键，台账与收款确认单仍记账户名称
+    const payAccountSel = bankAccountSelectionOf(bankAccountList, payAccount);
+    if (!payAccountSel.name) { showCenterMessage('所选收款账户已不存在，请重新选择', 'warning'); return; }
     const total = Math.round((orderEditItems.reduce((s: number, it: any) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(editFreight) || 0)) * 100) / 100 || Number(selectedRecord.productAmount) || 0;
     const paid = sumPayRecords(selectedRecord.payRecords);
     const remain = Math.round((total - paid) * 100) / 100;
@@ -8163,7 +8203,7 @@ const ModuleChildPage: React.FC = () => {
       key: `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       time: new Date().toLocaleString('zh-CN'),
       amount: amt,
-      account: payAccount,
+      account: payAccountSel.name,
       screenshot: editForm.getFieldValue('payScreenshot') || '',
       operator: localStorage.getItem('username') || '',
       side: 'supplier',
@@ -8173,12 +8213,12 @@ const ModuleChildPage: React.FC = () => {
     const newRecords = mergePayRecords(selectedRecord.payRecords || [], [recPending]);
     patchOrderInStorage(selectedRecord.id, { payPlan: 'installment', payRecords: newRecords });
     writeBackPushedPayRecords(selectedRecord.id, newRecords, sumPayRecords(newRecords), false);
-    createInstallmentReceiptRequest({ amount: amt, customerName: selectedRecord.customerName || '', customerId: selectedRecord.customerId || '', orderId: selectedRecord.id, installRecordKey: recPending.key, recvBankName: payAccount });
+    createInstallmentReceiptRequest({ amount: amt, customerName: selectedRecord.customerName || '', customerId: selectedRecord.customerId || '', orderId: selectedRecord.id, installRecordKey: recPending.key, recvBankName: payAccountSel.name });
     appendOrderLog(selectedRecord.id, '登记收款', `分段付款登记本期收款 ¥${amt.toFixed(2)}（待收款确认，确认后计入累计已收）`);
     setDataSource(prev => prev.map((r: any) => (r.id === selectedRecord.id ? { ...r, payPlan: 'installment', payRecords: newRecords } : r)));
     setInstallRegAmount(null);
     showCenterMessage(`本期收款 ¥${amt.toFixed(2)} 已登记为待确认，请前往「财务管理 - 收/付申请 - 收款确认」确认到账`, 'success');
-  }, [selectedRecord, editForm, orderEditItems, editFreight, installRegAmount, patchOrderInStorage, writeBackPushedPayRecords, createInstallmentReceiptRequest, appendOrderLog, setDataSource]);
+  }, [selectedRecord, editForm, orderEditItems, editFreight, installRegAmount, patchOrderInStorage, writeBackPushedPayRecords, createInstallmentReceiptRequest, appendOrderLog, setDataSource, bankAccountList]);
 
   // 归一化账户收支明细（兼容 in/out 与 收入/支出 两种类型）
   const normalizeBankTxns = useCallback((record: any) => {
@@ -10088,6 +10128,13 @@ const ModuleChildPage: React.FC = () => {
     setSelectedRecord(record);
     // 银行账户：开户日期字符串转 dayjs 对象以适配 DatePicker
     const editValues = { ...record };
+    // 订单管理「收款账户」回显：下拉值是银行账户唯一键。新数据读 payAccountKey，
+    // 历史数据存的是账户名称则按名称反查唯一键；匹配不到账户（已删账户、采购商推送的
+    // 整段账户信息串）时原样回显，保持旧行为
+    if (orderCtx && editValues.payAccount !== undefined) {
+      editValues.payAccount = resolveBankAccountValue(bankAccountList, record.payAccountKey || record.payAccount)
+        || (record.payAccount ?? '');
+    }
     if (pageConfig?.title === '银行账户' && editValues.openDate && typeof editValues.openDate === 'string') {
       editValues.openDate = dayjs(editValues.openDate);
     }
@@ -10110,8 +10157,9 @@ const ModuleChildPage: React.FC = () => {
       setOrderBalanceCredit(null);
     }
     // 确认收款锁定初始化：已付款订单打开时先锁定，修改已付金额/收款账户/付款截图后才可重新点击
+    // （快照与表单同用唯一键表示，否则名称/键口径不一致会误解锁）
     setPayConfirmedSnap(record.orderStatus === '已付款'
-      ? JSON.stringify([record.paidAmount ?? '', record.payAccount ?? '', record.payScreenshot ?? ''])
+      ? JSON.stringify([record.paidAmount ?? '', editValues.payAccount ?? '', record.payScreenshot ?? ''])
       : '');
     // 重新打开编辑窗口时重置确认收款待写日志标记
     setPayConfirmedPending(false);
@@ -10160,7 +10208,7 @@ const ModuleChildPage: React.FC = () => {
       const imgs = Array.isArray((record as any).productionImages) ? (record as any).productionImages.filter(Boolean) : [];
       setPoEditImages(imgs);
     }
-  }, [editForm, pageConfig, readOrderLatest]);
+  }, [editForm, pageConfig, readOrderLatest, bankAccountList]);
 
   // 选择产品弹窗：打开时重置到第1页，并当场加载商品列表
   // （localStorage/IndexedDB 按时间戳取较新者；本地全空时回退服务端对账采纳，避免首开空列表）
@@ -10276,6 +10324,17 @@ const ModuleChildPage: React.FC = () => {
       if ((values as any).payMethod === '银行转账' && !(values as any).payAccount) {
         message.error('付款方式为银行转账时，收款账户为必选项');
         return;
+      }
+      // 收款账户下拉值是银行账户唯一键：落库拆成 账户名称（表格列/财审/账套等下游按名称消费）
+      // + payAccountKey（同户名多账户时靠它精确回显与入账），历史记录口径不变
+      if ((values as any).payAccount !== undefined) {
+        const paySel = bankAccountSelectionOf(bankAccountList, (values as any).payAccount);
+        if ((values as any).payMethod === '银行转账' && !paySel.name) {
+          message.error('所选收款账户已在「财务管理-银行账户」中删除，请重新选择');
+          return;
+        }
+        (values as any).payAccount = paySel.name;
+        (values as any).payAccountKey = paySel.key;
       }
       // 分段付款订单：自动打上「分段付款」标签（不可删除）
       if ((values as any).payMethod === '分段付款') {
@@ -10717,7 +10776,7 @@ const ModuleChildPage: React.FC = () => {
         if (pageConfig?.title === '订单管理') syncOrderReserved(getDataOwner());
       }
     }).catch(() => {});
-  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos]);
+  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos, bankAccountList]);
 
   // 打开款式详情弹窗
   const handleOpenStyleDetail = useCallback((record: Record<string, any>) => {
@@ -13647,7 +13706,9 @@ const handleBatchAttrsConfirm = () => {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
       // 账单明细：操作列固定三个按键（查看 + 确认 + 更多），每个按键 58px + 单元格左右内边距 16px + 两侧各留 1 个中文字 14px
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 3 * 58 + 16 + 28 : hasBomFeature ? 320 : 200);
+      // 商品页（全部商品/成品/半成品/原材料）：默认只留「查看」+「更多」两个按键（paddingInline 收到 4 后每个约 50px）
+      // + 两键间距 8px + 单元格内边距 16px + 两侧各留 1 个英文字符约 8px
+      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 3 * 58 + 16 + 28 : isProductList ? 2 * 50 + 8 + 16 + 2 * 8 : 200);
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13714,6 +13775,52 @@ const handleBatchAttrsConfirm = () => {
               }}>
                 <Tooltip title="更多操作（查看/对账/删除）">
                   <Button type="link" size="small" icon={<MoreOutlined />} />
+                </Tooltip>
+              </Dropdown>
+            </Space>
+          );
+        }
+        // 商品页（全部商品/成品/半成品/原材料）：默认仅显示「查看」，其余操作（编辑 / BOM / 转回收站或删除）收进「更多」下拉
+        if (isProductList) {
+          const productBomItem = pageConfig?.productTypeFilter === '半成品'
+            ? [{ key: 'bom', icon: <BuildOutlined style={{ color: '#722ed1' }} />, label: 'BOM' }]
+            : [];
+          return (
+            <Space size="small" wrap={false}>
+              <Tooltip title="查看详情">
+                <Button type="link" size="small" icon={<EyeOutlined />}
+                  onClick={() => handleView(record)}
+                  style={{ color: PRIMARY, paddingInline: 4 }}>查看</Button>
+              </Tooltip>
+              <Dropdown trigger={['click']} placement="bottomRight" menu={{
+                items: [
+                  { key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly },
+                  ...productBomItem,
+                  { type: 'divider' as const },
+                  {
+                    key: 'recycle', icon: <DeleteOutlined />, danger: true, disabled: isViewOnly,
+                    label: isProductFamily ? '转回收站' : '删除',
+                  },
+                ],
+                onClick: ({ key }) => {
+                  if (key === 'edit') handleEdit(record);
+                  else if (key === 'bom') handleOpenBomSubEditor(record);
+                  else if (key === 'recycle') {
+                    Modal.confirm({
+                      title: isProductFamily ? '确认转入回收站' : '确认删除',
+                      content: isProductFamily
+                        ? '正式商品列表将不再显示，可在“基础数据 → 回收站”恢复。'
+                        : '删除后不可恢复，确定要删除吗？',
+                      okText: isProductFamily ? '转入回收站' : '确定',
+                      cancelText: '取消',
+                      okType: 'danger',
+                      onOk: () => handleDelete(record),
+                    });
+                  }
+                },
+              }}>
+                <Tooltip title={isProductFamily ? '编辑 / 转回收站' : '编辑 / 删除'}>
+                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
                 </Tooltip>
               </Dropdown>
             </Space>
@@ -13807,6 +13914,7 @@ const handleBatchAttrsConfirm = () => {
                 style={{ fontWeight: 500 }}>驳回</Button>
             </Tooltip>
           )}
+          {/* 半成品行内 BOM 入口已收进商品页「更多」下拉，下支仅对非商品页生效 */}
           {hasBomFeature && pageConfig?.productTypeFilter === '半成品' && (
             <Tooltip title="管理BOM（半成品/原材料/工艺）">
               <Button
@@ -15844,7 +15952,7 @@ const handleBatchAttrsConfirm = () => {
           ) : effectivePageConfig?.filters && effectivePageConfig.filters.length > 0 ? (
             // 使用配置的筛选器
             effectivePageConfig.filters.map((f, i) => (
-              <Col xs={12} sm={8} md={pageConfig?.title === '账单明细' ? (f.type === 'numberRange' ? 3 : 2) : pageConfig?.title === '财务审核' ? 4 : pageConfig?.title === '订单管理' ? 2 : isFieldSplitFilter ? 4 : 5} key={i}>
+              <Col xs={12} sm={8} md={pageConfig?.title === '账单明细' ? (f.type === 'numberRange' ? 3 : 2) : pageConfig?.title === '财务审核' ? 4 : pageConfig?.title === '订单管理' ? 2 : isProductList ? (f.type === 'numberRange' ? 3 : 2) : isFieldSplitFilter ? 4 : 5} key={i}>
                 {f.type === 'input' ? (
                   pageConfig?.title === '订单管理' && (f.label === '款式编码' || f.label === '商品编码') ? (
                     // 款式/商品编码：点击弹窗从商品列表多选，已选编码逗号拼接显示（不完备自动省略）
@@ -17561,9 +17669,12 @@ const handleBatchAttrsConfirm = () => {
                                 showSearch
                                 allowClear
                                 disabled={wPayMethod === '余额支付'}
-                                placeholder="收款账户"
-                                options={getBankAccountOptions()}
-                                filterOption={filterBankAccountOption}
+                                placeholder="选择收款账户（来自财务管理-银行账户）"
+                                options={payAccountOptions}
+                                filterOption={false}
+                                onSearch={setPayAccountSearch}
+                                onChange={() => setPayAccountSearch('')}
+                                onOpenChange={(open) => { if (!open) setPayAccountSearch(''); }}
                                 popupMatchSelectWidth={false}
                                 dropdownStyle={{ width: 560 }}
                                 style={{ width: 320 }}
@@ -17599,6 +17710,8 @@ const handleBatchAttrsConfirm = () => {
                                 const payAccount = editForm.getFieldValue('payAccount');
                                 if (!payMethod) { showCenterMessage('请先选择付款方式', 'warning'); return; }
                                 if (!payAccount && payMethod !== '余额支付') { showCenterMessage('请选择收款账户', 'warning'); return; }
+                                // 下拉值是账户唯一键：即时落盘时拆回账户名称，与保存正路一致
+                                const payAccountSel = bankAccountSelectionOf(bankAccountList, payAccount);
                                 
                                 // 计算应付总金额
                                 const amtDue = orderEditItems.reduce((s: number, it: any) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0);
@@ -17628,7 +17741,8 @@ const handleBatchAttrsConfirm = () => {
                                     const patch: Record<string, any> = {
                                       orderStatus: '已付款', payTime: nowStr, paidAmount: totalDue,
                                       payMethod: payMethod || selectedRecord.payMethod || '银行转账',
-                                      payAccount: payAccount || selectedRecord.payAccount || '',
+                                      payAccount: payAccountSel.name || selectedRecord.payAccount || '',
+                                      payAccountKey: payAccountSel.key || selectedRecord.payAccountKey || '',
                                       payScreenshot: payScreenshot || selectedRecord.payScreenshot || '',
                                     };
                                     // 生产已完成且仍停在「生产排期」：货款结清后同步转「已审核」进入打单拣货
@@ -25094,13 +25208,11 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           try { if (r.orderItems) items = typeof r.orderItems === 'string' ? JSON.parse(r.orderItems) : r.orderItems; } catch { /* ignore */ }
           let productList: any[] = [];
           try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-          // 查找对应银行账户信息
-          let bankInfo: any = {};
-          try {
-            const banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-            const matched = banks.find((b: any) => b.name && r.payAccount && b.name === r.payAccount) || banks.find((b: any) => b.accountName && r.payAccount && b.accountName === r.payAccount);
-            if (matched) bankInfo = matched;
-          } catch { /* ignore */ }
+          // 查找对应银行账户信息（优先唯一键，同户名多账户不会拿错开户行/账号）
+          let bankInfo: any = findBankAccountByKey(bankAccountList, r.payAccountKey);
+          if (!bankInfo) bankInfo = bankAccountList.find((b: any) => b.name && r.payAccount && b.name === r.payAccount)
+            || bankAccountList.find((b: any) => b.accountName && r.payAccount && b.accountName === r.payAccount)
+            || {};
           const fields = [
             { label: '订单编号', value: r.id || '—' },
             { label: '订单状态', value: r.orderStatus || r.auditStatus || '—' },
@@ -25139,30 +25251,28 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     allowClear
                     style={{ width: 460 }}
                     placeholder="选择收款银行账户"
-                    value={r.payAccount || undefined}
-                    options={(() => {
-                      let banks: any[] = [];
-                      try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]'); } catch { /* ignore */ }
-                      return buildBankAccountOptions(banks, bank => String(bank.name || bank.accountName || bank.id || ''));
-                    })()}
+                    value={resolveBankAccountValue(bankAccountList, r.payAccountKey || r.payAccount) || r.payAccount || undefined}
+                    options={orderBankOptions}
                     filterOption={filterBankAccountOption}
                   onChange={(val: string) => {
+                    // 下拉值是账户唯一键：同步落库仍拆成 账户名称 + payAccountKey，与订单编辑一致
+                    const sel = bankAccountSelectionOf(bankAccountList, val);
                     const owner2 = getDataOwner();
                     const faKey = `pageData_sales_finance-audit_${owner2}`;
                     const omKey = `pageData_sales_order-manage_${owner2}`;
                     const orderId = r.orderId || r.id;
                     try {
                       const faData = JSON.parse(localStorage.getItem(faKey) || '[]');
-                      pushRecordToPage(faKey, faData.map((x: any) => (x.key === r.key ? { ...x, payAccount: val || '' } : x)));
+                      pushRecordToPage(faKey, faData.map((x: any) => (x.key === r.key ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
                     } catch { /* ignore */ }
                     try {
                       const omData = JSON.parse(localStorage.getItem(omKey) || '[]');
-                      pushRecordToPage(omKey, omData.map((x: any) => (x.id === orderId ? { ...x, payAccount: val || '' } : x)));
+                      pushRecordToPage(omKey, omData.map((x: any) => (x.id === orderId ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
                     } catch { /* ignore */ }
-                    setFaOrderDetailRecord({ ...r, payAccount: val || '' });
-                    setDataSource(prev => prev.map((x: any) => (x.key === r.key ? { ...x, payAccount: val || '' } : x)));
-                    if (orderId) appendOrderLog(orderId, '修改收款账户', val ? `财务审核修改收款账户为：${val}` : '财务审核清空收款账户');
-                    message.success(val ? `收款账户已修改为：${val}` : '收款账户已清空');
+                    setFaOrderDetailRecord({ ...r, payAccount: sel.name, payAccountKey: sel.key });
+                    setDataSource(prev => prev.map((x: any) => (x.key === r.key ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
+                    if (orderId) appendOrderLog(orderId, '修改收款账户', sel.name ? `财务审核修改收款账户为：${sel.name}` : '财务审核清空收款账户');
+                    message.success(sel.name ? `收款账户已修改为：${sel.name}` : '收款账户已清空');
                   }}
                   />
                 </div>

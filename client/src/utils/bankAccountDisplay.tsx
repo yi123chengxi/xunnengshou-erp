@@ -155,6 +155,10 @@ export function buildBankAccountOptions(
   return (Array.isArray(accounts) ? accounts : []).map((account, index) => {
     const tint = tints[String(account?.bankName || '').trim()] || '';
     return {
+      // rc-select 的下拉项 React key 取 option.key ?? option.value（见 rc-select/utils/valueUtil getKey）。
+      // 部分消费端 value 用的是账户名称，同户名多账户会撞 key，React 会重复或遗漏渲染节点，
+      // 表现为过滤后弹层内容不更新，所以这里统一显式给一个唯一 key。
+      key: bankAccountUniqueValue(account, index),
       value: valueOf(account, index),
       searchText: bankAccountSearchText(account),
       fullNo: bankAccountFullNo(account),
