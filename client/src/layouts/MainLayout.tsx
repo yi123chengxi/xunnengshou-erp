@@ -55,7 +55,7 @@ import dayjs from 'dayjs';
 import { getUserQuota, getUsagePercent, formatStorageSize, getUsageBreakdown, sessionDataOwner } from '../utils/storageQuota';
 import { FREE_PERIOD, STORAGE_SUBSCRIBE_DISABLED } from '../utils/billingPolicy';
 import { getMergedPermissions } from '../config/permissions';
-import { filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { filterBankAccountOption, bankAccountSearchText } from '../utils/bankAccountDisplay';
 import { isPermAllowed, ECOM_KEY_MIGRATION } from '../utils/devPerms';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { fetchUnreadCount, onNewMessage as onChatNewMessage, onMarkRead } from '../utils/chatSocket';
@@ -640,7 +640,7 @@ const MainLayout: React.FC = () => {
   const [editProfileForm] = Form.useForm();
   const [wechatQrPreview, setWechatQrPreview] = useState('');
   const [payQrPreview, setPayQrPreview] = useState('');
-  // 收款银行账户下拉选项（财务管理-银行账户列表，可按户名/开户银行/账号/类型检索）
+  // 收款银行账户下拉选项（财务管理-银行账户列表，可按户名/简称/账号检索）
   const [bankAcctOptions, setBankAcctOptions] = useState<{ value: string; searchText: string; fullNo: string; label: React.ReactNode }[]>([]);
   const [bankAcctOpen, setBankAcctOpen] = useState(false);
   const [bankAcctRecords, setBankAcctRecords] = useState<any[]>([]);
@@ -659,8 +659,8 @@ const MainLayout: React.FC = () => {
       const last4 = b.bankAccountNo ? '****' + String(b.bankAccountNo).slice(-4) : '';
       return {
         value: composeBankValue(b),
-        // 短数字只按展示出来的尾号匹配；完整账号交给 fullNo，仅长数字查询才命中（避免搜 1911 出尾号 8985 的账户）
-        searchText: `${name} ${b.bankName || ''} ${b.branchName || ''} ${last4} ${b.accountType || ''}`.toLowerCase(),
+        // 检索口径全站统一：只在 账户名称 + 账户简称 + 银行账号 三个字段内子串匹配
+        searchText: bankAccountSearchText({ name, shortName: b.shortName, bankAccountNo: b.bankAccountNo }),
         fullNo: String(b.bankAccountNo || '').replace(/\s+/g, '').toLowerCase(),
         label: (
           <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', whiteSpace: 'nowrap' }}>
@@ -2367,7 +2367,7 @@ const MainLayout: React.FC = () => {
               filterOption={filterBankAccountOption}
               style={{ width: '100%' }}
             >
-              <Input.TextArea rows={2} maxLength={200} placeholder="点击下拉选择银行账户，或输入户名/开户银行/账号检索" />
+              <Input.TextArea rows={2} maxLength={200} placeholder="点击下拉选择银行账户，或输入户名/简称/账号检索" />
             </AutoComplete>
           </Form.Item>
           <Form.Item label="收款码">

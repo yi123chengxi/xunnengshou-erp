@@ -12,7 +12,7 @@ import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { readLocalBankAccounts, loadBankAccountsAsync, bankAccountKey } from '../utils/bankAccountSource';
-import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, findBankAccountByKey, resolveBankAccountValue, bankAccountSelectionOf } from '../utils/bankAccountDisplay';
 import {
   appendReceivableReceipt,
   nextReceivableReceiveLabel,
@@ -40,6 +40,7 @@ interface ReceivableRec {
   receivedAmount: number; // 已收金额
   receivedDate: string;   // 最近收款日期
   bankAccount: string;    // 关联银行账户名称
+  bankAccountKey?: string; // 银行账户唯一键（同户名多账户时靠它区分）
   image?: string;         // 凭证图片（base64）
   remark: string;
   createdAt: string;
@@ -160,17 +161,24 @@ const OtherReceivablesPanel: React.FC = () => {
   }, [modalVisible, receiveTarget, refreshBankAccounts]);
 
   const bankOptions = useMemo(
-    () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
+    () => buildBankAccountOptions(bankAccounts, bankAccountUniqueValue),
     [bankAccounts],
   );
+
+  // 编辑/收款回显：记录里的值可能是新唯一键，也可能是旧版存的账户名称
+  const bankFieldValue = useCallback((key?: string, name?: string) =>
+    resolveBankAccountValue(bankAccounts, key || name) || undefined,
+  [bankAccounts]);
 
   // 应收款付出/收款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
   const writeReceiveLink = (opts: {
     bookKey: string; sourceKey: string; type: 'in' | 'out'; amount: number;
-    accountName: string; counterparty: string; remarkPlain: string;
+    accountName: string; accountKey?: string; counterparty: string; remarkPlain: string;
   }) => {
     try {
-      const bankAcc = bankAccounts.find((b: any) => b.name === opts.accountName);
+      // key 优先：同户名多账户时 find-first 会落到另一个账户
+      const bankAcc = findBankAccountByKey(bankAccounts, opts.accountKey)
+        || bankAccounts.find((b: any) => b.name === opts.accountName);
       const bankName = bankAcc?.bankName || '';
       const today = new Date().toISOString().slice(0, 10);
       const person = getDisplayName();
@@ -184,14 +192,14 @@ const OtherReceivablesPanel: React.FC = () => {
           date: today,
           bookkeeper: person, cashier: person,
         });
-        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person);
+        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey);
         return;
       }
       const bkKey = `daily_bookkeeping_${owner}`;
       const books: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
       const voucherNo = genBookVoucherNo(books, today);
       const txRemark = `${opts.remarkPlain}（凭证${voucherNo}）`;
-      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person);
+      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey);
       const rec: any = {
         key: opts.bookKey,
         voucherNo,
@@ -203,8 +211,10 @@ const OtherReceivablesPanel: React.FC = () => {
         remark: txRemark,
         person,
         recvAccount: opts.type === 'in' ? opts.accountName : '',
+        recvAccountKey: opts.type === 'in' ? (opts.accountKey || '') : '',
         recvBank: opts.type === 'in' ? bankName : '',
         payAccount: opts.type === 'out' ? opts.accountName : '',
+        payAccountKey: opts.type === 'out' ? (opts.accountKey || '') : '',
         payBank: opts.type === 'out' ? bankName : '',
         image: '',
         isPersonalAdvance: false,
@@ -230,6 +240,8 @@ const OtherReceivablesPanel: React.FC = () => {
     try {
       const values = await form.validateFields();
       const now = new Date().toLocaleString('zh-CN');
+      // 下拉值为唯一键：落库仍拆成 账户名称（表格/历史消费端）+ 唯一键（入账与回显）
+      const bankSel = bankAccountSelectionOf(bankAccounts, values.bankAccount);
       if (editing) {
         const nextAmount = Number(values.amount) || 0;
         const alreadyReceived = receivableReceivedTotal(editing);
@@ -243,7 +255,8 @@ const OtherReceivablesPanel: React.FC = () => {
           counterparty: values.counterparty, category: values.category,
           amount: nextAmount,
           dueDate: values.dueDate ? dayjs(values.dueDate).format('YYYY-MM-DD') : '',
-          bankAccount: values.bankAccount || '',
+          bankAccount: bankSel.name,
+          bankAccountKey: bankSel.key,
           image: imageData,
           remark: values.remark || '',
         } : r));
@@ -256,14 +269,15 @@ const OtherReceivablesPanel: React.FC = () => {
           amount: Number(values.amount) || 0,
           dueDate: values.dueDate ? dayjs(values.dueDate).format('YYYY-MM-DD') : '',
           receivedAmount: 0, receivedDate: '',
-          bankAccount: values.bankAccount || '',
+          bankAccount: bankSel.name,
+          bankAccountKey: bankSel.key,
           image: imageData,
           remark: values.remark || '',
           createdAt: now,
         };
         const commit = () => {
           save([rec, ...records]);
-          if (rec.bankAccount) {
+          if (rec.bankAccount || rec.bankAccountKey) {
             // 联动：所选银行账户写付出明细 + 自动记账
             writeReceiveLink({
               bookKey: `bk-orec-${rec.key}`,
@@ -271,6 +285,7 @@ const OtherReceivablesPanel: React.FC = () => {
               type: 'out',
               amount: rec.amount,
               accountName: rec.bankAccount,
+              accountKey: rec.bankAccountKey,
               counterparty: rec.counterparty,
               remarkPlain: `其他应收款-${rec.category}-${rec.counterparty}`,
             });
@@ -279,7 +294,7 @@ const OtherReceivablesPanel: React.FC = () => {
           setModalVisible(false);
         };
         // 付款银行账户非必填：未选择时弹窗提示后果后再保存
-        if (!values.bankAccount) {
+        if (!bankSel.name && !bankSel.key) {
           Modal.confirm({
             title: '未选择付款银行账户',
             content: '未选择付款银行账户保存时，将不会生成银行账户明细和日常记账记录，是否继续保存？',
@@ -305,11 +320,16 @@ const OtherReceivablesPanel: React.FC = () => {
       if (amt > outstanding + 1e-9) { message.warning(`收款金额不能超过未收余额 ¥${outstanding.toFixed(2)}`); return; }
       const recvDate = values.recvDate ? dayjs(values.recvDate).format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
       const evtTs = Date.now();
+      // 本次收款选的账户（唯一键）；未选时沿用记录上的原账户
+      const selBank = bankAccountSelectionOf(bankAccounts, values.bankAccount);
+      const fallbackBank = bankAccountSelectionOf(bankAccounts, receiveTarget.bankAccountKey || receiveTarget.bankAccount);
+      const bankName = selBank.name || fallbackBank.name;
+      const bankKey = selBank.key || fallbackBank.key;
       const receipt: ReceivableReceipt = {
         key: `receipt-${receiveTarget.key}-${evtTs}`,
         date: recvDate,
         amount: amt,
-        bankAccount: values.bankAccount || receiveTarget.bankAccount || '',
+        bankAccount: bankName,
         remark: String(values.remark || '').trim(),
         image: receiveImageData,
         createdAt: new Date().toLocaleString('zh-CN'),
@@ -330,7 +350,8 @@ const OtherReceivablesPanel: React.FC = () => {
         sourceKey: `orec-recv-${receiveTarget.key}-${evtTs}`,
         type: 'in',
         amount: amt,
-        accountName: values.bankAccount,
+        accountName: bankName,
+        accountKey: bankKey,
         counterparty: receiveTarget.counterparty,
         remarkPlain: `其他应收款收款-${receiveTarget.counterparty}`,
       });
@@ -408,7 +429,7 @@ const OtherReceivablesPanel: React.FC = () => {
                 receiveForm.setFieldsValue({
                   amount: (Number(r.amount) || 0) - receivableReceivedTotal(r),
                   recvDate: dayjs(),
-                  bankAccount: r.bankAccount || undefined,
+                  bankAccount: bankFieldValue(r.bankAccountKey, r.bankAccount),
                 });
                 setReceiveImageData('');
                 setModalVisible(false);
@@ -417,7 +438,7 @@ const OtherReceivablesPanel: React.FC = () => {
           {/* 已收回状态：编辑按键移除 */}
           {!collected && (
             <Button type="link" size="small" icon={<EditOutlined />}
-              onClick={() => { setEditing(r); form.setFieldsValue({ recvDate: r.recvDate ? dayjs(r.recvDate) : null, counterparty: r.counterparty, category: r.category, amount: r.amount, dueDate: r.dueDate ? dayjs(r.dueDate) : null, bankAccount: r.bankAccount || undefined, remark: r.remark }); setImageData(r.image || ''); setModalVisible(true); }}>编辑</Button>
+              onClick={() => { setEditing(r); form.setFieldsValue({ recvDate: r.recvDate ? dayjs(r.recvDate) : null, counterparty: r.counterparty, category: r.category, amount: r.amount, dueDate: r.dueDate ? dayjs(r.dueDate) : null, bankAccount: bankFieldValue(r.bankAccountKey, r.bankAccount), remark: r.remark }); setImageData(r.image || ''); setModalVisible(true); }}>编辑</Button>
           )}
           {collected && <Text type="secondary">—</Text>}
         </Space>

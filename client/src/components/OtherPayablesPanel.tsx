@@ -11,7 +11,7 @@ import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { readLocalBankAccounts, loadBankAccountsAsync, bankAccountKey } from '../utils/bankAccountSource';
-import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, findBankAccountByKey, resolveBankAccountValue, bankAccountSelectionOf } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -34,6 +34,7 @@ interface PayInstallment {
   amount: number;         // 本次付款金额
   payDate: string;        // 付款日期
   bankAccount: string;    // 付款银行账户名称
+  bankAccountKey?: string; // 付款银行账户唯一键
   remark: string;
   image: string;          // 付款凭证图片（base64）
   operator: string;       // 操作人
@@ -50,6 +51,7 @@ interface PayableRec {
   paidAmount: number;     // 已付金额
   paidDate: string;       // 最近付款日期
   bankAccount: string;    // 关联收款银行账户名称
+  bankAccountKey?: string; // 收款银行账户唯一键（同户名多账户时靠它区分）
   payImage?: string;      // 付款凭证图片（base64）
   payRecords?: PayInstallment[]; // 历次付款记录明细
   remark: string;
@@ -163,17 +165,24 @@ const OtherPayablesPanel: React.FC = () => {
   }, [modalVisible, payTarget, refreshBankAccounts]);
 
   const bankOptions = useMemo(
-    () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
+    () => buildBankAccountOptions(bankAccounts, bankAccountUniqueValue),
     [bankAccounts],
   );
+
+  // 编辑/付款回显：记录里的值可能是新唯一键，也可能是旧版存的账户名称
+  const bankFieldValue = useCallback((key?: string, name?: string) =>
+    resolveBankAccountValue(bankAccounts, key || name) || undefined,
+  [bankAccounts]);
 
   // 应付款收款/付款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
   const writePayLink = (opts: {
     bookKey: string; sourceKey: string; type: 'in' | 'out'; amount: number;
-    accountName: string; counterparty: string; remarkPlain: string;
+    accountName: string; accountKey?: string; counterparty: string; remarkPlain: string;
   }) => {
     try {
-      const bankAcc = bankAccounts.find((b: any) => b.name === opts.accountName);
+      // key 优先：同户名多账户时 find-first 会落到另一个账户
+      const bankAcc = findBankAccountByKey(bankAccounts, opts.accountKey)
+        || bankAccounts.find((b: any) => b.name === opts.accountName);
       const bankName = bankAcc?.bankName || '';
       const today = new Date().toISOString().slice(0, 10);
       const person = getDisplayName();
@@ -187,14 +196,14 @@ const OtherPayablesPanel: React.FC = () => {
           date: today,
           bookkeeper: person, cashier: person,
         });
-        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person);
+        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey);
         return;
       }
       const bkKey = `daily_bookkeeping_${owner}`;
       const books: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
       const voucherNo = genBookVoucherNo(books, today);
       const txRemark = `${opts.remarkPlain}（凭证${voucherNo}）`;
-      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person);
+      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey);
       const rec: any = {
         key: opts.bookKey,
         voucherNo,
@@ -206,8 +215,10 @@ const OtherPayablesPanel: React.FC = () => {
         remark: txRemark,
         person,
         recvAccount: opts.type === 'in' ? opts.accountName : '',
+        recvAccountKey: opts.type === 'in' ? (opts.accountKey || '') : '',
         recvBank: opts.type === 'in' ? bankName : '',
         payAccount: opts.type === 'out' ? opts.accountName : '',
+        payAccountKey: opts.type === 'out' ? (opts.accountKey || '') : '',
         payBank: opts.type === 'out' ? bankName : '',
         image: '',
         isPersonalAdvance: false,
@@ -233,6 +244,8 @@ const OtherPayablesPanel: React.FC = () => {
     try {
       const values = await form.validateFields();
       const now = new Date().toLocaleString('zh-CN');
+      // 下拉值为唯一键：落库仍拆成 账户名称（表格/历史消费端）+ 唯一键（入账与回显）
+      const bankSel = bankAccountSelectionOf(bankAccounts, values.bankAccount);
       if (editing) {
         save(records.map(r => r.key === editing.key ? {
           ...r,
@@ -240,7 +253,8 @@ const OtherPayablesPanel: React.FC = () => {
           counterparty: values.counterparty, category: values.category,
           amount: Number(values.amount) || 0,
           dueDate: values.dueDate ? dayjs(values.dueDate).format('YYYY-MM-DD') : '',
-          bankAccount: values.bankAccount || '',
+          bankAccount: bankSel.name,
+          bankAccountKey: bankSel.key,
           remark: values.remark || '',
         } : r));
         message.success('已保存修改');
@@ -252,13 +266,14 @@ const OtherPayablesPanel: React.FC = () => {
           amount: Number(values.amount) || 0,
           dueDate: values.dueDate ? dayjs(values.dueDate).format('YYYY-MM-DD') : '',
           paidAmount: 0, paidDate: '',
-          bankAccount: values.bankAccount || '',
+          bankAccount: bankSel.name,
+          bankAccountKey: bankSel.key,
           remark: values.remark || '',
           createdAt: now,
         };
         const commit = () => {
           save([rec, ...records]);
-          if (rec.bankAccount) {
+          if (rec.bankAccount || rec.bankAccountKey) {
             // 联动：所选银行账户写收款明细 + 自动记账
             writePayLink({
               bookKey: `bk-opay-${rec.key}`,
@@ -266,6 +281,7 @@ const OtherPayablesPanel: React.FC = () => {
               type: 'in',
               amount: rec.amount,
               accountName: rec.bankAccount,
+              accountKey: rec.bankAccountKey,
               counterparty: rec.counterparty,
               remarkPlain: `其他应付款-${rec.category}-${rec.counterparty}`,
             });
@@ -274,7 +290,7 @@ const OtherPayablesPanel: React.FC = () => {
           setModalVisible(false);
         };
         // 收款银行账户非必填：未选择时弹窗提示后果后再保存
-        if (!values.bankAccount) {
+        if (!bankSel.name && !bankSel.key) {
           Modal.confirm({
             title: '未选择收款银行账户',
             content: '未选择收款银行账户保存时，将不会生成银行账户明细和日常记账记录，是否继续保存？',
@@ -300,11 +316,17 @@ const OtherPayablesPanel: React.FC = () => {
       if (amt > outstanding + 1e-9) { message.warning(`付款金额不能超过未付余额 ¥${outstanding.toFixed(2)}`); return; }
       const payDate = values.payDate ? dayjs(values.payDate).format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
       const evtTs = Date.now();
+      // 本次付款选的账户（唯一键）；未选时沿用记录上的原账户
+      const selBank = bankAccountSelectionOf(bankAccounts, values.bankAccount);
+      const fallbackBank = bankAccountSelectionOf(bankAccounts, payTarget.bankAccountKey || payTarget.bankAccount);
+      const bankName = selBank.name || fallbackBank.name;
+      const bankKey = selBank.key || fallbackBank.key;
       const inst: PayInstallment = {
         key: `pi-${evtTs}`,
         amount: amt,
         payDate,
-        bankAccount: values.bankAccount || '',
+        bankAccount: bankName,
+        bankAccountKey: bankKey,
         remark: values.remark || '',
         image: payImage || '',
         operator: getDisplayName(),
@@ -319,13 +341,14 @@ const OtherPayablesPanel: React.FC = () => {
         remark: values.remark ? `${r.remark ? r.remark + '；' : ''}${payDate} 付款 ¥${amt.toFixed(2)}${values.remark ? '（' + values.remark + '）' : ''}` : r.remark,
       } : r));
       // 选择了付款银行账户时联动：银行付出明细 + 自动记账
-      if (values.bankAccount) {
+      if (bankName || bankKey) {
         writePayLink({
           bookKey: `bk-opayp-${payTarget.key}-${evtTs}`,
           sourceKey: `opay-pay-${payTarget.key}-${evtTs}`,
           type: 'out',
           amount: amt,
-          accountName: values.bankAccount,
+          accountName: bankName,
+          accountKey: bankKey,
           counterparty: payTarget.counterparty,
           remarkPlain: `其他应付款付款-${payTarget.counterparty}`,
         });
@@ -401,12 +424,12 @@ const OtherPayablesPanel: React.FC = () => {
         <Space size={2} wrap>
           {!paid && (
             <Button type="link" size="small" icon={<DollarOutlined />} style={{ color: '#fa8c16' }}
-              onClick={() => { setPayTarget(r); payForm.resetFields(); payForm.setFieldsValue({ amount: (Number(r.amount) || 0) - (Number(r.paidAmount) || 0), payDate: dayjs(), bankAccount: r.bankAccount || undefined }); setPayImage(r.payImage || ''); setModalVisible(false); }}>{st === '部分支付' ? '新增付款' : '付款'}</Button>
+              onClick={() => { setPayTarget(r); payForm.resetFields(); payForm.setFieldsValue({ amount: (Number(r.amount) || 0) - (Number(r.paidAmount) || 0), payDate: dayjs(), bankAccount: bankFieldValue(r.bankAccountKey, r.bankAccount) }); setPayImage(r.payImage || ''); setModalVisible(false); }}>{st === '部分支付' ? '新增付款' : '付款'}</Button>
           )}
           {/* 已支付状态：编辑按键移除 */}
           {!paid && (
             <Button type="link" size="small" icon={<EditOutlined />}
-              onClick={() => { setEditing(r); form.setFieldsValue({ payDate: r.payDate ? dayjs(r.payDate) : null, counterparty: r.counterparty, category: r.category, amount: r.amount, dueDate: r.dueDate ? dayjs(r.dueDate) : null, bankAccount: r.bankAccount || undefined, remark: r.remark }); setModalVisible(true); }}>编辑</Button>
+              onClick={() => { setEditing(r); form.setFieldsValue({ payDate: r.payDate ? dayjs(r.payDate) : null, counterparty: r.counterparty, category: r.category, amount: r.amount, dueDate: r.dueDate ? dayjs(r.dueDate) : null, bankAccount: bankFieldValue(r.bankAccountKey, r.bankAccount), remark: r.remark }); setModalVisible(true); }}>编辑</Button>
           )}
           {paid && <Text type="secondary">—</Text>}
         </Space>

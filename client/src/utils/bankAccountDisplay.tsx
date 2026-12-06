@@ -46,29 +46,75 @@ export const buildBankAccountTintMap = (accounts: any[]): Record<string, string>
 /**
  * 银行账户下拉的检索文本与匹配规则（全站共用）。
  *
- * 关键约定：下拉里只展示「账号后4位（尾号）」，因此短数字查询必须只按尾号匹配。
- * 早期实现把完整账号也拼进 searchText，导致输入 1911 会命中账号中间段含 1911、
- * 但尾号是 8985 的账户——用户看到的结果与搜索词完全对不上。
- * 现在完整账号单独放 fullNo，仅当查询是 6 位以上纯数字（用户在搜整段账号）时才参与匹配。
+ * 检索口径（用户明确要求）：只在 账户名称(name) + 账户简称(shortName) + 银行账号(bankAccountNo)
+ * 三个字段内子串匹配；开户银行、支行、账户类型不参与检索（它们只用于展示）。
+ * 完整账号直接入 searchText，所以4位尾号、中间段、整段账号都能搜到。
  */
 export const bankAccountSearchText = (account: any): string => {
-  const name = String(account?.name || account?.shortName || '');
+  const name = String(account?.name || '');
+  const shortName = String(account?.shortName || '');
   const no = String(account?.bankAccountNo || '').replace(/\s+/g, '');
-  return `${name} ${bankAccountTail(no)} ${account?.bankName || ''} ${account?.branchName || ''} ${account?.accountType || ''}`.toLowerCase();
+  return `${name} ${shortName} ${no}`.toLowerCase();
 };
 
-/** 完整账号（去空格小写），供长数字查询精确匹配用 */
+/** 完整账号（去空格小写），供需要精确比对账号的消费端使用 */
 export const bankAccountFullNo = (account: any): string =>
   String(account?.bankAccountNo || '').replace(/\s+/g, '').toLowerCase();
 
 export const filterBankAccountOption = (input: string, option: any): boolean => {
   const q = String(input ?? '').trim().toLowerCase();
   if (!q) return true;
-  if (String(option?.searchText || '').includes(q)) return true;
-  // 6 位以上纯数字才视为在搜完整账号；4 位数字一律按尾号（已由 searchText 处理）
-  const digits = q.replace(/\s+/g, '');
-  if (/^\d{6,}$/.test(digits)) return String(option?.fullNo || '').includes(digits);
-  return false;
+  return String(option?.searchText || '').includes(q);
+};
+
+/**
+ * 下拉选项的唯一值：账户 key/id 优先，缺失时回退列表下标。
+ * 绝对不能用「账户名称」当 value：同一公司名下常有多个账户（户名完全相同、账号不同），
+ * value 重复后 antd 按 value 反查选项回显，选中项会跳到另一个账户（实测选尾号8409 温州银行
+ * 回显成同名的支付宝账户）。
+ */
+export const bankAccountUniqueValue = (account: any, index: number): string =>
+  String(account?.key ?? account?.id ?? `bank-account-${index}`);
+
+/** 按下拉唯一键定位账户对象（找不到返回 null） */
+export const findBankAccountByKey = (accounts: any[], key: unknown): any | null => {
+  const v = String(key ?? '').trim();
+  if (!v) return null;
+  const list = Array.isArray(accounts) ? accounts : [];
+  const i = list.findIndex((account, index) => bankAccountUniqueValue(account, index) === v);
+  return i >= 0 ? list[i] : null;
+};
+
+/**
+ * 记录里存的银行值 → 下拉唯一键（编辑回显用）。
+ * 新数据存唯一键；历史数据存的是账户名称，同名单账户可唯一定位，
+ * 多个同名时取第一条（尽力回显，与改造前行为一致）。
+ */
+export const resolveBankAccountValue = (accounts: any[], stored: unknown): string => {
+  const v = String(stored ?? '').trim();
+  if (!v) return '';
+  const list = Array.isArray(accounts) ? accounts : [];
+  if (list.some((account, index) => bankAccountUniqueValue(account, index) === v)) return v;
+  const lower = v.toLowerCase();
+  const index = list.findIndex((account: any) => [
+    String(account?.name || '').trim().toLowerCase(),
+    String(account?.shortName || '').trim().toLowerCase(),
+  ].filter(Boolean).includes(lower));
+  return index >= 0 ? bankAccountUniqueValue(list[index], index) : '';
+};
+
+/**
+ * 下拉值 → 落库用的 { key, name }。
+ * key 写银行明细与日常记账的账户键（同户名多账户时必须按 key 入账），
+ * name 仍是账户名称，保持表格列与历史消费端口径不变。
+ * 账户已删除时：旧名称值原样保留（旧行为可回显），唯一键值则清空名称。
+ */
+export const bankAccountSelectionOf = (accounts: any[], stored: unknown): { key: string; name: string } => {
+  const key = resolveBankAccountValue(accounts, stored);
+  const account = findBankAccountByKey(accounts, key);
+  if (account) return { key, name: String(account.name || account.shortName || '') };
+  const raw = String(stored ?? '').trim();
+  return { key: '', name: /^bank-account-\d|^ba-\d/.test(raw) ? '' : raw };
 };
 
 export const BankAccountOptionLabel: React.FC<{
