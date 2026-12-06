@@ -17,9 +17,9 @@ import dayjs from 'dayjs';
 import { generateDocNo } from '../utils/stockUtils';
 import { getDataOwner } from '../utils/brandAuth';
 import { loadProductMasterMap, resolveItemColorSpec } from '../utils/billItemsExport';
-import { loadSupplierFinishedProducts } from '../utils/supplierProducts';
+import { loadSupplierProducts } from '../utils/supplierProducts';
 import { accountOfValue } from '../utils/returnRegister';
-import ProductPickModal from './ProductPickModal';
+import ProductPickModal, { ProductPickRow } from './ProductPickModal';
 
 const { Text } = Typography;
 
@@ -161,27 +161,33 @@ const ReturnRegisterModal: React.FC<{
     }
   };
 
-  // 添加商品：从本租户商品主数据或供应商货品多选带入（优先填空行）
-  const handlePickOk = async () => {
-    if (pickSelected.length === 0) { message.warning('请选择至少一个商品'); return; }
-    // 供应商货品模式：用供应商成品列表解析名称/颜色/规格/建议价；否则用本方商品主数据
-    let master: Map<string, any>;
-    if (pickSource === 'supplier' && counterpartyAccount) {
-      const supProds = await loadSupplierFinishedProducts(counterpartyAccount);
-      master = new Map((Array.isArray(supProds) ? supProds : []).map((p: any) => [String(p.productCode || ''), p]));
-    } else {
-      master = loadProductMasterMap(owner);
+  // 添加商品：弹窗回传所选完整记录（含原始主数据），单价直接取成本价；
+  // 仅当记录缺失原始主数据（切换数据源后的旧勾选）时才按编码回查主数据兼容
+  const handlePickOk = async (picked?: ProductPickRow[]) => {
+    const list = (Array.isArray(picked) ? picked : []).filter(r => String(r?.code || '').trim());
+    if (list.length === 0) { message.warning('请选择至少一个商品'); return; }
+    let master: Map<string, any> | undefined;
+    if (list.some(r => !r.raw)) {
+      if (pickSource === 'supplier' && counterpartyAccount) {
+        const supProds = await loadSupplierProducts(counterpartyAccount);
+        master = new Map((Array.isArray(supProds) ? supProds : []).map((p: any) => [String(p.productCode || ''), p]));
+      } else {
+        master = loadProductMasterMap(owner);
+      }
     }
-    const mapped = pickSelected.map(code => {
-      const p = master.get(String(code || ''));
-      const cs = resolveItemColorSpec(p || { productCode: code }, master);
+    const mapped = list.map(row => {
+      const code = String(row.code).trim();
+      const p: any = row.raw || master?.get(code) || { productCode: code };
+      const cs = resolveItemColorSpec(p, master);
+      // 成本价为空才退回基础售价；显式录 0 的成本价就带 0
+      const hasCost = p.costPrice !== undefined && p.costPrice !== null && String(p.costPrice).trim() !== '';
       return {
-        productCode: String(code || ''),
-        productName: cs.productName || '',
+        productCode: code,
+        productName: cs.productName || String(row.name || ''),
         color: cs.color || '',
         spec: cs.spec || '',
         quantity: 1,
-        unitPrice: Number(p?.suggestedPrice) || 0,
+        unitPrice: hasCost ? (Number(p.costPrice) || 0) : (Number(p.suggestedPrice) || 0),
       } as ReturnRegisterItem;
     });
     setItems(prev => {
@@ -375,8 +381,9 @@ const ReturnRegisterModal: React.FC<{
         </Space>
       </div>
 
-      {/* 添加商品：本租户商品主数据多选；采购商侧可切换“供应商货品”加载对应供应商成品列表 */}
-      <ProductPickModal open={pickVisible} title="选择商品编码（可多选）" mode="code" owner={owner}
+      {/* 添加商品（增强模式）：成品/原材料分页签 + 供应商/成本价/单位列 + 四字段独立搜索 + 整行点击勾选；
+          采购商侧可切换“供应商货品”加载对应供应商全量产品列表 */}
+      <ProductPickModal open={pickVisible} title="选择商品编码（可多选）" mode="code" owner={owner} enhanced
         supplierUsername={side === 'purchaser' ? counterpartyAccount : undefined}
         onSourceChange={setPickSource}
         selected={pickSelected} setSelected={setPickSelected}
