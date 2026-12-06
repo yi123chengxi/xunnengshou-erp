@@ -43,14 +43,33 @@ export const buildBankAccountTintMap = (accounts: any[]): Record<string, string>
   return Object.fromEntries(names.map((name, index) => [name, BANK_ROW_TINTS[index % BANK_ROW_TINTS.length]]));
 };
 
+/**
+ * 银行账户下拉的检索文本与匹配规则（全站共用）。
+ *
+ * 关键约定：下拉里只展示「账号后4位（尾号）」，因此短数字查询必须只按尾号匹配。
+ * 早期实现把完整账号也拼进 searchText，导致输入 1911 会命中账号中间段含 1911、
+ * 但尾号是 8985 的账户——用户看到的结果与搜索词完全对不上。
+ * 现在完整账号单独放 fullNo，仅当查询是 6 位以上纯数字（用户在搜整段账号）时才参与匹配。
+ */
 export const bankAccountSearchText = (account: any): string => {
   const name = String(account?.name || account?.shortName || '');
   const no = String(account?.bankAccountNo || '').replace(/\s+/g, '');
-  return `${name} ${no} ${bankAccountTail(no)} ${account?.bankName || ''} ${account?.branchName || ''} ${account?.accountType || ''}`.toLowerCase();
+  return `${name} ${bankAccountTail(no)} ${account?.bankName || ''} ${account?.branchName || ''} ${account?.accountType || ''}`.toLowerCase();
 };
 
-export const filterBankAccountOption = (input: string, option: any): boolean =>
-  String(option?.searchText || '').toLowerCase().includes(input.toLowerCase());
+/** 完整账号（去空格小写），供长数字查询精确匹配用 */
+export const bankAccountFullNo = (account: any): string =>
+  String(account?.bankAccountNo || '').replace(/\s+/g, '').toLowerCase();
+
+export const filterBankAccountOption = (input: string, option: any): boolean => {
+  const q = String(input ?? '').trim().toLowerCase();
+  if (!q) return true;
+  if (String(option?.searchText || '').includes(q)) return true;
+  // 6 位以上纯数字才视为在搜完整账号；4 位数字一律按尾号（已由 searchText 处理）
+  const digits = q.replace(/\s+/g, '');
+  if (/^\d{6,}$/.test(digits)) return String(option?.fullNo || '').includes(digits);
+  return false;
+};
 
 export const BankAccountOptionLabel: React.FC<{
   account: any;
@@ -92,6 +111,7 @@ export function buildBankAccountOptions(
     return {
       value: valueOf(account, index),
       searchText: bankAccountSearchText(account),
+      fullNo: bankAccountFullNo(account),
       label: <BankAccountOptionLabel account={account} tint={tint} />,
     };
   });

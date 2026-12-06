@@ -55,6 +55,7 @@ import dayjs from 'dayjs';
 import { getUserQuota, getUsagePercent, formatStorageSize, getUsageBreakdown, sessionDataOwner } from '../utils/storageQuota';
 import { FREE_PERIOD, STORAGE_SUBSCRIBE_DISABLED } from '../utils/billingPolicy';
 import { getMergedPermissions } from '../config/permissions';
+import { filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { isPermAllowed, ECOM_KEY_MIGRATION } from '../utils/devPerms';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { fetchUnreadCount, onNewMessage as onChatNewMessage, onMarkRead } from '../utils/chatSocket';
@@ -640,7 +641,7 @@ const MainLayout: React.FC = () => {
   const [wechatQrPreview, setWechatQrPreview] = useState('');
   const [payQrPreview, setPayQrPreview] = useState('');
   // 收款银行账户下拉选项（财务管理-银行账户列表，可按户名/开户银行/账号/类型检索）
-  const [bankAcctOptions, setBankAcctOptions] = useState<{ value: string; searchText: string; label: React.ReactNode }[]>([]);
+  const [bankAcctOptions, setBankAcctOptions] = useState<{ value: string; searchText: string; fullNo: string; label: React.ReactNode }[]>([]);
   const [bankAcctOpen, setBankAcctOpen] = useState(false);
   const [bankAcctRecords, setBankAcctRecords] = useState<any[]>([]);
   // 下拉选项值串（选中后用于反查原始记录回填字段）
@@ -658,7 +659,9 @@ const MainLayout: React.FC = () => {
       const last4 = b.bankAccountNo ? '****' + String(b.bankAccountNo).slice(-4) : '';
       return {
         value: composeBankValue(b),
-        searchText: `${name} ${b.bankName || ''} ${b.branchName || ''} ${b.bankAccountNo || ''} ${last4} ${b.accountType || ''}`.toLowerCase(),
+        // 短数字只按展示出来的尾号匹配；完整账号交给 fullNo，仅长数字查询才命中（避免搜 1911 出尾号 8985 的账户）
+        searchText: `${name} ${b.bankName || ''} ${b.branchName || ''} ${last4} ${b.accountType || ''}`.toLowerCase(),
+        fullNo: String(b.bankAccountNo || '').replace(/\s+/g, '').toLowerCase(),
         label: (
           <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', whiteSpace: 'nowrap' }}>
             <span style={{ fontWeight: 600 }}>{name || '—'}</span>
@@ -2361,7 +2364,7 @@ const MainLayout: React.FC = () => {
                 }
               }}
               options={bankAcctOptions}
-              filterOption={(input, option) => ((option as any)?.searchText || '').includes(input.toLowerCase())}
+              filterOption={filterBankAccountOption}
               style={{ width: '100%' }}
             >
               <Input.TextArea rows={2} maxLength={200} placeholder="点击下拉选择银行账户，或输入户名/开户银行/账号检索" />

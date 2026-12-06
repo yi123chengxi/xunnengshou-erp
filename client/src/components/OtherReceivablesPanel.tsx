@@ -11,6 +11,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import { readLocalBankAccounts, loadBankAccountsAsync, bankAccountKey } from '../utils/bankAccountSource';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import {
   appendReceivableReceipt,
@@ -129,18 +130,34 @@ const OtherReceivablesPanel: React.FC = () => {
     }
   };
 
+  // 银行账户回源：本地缓存作首帧；为空则依次回源本机主存与服务器并回填；
+  // 本机主存（IndexedDB）可能比缓存更新，命中则覆盖（保留改造前的较新副本语义）
+  const refreshBankAccounts = useCallback(() => {
+    setBankAccounts(readLocalBankAccounts(owner));
+    const apply = (list: any[]) => { if (Array.isArray(list) && list.length > 0) setBankAccounts(list); };
+    loadBankAccountsAsync(owner).then(apply).catch(() => { /* keep 本地值 */ });
+    void readFreshDataset(bankAccountKey(owner)).then(json => {
+      if (!json) return;
+      try { apply(JSON.parse(json)); } catch { /* keep */ }
+    }).catch(() => { /* keep */ });
+  }, [owner]);
+
   const load = useCallback(() => {
     const seq = ++loadSeqRef.current;
     try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
-    try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]')); } catch { setBankAccounts([]); }
-    const bankKey = `pageData_finance_bank-account_${owner}`;
-    void Promise.all([readFreshDataset(storageKey), readFreshDataset(bankKey)]).then(([recordsRaw, banksRaw]) => {
+    refreshBankAccounts();
+    void readFreshDataset(storageKey).then(recordsRaw => {
       if (seq !== loadSeqRef.current) return;
       try { const value = JSON.parse(recordsRaw || '[]'); setRecords(Array.isArray(value) ? value : []); } catch { /* keep */ }
-      try { const value = JSON.parse(banksRaw || '[]'); setBankAccounts(Array.isArray(value) ? value : []); } catch { /* keep */ }
     }).catch(() => { /* keep */ });
-  }, [storageKey, owner]);
+  }, [storageKey, owner, refreshBankAccounts]);
   useEffect(() => { load(); }, [load]);
+
+  // 弹窗打开时重新拉一次银行账户：在「财务管理-银行账户」里新增/修改过账户后，
+  // 不必刷新页面就能在下面的银行下拉里直接搜到
+  useEffect(() => {
+    if (modalVisible || receiveTarget) refreshBankAccounts();
+  }, [modalVisible, receiveTarget, refreshBankAccounts]);
 
   const bankOptions = useMemo(
     () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
@@ -504,7 +521,7 @@ const OtherReceivablesPanel: React.FC = () => {
             <Input placeholder="如：某客户/某员工/某单位" />
           </Form.Item>
           <Form.Item name="bankAccount" label="付款银行账户">
-            <Select allowClear showSearch filterOption={filterBankAccountOption} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
+            <Select allowClear showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false} placeholder="选择资金付出的银行账户（可选）" options={bankOptions} />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
@@ -585,7 +602,7 @@ const OtherReceivablesPanel: React.FC = () => {
             </Col>
           </Row>
           <Form.Item name="bankAccount" label="收款银行账户" rules={[{ required: true, message: '请选择收款银行账户' }]}>
-            <Select showSearch filterOption={filterBankAccountOption} placeholder="选择资金到账的银行账户" options={bankOptions} />
+            <Select showSearch filterOption={filterBankAccountOption} popupMatchSelectWidth={false} placeholder="选择资金到账的银行账户" options={bankOptions} />
           </Form.Item>
           <Form.Item name="remark" label="收款备注">
             <Input placeholder="选填，将追加到记录备注" />

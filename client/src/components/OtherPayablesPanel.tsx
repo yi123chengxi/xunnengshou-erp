@@ -10,7 +10,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
-import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
+import { readLocalBankAccounts, loadBankAccountsAsync, bankAccountKey } from '../utils/bankAccountSource';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
 const { Text } = Typography;
@@ -133,20 +133,34 @@ const OtherPayablesPanel: React.FC = () => {
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   const loadSeqRef = useRef(0);
 
+  // 银行账户回源：本地缓存作首帧；为空则依次回源本机主存与服务器并回填；
+  // 本机主存（IndexedDB）可能比缓存更新，命中则覆盖（保留改造前的较新副本语义）
+  const refreshBankAccounts = useCallback(() => {
+    setBankAccounts(readLocalBankAccounts(owner));
+    const apply = (list: any[]) => { if (Array.isArray(list) && list.length > 0) setBankAccounts(list); };
+    loadBankAccountsAsync(owner).then(apply).catch(() => { /* keep 本地值 */ });
+    void readFreshDataset(bankAccountKey(owner)).then(json => {
+      if (!json) return;
+      try { apply(JSON.parse(json)); } catch { /* keep */ }
+    }).catch(() => { /* keep */ });
+  }, [owner]);
+
   const load = useCallback(() => {
     const seq = ++loadSeqRef.current;
     try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
-    // 本地缓存优先；缓存为空回源服务器数据库并回填缓存
-    setBankAccounts(readLocalBankAccounts(owner));
-    loadBankAccountsAsync(owner).then(list => setBankAccounts(list)).catch(() => { /* ignore */ });
-    const bankKey = `pageData_finance_bank-account_${owner}`;
-    void Promise.all([readFreshDataset(storageKey), readFreshDataset(bankKey)]).then(([recordsRaw, banksRaw]) => {
+    refreshBankAccounts();
+    void readFreshDataset(storageKey).then(recordsRaw => {
       if (seq !== loadSeqRef.current) return;
       try { const value = JSON.parse(recordsRaw || '[]'); setRecords(Array.isArray(value) ? value : []); } catch { /* keep */ }
-      try { const value = JSON.parse(banksRaw || '[]'); if (Array.isArray(value) && value.length > 0) setBankAccounts(value); } catch { /* keep */ }
     }).catch(() => { /* keep */ });
-  }, [storageKey, owner]);
+  }, [storageKey, owner, refreshBankAccounts]);
   useEffect(() => { load(); }, [load]);
+
+  // 弹窗打开时重新拉一次银行账户：在「财务管理-银行账户」里新增/修改过账户后，
+  // 不必刷新页面就能在新增/付款弹窗的银行下拉里直接搜到
+  useEffect(() => {
+    if (modalVisible || payTarget) refreshBankAccounts();
+  }, [modalVisible, payTarget, refreshBankAccounts]);
 
   const bankOptions = useMemo(
     () => buildBankAccountOptions(bankAccounts, account => String(account.name || account.shortName || '')),
