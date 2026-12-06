@@ -3,6 +3,7 @@ type Api = typeof import('../businessRecordApi');
 const OWNER = 'bizowner1';
 const PRODUCT_KEY = `pageData_basic-data_product-list_${OWNER}`;
 const ORDER_KEY = `pageData_sales-order-manage_${OWNER}`;
+const BILL_KEY = `pageData_customer_bill-detail_${OWNER}`;
 
 let api: Api;
 let batches: any[];
@@ -19,7 +20,7 @@ beforeEach(() => {
   localStorage.setItem('username', OWNER);
   localStorage.setItem('token', 'test-token');
   batches = [];
-  snapshotPages = { products: [[]], orders: [[]] };
+  snapshotPages = { products: [[]], orders: [[]], bills: [[]] };
   batchOk = true;
   forbiddenKinds = new Set();
   deltaData = { list: [], deletes: [], sortOrders: {}, updatedAt: 1000 };
@@ -32,7 +33,7 @@ beforeEach(() => {
       batches.push(JSON.parse(init?.body || '{}'));
       return { ok: true, status: 200, json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [] } }) } as any;
     }
-    const match = text.match(/\/bizdata\/(products|orders)\/snapshot/);
+    const match = text.match(/\/bizdata\/(products|orders|bills)\/snapshot/);
     const kind = match?.[1] || 'products';
     snapshotCalls.push(text);
     if (forbiddenKinds.has(kind)) {
@@ -225,6 +226,42 @@ describe('businessRecordApi 记录级同步', () => {
     expect(await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify(next))).toBe(true);
     expect(batches.some(body => (body.upserts || []).some((row: any) => row.actualStock === 9))).toBe(true);
     expect(localStorage.getItem(`bizdata_dirty_v1_${PRODUCT_KEY}`)).toBeNull();
+  });
+
+  it('本机镜像变成空表且脏标记残留时，水合必须回源全量而不是永久显示空白', async () => {
+    snapshotPages.bills = [[
+      { key: 'b1', docNo: 'ZD-1' },
+      { key: 'b2', docNo: 'ZD-2' },
+      { key: 'b3', docNo: 'ZD-3' },
+    ]];
+    await api.hydrateBusinessRecord(BILL_KEY, true);
+    expect(JSON.parse(localStorage.getItem(BILL_KEY) || '[]')).toHaveLength(3);
+
+    // 复刻线上现场：刷新后本机镜像只剩空表（缓存被清/启动期空态落盘），
+    // 增量游标与脏标记同时残留，而服务器桶里仍有 3 条账单。
+    jest.resetModules();
+    localStorage.setItem(BILL_KEY, '[]');
+    localStorage.setItem(`bizdata_dirty_v1_${BILL_KEY}`, '1');
+    api = require('../businessRecordApi');
+    deltaData = { list: [], deletes: [], sortOrders: {}, updatedAt: 1000 };
+    deltaTotal = 3;
+
+    const snap = await api.hydrateBusinessRecord(BILL_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['b1', 'b2', 'b3']);
+    expect(JSON.parse(localStorage.getItem(BILL_KEY) || '[]')).toHaveLength(3);
+    // 伪脏标记必须作废，否则每 30 秒的补传会把它永久钉住
+    expect(localStorage.getItem(`bizdata_dirty_v1_${BILL_KEY}`)).toBeNull();
+  });
+
+  it('本地内容与基线一致时补传属空操作，必须清掉脏标记而不是留到下次', async () => {
+    snapshotPages.bills = [[{ key: 'b1', docNo: 'ZD-1' }]];
+    await api.hydrateBusinessRecord(BILL_KEY, true);
+    const current = JSON.stringify([{ key: 'b1', docNo: 'ZD-1' }]);
+    localStorage.setItem(BILL_KEY, current);
+    localStorage.setItem(`bizdata_dirty_v1_${BILL_KEY}`, '1');
+    expect(await api.flushBusinessRecordUploadAsync(BILL_KEY, current)).toBe(true);
+    expect(batches).toHaveLength(0);
+    expect(localStorage.getItem(`bizdata_dirty_v1_${BILL_KEY}`)).toBeNull();
   });
 
   it('跨租户推单没有对方读权限时，以空基线提交且只发送带本人凭证的订单', async () => {

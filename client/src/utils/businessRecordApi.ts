@@ -528,6 +528,9 @@ async function pushValue(key: string, value: string): Promise<boolean> {
     if (upserts.length === 0 && deletes.length === 0 && !order) {
       setRecent(key, kind, list);
       lastSeenValue.set(key, value);
+      // 已无任何待提交变化，脏标记必须同时作废：留着它会让每 30 秒的补传永远把这
+      // 个键当成待办，并让后续水合长期走“本机内容优先”分支、拒绝采用服务器副本。
+      clearDirty(key);
       return true;
     }
 
@@ -662,7 +665,11 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
     if (!previous) {
       const cached = await localSnapshot(key, kind);
       const version = savedServerVersion(key);
-      if (cached.hasValue && version > 0) {
+      // 空镜像不能作为增量基线：它既可能是“真的删空”，也可能只是缓存被清 / 启动期
+      // 空态落盘。以空基线做 delta 合并会让下游两道防误删守卫（baseRows > 0、
+      // mergedList.length > 0）同时失效，把“服务器有数据、本机一片空白”钉成永久状态。
+      // 因此空镜像直接退回下面的全量快照分支，那里按删除授权显式区分这两种情况。
+      if (cached.hasValue && cached.list.length > 0 && version > 0) {
         setRecent(key, kind, cached.list, undefined, version);
         previous = recent.get(key);
       }
