@@ -207,6 +207,8 @@ const PurchaserBillPage: React.FC = () => {
   };
   const storageKey = 'purchaser_bills_' + getDataOwner();
   const supplierStorageKey = 'purchaser_suppliers_' + getDataOwner();
+  // 退货登记弹窗开关（声明在此处：供应商候选 supplierOptions 需要以它作为重新取数的时机）
+  const [returnVisible, setReturnVisible] = useState(false);
 
   // 字段显示控制
   const BILL_ALL_FIELDS = [
@@ -553,7 +555,7 @@ const PurchaserBillPage: React.FC = () => {
     });
     out.sort((a, b) => (SUP_STATUS_ORDER[a.status] ?? 9) - (SUP_STATUS_ORDER[b.status] ?? 9));
     return out;
-  }, [supplierStorageKey, username, createVisible, editVisible, supplierPickVisible]);
+  }, [supplierStorageKey, username, createVisible, editVisible, supplierPickVisible, returnVisible]);
 
   // 搜索栏供应商下拉选项（账单中出现过的 + 已合作供应商）
   const supplierSearchOptions = useMemo(() => {
@@ -1172,61 +1174,40 @@ const PurchaserBillPage: React.FC = () => {
   };
 
   // ============ 退货登记：负数退货账单 + 镜像同步供应商平台 + 库存出入库联动 ============
-  const [returnVisible, setReturnVisible] = useState(false);
+  // 对方（供应商）下拉：与「供应商 - 供应商列表」页严格同一口径，直接复用 supplierOptions
+  // （只取带合作状态的条目并做审批自愈，已合作 / 终止中 / 待合作 / 已解除都可选）。
+  // 不再读原始列表键全量条目，也不做「账单出现过的供应商补遗」——商品导入自动创建的裸名称条目
+  // （无 cooperationStatus）在列表页不显示，这里同样不得出现。
   const returnCounterpartyOptions = useMemo(() => {
     if (!returnVisible) return [];
-    // 全部供应商列表：purchaser_suppliers_ 全量条目（不限合作状态，账号优先用条目上的
-    // supplierUsername，缺失时按公司名反查）+ 采购账单出现过的供应商补遗（记录自带
-    // supplierUsername 优先）；退货登记需能对任意有往来供应商发起，不以已合作为门槛，
-    // 没有注册账号的供应商条目同样入选项（以 #名称 合成值占位，落库只按供应商名）。
+    let users: any[] = [];
+    try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
     const owner = getDataOwner();
     const out: { value: string; label: string }[] = [];
     const seen = new Set<string>();
-    const push = (un: string, label: string) => {
+    supplierOptions.forEach((s) => {
+      const label = String(s.name || '').trim();
       if (!label) return;
+      // 条目未自带账号时按公司名反查：注册表唯一命中，或同名多账号中命中本方绑定凭证者（防串户）
+      let un = String(s.username || '').trim();
+      if (!un) {
+        const cands = (Array.isArray(users) ? users : []).filter((u: any) => String(u?.companyName || '').trim() === label);
+        un = String((cands.length === 1 ? cands[0] : cands.find((c: any) => {
+          try {
+            const b: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
+            return b.some((bp: any) => bp.purchaserUsername === owner);
+          } catch { return false; }
+        }))?.username || '');
+      }
+      // 去重只认账号凭证：同名两家不同公司各自成项（与 supplierOptions 的身份键口径一致）
       const value = optionValueOf(un, label);
-      if (!value || seen.has(value) || out.some(o => o.label === label)) return;
+      if (seen.has(value)) return;
       seen.add(value);
+      // label 必须保持纯公司名：提交时 counterpartyName 直接取 label 落库
       out.push({ value, label });
-    };
-    try {
-      const list: any[] = JSON.parse(localStorage.getItem(`purchaser_suppliers_${owner}`) || '[]');
-      const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-      list.forEach((s: any) => {
-        if (!s) return;
-        const name = String(s.supplierName || '').trim();
-        if (!name) return;
-        let un = String(s.supplierUsername || '').trim();
-        if (!un) {
-          const cands = users.filter((u: any) => String(u.companyName || '') === name);
-          un = (cands.length === 1 ? cands[0] : cands.find((c: any) => {
-            try {
-              const b: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
-              return b.some((bp: any) => bp.purchaserUsername === owner);
-            } catch { return false; }
-          }))?.username || '';
-        }
-        push(un, name);
-      });
-      // 账单出现过的供应商补遗：手工新建账单选过的供应商可能不在合作镜像里
-      bills.forEach((b: any) => {
-        const name = String(b?.supplier || '').trim();
-        if (!name) return;
-        let un = String(b?.supplierUsername || '').trim();
-        if (!un) {
-          const cands = users.filter((u: any) => String(u?.companyName || '').trim() === name);
-          un = (cands.length === 1 ? cands[0] : cands.find((c: any) => {
-            try {
-              const bb: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + c.username) || '[]');
-              return bb.some((bp: any) => bp.purchaserUsername === owner);
-            } catch { return false; }
-          }))?.username || '';
-        }
-        push(un, name);
-      });
-    } catch { /* ignore */ }
+    });
     return out;
-  }, [returnVisible, bills]);
+  }, [returnVisible, supplierOptions]);
   const returnLinkedOptions = useMemo(() => bills.filter(b => (b as any).docType !== 'return' && b.outboundNo).map(b => ({
     value: b.outboundNo,
     label: `${b.outboundNo}（${b.supplier || '-'} ¥${Number(b.totalAmount || 0).toFixed(2)}）`,
