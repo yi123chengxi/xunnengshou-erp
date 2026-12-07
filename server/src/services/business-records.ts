@@ -73,7 +73,15 @@ export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Ar
   for (const original of Array.isArray(rows) ? rows : []) {
     if (!original || typeof original !== 'object') continue;
     const key = recordKeyOf(kind, original);
-    const record = key ? original : { ...original, key: autoRecordKey(kind, original) };
+    const record = key ? { ...original } : { ...original, key: autoRecordKey(kind, original) };
+    if (kind === 'products') {
+      // 编码类字段按文本规范化：避免 Excel 数字单元格导致前导零丢失和前端搜索异常。
+      ['styleCode', 'productCode', 'shortName', 'name', 'unit', 'supplierName'].forEach((field) => {
+        if (record[field] !== undefined && record[field] !== null) {
+          record[field] = String(record[field]).trim();
+        }
+      });
+    }
     const actualKey = key || String(record.key || '');
     if (actualKey) byKey.set(actualKey, { key: actualKey, record });
   }
@@ -168,15 +176,18 @@ export function reserveBusinessRecordVersion(
   });
 }
 
-function rowsToRecords(rows: Array<{ record_json: string }>): any[] {
+function rowsToRecords(kind: BusinessRecordKind, rows: Array<{ rec_key?: string; record_json: string }>): any[] {
   const out: any[] = [];
   for (const row of rows) {
     try {
       const record = JSON.parse(row.record_json);
-      if (record && typeof record === 'object') out.push(record);
+      if (record && typeof record === 'object') {
+        if (!record.key && row.rec_key) record.key = row.rec_key;
+        out.push(record);
+      }
     } catch { /* 坏行不阻断整表 */ }
   }
-  return out;
+  return normalizeBusinessRows(kind, out).map(row => row.record);
 }
 
 export async function businessRecordSnapshot(
@@ -193,7 +204,7 @@ export async function businessRecordSnapshot(
     latestBusinessRecordVersion(kind, owner),
   ]);
   return {
-    list: rowsToRecords(rows),
+    list: rowsToRecords(kind, rows),
     total,
     updatedAt,
     hasMore: offset + rows.length < total,
@@ -224,7 +235,7 @@ export async function businessRecordChanges(
   ]);
   const activeRows = rows.filter(row => !row.deleted);
   return {
-    list: rowsToRecords(activeRows),
+    list: rowsToRecords(kind, activeRows),
     deletes: rows.filter(row => row.deleted).map(row => String(row.rec_key)),
     sortOrders: Object.fromEntries(
       activeRows.map(row => [row.rec_key, Number(row.sort_order) || 0]),
@@ -251,7 +262,7 @@ async function allBusinessRecordRows(kind: BusinessRecordKind, owner: string): P
 
 export async function allBusinessRecordList(kind: BusinessRecordKind, owner: string): Promise<any[]> {
   await ensureBusinessRecordsMigrated(kind, owner);
-  return rowsToRecords(await allBusinessRecordRows(kind, owner));
+  return rowsToRecords(kind, await allBusinessRecordRows(kind, owner));
 }
 
 export async function businessRecordVersion(kind: BusinessRecordKind, owner: string): Promise<number> {

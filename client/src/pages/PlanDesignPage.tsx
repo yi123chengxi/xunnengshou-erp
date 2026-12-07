@@ -20,6 +20,7 @@ import { cacheDataset } from '../utils/storageQuota';
 import { uploadDatasetNow, reconcileProductListWithServer, resetProductListReconcile } from '../utils/productListSync';
 import { reconcileServerFirst } from '../utils/serverFirstDataset';
 import { getSessionOwner } from '../utils/dataOwner';
+import { safeSearchText, safeText } from '../utils/safeText';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
 import { escapeHtml } from '../utils/printSafe';
 import useResizableColumns from '../hooks/useResizableColumns';
@@ -407,6 +408,16 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const [newSemiBomMode, setNewSemiBomMode] = useState(false); // 新增半成品弹窗中打开BOM选择
   // 半成品编辑模式：正在编辑的记录key（复用新增半成品弹窗，提交时覆盖保存）
   const [semiEditKey, setSemiEditKey] = useState<string | null>(null);
+  const newSemiUnitOptions = useMemo(() => {
+    const units = new Set(['件', '米', '个', '双']);
+    bomSelectData.forEach((item: any) => {
+      const unit = String(item?.unit || '').trim();
+      if (unit) units.add(unit);
+    });
+    const current = String(newSemiUnit || '').trim();
+    if (current) units.add(current);
+    return Array.from(units).map(value => ({ value }));
+  }, [bomSelectData, newSemiUnit]);
   // 新增原材料/半成品弹窗：图片（base64）与拍照弹窗
   const [newRawImage, setNewRawImage] = useState('');
   const [newSemiImage, setNewSemiImage] = useState('');
@@ -1657,7 +1668,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
           productCode: editCode,
           shortName: newSemiName.trim(),
           styleCode: newSemiStyleCode.trim(),
-          unit: newSemiUnit || '件',
+          unit: newSemiUnit.trim() || '件',
           level: newSemiLevel.trim() || '1',
           costPrice: Number(newSemiPrice) || 0,
           supplierName: newSemiSupplier.trim(),
@@ -1692,7 +1703,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         }
         setBomSelectData(prev => prev.map(p => p.key === editKey ? { ...p, ...updates } : p));
         // 同步已加入BOM列表中的名称/编码/价格
-        setBomSemiProducts(prev => prev.map(p => p.key === editKey ? { ...p, name: newSemiName.trim(), shortName: newSemiName.trim(), code: editCode, unit: newSemiUnit || '件', price: Number(newSemiPrice) || p.price } : p));
+        setBomSemiProducts(prev => prev.map(p => p.key === editKey ? { ...p, name: newSemiName.trim(), shortName: newSemiName.trim(), code: editCode, unit: newSemiUnit.trim() || '件', price: Number(newSemiPrice) || p.price } : p));
         setSemiEditKey(null);
         setNewSemiVisible(false);
         setNewSemiName(''); setNewSemiCode(''); setNewSemiPrice(undefined); setNewSemiUnit('件'); setNewSemiMoldNumber('');
@@ -1730,7 +1741,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         costPrice: Number(newSemiPrice) || 0,
         actualStock: 0,
         productType: '半成品',
-        unit: newSemiUnit || '件',
+        unit: newSemiUnit.trim() || '件',
         level: (() => { const _al = subBomEditorStack.length > 0 ? String((Number(subBomEditorStack[subBomEditorStack.length - 1].target?.level) || subBomEditorStack.length) + 1) : (batchSubBomTarget ? String((Number(batchSubBomTarget.level) || 1) + 1) : '1'); return newSemiLevel.trim() || _al; })(),
         status: '在售',
         suggestedRetailPrice: 0,
@@ -3370,23 +3381,23 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
           dataSource={bomSelectData.filter((d: any) => {
             // 半成品/原材料：四字段已应用态 AND 组合模糊匹配（回车/点查询才生效）
             if (bomSelectType !== 'process') {
-              const qn = bomSelectAppliedQ.name.trim().toLowerCase();
-              if (qn && !(d.shortName || d.name || '').toLowerCase().includes(qn)) return false;
-              const qs = bomSelectAppliedQ.style.trim().toLowerCase();
-              if (qs && !(d.styleCode || '').toLowerCase().includes(qs)) return false;
-              const qc = bomSelectAppliedQ.code.trim().toLowerCase();
-              if (qc && !(d.productCode || d.code || '').toLowerCase().includes(qc)) return false;
-              const qp = bomSelectAppliedQ.supplier.trim().toLowerCase();
-              if (qp && !(d.supplierName || d.supplier || '').toLowerCase().includes(qp)) return false;
+              const qn = safeSearchText(bomSelectAppliedQ.name);
+              if (qn && !safeSearchText(d?.shortName || d?.name).includes(qn)) return false;
+              const qs = safeSearchText(bomSelectAppliedQ.style);
+              if (qs && !safeSearchText(d?.styleCode).includes(qs)) return false;
+              const qc = safeSearchText(bomSelectAppliedQ.code);
+              if (qc && !safeSearchText(d?.productCode || d?.code).includes(qc)) return false;
+              const qp = safeSearchText(bomSelectAppliedQ.supplier);
+              if (qp && !safeSearchText(d?.supplierName || d?.supplier).includes(qp)) return false;
               return true;
             }
-            if (!bomSelectAppliedSearch.trim()) return true;
-            const q = bomSelectAppliedSearch.toLowerCase();
+            if (!safeText(bomSelectAppliedSearch).trim()) return true;
+            const q = safeSearchText(bomSelectAppliedSearch);
             const field = bomSelectAppliedField;
             if (field === 'name') {
-              return (d.shortName || d.name || d.processName || '').toLowerCase().includes(q);
+              return safeSearchText(d?.shortName || d?.name || d?.processName).includes(q);
             } else if (field === 'code') {
-              return (d.productCode || d.processCode || d.code || '').toLowerCase().includes(q);
+              return safeSearchText(d?.productCode || d?.processCode || d?.code).includes(q);
             }
             return true;
           })}
@@ -3472,12 +3483,18 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
             </Col>
             <Col span={4}>
               <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>单位</div>
-              <Select size="small" value={newSemiUnit} onChange={v => setNewSemiUnit(v)} style={{ width: '100%' }}>
-                <Select.Option value="件">件</Select.Option>
-                <Select.Option value="米">米</Select.Option>
-                <Select.Option value="个">个</Select.Option>
-                <Select.Option value="双">双</Select.Option>
-              </Select>
+              <AutoComplete
+                size="small"
+                value={newSemiUnit}
+                onChange={v => setNewSemiUnit(String(v || ''))}
+                options={newSemiUnitOptions}
+                placeholder="选择或输入单位"
+                filterOption={(input, option) =>
+                  String(option?.value || '').toLowerCase().includes(input.trim().toLowerCase())
+                }
+                style={{ width: '100%' }}
+                allowClear
+              />
             </Col>
             <Col span={6}>
               <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>成本价</div>

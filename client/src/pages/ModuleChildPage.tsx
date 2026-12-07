@@ -110,6 +110,7 @@ import { safeSetItem, canCacheDataset, cacheDataset, tryCacheDataset, invalidate
 import { getDataOwner } from '../utils/brandAuth';
 import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
+import { safeSearchText } from '../utils/safeText';
 import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
@@ -2934,6 +2935,13 @@ const ModuleChildPage: React.FC = () => {
             if (isRenderableImageValue(imgVal)) mapped.image = imgVal;
             else { mapped.image = ''; imgDropped++; }
           }
+          // 编码类字段按文本导入，避免 Excel/表格把 00120 当数字读成 120，
+          // 也避免数字类型进入 BOM 搜索后触发 toLowerCase 异常。
+          ['styleCode', 'productCode', 'shortName', 'name', 'unit', 'supplierName'].forEach(field => {
+            if (mapped[field] !== undefined && mapped[field] !== null) {
+              mapped[field] = String(mapped[field]).trim();
+            }
+          });
           mapped.key = `import-${Date.now()}-${idx}`;
 
           // 验证必填字段
@@ -24527,12 +24535,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 const aSpec = psAppliedSpec.toLowerCase();
                 const aSupplier = psAppliedSupplier.toLowerCase();
                 const aTag = psAppliedTag.toLowerCase();
-                if (ac && !(p.productCode || '').toLowerCase().includes(ac)) return false;
-                if (an && !(p.name || '').toLowerCase().includes(an) && !(p.shortName || '').toLowerCase().includes(an)) return false;
-                if (as2 && !(p.styleCode || '').toLowerCase().includes(as2)) return false;
-                if (aColor && !(p.color || '').toLowerCase().includes(aColor)) return false;
-                if (aSpec && !(p.spec || '').toLowerCase().includes(aSpec)) return false;
-                if (aSupplier && !(p.supplierName || '').toLowerCase().includes(aSupplier)) return false;
+                if (ac && !safeSearchText(p?.productCode).includes(ac)) return false;
+                if (an && !safeSearchText(p?.name).includes(an) && !safeSearchText(p?.shortName).includes(an)) return false;
+                if (as2 && !safeSearchText(p?.styleCode).includes(as2)) return false;
+                if (aColor && !safeSearchText(p?.color).includes(aColor)) return false;
+                if (aSpec && !safeSearchText(p?.spec).includes(aSpec)) return false;
+                if (aSupplier && !safeSearchText(p?.supplierName).includes(aSupplier)) return false;
                 if (aTag) {
                   const tags = Array.isArray(p.tags) ? p.tags.join(',').toLowerCase() : String(p.tags || '').toLowerCase();
                   if (!tags.includes(aTag)) return false;

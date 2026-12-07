@@ -36,6 +36,7 @@ import {
 } from '../src/database/supplier-relationship-store';
 import { listBoundPurchasers, upsertBoundPurchaserRow } from '../src/database/cooperation-store';
 import { refreshTenantIdentities } from '../src/services/tenantIdentity';
+import { normalizeBusinessRows } from '../src/services/business-records';
 
 // ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
 const PW = 'TestPass123';
@@ -143,6 +144,15 @@ after(async () => {
   // 请求均用 agent:false + Connection:close（见 call），无 keep-alive 挂留连接，server.close() 可正常完成，
   // 进程随 node:test 自然退出并由其设置退出码（失败=1）——不 force-exit，避免掩盖失败。
   try { if (server) await new Promise<void>((res) => server.close(() => res())); } catch { /* ignore */ }
+});
+
+test('商品记录规范化会将数字款式编码转成文本', () => {
+  const source = { key: 'p-style', productCode: 1001, styleCode: 6044, shortName: 88, unit: '件' };
+  const normalized = normalizeBusinessRows('products', [source])[0].record;
+  assert.equal(normalized.styleCode, '6044');
+  assert.equal(normalized.productCode, '1001');
+  assert.equal(normalized.shortName, '88');
+  assert.equal(source.styleCode, 6044, '规范化不得修改调用方原对象');
 });
 
 test('analytics summary requires authentication and isolates tenant data', async () => {
