@@ -16,6 +16,7 @@ import {
   getGenericOperationResponse,
   latestGenericRecordVersion,
   listDeletedGenericRecordKeys,
+  listExpiredProductRecycleBinRows,
   listGenericRecords,
   listGenericRecordsChangedSince,
 } from '../database/generic-record-store';
@@ -54,6 +55,9 @@ export const GENERIC_RECORD_PREFIXES = [
   'sales_outbound_',
   'warehouses_',
 ] as const;
+
+export const PRODUCT_RECYCLE_BIN_PREFIX = 'basic_data_product_recycle_bin_';
+export const PRODUCT_RECYCLE_BIN_RETENTION_DAYS = 10;
 
 const MAX_UPSERTS = 2000;
 const MAX_DELETES = 2000;
@@ -374,6 +378,9 @@ export async function genericRecordSnapshot(
   options: { limit?: number; offset?: number } = {},
 ): Promise<GenericSnapshot> {
   const target = await ensureGenericRecordsMigrated(key);
+  if (target.prefix === PRODUCT_RECYCLE_BIN_PREFIX) {
+    await purgeExpiredProductRecycleBin({ now: Date.now(), datasetKey: target.key });
+  }
   const limit = Math.max(1, Math.min(MAX_FULL_SCAN, Math.floor(Number(options.limit) || 50)));
   const offset = Math.max(0, Math.floor(Number(options.offset) || 0));
   const [rows, total, updatedAt] = await Promise.all([
@@ -402,6 +409,9 @@ export async function genericRecordChanges(
   options: { limit?: number; offset?: number } = {},
 ): Promise<GenericChanges> {
   const target = await ensureGenericRecordsMigrated(key);
+  if (target.prefix === PRODUCT_RECYCLE_BIN_PREFIX) {
+    await purgeExpiredProductRecycleBin({ now: Date.now(), datasetKey: target.key });
+  }
   const limit = Math.max(1, Math.min(MAX_FULL_SCAN, Math.floor(Number(options.limit) || 200)));
   const offset = Math.max(0, Math.floor(Number(options.offset) || 0));
   const [rows, total] = await Promise.all([
@@ -649,6 +659,87 @@ export async function syncGenericRecords(input: GenericSyncInput): Promise<Gener
   });
   operationInflight.set(lockKey, task);
   return task;
+}
+
+function productRecycledAtMs(row: GenericRecordRow): number {
+  try {
+    const record = JSON.parse(String(row.record_json || '{}'));
+    const parsed = Date.parse(String(record?._recycledAt || ''));
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  } catch { /* 坏行按更新时间兜底，后续仍可被正常清理 */ }
+  return Math.max(0, Number(row.updated_at) || 0);
+}
+
+export interface ProductRecycleBinPurgeResult {
+  purged: number;
+  datasets: Array<{ key: string; owner: string; purged: number; updatedAt: number }>;
+}
+
+/**
+ * 服务端权威清理商品回收站：按每个 dataset_key + owner 独立写入删除墓碑。
+ * 同企业的子账号共享一个租户回收站；不同企业的记录永远不会进入同一批次。
+ */
+export async function purgeExpiredProductRecycleBin(options: {
+  now?: number;
+  retentionDays?: number;
+  datasetKey?: string;
+} = {}): Promise<ProductRecycleBinPurgeResult> {
+  const now = Math.max(0, Number(options.now) || Date.now());
+  const retentionDays = Math.max(
+    1,
+    Math.floor(Number(options.retentionDays) || PRODUCT_RECYCLE_BIN_RETENTION_DAYS),
+  );
+  const cutoffMs = now - retentionDays * 24 * 60 * 60_000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  const exactKey = String(options.datasetKey || '').trim();
+  const rows = await listExpiredProductRecycleBinRows(cutoffIso, cutoffMs, exactKey || undefined);
+
+  const groups = new Map<string, { key: string; owner: string; recKeys: string[] }>();
+  for (const row of rows) {
+    const key = String(row.dataset_key || '');
+    const owner = String(row.owner || '');
+    const recKey = String(row.rec_key || '').trim();
+    if (!key.startsWith(PRODUCT_RECYCLE_BIN_PREFIX) || !owner || !recKey) continue;
+    if (exactKey && key !== exactKey) continue;
+    if (productRecycledAtMs(row) > cutoffMs) continue;
+    const groupKey = `${key}\u0000${owner}`;
+    const group = groups.get(groupKey) || { key, owner, recKeys: [] };
+    group.recKeys.push(recKey);
+    groups.set(groupKey, group);
+  }
+
+  const datasets: ProductRecycleBinPurgeResult['datasets'] = [];
+  let purged = 0;
+  for (const group of groups.values()) {
+    const recKeys = Array.from(new Set(group.recKeys)).filter(Boolean);
+    let groupPurged = 0;
+    let updatedAt = 0;
+    for (let offset = 0; offset < recKeys.length; offset += MAX_DELETES) {
+      const chunk = recKeys.slice(offset, offset + MAX_DELETES);
+      const operationId = `recycle-purge-v1-${sha256(
+        [group.key, group.owner, ...chunk].join('\u0000'),
+      ).slice(0, 40)}`;
+      const result = await syncGenericRecords({
+        key: group.key,
+        operationId,
+        upserts: [],
+        deletes: chunk,
+        allowBulkDelete: true,
+      });
+      groupPurged += Number(result.deleted) || 0;
+      updatedAt = Math.max(updatedAt, Number(result.updatedAt) || 0);
+    }
+    if (groupPurged > 0) {
+      purged += groupPurged;
+      datasets.push({
+        key: group.key,
+        owner: group.owner,
+        purged: groupPurged,
+        updatedAt,
+      });
+    }
+  }
+  return { purged, datasets };
 }
 
 /**

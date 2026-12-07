@@ -13,6 +13,7 @@ import { startWriteBehindReplay, wbAll } from './database/writeBehind';
 import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
 import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware/syncGuard';
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
+import { purgeExpiredProductRecycleBin } from './services/generic-sync';
 import { auditUnsafeLegacyTenantUsernames } from './services/tenantUsernameAudit';
 import { startTenantIdentityRefresh } from './services/tenantIdentity';
 import {
@@ -28,7 +29,7 @@ import dashboardRoutes from './routes/dashboard.routes';
 import analyticsRoutes from './routes/analytics.routes';
 import authRoutes from './routes/auth.routes';
 import wxRoutes from './routes/wx.routes';
-import syncRoutes, { warmMetaCache } from './routes/sync.routes';
+import syncRoutes, { warmMetaCache, touchMetaCache } from './routes/sync.routes';
 import jstRoutes from './routes/jst.routes';
 import pushRoutes from './routes/push.routes';
 import printRoutes from './routes/print.routes';
@@ -328,6 +329,11 @@ export function startServer(): http.Server {
         await runCleanupFromDB();
         const pruned = await pruneGenericOperations(Date.now() - 90 * 24 * 60 * 60_000);
         if (pruned > 0) console.log(`🧹 已清理 ${pruned} 条过期通用同步幂等记录`);
+        const recycle = await purgeExpiredProductRecycleBin();
+        if (recycle.purged > 0) {
+          for (const item of recycle.datasets) touchMetaCache(item.key, item.updatedAt);
+          console.log(`🧹 已自动清除 ${recycle.purged} 条超过10天的商品回收站记录`);
+        }
       } catch (err: any) {
         console.error('清理任务执行失败:', err.message);
       }
@@ -339,6 +345,11 @@ export function startServer(): http.Server {
       try {
         await runCleanupFromDB();
         await pruneGenericOperations(Date.now() - 90 * 24 * 60 * 60_000);
+        const recycle = await purgeExpiredProductRecycleBin();
+        if (recycle.purged > 0) {
+          for (const item of recycle.datasets) touchMetaCache(item.key, item.updatedAt);
+          console.log(`🧹 已自动清除 ${recycle.purged} 条超过10天的商品回收站记录`);
+        }
       } catch (err: any) {
         console.error('定时清理任务执行失败:', err.message);
       }

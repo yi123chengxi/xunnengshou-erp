@@ -116,7 +116,10 @@ import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarke
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
 import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
-import { authorizeBusinessRecordDeletion, hydrateBusinessRecord, isBusinessRecordKey } from '../utils/businessRecordApi';
+import {
+  authorizeBusinessRecordDeletion, deleteBusinessRecordsExplicit,
+  hydrateBusinessRecord, isBusinessRecordKey,
+} from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
 import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
@@ -10836,14 +10839,18 @@ const ModuleChildPage: React.FC = () => {
         return false;
       }
       const movedIds = new Set(result.accepted.map(productIdentity).filter(Boolean));
-      const remaining = dataSourceRef.current.filter(item => !movedIds.has(productIdentity(item)));
       const removedIds = Array.from(new Set(rows.flatMap(row => [
         productIdentity(row),
         String(row?.id || ''),
         String(row?.key || ''),
       ].filter(Boolean))));
+      const deleted = await deleteBusinessRecordsExplicit('products', owner, removedIds);
+      if (!deleted) {
+        message.warning('回收站备份已保存，但商品列表删除尚未确认；本次未从正式列表移除，请检查网络后重试', 8);
+        return false;
+      }
       declareShrink(sharedDataKey, removedIds);
-      authorizeBusinessRecordDeletion(sharedDataKey, removedIds);
+      const remaining = dataSourceRef.current.filter(item => !movedIds.has(productIdentity(item)));
       if (remaining.length === 0) {
         allowEmptyDatasetPersistRef.current = true;
         allowEmptyProductPersistRef.current = true;
@@ -16668,7 +16675,7 @@ const handleBatchAttrsConfirm = () => {
             pageSize: mainTablePageSize,
             total: filteredData.length,
             showSizeChanger: true,
-            pageSizeOptions: ['10', '20', '50', '100'],
+            pageSizeOptions: ['10', '20', '50', '100', '500'],
             showQuickJumper: true,
             showTotal: (total) => `共 ${total} 条记录`,
             onChange: (page, size) => {

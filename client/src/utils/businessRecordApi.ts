@@ -288,8 +288,22 @@ function authorizedDeletionIds(key: string): Set<string> {
   return new Set();
 }
 
-function clearBusinessRecordDeletionAuthorization(key: string): void {
-  try { localStorage.removeItem(`${DELETE_AUTH_PREFIX}${key}`); } catch { /* ignore */ }
+/** 只消费本次已成功提交的删除授权，其他并发保存不能把尚未提交的授权一并清掉。 */
+function consumeBusinessRecordDeletionAuthorization(key: string, consumedIds: string[]): void {
+  const consumed = new Set((consumedIds || []).map(id => String(id || '').trim()).filter(Boolean));
+  if (consumed.size === 0) return;
+  const authKey = `${DELETE_AUTH_PREFIX}${key}`;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(authKey) || '{}');
+    const remaining = (Array.isArray(parsed?.ids) ? parsed.ids : [])
+      .map((id: any) => String(id || '').trim())
+      .filter((id: string) => id && !consumed.has(id));
+    if (remaining.length > 0) {
+      nativeSet(authKey, JSON.stringify({ ts: Number(parsed?.ts) || Date.now(), ids: Array.from(new Set(remaining)) }));
+    } else {
+      localStorage.removeItem(authKey);
+    }
+  } catch { /* ignore */ }
 }
 
 function savedServerVersion(key: string): number {
@@ -556,7 +570,7 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       setRecent(key, kind, list);
       lastSeenValue.set(key, value);
       clearDirty(key);
-      clearBusinessRecordDeletionAuthorization(key);
+      consumeBusinessRecordDeletionAuthorization(key, deletes);
       return true;
     } catch (err) {
       if (isPermanentBusinessError(err)) {
@@ -582,6 +596,60 @@ async function pushValue(key: string, value: string): Promise<boolean> {
   });
   pushInFlight.set(key, task);
   return task;
+}
+
+/**
+ * 页面明确发起的记录删除通道，用于商品转回收站等两表联动操作。
+ *
+ * 不依赖整表 diff 后的异步保存，因此不会被另一笔在途保存清掉删除授权；
+ * 只有服务端确认删除后才更新本机镜像和记录级基线。
+ */
+export async function deleteBusinessRecordsExplicit(
+  kind: BusinessRecordKind,
+  owner: string,
+  ids: string[],
+): Promise<boolean> {
+  const key = legacyBusinessRecordKey(kind, owner);
+  if (!owner || !isBusinessRecordKey(key)) return false;
+  if (kind === 'products' && owner !== getSessionOwner()) return false;
+  const deletes = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
+  if (deletes.length === 0) return false;
+
+  const baseTs = Math.max(Date.now(), (lastSentAt.get(key) || 0) + 1);
+  lastSentAt.set(key, baseTs);
+  try {
+    for (let i = 0; i < deletes.length; i += 1000) {
+      const rejected = await postBatch(
+        kind,
+        owner,
+        [],
+        deletes.slice(i, i + 1000),
+        {},
+        undefined,
+        baseTs,
+        true,
+      );
+      if (rejected.length > 0) return false;
+    }
+
+    const current = recent.get(key);
+    if (current) {
+      const removed = new Set(deletes);
+      const remaining = Array.from(current.byKey.values()).filter(record => {
+        const id = recordKeyOf(kind, record);
+        return !id || !removed.has(id);
+      });
+      const sortOrders = Object.fromEntries(
+        remaining.map((record, index) => [recordKeyOf(kind, record), index]).filter(([id]) => !!id),
+      );
+      setRecent(key, kind, remaining, sortOrders, baseTs);
+      saveServerVersion(key, baseTs);
+    }
+    consumeBusinessRecordDeletionAuthorization(key, deletes);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

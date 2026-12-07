@@ -186,7 +186,7 @@ const ProductRecycleBinPage: React.FC = () => {
         <Alert
           type="info"
           showIcon
-          message="回收站中的商品不会出现在成品、半成品和原材料列表，也不会参与生产、采购和库存计算。"
+          message="回收站中的商品不会出现在成品、半成品和原材料列表，也不会参与生产、采购和库存计算；转入超过10天后由服务器自动永久清除。"
           style={{ marginBottom: 12 }}
         />
         <Space wrap style={{ marginBottom: 12 }}>

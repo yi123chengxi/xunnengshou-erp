@@ -194,6 +194,44 @@ describe('businessRecordApi 记录级同步', () => {
     expect(batches.some(body => body.allowBulkDelete === true)).toBe(true);
   });
 
+  it('普通在途保存不能提前消费待提交的删除授权', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '待转回收站商品' },
+      { key: 'p2', shortName: '普通商品' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    api.authorizeBusinessRecordDeletion(PRODUCT_KEY, ['p1']);
+
+    // 先成功保存一笔只修改 p2 的普通编辑；该请求不含删除，不能清掉 p1 的待删除授权。
+    await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify([
+      { key: 'p1', shortName: '待转回收站商品' },
+      { key: 'p2', shortName: '普通商品-修改' },
+    ]));
+    expect(localStorage.getItem(`bizdata_delete_auth_v1_${PRODUCT_KEY}`)).not.toBeNull();
+
+    batches = [];
+    const ok = await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify([
+      { key: 'p2', shortName: '普通商品-修改' },
+    ]));
+    expect(ok).toBe(true);
+    expect(batches.some(body => (body.deletes || []).includes('p1'))).toBe(true);
+    expect(batches.some(body => body.allowBulkDelete === true)).toBe(true);
+    expect(localStorage.getItem(`bizdata_delete_auth_v1_${PRODUCT_KEY}`)).toBeNull();
+  });
+
+  it('商品转回收站使用明确的删除通道，服务端确认后才能移除本机正式商品', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    const ok = await api.deleteBusinessRecordsExplicit('products', OWNER, ['p1']);
+    expect(ok).toBe(true);
+    const deleteBody = batches.find(body => (body.deletes || []).includes('p1'));
+    expect(deleteBody?.allowBulkDelete).toBe(true);
+  });
+
   it('新电脑初始空白未获删除授权时，不会上传整表删除，后续水合恢复服务器副本', async () => {
     snapshotPages.products = [[
       { key: 'raw-1', productType: '原材料', productCode: 'RAW-1' },

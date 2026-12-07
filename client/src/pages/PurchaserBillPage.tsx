@@ -369,6 +369,45 @@ const PurchaserBillPage: React.FC = () => {
   const [addProductVisible, setAddProductVisible] = useState(false);
   const [addProductTarget, setAddProductTarget] = useState<'create' | 'edit'>('create');
   const [addProductTab, setAddProductTab] = useState<'own' | 'supplier' | 'raw'>('own');
+  const ADD_PRODUCT_FIELDS = [
+    { key: 'qty', label: '数量' },
+    { key: 'productCode', label: '商品编码' },
+    { key: 'shortName', label: '商品简称' },
+    { key: 'styleCode', label: '款式编码' },
+    { key: 'color', label: '颜色' },
+    { key: 'spec', label: '规格' },
+    { key: 'costPrice', label: '成本价' },
+    { key: 'suggestedPrice', label: '基础售价' },
+    { key: 'supplier', label: '供应商' },
+    { key: 'brand', label: '品牌' },
+    { key: 'productStatus', label: '商品状态' },
+  ];
+  const [addProductFieldConfigVisible, setAddProductFieldConfigVisible] = useState(false);
+  const [addProductFieldOrder, setAddProductFieldOrder] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`purchaserAddProductFieldOrder_${username}`) || '[]');
+      const known = Array.isArray(saved) ? saved.filter((key: string) => ADD_PRODUCT_FIELDS.some(field => field.key === key)) : [];
+      ADD_PRODUCT_FIELDS.forEach(field => { if (!known.includes(field.key)) known.push(field.key); });
+      return known;
+    } catch { return ADD_PRODUCT_FIELDS.map(field => field.key); }
+  });
+  const [addProductFieldVisibility, setAddProductFieldVisibility] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`purchaserAddProductFieldVisibility_${username}`) || '{}');
+      const next: Record<string, boolean> = {};
+      ADD_PRODUCT_FIELDS.forEach(field => { next[field.key] = saved?.[field.key] !== false; });
+      return next;
+    } catch {
+      return Object.fromEntries(ADD_PRODUCT_FIELDS.map(field => [field.key, true]));
+    }
+  });
+  const addProductColumns = useCallback((columns: any[]) => {
+    const byKey = new Map(columns.map(column => [String(column.key || ''), column]));
+    return addProductFieldOrder
+      .filter(key => addProductFieldVisibility[key] !== false)
+      .map(key => byKey.get(key))
+      .filter(Boolean);
+  }, [addProductFieldOrder, addProductFieldVisibility]);
   // 添加商品弹窗：勾选状态 & 数量
   const [addCheckedKeys, setAddCheckedKeys] = useState<Set<string>>(new Set());
   const [addQtyMap, setAddQtyMap] = useState<Record<string, number>>({});
@@ -2320,6 +2359,7 @@ const PurchaserBillPage: React.FC = () => {
             供应商货品{!(addProductTarget === 'create' ? supplier : eSupplier) ? '（请先选择供应商）' : ''}
           </Button>
           <Button icon={<FileTextOutlined />} onClick={() => setQtyTemplateVisible(true)}>数量模版</Button>
+          <Button icon={<SettingOutlined />} onClick={() => setAddProductFieldConfigVisible(true)}>显示字段</Button>
           {renderInlineTemplates()}
           {addProductTab === 'supplier' && (addProductTarget === 'create' ? supplier : eSupplier) && (
             <Button icon={<EyeOutlined />} onClick={() => {
@@ -2412,21 +2452,21 @@ const PurchaserBillPage: React.FC = () => {
                 selectedRowKeys: Array.from(addCheckedKeys),
                 onChange: (keys) => setAddCheckedKeys(new Set(keys as string[])),
               }}
-              columns={[
+              columns={addProductColumns([
                 { title: '数量', key: 'qty', width: 80, render: (_: any, r: any) => (
                   <InputNumber size="small" controls={false} min={0} style={{ width: '100%' }}
                     disabled={!addCheckedKeys.has(r.key)}
                     value={addQtyMap[r.key] ?? (addCheckedKeys.has(r.key) ? 1 : '')}
                     onChange={v => setAddQtyMap(prev => ({ ...prev, [r.key]: Number(v) || 0 }))} />
                 )},
-                { title: '商品编码', dataIndex: 'productCode', key: 'pc', width: 110 },
-                { title: '商品名称', dataIndex: 'name', key: 'name', width: 120, render: (v: string) => <Text strong>{v}</Text> },
-                { title: '款式编码', dataIndex: 'styleCode', key: 'sc', width: 90 },
+                { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110 },
+                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (v: string) => v ? <Text strong>{v}</Text> : '' },
+                { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60 },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70 },
                 { title: '成本价', dataIndex: 'costPrice', key: 'costPrice', width: 80, render: (v: number) => <Text style={{ color: '#f5222d' }}>¥{Number(v || 0).toFixed(2)}</Text> },
                 { title: '供应商', dataIndex: 'supplierName', key: 'supplier', width: 100, render: (v: string) => v || '-' },
-              ] as any} />
+              ]) as any} />
             </>
           );
         })()}
@@ -2461,21 +2501,21 @@ const PurchaserBillPage: React.FC = () => {
                 selectedRowKeys: Array.from(addCheckedKeys),
                 onChange: (keys) => setAddCheckedKeys(new Set(keys as string[])),
               }}
-              columns={[
+              columns={addProductColumns([
                 { title: '数量', key: 'qty', width: 80, render: (_: any, r: any) => (
                   <InputNumber size="small" controls={false} min={0} style={{ width: '100%' }}
                     disabled={!addCheckedKeys.has(r.key)}
                     value={addQtyMap[r.key] ?? (addCheckedKeys.has(r.key) ? 1 : '')}
                     onChange={v => setAddQtyMap(prev => ({ ...prev, [r.key]: Number(v) || 0 }))} />
                 )},
-                { title: '商品编码', dataIndex: 'productCode', key: 'pc', width: 110 },
-                { title: '商品名称', dataIndex: 'name', key: 'name', width: 120, render: (v: string) => <Text strong>{v}</Text> },
-                { title: '款式编码', dataIndex: 'styleCode', key: 'sc', width: 90 },
+                { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110 },
+                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (v: string) => v ? <Text strong>{v}</Text> : '' },
+                { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60 },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70 },
                 { title: '成本价', dataIndex: 'costPrice', key: 'costPrice', width: 80, render: (v: number) => <Text style={{ color: '#f5222d' }}>¥{Number(v || 0).toFixed(2)}</Text> },
                 { title: '供应商', dataIndex: 'supplierName', key: 'supplier', width: 100, render: (v: string) => v || '-' },
-              ] as any} />
+              ]) as any} />
             </>
           );
         })()}
@@ -2550,20 +2590,20 @@ const PurchaserBillPage: React.FC = () => {
                   onChange: (keys) => setAddCheckedKeys(new Set(keys as string[])),
                 }}
                 locale={{ emptyText: '暂无匹配的成品' }}
-                columns={[
+                columns={addProductColumns([
                   { title: '数量', key: 'qty', width: 80, render: (_: any, r: any) => (
                     <InputNumber size="small" controls={false} min={0} style={{ width: '100%' }}
                       disabled={!addCheckedKeys.has(r.key)}
                       value={addQtyMap[r.key] ?? (addCheckedKeys.has(r.key) ? 1 : '')}
                       onChange={v => setAddQtyMap(prev => ({ ...prev, [r.key]: Number(v) || 0 }))} />
                   )},
-                  { title: '商品编码', dataIndex: 'productCode', key: 'pc', width: 110, render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
-                  { title: '款式编码', dataIndex: 'styleCode', key: 'sc', width: 90 },
-                  { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 100, render: (v: string) => v || '-' },
+                  { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110, render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
+                  { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
+                  { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 100, render: (v: string) => v || '' },
                   { title: '颜色', dataIndex: 'color', key: 'color', width: 60, render: (v: string) => v || '-' },
                   { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
                   { title: '品牌', dataIndex: 'brand', key: 'brand', width: 70, render: (v: string) => v || '-' },
-                  { title: '基础售价', dataIndex: 'suggestedPrice', key: 'price', width: 90, align: 'right' as const,
+                  { title: '基础售价', dataIndex: 'suggestedPrice', key: 'suggestedPrice', width: 90, align: 'right' as const,
                     render: (v: any) => { const n = Number(v); return n > 0 ? <Text strong style={{ color: '#52c41a' }}>¥{n.toFixed(2)}</Text> : '-'; } },
                   { title: '商品状态', dataIndex: 'productStatus', key: 'productStatus', width: 80,
                     render: (v: string) => {
@@ -2572,7 +2612,7 @@ const PurchaserBillPage: React.FC = () => {
                       return <Tag color={c.color}>{c.text}</Tag>;
                     } },
                   { title: '供应商', key: 'supplier', width: 100, render: () => cs || '-' },
-                ] as any} />
+                ]) as any} />
             </>
           );
         })()}
@@ -2657,6 +2697,25 @@ const PurchaserBillPage: React.FC = () => {
           </div>
         )}
       </Modal>
+
+      {/* 添加商品弹窗字段显示控制（按账号持久化，与三个商品页签共用） */}
+      <FieldConfigModal
+        open={addProductFieldConfigVisible}
+        fields={ADD_PRODUCT_FIELDS}
+        order={addProductFieldOrder}
+        visibility={addProductFieldVisibility}
+        onCancel={() => setAddProductFieldConfigVisible(false)}
+        onSave={(order, visibility) => {
+          setAddProductFieldOrder(order);
+          setAddProductFieldVisibility(visibility);
+          try {
+            localStorage.setItem(`purchaserAddProductFieldOrder_${username}`, JSON.stringify(order));
+            localStorage.setItem(`purchaserAddProductFieldVisibility_${username}`, JSON.stringify(visibility));
+          } catch { /* ignore */ }
+          setAddProductFieldConfigVisible(false);
+          message.success('商品字段显示设置已保存');
+        }}
+      />
 
       {/* 显示字段控制弹窗（统一卡片式+拖动排序） */}
       <FieldConfigModal

@@ -198,6 +198,65 @@ export async function listGenericRecords(
   ).all(datasetKey, owner, limit, offset) as GenericRecordRow[];
 }
 
+/**
+ * 商品回收站到期清理候选。
+ *
+ * 返回值仍带 dataset_key + owner，调用方必须按这两个字段分别生成删除墓碑，
+ * 不能把不同租户的记录合并成一个删除批次。
+ */
+export async function listExpiredProductRecycleBinRows(
+  cutoffIso: string,
+  cutoffMs: number,
+  datasetKey?: string,
+): Promise<GenericRecordRow[]> {
+  const prefix = 'basic_data_product_recycle_bin_';
+  const exactKey = String(datasetKey || '').trim();
+  if (STORE_DRIVER === 'mysql') {
+    await ensureMySqlTables();
+    const where = [
+      'dataset_key LIKE ?',
+      'deleted = 0',
+      `(
+        (NULLIF(JSON_UNQUOTE(JSON_EXTRACT(record_json, '$._recycledAt')), '') IS NOT NULL
+          AND JSON_UNQUOTE(JSON_EXTRACT(record_json, '$._recycledAt')) <= ?)
+        OR
+        (NULLIF(JSON_UNQUOTE(JSON_EXTRACT(record_json, '$._recycledAt')), '') IS NULL
+          AND updated_at <= ?)
+      )`,
+    ];
+    const params: any[] = [`${prefix}%`, cutoffIso, Math.max(0, Math.floor(cutoffMs))];
+    if (exactKey) {
+      where.push('dataset_key = ?');
+      params.push(exactKey);
+    }
+    return q(
+      `SELECT dataset_key, owner, rec_key, record_json, updated_at, sort_order, deleted
+       FROM generic_dataset_records
+       WHERE ${where.join(' AND ')}
+       ORDER BY updated_at ASC, dataset_key ASC, rec_key ASC
+       LIMIT 20000`,
+      params,
+    ) as Promise<GenericRecordRow[]>;
+  }
+
+  const rows = exactKey
+    ? (sqliteStmt(
+      `SELECT dataset_key, owner, rec_key, record_json, updated_at, sort_order, deleted
+       FROM generic_dataset_records
+       WHERE dataset_key = ? AND deleted = 0
+       ORDER BY updated_at ASC, rec_key ASC
+       LIMIT 20000`,
+    ).all(exactKey) as GenericRecordRow[])
+    : (sqliteStmt(
+      `SELECT dataset_key, owner, rec_key, record_json, updated_at, sort_order, deleted
+       FROM generic_dataset_records
+       WHERE dataset_key LIKE ? AND deleted = 0
+       ORDER BY updated_at ASC, dataset_key ASC, rec_key ASC
+       LIMIT 20000`,
+    ).all(`${prefix}%`) as GenericRecordRow[]);
+  return rows.filter(row => String(row.dataset_key).startsWith(prefix));
+}
+
 export async function listGenericRecordsChangedSince(
   datasetKey: string,
   owner: string,

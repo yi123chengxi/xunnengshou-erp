@@ -28,8 +28,12 @@ export interface ReturnRegisterItem {
   productName: string;
   color: string;
   spec: string;
-  quantity: number;   // 退货数量（正数，落库时由调用方取负）
+  quantity: number | null;   // 退货数量（用户未录入时保持空；落库时由调用方取负）
   unitPrice: number;
+}
+
+export interface ReturnRegisterSubmittedItem extends Omit<ReturnRegisterItem, 'quantity'> {
+  quantity: number;
 }
 
 export interface ReturnRegisterPayload {
@@ -39,7 +43,7 @@ export interface ReturnRegisterPayload {
   counterpartyName: string;     // 对方公司名称
   linkedOutboundNo: string;     // 关联原出库单号（可空）
   reason: string;
-  items: ReturnRegisterItem[];
+  items: ReturnRegisterSubmittedItem[];
   totalQty: number;             // 退货总数量（正数）
   totalAmount: number;          // 退货总金额（正数，落库时取负）
 }
@@ -50,7 +54,7 @@ export interface ReturnLinkedBillOption {
   items: ReturnRegisterItem[];
 }
 
-const emptyRow = (): ReturnRegisterItem => ({ productCode: '', productName: '', color: '', spec: '', quantity: 1, unitPrice: 0 });
+const emptyRow = (): ReturnRegisterItem => ({ productCode: '', productName: '', color: '', spec: '', quantity: null, unitPrice: 0 });
 
 // 明细表字段定义（显示字段控制口径）
 const ALL_COLS = [
@@ -156,7 +160,7 @@ const ReturnRegisterModal: React.FC<{
     setLinked(v);
     const opt = linkedBillOptions.find(o => o.value === v);
     if (opt && opt.items.length > 0) {
-      setItems(opt.items.map(it => ({ ...it, quantity: Math.abs(Number(it.quantity) || 0) || 1, unitPrice: Math.abs(Number(it.unitPrice) || 0) })));
+      setItems(opt.items.map(it => ({ ...it, quantity: null, unitPrice: Math.abs(Number(it.unitPrice) || 0) })));
       setCheckedRows(new Set(opt.items.map((_, i) => i))); // 预填明细默认全勾选（与新增账单选单填充口径一致）
     }
   };
@@ -186,7 +190,7 @@ const ReturnRegisterModal: React.FC<{
         productName: cs.productName || String(row.name || ''),
         color: cs.color || '',
         spec: cs.spec || '',
-        quantity: 1,
+        quantity: null,
         unitPrice: hasCost ? (Number(p.costPrice) || 0) : (Number(p.suggestedPrice) || 0),
       } as ReturnRegisterItem;
     });
@@ -251,7 +255,11 @@ const ReturnRegisterModal: React.FC<{
       counterpartyName: cp?.label || '',
       linkedOutboundNo: linked,
       reason: reason.trim(),
-      items: validItems.map(it => ({ ...it, productCode: String(it.productCode).trim() })),
+      items: validItems.map(it => ({
+        ...it,
+        productCode: String(it.productCode).trim(),
+        quantity: Number(it.quantity) || 0,
+      })),
       totalQty,
       totalAmount,
     });
@@ -263,7 +271,7 @@ const ReturnRegisterModal: React.FC<{
     productName: { title: '商品名称', dataIndex: 'productName', width: 120, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { productName: e.target.value })} placeholder="名称" /> },
     color: { title: '颜色', dataIndex: 'color', width: 80, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { color: e.target.value })} /> },
     spec: { title: '规格', dataIndex: 'spec', width: 90, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { spec: e.target.value })} /> },
-    quantity: { title: '退货数量', dataIndex: 'quantity', width: 90, render: (v: number, _r: ReturnRegisterItem, i: number) => <InputNumber size="small" controls={false} min={0} value={v} onChange={val => updateItem(i, { quantity: Number(val) || 0 })} style={{ width: '100%' }} /> },
+    quantity: { title: '退货数量', dataIndex: 'quantity', width: 90, render: (v: number | null, _r: ReturnRegisterItem, i: number) => <InputNumber size="small" controls={false} min={0} value={v ?? undefined} onChange={val => updateItem(i, { quantity: val === null || val === undefined ? null : Number(val) || 0 })} style={{ width: '100%' }} /> },
     unitPrice: { title: '单价', dataIndex: 'unitPrice', width: 90, render: (v: number, _r: ReturnRegisterItem, i: number) => <InputNumber size="small" controls={false} min={0} precision={2} value={v} onChange={val => updateItem(i, { unitPrice: Number(val) || 0 })} style={{ width: '100%' }} /> },
     amount: { title: '退货金额', key: 'amt', width: 100, align: 'center', render: (_v: any, r: ReturnRegisterItem) => <Text style={{ color: '#cf1322' }}>-{((Number(r.quantity) || 0) * (Number(r.unitPrice) || 0)).toFixed(2)}</Text> },
   };
