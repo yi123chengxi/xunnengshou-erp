@@ -489,6 +489,7 @@ const recent = new Map<string, RecentSnapshot>();
 const loadInFlight = new Map<string, Promise<Snapshot>>();
 const pushInFlight = new Map<string, Promise<boolean>>();
 const pending = new Map<string, PendingPush>();
+const atomicMutationTails = new Map<string, Promise<void>>();
 
 async function ensureBaseline(key: string): Promise<RecentSnapshot> {
   const existing = recent.get(key);
@@ -699,7 +700,12 @@ export interface GenericRecordPatchResult {
  */
 export async function syncGenericRecordChanges(
   key: string,
-  patch: { upserts?: any[]; deletes?: string[] },
+  patch: {
+    upserts?: any[];
+    deletes?: string[];
+    rowVersions?: Record<string, number>;
+    baseVersion?: number;
+  },
 ): Promise<GenericRecordPatchResult> {
   const empty: GenericRecordPatchResult = { ok: false, written: 0, deleted: 0, rejected: [] };
   if (!isGenericRecordKey(key) || !belongsToCurrentAccount(key)) return empty;
@@ -719,8 +725,8 @@ export async function syncGenericRecordChanges(
       upserts,
       deletes,
       {},
-      {},
-      0,
+      patch.rowVersions || {},
+      Number(patch.baseVersion) || 0,
     );
     const rejected = Array.isArray(response?.rejected)
       ? response.rejected.map((row: any) => ({
@@ -786,6 +792,118 @@ export async function syncGenericRecordChanges(
   } catch {
     return empty;
   }
+}
+
+export interface GenericAtomicMutationResult<T> {
+  ok: boolean;
+  changed: boolean;
+  result?: T;
+  reason?: string;
+}
+
+/**
+ * 基于服务端最新快照执行原子批量修改。
+ *
+ * 用于银行流水这类“同一账户行内追加数组并更新余额”的数据：每次提交都携带行版本，
+ * 若其他浏览器先写入，则重新读取最新快照后重放业务操作，避免整表读改写互相覆盖。
+ */
+export async function mutateGenericRecordsAtomic<T>(
+  key: string,
+  mutate: (rows: any[]) => { rows: any[]; result: T; changed: boolean },
+): Promise<GenericAtomicMutationResult<T>> {
+  if (!isGenericRecordKey(key) || !belongsToCurrentAccount(key)) {
+    return { ok: false, changed: false, reason: '无权修改该数据集' };
+  }
+
+  const previous = atomicMutationTails.get(key) || Promise.resolve();
+  let tail: Promise<void> = Promise.resolve();
+  const task = previous.then(async (): Promise<GenericAtomicMutationResult<T>> => {
+    const inFlight = pushInFlight.get(key);
+    if (inFlight) await inFlight.catch(() => false);
+    const operationId = newOperationId();
+    let lastReason = '数据保存失败';
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const snapshot = await fetchSnapshot(key);
+        const before = new Map<string, string>();
+        snapshot.list.forEach(row => {
+          const recKey = recordKeyOf(row);
+          if (recKey) before.set(recKey, JSON.stringify(row));
+        });
+
+        const mutation = mutate(snapshot.list.map(row => JSON.parse(JSON.stringify(row))));
+        if (!mutation.changed) {
+          writeMirror(key, mutation.rows, snapshot.updatedAt);
+          setRecent(
+            key,
+            mutation.rows,
+            snapshot.updatedAt,
+            snapshot.sortOrders,
+            snapshot.recordVersions,
+          );
+          return { ok: true, changed: false, result: mutation.result };
+        }
+
+        const changedRows = mutation.rows.filter((row: any) => {
+          const recKey = recordKeyOf(row);
+          return !!recKey && before.get(recKey) !== JSON.stringify(row);
+        });
+        if (changedRows.length === 0) {
+          return { ok: true, changed: false, result: mutation.result };
+        }
+        const rowVersions = Object.fromEntries(
+          changedRows
+            .map((row: any) => recordKeyOf(row))
+            .filter(Boolean)
+            .map((recKey: string) => [recKey, Number(snapshot.recordVersions[recKey]) || 0]),
+        ) as Record<string, number>;
+        const positions: Record<string, number> = { ...snapshot.sortOrders };
+        changedRows.forEach((row: any, index: number) => {
+          const recKey = recordKeyOf(row);
+          if (recKey && positions[recKey] === undefined) positions[recKey] = index;
+        });
+        const response = await postSync(
+          key,
+          operationId,
+          changedRows,
+          [],
+          positions,
+          rowVersions,
+          snapshot.updatedAt,
+        );
+
+        const queued = pending.get(key);
+        if (queued?.timer) clearTimeout(queued.timer);
+        pending.delete(key);
+        clearDirty(key);
+
+        const updatedAt = Math.max(snapshot.updatedAt, Number(response?.updatedAt) || 0);
+        const recordVersions = { ...snapshot.recordVersions };
+        Object.entries(response?.recordVersions || {}).forEach(([recKey, version]) => {
+          if (recKey) recordVersions[recKey] = Number(version) || updatedAt;
+        });
+        writeMirror(key, mutation.rows, updatedAt);
+        setRecent(key, mutation.rows, updatedAt, positions, recordVersions);
+        saveVersion(key, updatedAt);
+        saveRecordVersions(key, recordVersions);
+        emitChanged();
+        return { ok: true, changed: true, result: mutation.result };
+      } catch (err: any) {
+        lastReason = String(err?.message || err || '数据保存失败');
+        const status = Number(err?.status) || 0;
+        if (err?.nonRetryable || status === 400 || status === 401 || status === 403) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(400, 40 * (attempt + 1))));
+      }
+    }
+    return { ok: false, changed: false, reason: lastReason };
+  }).finally(() => {
+    if (atomicMutationTails.get(key) === tail) atomicMutationTails.delete(key);
+  });
+
+  tail = task.then(() => undefined, () => undefined);
+  atomicMutationTails.set(key, tail);
+  return task;
 }
 
 export async function hydrateGenericRecord(key: string, force = false): Promise<Snapshot> {

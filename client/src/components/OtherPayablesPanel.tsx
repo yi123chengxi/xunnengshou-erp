@@ -175,10 +175,10 @@ const OtherPayablesPanel: React.FC = () => {
   [bankAccounts]);
 
   // 应付款收款/付款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
-  const writePayLink = (opts: {
+  const writePayLink = async (opts: {
     bookKey: string; sourceKey: string; type: 'in' | 'out'; amount: number;
     accountName: string; accountKey?: string; counterparty: string; remarkPlain: string;
-  }) => {
+  }): Promise<boolean> => {
     try {
       // key 优先：同户名多账户时 find-first 会落到另一个账户
       const bankAcc = findBankAccountByKey(bankAccounts, opts.accountKey)
@@ -196,14 +196,19 @@ const OtherPayablesPanel: React.FC = () => {
           date: today,
           bookkeeper: person, cashier: person,
         });
-        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey);
-        return;
+        const ok = await pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey, opts.sourceKey);
+        if (!ok) message.error('银行明细写入未确认，本次登记未保存');
+        return ok;
       }
       const bkKey = `daily_bookkeeping_${owner}`;
       const books: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
       const voucherNo = genBookVoucherNo(books, today);
       const txRemark = `${opts.remarkPlain}（凭证${voucherNo}）`;
-      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey);
+      const bankOk = await pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey, opts.sourceKey);
+      if (!bankOk) {
+        message.error('银行明细写入未确认，本次登记未保存');
+        return false;
+      }
       const rec: any = {
         key: opts.bookKey,
         voucherNo,
@@ -230,7 +235,12 @@ const OtherPayablesPanel: React.FC = () => {
         createdAt: new Date().toISOString(),
       };
       safeSetItem(bkKey, JSON.stringify([rec, ...books]));
-    } catch (err) { console.error('其他应付款联动写入失败', err); }
+      return true;
+    } catch (err) {
+      console.error('其他应付款联动写入失败', err);
+      message.error('其他应付款联动写入失败，本次登记未保存');
+      return false;
+    }
   };
 
   const save = (list: PayableRec[]) => {
@@ -271,11 +281,10 @@ const OtherPayablesPanel: React.FC = () => {
           remark: values.remark || '',
           createdAt: now,
         };
-        const commit = () => {
-          save([rec, ...records]);
+        const commit = async () => {
           if (rec.bankAccount || rec.bankAccountKey) {
             // 联动：所选银行账户写收款明细 + 自动记账
-            writePayLink({
+            const ok = await writePayLink({
               bookKey: `bk-opay-${rec.key}`,
               sourceKey: `opay-${rec.key}`,
               type: 'in',
@@ -285,7 +294,9 @@ const OtherPayablesPanel: React.FC = () => {
               counterparty: rec.counterparty,
               remarkPlain: `其他应付款-${rec.category}-${rec.counterparty}`,
             });
+            if (!ok) return;
           }
+          save([rec, ...records]);
           message.success('其他应付款已登记');
           setModalVisible(false);
         };
@@ -297,7 +308,7 @@ const OtherPayablesPanel: React.FC = () => {
             okText: '继续保存', cancelText: '去选择', onOk: commit,
           });
         } else {
-          commit();
+          await commit();
         }
         return;
       }
@@ -332,17 +343,9 @@ const OtherPayablesPanel: React.FC = () => {
         operator: getDisplayName(),
         createdAt: new Date().toLocaleString('zh-CN'),
       };
-      save(records.map(r => r.key === payTarget.key ? {
-        ...r,
-        paidAmount: Math.round(((Number(r.paidAmount) || 0) + amt) * 100) / 100,
-        paidDate: payDate,
-        payImage: payImage || r.payImage,
-        payRecords: [...(r.payRecords || []), inst],
-        remark: values.remark ? `${r.remark ? r.remark + '；' : ''}${payDate} 付款 ¥${amt.toFixed(2)}${values.remark ? '（' + values.remark + '）' : ''}` : r.remark,
-      } : r));
       // 选择了付款银行账户时联动：银行付出明细 + 自动记账
       if (bankName || bankKey) {
-        writePayLink({
+        const bankOk = await writePayLink({
           bookKey: `bk-opayp-${payTarget.key}-${evtTs}`,
           sourceKey: `opay-pay-${payTarget.key}-${evtTs}`,
           type: 'out',
@@ -352,7 +355,16 @@ const OtherPayablesPanel: React.FC = () => {
           counterparty: payTarget.counterparty,
           remarkPlain: `其他应付款付款-${payTarget.counterparty}`,
         });
+        if (!bankOk) return;
       }
+      save(records.map(r => r.key === payTarget.key ? {
+        ...r,
+        paidAmount: Math.round(((Number(r.paidAmount) || 0) + amt) * 100) / 100,
+        paidDate: payDate,
+        payImage: payImage || r.payImage,
+        payRecords: [...(r.payRecords || []), inst],
+        remark: values.remark ? `${r.remark ? r.remark + '；' : ''}${payDate} 付款 ¥${amt.toFixed(2)}${values.remark ? '（' + values.remark + '）' : ''}` : r.remark,
+      } : r));
       message.success(`已登记付款 ¥${amt.toFixed(2)}`);
       setPayTarget(null);
     } catch { /* validation failed */ }

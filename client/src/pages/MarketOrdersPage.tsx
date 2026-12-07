@@ -148,6 +148,7 @@ const MarketOrdersPage: React.FC = () => {
   const [addDistrict, setAddDistrict] = useState('');
   const [addAddressDetail, setAddAddressDetail] = useState('');
   const [addSelectedBank, setAddSelectedBank] = useState('');
+  const [addSelectedBankKey, setAddSelectedBankKey] = useState('');
   const [addPayScreenshots, setAddPayScreenshots] = useState<string[]>([]);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   // 供应商收款信息（银行转账时显示）
@@ -693,7 +694,7 @@ const MarketOrdersPage: React.FC = () => {
         if (isInstallmentOrder(po) && Array.isArray(po.payRecords)) {
           const ownerP = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || username) : username;
           po.payRecords.forEach((rec: any) => {
-            if (rec?.side === 'supplier' && rec.status !== 'pending_confirm') postInstallmentEffects({ owner: ownerP, side: 'purchaser', orderId: po.id, record: rec, counterparty: po.supplierCompany || '' });
+            if (rec?.side === 'supplier' && rec.status !== 'pending_confirm') void postInstallmentEffects({ owner: ownerP, side: 'purchaser', orderId: po.id, record: rec, counterparty: po.supplierCompany || '' });
           });
         }
         if (!so) return;
@@ -870,7 +871,12 @@ const MarketOrdersPage: React.FC = () => {
     setAddProvince(r.province || ''); setAddCity(r.city || ''); setAddDistrict(r.district || '');
     setAddAddressDetail(r.addressDetail || '');
     setAddPayScreenshots(r.payScreenshots || []);
+    const matchedBank = bankAccounts.find((b: any) =>
+      (r.selectedBankKey && String(b.key || '') === String(r.selectedBankKey))
+      || (!r.selectedBankKey && String(b.name || b.shortName || '') === String(r.selectedBank || '')),
+    );
     setAddSelectedBank(r.selectedBank || '');
+    setAddSelectedBankKey(matchedBank ? String(matchedBank.key || '') : '');
     setAddVisible(true);
   };
 
@@ -903,6 +909,7 @@ const MarketOrdersPage: React.FC = () => {
         address: [addProvince, addCity, addDistrict, addAddressDetail].filter(Boolean).join(' '),
         payScreenshots: addPayScreenshots,
         selectedBank: addSelectedBank,
+        selectedBankKey: addSelectedBankKey,
       };
       const withLog = (rec: any) => {
         const logs: any[] = (() => { try { return JSON.parse(rec.orderLog || '[]'); } catch { return []; } })();
@@ -962,6 +969,7 @@ const MarketOrdersPage: React.FC = () => {
       address: [addProvince, addCity, addDistrict, addAddressDetail].filter(Boolean).join(' '),
       payScreenshots: addPayScreenshots,
       selectedBank: addSelectedBank,
+      selectedBankKey: addSelectedBankKey,
       payAccount: payAccountText,
       payChannel: addPayMethod === '银行转账' ? addPayChannel : undefined,
       orderSource: '手动新增',
@@ -997,6 +1005,7 @@ const MarketOrdersPage: React.FC = () => {
     setAddDistrict(companyInfo.district);
     setAddAddressDetail(companyInfo.addressDetail);
     setAddSelectedBank('');
+    setAddSelectedBankKey('');
     setAddPayScreenshots([]);
     setAddSupplierPayBankInfo('');
     setAddSupplierPayQrImage('');
@@ -1247,11 +1256,15 @@ const MarketOrdersPage: React.FC = () => {
     const amt = Math.round((Number(payRegAmount) || 0) * 100) / 100 || suggest;
     if (amt <= 0) { message.warning('请输入本期付款金额'); return; }
     if (amt > remain + 0.001) { message.warning(`本期付款金额不能超过剩余欠款 ¥${remain.toFixed(2)}`); return; }
+    const payRegBankAcc = bankAccounts.find((b: any) => String(b.key || '') === payRegBank)
+      || bankAccounts.find((b: any) => String(b.name || b.shortName || '') === payRegBank);
+    if (!payRegBankAcc) { message.error('所选付款银行账户不存在，请重新选择'); return; }
     const rec: PayRecord = {
       key: `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       time: new Date().toLocaleString('zh-CN'),
       amount: amt,
-      account: payRegBank,
+      account: payRegBankAcc.name || payRegBankAcc.shortName || payRegBank,
+      accountKey: String(payRegBankAcc.key || ''),
       screenshot: payRegShot,
       operator: username,
       side: 'purchaser',
@@ -1269,7 +1282,7 @@ const MarketOrdersPage: React.FC = () => {
     const json = JSON.stringify(updated);
     safeSetItem(PUSHED_KEY, json);
     try { saveDataset(PUSHED_KEY, json); } catch { /* ignore */ }
-    postInstallmentEffects({ owner, side: 'purchaser', orderId: payRegTarget.id, record: rec, counterparty: payRegTarget.supplierCompany || '' });
+    void postInstallmentEffects({ owner, side: 'purchaser', orderId: payRegTarget.id, record: rec, counterparty: payRegTarget.supplierCompany || '' });
     setPayRegTarget(null);
     reload();
     message.success(`已登记本期付款 ¥${amt.toFixed(2)}（累计 ¥${newPaid.toFixed(2)}/总额 ¥${total.toFixed(2)}）`);
@@ -1494,10 +1507,14 @@ const MarketOrdersPage: React.FC = () => {
               <div style={{ marginTop: 12 }}>
                 <div style={{ marginBottom: 12 }}>
                   <Text strong style={{ display: 'block', marginBottom: 6 }}>付款银行：</Text>
-                  <Select style={{ width: 400 }} placeholder="请选择付款银行" value={addSelectedBank || undefined}
+                  <Select style={{ width: 400 }} placeholder="请选择付款银行" value={addSelectedBankKey || undefined}
                     showSearch filterOption={filterBankAccountOption}
-                    options={buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || ''))}
-                    onChange={v => setAddSelectedBank(v)} />
+                    options={buildBankAccountOptions(bankAccounts, bank => String(bank.key || bank.id || ''))}
+                    onChange={v => {
+                      const bank = bankAccounts.find((b: any) => String(b.key || b.id || '') === v);
+                      setAddSelectedBankKey(v);
+                      setAddSelectedBank(String(bank?.name || bank?.shortName || ''));
+                    }} />
                 </div>
                 <div>
                   <Text strong style={{ display: 'block', marginBottom: 6 }}>付款截图：</Text>
@@ -1702,7 +1719,7 @@ const MarketOrdersPage: React.FC = () => {
               <Text style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>付款银行账户：</Text>
               <Select style={{ width: '100%' }} showSearch allowClear placeholder="选择付款银行账户" value={payRegBank || undefined}
                 filterOption={filterBankAccountOption}
-                options={buildBankAccountOptions(bankAccounts, bank => String(bank.name || bank.shortName || ''))}
+                options={buildBankAccountOptions(bankAccounts, bank => String(bank.key || bank.id || ''))}
                 onChange={v => setPayRegBank(v || '')} />
             </div>
             <div>

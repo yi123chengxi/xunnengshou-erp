@@ -18,7 +18,7 @@ import {
   BrandRecord, AUTH_STATUS_OPTS, DEPOSIT_TO_OPTS, SHOP_TYPE_OPTS,
 } from '../utils/brandAuth';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
-import { isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
+import { isAccountingMode, pushBankTransaction, writeAutoEntries } from '../utils/accountingBridge';
 import { OwnBrandEditor, type OwnBrand } from './OwnBrandPage';
 import dayjs from 'dayjs';
 
@@ -83,12 +83,21 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   // 保证金退回图片弹窗
   const [depositReturnTarget, setDepositReturnTarget] = useState<BrandRecord | null>(null);
   const [depositReturnImages, setDepositReturnImages] = useState<string[]>([]);
+  const [depositReturnBankKey, setDepositReturnBankKey] = useState('');
+  const [brandBankAccounts, setBrandBankAccounts] = useState<any[]>([]);
   // 已申请状态弹窗（点击单元格打开：显示金额 + 上传图片 + 已退回按钮）
   const [depositAppliedModal, setDepositAppliedModal] = useState<BrandRecord | null>(null);
   const [depositAppliedImages, setDepositAppliedImages] = useState<string[]>([]);
   const [depositAppliedRemark, setDepositAppliedRemark] = useState('');
   // 保证金信息查看弹窗（已退回/已到账/待确认状态点击查看）
   const [depositViewModal, setDepositViewModal] = useState<BrandRecord | null>(null);
+
+  useEffect(() => {
+    try {
+      const list = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
+      setBrandBankAccounts(Array.isArray(list) ? list : []);
+    } catch { setBrandBankAccounts([]); }
+  }, [owner]);
 
   // 品牌台账（授权品牌页独立，与自有品牌台账数据隔离）
   const authLedgerKey = `brandauth_auth_brandledger_${owner}`;
@@ -251,16 +260,36 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   };
 
   // 公司内部店铺代付收回：核销其他应收款台账 + 记账（简易：收入分类其他应收款；会计：借银行存款 贷其他应收款），幂等
-  const settleInnerReceivable = (r: BrandRecord, bankName: string) => {
+  const settleInnerReceivable = async (r: BrandRecord, bank: any): Promise<boolean> => {
     const ownerNow = getDataOwner();
     const amt = Number(r.deposit) || 0;
     const today = dayjs().format('YYYY-MM-DD');
+    const bankName = String(bank?.name || bank?.shortName || '');
+    const bankKey = String(bank?.key || '');
+    const bankOk = await pushBankTransaction(
+      ownerNow,
+      bankName,
+      'in',
+      amt,
+      `公司内部店铺品牌保证金退回 — ${r.brandName || r.companyName || ''}`,
+      getDisplayName(),
+      undefined,
+      bankKey,
+      `brand-inner-deposit-return:${r.key}`,
+    );
+    if (!bankOk) return false;
     try {
       const orKey = `other_receivables_${ownerNow}`;
       const orList: any[] = JSON.parse(localStorage.getItem(orKey) || '[]');
       const idx = orList.findIndex((x: any) => x.key === `deposit-pay-${r.key}`);
       if (idx >= 0 && (Number(orList[idx].receivedAmount) || 0) < (Number(orList[idx].amount) || 0)) {
-        orList[idx] = { ...orList[idx], receivedAmount: Number(orList[idx].amount) || 0, receivedDate: today, bankAccount: bankName || orList[idx].bankAccount || '' };
+        orList[idx] = {
+          ...orList[idx],
+          receivedAmount: Number(orList[idx].amount) || 0,
+          receivedDate: today,
+          bankAccount: bankName || orList[idx].bankAccount || '',
+          bankAccountKey: bankKey || orList[idx].bankAccountKey || '',
+        };
         localStorage.setItem(orKey, JSON.stringify(orList));
       }
     } catch { /* ignore */ }
@@ -283,7 +312,9 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
             key: bookKey, voucherNo: `${prefix}-${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`,
             bookDate: today, bookType: '收入', category: '其他应收款', amount: amt,
             counterparty: r.brandName || r.companyName || '', remark: `公司内部店铺品牌保证金退回 — ${r.brandName || r.companyName || ''}`,
-            person: getDisplayName(), recvAccount: bankName || '', recvBank: '', payAccount: '', payBank: '', image: '',
+            person: getDisplayName(), recvAccount: bankName || '', recvAccountKey: bankKey,
+            recvBank: bank?.bankName || '', payAccount: '', payBank: '', image: '',
+            bankTxnSourceKey: `brand-inner-deposit-return:${r.key}`,
             isPersonalAdvance: false, isReturn: false, advanceRecvAccount: '', linkedReimbursementKey: '',
             createdAt: new Date().toISOString(),
           });
@@ -291,6 +322,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         }
       } catch { /* ignore */ }
     }
+    return true;
   };
 
   // 无状态记录手动登记入口：我方收流程创建收款确认单并置待确认
@@ -342,18 +374,28 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
 
   const handleDepositReturn = (r: BrandRecord) => {
+    try {
+      const list = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
+      setBrandBankAccounts(Array.isArray(list) ? list : []);
+    } catch { setBrandBankAccounts([]); }
     setDepositReturnTarget(r);
     setDepositReturnImages(r.depositReturnImages || []);
+    setDepositReturnBankKey('');
   };
-  const confirmDepositReturn = () => {
+  const confirmDepositReturn = async () => {
     if (!depositReturnTarget) return;
     const r = depositReturnTarget;
+    if (isInnerPayFlow(r)) {
+      const bank = brandBankAccounts.find((item: any) => String(item.key || '') === depositReturnBankKey);
+      if (!bank) { message.warning('请选择本方收款银行账户'); return; }
+      const bankOk = await settleInnerReceivable(r, bank);
+      if (!bankOk) { message.error('银行明细写入未确认，本次退回未完成'); return; }
+    }
     const list = records.map(x => x.key === r.key
       ? { ...x, depositStatus: 'returned' as const, depositReturnImages } : x);
     save(list);
-    // 公司内部店铺代付收回：核销其他应收款台账并记账（简易/会计账薄均联动）
-    if (isInnerPayFlow(r)) settleInnerReceivable(r, '');
     setDepositReturnTarget(null);
+    setDepositReturnBankKey('');
     message.success('保证金已标记为已退回');
   };
 
@@ -671,6 +713,25 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       {/* 保证金退回图片上传弹窗 */}
       <Modal title="保证金退回 — 上传凭证" open={!!depositReturnTarget} onOk={confirmDepositReturn}
         onCancel={() => setDepositReturnTarget(null)} okText="确认退回" cancelText="取消" width={520} destroyOnClose>
+        {depositReturnTarget && isInnerPayFlow(depositReturnTarget) && (
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>
+              本方收款银行账户 <span style={{ color: '#ff4d4f' }}>*</span>
+            </div>
+            <Select
+              style={{ width: '100%' }}
+              showSearch
+              value={depositReturnBankKey || undefined}
+              placeholder="选择保证金退回入账的本方银行账户"
+              onChange={value => setDepositReturnBankKey(value)}
+              filterOption={(input, option) => String(option?.label || '').toLowerCase().includes(input.toLowerCase())}
+              options={brandBankAccounts.map((item: any) => ({
+                value: String(item.key || ''),
+                label: [item.name || item.shortName, item.bankName, String(item.bankAccountNo || '').slice(-4)].filter(Boolean).join(' / '),
+              }))}
+            />
+          </div>
+        )}
         <div tabIndex={0} onPaste={handlePasteImage}
           style={{ border: '1px dashed #d9d9d9', borderRadius: 8, padding: 16, minHeight: 120, outline: 'none', cursor: 'pointer', background: '#fafafa' }}>
           <div style={{ marginBottom: 8, color: '#888', fontSize: 12 }}>点击「粘贴」或 Ctrl+V 粘贴截图，也可点击下方按钮上传文件（最多5张）</div>

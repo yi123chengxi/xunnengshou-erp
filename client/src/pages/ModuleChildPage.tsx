@@ -159,7 +159,10 @@ import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState, isOrderDerived,
 } from '../utils/reconState';
-import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
+import {
+  isAccountingMode, pushBankTransaction, voidBankTransactions,
+  writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption,
+} from '../utils/accountingBridge';
 import { isInstallmentOrder, depositAmountOf, sumPayRecords, mergePayRecords, payProgressText, postInstallmentEffects, postShipRevenueEntry, installmentStatusOf } from '../utils/receiptWrite';
 import type { PayRecord } from '../utils/receiptWrite';
 import { compressImageFile, recompressDataUrl, OVERSIZE_DATAURL_CHARS } from '../utils/imageCompress';
@@ -207,6 +210,37 @@ const PrBomImgCell = ({ k }: { k: string }) => {
     ? <img src={src} alt="" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }} />
     : <div style={{ width: 32, height: 32, background: '#fafafa', border: '1px dashed #d9d9d9', borderRadius: 4 }} />;
 };
+
+/**
+ * 商品页筛选输入框的独立草稿组件。
+ * 输入时不更新父页面 state，点击“查询”或回车时父页面再读取一次草稿值。
+ */
+const DraftFilterInput = React.memo(({
+  initialValue,
+  onDraftChange,
+  onPressEnter,
+  ...inputProps
+}: {
+  initialValue?: any;
+  onDraftChange: (value: string) => void;
+  onPressEnter?: () => void;
+  [key: string]: any;
+}) => {
+  const [value, setValue] = useState(String(initialValue ?? ''));
+  return (
+    <Input
+      {...inputProps}
+      value={value}
+      onChange={event => {
+        const next = event.target.value;
+        setValue(next);
+        onDraftChange(next);
+      }}
+      onPressEnter={onPressEnter}
+    />
+  );
+});
+
 // 加工订单图片单元格：按商品编码查找产品key，再从 IndexedDB 懒加载图片
 const PrPoImgCell = ({ productCode, owner }: { productCode: string; owner: string }) => {
   const [src, setSrc] = useState('');
@@ -979,6 +1013,23 @@ const BANK_ACCOUNT_SORTABLE_FIELDS = new Set([
   'name', 'shortName', 'bankName', 'branchName', 'bankAccountNo', 'accountType', 'balance', 'status', 'openDate', 'person',
 ]);
 
+/**
+ * 从表格数据源里取回用户勾选的行。
+ *
+ * 主表没有声明 rowKey，antd 默认用 record.key；缺 key 的历史行/导入行会被退回成
+ * record.id（极端情况下是行下标），因此只用一个字段比对会漏行。这里把行身份的三个
+ * 口径（key / id / productIdentity）都参与匹配，保证“勾了哪几行就处理哪几行”。
+ */
+function pickSelectedRows(rows: any[], selectedKeys: React.Key[]): any[] {
+  const picked = new Set((selectedKeys || []).map(key => String(key)).filter(Boolean));
+  if (picked.size === 0) return [];
+  return (rows || []).filter((row: any) => [
+    String(row?.key ?? ''),
+    String(row?.id ?? ''),
+    productIdentity(row),
+  ].some(id => id && picked.has(id)));
+}
+
 const ModuleChildPage: React.FC = () => {
   const { wrapColumns: wrapBankDetailCols } = useResizableColumns<any>('colWidths_bankDetail');
   // 银行流水表格：列宽拖拽自由调整（持久化）
@@ -1016,6 +1067,9 @@ const ModuleChildPage: React.FC = () => {
   const [orderReservedVisible, setOrderReservedVisible] = useState(false);
   // 动态筛选器值（用于产品列表页面的配置化筛选）
   const [dynamicFilterValues, setDynamicFilterValues] = useState<Record<string, any>>({});
+  // 商品页文本筛选草稿：保存在 ref 中，输入时不触发父页面和整表重渲染
+  const productFilterDraftRef = useRef<Record<string, string>>({});
+  const [productFilterDraftEpoch, setProductFilterDraftEpoch] = useState(0);
   // 银行账户开户银行筛选
   const [bankNameFilter, setBankNameFilter] = useState<string>('');
   // 银行账户分字段搜索及余额区间（点击查询后生效）
@@ -6421,6 +6475,8 @@ const ModuleChildPage: React.FC = () => {
     setStatusFilter('');
     setDateRange(null);
     setDynamicFilterValues({});
+    productFilterDraftRef.current = {};
+    setProductFilterDraftEpoch(epoch => epoch + 1);
     setAppliedSearchText('');
     setAppliedStatusFilter('');
     setAppliedDynamicFilters({});
@@ -7986,7 +8042,7 @@ const ModuleChildPage: React.FC = () => {
           if (!isInstallmentOrder(r) || !Array.isArray(r.payRecords)) return;
           r.payRecords.forEach((rec: any) => {
             if (rec?.side === 'purchaser' && rec.status !== 'pending_confirm') {
-              postInstallmentEffects({ owner: getDataOwner(), side: 'supplier', orderId: r.id, record: rec, counterparty: r.customerName || '', customerId: r.customerId || '' });
+              void postInstallmentEffects({ owner: getDataOwner(), side: 'supplier', orderId: r.id, record: rec, counterparty: r.customerName || '', customerId: r.customerId || '' });
             }
           });
           if (r.orderStatus === '已发货' || r.orderStatus === '已完成') {
@@ -8215,6 +8271,7 @@ const ModuleChildPage: React.FC = () => {
       time: new Date().toLocaleString('zh-CN'),
       amount: amt,
       account: payAccountSel.name,
+      accountKey: payAccountSel.key,
       screenshot: editForm.getFieldValue('payScreenshot') || '',
       operator: localStorage.getItem('username') || '',
       side: 'supplier',
@@ -8297,15 +8354,11 @@ const ModuleChildPage: React.FC = () => {
     message.success(`${reconcileTarget.name} ${monthStr} 对账完成：共 ${txnCount} 笔交易，收入 ¥${totalIn.toFixed(2)}，支出 ¥${totalOut.toFixed(2)}`);
   }, [reconcileTarget, reconcileMonth, reconcileResults, reconcileKey, normalizeBankTxns]);
 
-  const recordBankTransFromAudit = useCallback((orderId: string, isSecondAudit?: boolean) => {
+  const recordBankTransFromAudit = useCallback(async (orderId: string, isSecondAudit?: boolean) => {
     const owner = getDataOwner();
     const order = readOrderFromStorage(orderId);
-    if (!order) return;
-    const bankKey = `pageData_finance_bank-account_${owner}`;
+    if (!order) return false;
     try {
-      const saved = localStorage.getItem(bankKey);
-      const accounts = saved ? JSON.parse(saved) : [];
-      if (!Array.isArray(accounts) || accounts.length === 0) return;
       let amount: number;
       let remarkSuffix: string;
       if (isSecondAudit) {
@@ -8318,63 +8371,35 @@ const ModuleChildPage: React.FC = () => {
         amount = Number(order.paidAmount) || Number(order.productAmount) || 0;
         remarkSuffix = '';
       }
-      if (amount <= 0) return;
-      // 按订单收款账户名称匹配账户，未匹配则记入第一个正常账户
-      const acc = accounts.find((a: any) => a.name && order.payAccount && a.name === order.payAccount)
-        || accounts.find((a: any) => a.status === '正常') || accounts[0];
-      if (!acc) return;
-      const txns = Array.isArray(acc.transactions) ? acc.transactions : [];
-      const prevBalance = Number(acc.balance) || 0;
-      txns.push({
-        key: `txn-${Date.now()}`,
-        time: new Date().toLocaleString('zh-CN'),
-        type: 'in',
+      if (amount <= 0) return false;
+      const accountName = String(order.payAccount || order.recvAccount || '');
+      const accountKey = String(order.payAccountKey || order.recvAccountKey || '');
+      if (!accountName && !accountKey) {
+        message.warning(`订单 ${order.id} 未指定收款银行账户，银行明细未写入`);
+        return false;
+      }
+      const ok = await pushBankTransaction(
+        owner,
+        accountName,
+        'in',
         amount,
-        balanceAfter: prevBalance + amount,
-        counterparty: order.receiverName || order.customerName || '',
-        orderNo: order.id,
-        orderId: order.id,
-        person: localStorage.getItem('username') || 'admin',
-        remark: `财审通过自动记录 — 订单${order.id}${remarkSuffix}`,
-      });
-      acc.transactions = txns;
-      acc.balance = prevBalance + amount;
-      const json = JSON.stringify(accounts);
-      safeSetItem(bankKey, json);
-      saveDataset(bankKey, json);
-      safeSetItem(`${bankKey}_ts`, String(Date.now()));
-      // 直接写盘绕过了本页通用持久化 effect，必须自带即时上传（带重试），
-      // 否则只靠 safeSetItem 钩子的 800ms 防抖，窗口内刷新会被服务端旧副本覆盖导致明细丢失
-      uploadDatasetWithRetry(bankKey, json);
-    } catch { /* ignore */ }
+        `财审通过自动记录 — 订单${order.id}${remarkSuffix}`,
+        localStorage.getItem('username') || 'admin',
+        new Date().toLocaleString('zh-CN'),
+        accountKey,
+        `order-audit:${order.id}:${isSecondAudit ? 'second' : 'first'}`,
+      );
+      if (!ok) message.error(`订单 ${order.id} 银行明细写入未确认`);
+      return ok;
+    } catch {
+      message.error(`订单 ${order.id} 银行明细写入失败`);
+      return false;
+    }
   }, [getDataOwner, readOrderFromStorage]);
 
-  const removeBankTransByOrder = useCallback((orderId: string) => {
+  const removeBankTransByOrder = useCallback(async (orderId: string) => {
     const owner = getDataOwner();
-    const bankKey = `pageData_finance_bank-account_${owner}`;
-    try {
-      const saved = localStorage.getItem(bankKey);
-      if (!saved) return;
-      const accounts = JSON.parse(saved);
-      if (!Array.isArray(accounts)) return;
-      let changed = false;
-      accounts.forEach((acc: any) => {
-        if (!Array.isArray(acc.transactions)) return;
-        const removed = acc.transactions.filter((t: any) => t.orderNo === orderId);
-        if (removed.length === 0) return;
-        acc.transactions = acc.transactions.filter((t: any) => t.orderNo !== orderId);
-        acc.balance = (Number(acc.balance) || 0) - removed.reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
-        changed = true;
-      });
-      if (changed) {
-        const json = JSON.stringify(accounts);
-        safeSetItem(bankKey, json);
-        saveDataset(bankKey, json);
-        safeSetItem(`${bankKey}_ts`, String(Date.now()));
-        // 同上：冲红撤销明细也立即上传，不依赖防抖
-        uploadDatasetWithRetry(bankKey, json);
-      }
-    } catch { /* ignore */ }
+    await voidBankTransactions(owner, { orderNo: orderId });
   }, [getDataOwner]);
 
   // 出库单号：公司注册单号前缀-YYMMDD+序号（如 6668-2610081），序号从1开始向上递增、不补零
@@ -8562,7 +8587,7 @@ const ModuleChildPage: React.FC = () => {
       } catch { /* ignore */ }
       setDataSource(prev => prev.filter(r => !keys.has(r.key)));
       // 财审驳回：移除该订单此前自动记录的银行收入明细
-      targets.forEach((t: any) => removeBankTransByOrder(t.orderId || t.id));
+      targets.forEach((t: any) => { void removeBankTransByOrder(t.orderId || t.id); });
       setSelectedRowKeys([]);
       message.success(targets.length > 1 ? `已驳回 ${targets.length} 条审核单` : `已驳回审核单 ${targets[0].id}`);
     } else if (rejectTarget.type === 'picking') {
@@ -9556,7 +9581,7 @@ const ModuleChildPage: React.FC = () => {
         }
       } catch { /* ignore */ }
       // 财审通过：在收款银行账户自动记录一笔收入明细（分段付款订单跳过：银行明细由分期登记承担）
-      if (!isInstallmentOrder(readOrderFromStorage(orderId))) recordBankTransFromAudit(orderId, isSecondAudit);
+      if (!isInstallmentOrder(readOrderFromStorage(orderId))) void recordBankTransFromAudit(orderId, isSecondAudit);
       appendOrderLog(orderId, '财务审核', isSecondAudit ? '第二次审核通过，已流转至生产订单' : '审核通过，已流转至生产订单');
     } else {
       // 手工单审核通过 → 流转打单拣货（派生视图：拣货字段写入订单）
@@ -9583,7 +9608,7 @@ const ModuleChildPage: React.FC = () => {
         }
       } catch { /* ignore */ }
       // 财审通过：在收款银行账户自动记录一笔收入明细（分段付款订单跳过：银行明细由分期登记承担）
-      if (!isInstallmentOrder(readOrderFromStorage(orderId))) recordBankTransFromAudit(orderId, isSecondAudit);
+      if (!isInstallmentOrder(readOrderFromStorage(orderId))) void recordBankTransFromAudit(orderId, isSecondAudit);
       appendOrderLog(orderId, '财务审核', isSecondAudit ? '第二次审核通过，安排打单拣货' : '审核通过，安排打单拣货');
     }
     // 收入金额口径与财审金额展示一致：首次=已付金额；第二次=货品总额−第一次财审金额
@@ -9616,14 +9641,20 @@ const ModuleChildPage: React.FC = () => {
         const today = new Date().toISOString().slice(0, 10);
         const prefix = `PZ-${today.replace(/-/g, '')}`;
         const voucherNo = `${prefix}-${String(cleaned.filter((x: any) => (x.voucherNo || '').startsWith(prefix)).length + 1).padStart(3, '0')}`;
-        // 收款账户：优先订单付款账户（财审勾选/修改的账户），缺失回退第一个银行账户
+        // 收款账户：只使用订单财审明确选择的账户，禁止回退到列表第一个账户。
         let recvName = String(record.payAccount || '');
         let recvBank = '';
+        let recvKey = String(record.payAccountKey || '');
         try {
           const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-          const hit = bas.find((b: any) => (b.name || b.accountName || '') === recvName);
-          if (hit) recvBank = hit.bankName || '';
-          if (!recvName && bas.length > 0) { recvName = bas[0].name || bas[0].accountName || ''; recvBank = bas[0].bankName || ''; }
+          const hit = recvKey
+            ? bas.find((b: any) => String(b.key || b.id || '') === recvKey)
+            : bas.find((b: any) => (b.name || b.accountName || '') === recvName);
+          if (hit) {
+            recvKey = String(hit.key || hit.id || '');
+            recvName = hit.name || hit.accountName || recvName;
+            recvBank = hit.bankName || '';
+          }
         } catch { /* ignore */ }
         cleaned.unshift({
           key: `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -9636,7 +9667,9 @@ const ModuleChildPage: React.FC = () => {
           remark: `财务审核通过 ${orderId || ''} 收入登记`,
           person: getCurrentUserDisplayName(),
           recvAccount: recvName,
+          recvAccountKey: recvKey,
           recvBank,
+          bankTxnSourceKey: `order-audit:${orderId}:${isSecondAudit ? 'second' : 'first'}`,
           image: record.payScreenshot || '',
           auditor: getCurrentUserDisplayName(),
           autoSourceKey: srcKey,
@@ -9656,6 +9689,8 @@ const ModuleChildPage: React.FC = () => {
     setStatusFilter('');
     setDateRange(null);
     setDynamicFilterValues({});
+    productFilterDraftRef.current = {};
+    setProductFilterDraftEpoch(epoch => epoch + 1);
     setBankNameFilter('');
     setBankAccountSearch(BANK_ACCOUNT_SEARCH_EMPTY);
     setAppliedSearchText('');
@@ -9680,6 +9715,9 @@ const ModuleChildPage: React.FC = () => {
 
   // 查询（自动刷新表单数据 + 应用筛选条件）
   const handleSearch = useCallback(() => {
+    const effectiveDynamicFilterValues = isProductList
+      ? { ...dynamicFilterValues, ...productFilterDraftRef.current }
+      : dynamicFilterValues;
     // 刷新数据：从 localStorage 重新读取最新数据，确保查询时拿到最新状态；再异步拉服务端二次重载（跨端新增数据立即可见）
     const reloadFromStorage = async (): Promise<void> => {
       // 必须取 LS 缓存与 IndexedDB 主存较新者：配额压力下（启动主动清理/缓存预算淘汰）
@@ -9702,7 +9740,7 @@ const ModuleChildPage: React.FC = () => {
     };
     setAppliedSearchText(searchText);
     setAppliedStatusFilter(statusFilter);
-    setAppliedDynamicFilters({ ...dynamicFilterValues });
+    setAppliedDynamicFilters({ ...effectiveDynamicFilterValues });
     setAppliedBankNameFilter(bankNameFilter);
     setAppliedBankAccountSearch({ ...bankAccountSearch });
     setAppliedBillProductCodes([...billProductCodes]);
@@ -9743,7 +9781,7 @@ const ModuleChildPage: React.FC = () => {
       if (serverSyncFailed) message.warning('已显示本机最新数据，服务器同步尚未完成', 5);
       else message.success('查询完成');
     })();
-  }, [searchText, statusFilter, dynamicFilterValues, bankNameFilter, bankAccountSearch, billProductCodes, billStyleCodes, orderPickCodes, orderPickStyles, orderAddr, jgSearch, sharedDataKey, moduleKey, childKey, buildBillDetailRows, unionMissingFromServer]);
+  }, [searchText, statusFilter, dynamicFilterValues, bankNameFilter, bankAccountSearch, billProductCodes, billStyleCodes, orderPickCodes, orderPickStyles, orderAddr, jgSearch, sharedDataKey, moduleKey, childKey, isProductList, buildBillDetailRows, unionMissingFromServer]);
 
   // 导出
   const handleExport = useCallback(() => {
@@ -10839,14 +10877,19 @@ const ModuleChildPage: React.FC = () => {
         return false;
       }
       const movedIds = new Set(result.accepted.map(productIdentity).filter(Boolean));
+      // 服务端记录表的主键口径是 key || productKey || id（business-record-store.recordKeyOf）。
+      // 少报 productKey 时，无 key 但有 productKey 的行会把墓碑写到一个不存在的键上：
+      // 服务端仍会回答“已删 N 条”，正式列表一条都没少（转回收站看起来成功、实际无变化的根因）。
       const removedIds = Array.from(new Set(rows.flatMap(row => [
         productIdentity(row),
-        String(row?.id || ''),
         String(row?.key || ''),
+        String(row?.productKey || ''),
+        String(row?.id || ''),
       ].filter(Boolean))));
       const deleted = await deleteBusinessRecordsExplicit('products', owner, removedIds);
       if (!deleted) {
-        message.warning('回收站备份已保存，但商品列表删除尚未确认；本次未从正式列表移除，请检查网络后重试', 8);
+        message.warning('回收站备份已保存，但商品列表删除未得到服务器确认（服务器拒绝或网络中断）；' +
+          '本次未从正式列表移除，请重新登录后重试', 8);
         return false;
       }
       declareShrink(sharedDataKey, removedIds);
@@ -11856,10 +11899,10 @@ const ModuleChildPage: React.FC = () => {
   const batchActionItems: MenuProps['items'] = [
     { key: 'export-selected', icon: <ExportOutlined />, label: '导出选中' },
     { key: 'print', icon: <PrinterOutlined />, label: '打印' },
+    // 商品页（含全部商品）只能转回收站；订单只能取消不能删除；其他页面保留原有批量删除语义。
     ...(isProductList ? [{ key: 'batch-image', icon: <PictureOutlined />, label: '批量修改图片' }] : []),
     ...(isProductFamily ? [{ key: 'batch-edit-attrs', icon: <EditOutlined />, label: '批量修改属性' }] : []),
-    // 商品族只能转回收站；订单只能取消不能删除；其他页面保留原有批量删除语义。
-    ...(isProductFamily ? [
+    ...(isProductList ? [
       { type: 'divider' as const },
       { key: 'batch-recycle', icon: <DeleteOutlined />, label: '批量转回收站', danger: true },
     ] : pageConfig?.title === '订单管理' ? [] : [
@@ -12171,7 +12214,10 @@ const ModuleChildPage: React.FC = () => {
       }
       case 'batch-recycle': {
         if (!fnOk('delete')) { message.warning('无删除权限'); return; }
-        const picked = dataSourceRef.current.filter((item: any) => selectedRowKeys.some((k: any) => String(k) === productIdentity(item)));
+        // 选中行匹配不能只靠 productIdentity：主表未声明 rowKey，antd 默认取 record.key，
+        // 历史/导入行缺 key 时 selectedRowKeys 里存的是 id，只比 productIdentity 会筛不出任何行
+        // （表现为明明勾了行却提示“请先勾选”，或只转走其中一部分）。
+        const picked = pickSelectedRows(dataSourceRef.current, selectedRowKeys);
         if (picked.length === 0) { message.warning('请先在表格中勾选需要转入回收站的记录'); return; }
         Modal.confirm({
           title: `确认将 ${picked.length} 条商品转入回收站`,
@@ -13814,7 +13860,9 @@ const handleBatchAttrsConfirm = () => {
                   { type: 'divider' as const },
                   {
                     key: 'recycle', icon: <DeleteOutlined />, danger: true, disabled: isViewOnly,
-                    label: isProductFamily ? '转回收站' : '删除',
+                    // 本分支已被 isProductList 包住：行内删除一律走回收站（handleDelete 同口径），
+                    // 文案不能再按 isProductFamily 区分，否则「全部商品」页写着“不可恢复”、实际却进了回收站
+                    label: '转回收站',
                   },
                 ],
                 onClick: ({ key }) => {
@@ -13822,11 +13870,9 @@ const handleBatchAttrsConfirm = () => {
                   else if (key === 'bom') handleOpenBomSubEditor(record);
                   else if (key === 'recycle') {
                     Modal.confirm({
-                      title: isProductFamily ? '确认转入回收站' : '确认删除',
-                      content: isProductFamily
-                        ? '正式商品列表将不再显示，可在“基础数据 → 回收站”恢复。'
-                        : '删除后不可恢复，确定要删除吗？',
-                      okText: isProductFamily ? '转入回收站' : '确定',
+                      title: '确认转入回收站',
+                      content: '正式商品列表将不再显示，可在“基础数据 → 回收站”恢复。',
+                      okText: '转入回收站',
                       cancelText: '取消',
                       okType: 'danger',
                       onOk: () => handleDelete(record),
@@ -15768,6 +15814,8 @@ const handleBatchAttrsConfirm = () => {
           onChange={key => {
             setActiveTabKey(key);
             setDynamicFilterValues({});
+            productFilterDraftRef.current = {};
+            setProductFilterDraftEpoch(epoch => epoch + 1);
             setSearchText('');
             setAppliedDynamicFilters({});
             setAppliedSearchText('');
@@ -16017,14 +16065,26 @@ const handleBatchAttrsConfirm = () => {
                       style={{ cursor: 'pointer' }}
                     />
                   ) : (
-                  <Input
-                    prefix={<SearchOutlined style={{ color: '#b0bec5' }} />}
-                    placeholder={f.placeholder || f.label}
-                    value={dynamicFilterValues[f.label] || ''}
-                    onChange={e => setDynamicFilterValues(prev => ({ ...prev, [f.label]: e.target.value }))}
-                    allowClear
-                    onPressEnter={handleSearch}
-                  />
+                  isProductList ? (
+                    <DraftFilterInput
+                      key={`${f.label}-${productFilterDraftEpoch}`}
+                      initialValue={dynamicFilterValues[f.label] || ''}
+                      prefix={<SearchOutlined style={{ color: '#b0bec5' }} />}
+                      placeholder={f.placeholder || f.label}
+                      onDraftChange={value => { productFilterDraftRef.current[f.label] = value; }}
+                      allowClear
+                      onPressEnter={handleSearch}
+                    />
+                  ) : (
+                    <Input
+                      prefix={<SearchOutlined style={{ color: '#b0bec5' }} />}
+                      placeholder={f.placeholder || f.label}
+                      value={dynamicFilterValues[f.label] || ''}
+                      onChange={e => setDynamicFilterValues(prev => ({ ...prev, [f.label]: e.target.value }))}
+                      allowClear
+                      onPressEnter={handleSearch}
+                    />
+                  )
                   )
                 ) : f.type === 'productCodePick' ? (
                   // 商品/款式编码：已选编码逗号分隔展示（超出输入框隐藏），单个可点 × 删除，点击空白处弹窗重选

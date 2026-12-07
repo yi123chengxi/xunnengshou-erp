@@ -12,6 +12,7 @@ import { getSessionOwner, getSessionUsername } from './dataOwner';
 import { saveDatasetAt, loadDataset, setMemProductList } from './dataStore';
 import { getOriginalSetItem } from './storageQuota';
 import { isKeyInPathScope } from './syncScope';
+import { pruneTombstoneIds } from './shrinkRegistry';
 
 export type BusinessRecordKind = 'products' | 'orders' | 'bills';
 
@@ -334,6 +335,12 @@ function chunkUpserts(list: any[]): any[][] {
   return chunks;
 }
 
+interface BatchOutcome {
+  rejected: any[];
+  resurrectBlocked: string[];
+  deleteMisses: string[];
+}
+
 async function postBatch(
   kind: BusinessRecordKind,
   owner: string,
@@ -343,11 +350,16 @@ async function postBatch(
   order: string[] | undefined,
   updatedAt: number,
   allowBulkDelete = false,
-): Promise<any[]> {
+  reviveKeys: string[] = [],
+): Promise<BatchOutcome> {
+  const payload: Record<string, any> = { owner, upserts, deletes, positions, order, updatedAt, allowBulkDelete };
+  // 只有回收站恢复这类明确要求“把已删除的行写回来”的请求才带 reviveKeys；
+  // 普通整表回推一律被服务端墓碑守卫拦下，防止陈旧副本撤销别人的删除。
+  if (reviveKeys.length > 0) payload.reviveKeys = reviveKeys;
   const request = (path: 'sync' | 'batch') => fetchWithTimeout(`${API_BASE}/bizdata/${kind}/${path}`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ owner, upserts, deletes, positions, order, updatedAt, allowBulkDelete }),
+    body: JSON.stringify(payload),
   }, 30000);
   // 部分代理/CDN 会单独拦截名为 batch 的 POST 路径并返回 405。sync 与 batch 服务端语义完全一致，
   // 优先走 sync；老服务端部署尚未完成时再回退 batch。
@@ -369,7 +381,13 @@ async function postBatch(
       window.dispatchEvent(new CustomEvent('bizdata-push-rejected', { detail: rejected }));
     } catch { /* ignore */ }
   }
-  return rejected;
+  const resurrectBlocked = Array.isArray(body?.data?.resurrectBlocked)
+    ? body.data.resurrectBlocked.map((key: any) => String(key || '')).filter(Boolean)
+    : [];
+  const deleteMisses = Array.isArray(body?.data?.deleteMisses)
+    ? body.data.deleteMisses.map((key: any) => String(key || '')).filter(Boolean)
+    : [];
+  return { rejected, resurrectBlocked, deleteMisses };
 }
 
 async function fetchRecordSnapshotFromServer(
@@ -558,17 +576,32 @@ async function pushValue(key: string, value: string): Promise<boolean> {
     lastSentAt.set(key, baseTs);
     try {
       const rejected: any[] = [];
+      const tombstoned = new Set<string>();
       const chunks = chunkUpserts(upserts);
       for (const chunk of chunks) {
-        rejected.push(...await postBatch(kind, owner, chunk, [], positions, undefined, baseTs, deletionAuthorized));
+        const out = await postBatch(kind, owner, chunk, [], positions, undefined, baseTs, deletionAuthorized);
+        rejected.push(...out.rejected);
+        out.resurrectBlocked.forEach(id => tombstoned.add(id));
       }
       for (let i = 0; i < deletes.length; i += 1000) {
-        rejected.push(...await postBatch(kind, owner, [], deletes.slice(i, i + 1000), positions, undefined, baseTs, deletionAuthorized));
+        const out = await postBatch(kind, owner, [], deletes.slice(i, i + 1000), positions, undefined, baseTs, deletionAuthorized);
+        rejected.push(...out.rejected);
       }
-      if (order) rejected.push(...await postBatch(kind, owner, [], [], {}, order, baseTs, deletionAuthorized));
+      if (order) {
+        const out = await postBatch(kind, owner, [], [], {}, order, baseTs, deletionAuthorized);
+        rejected.push(...out.rejected);
+      }
+      if (tombstoned.size > 0) {
+        // 服务端把这些行判为“已在其他电脑删除”（转回收站/删除的墓碑）。本机这份陈旧副本
+        // 不能再争抢真源：直接按服务端结论收敛镜像，否则脏标记会让它每 30 秒回推一次、
+        // 页面永远显示一条别人已经删掉的记录。
+        list = list.filter(record => !tombstoned.has(recordKeyOf(kind, record)));
+        writeMirror(key, list, baseTs);
+        emitChanged();
+      }
       if (rejected.length > 0) throw new PermanentBusinessRecordError(`bizdata ${kind} rejected ${rejected.length}`);
       setRecent(key, kind, list);
-      lastSeenValue.set(key, value);
+      lastSeenValue.set(key, JSON.stringify(list));
       clearDirty(key);
       consumeBusinessRecordDeletionAuthorization(key, deletes);
       return true;
@@ -619,17 +652,28 @@ export async function deleteBusinessRecordsExplicit(
   lastSentAt.set(key, baseTs);
   try {
     for (let i = 0; i < deletes.length; i += 1000) {
-      const rejected = await postBatch(
+      const chunk = deletes.slice(i, i + 1000);
+      const out = await postBatch(
         kind,
         owner,
         [],
-        deletes.slice(i, i + 1000),
+        chunk,
         {},
         undefined,
         baseTs,
         true,
       );
-      if (rejected.length > 0) return false;
+      if (out.rejected.length > 0) {
+        console.warn('[bizdata] 显式删除被服务端拒绝:', out.rejected);
+        return false;
+      }
+      // 页面会为同一行同时上报 key/productKey/id 等多个身份，部分不命中很正常；
+      // 但整批一个都没命中只能是删除键口径与服务器 rec_key 对不上，
+      // 此时服务器会照样回答“已删 N 条”，绝不能把它当成成功从正式列表移除。
+      if (out.deleteMisses.length >= chunk.length) {
+        console.warn('[bizdata] 显式删除未命中任何记录:', chunk.slice(0, 5));
+        return false;
+      }
     }
 
     const current = recent.get(key);
@@ -644,10 +688,17 @@ export async function deleteBusinessRecordsExplicit(
       );
       setRecent(key, kind, remaining, sortOrders, baseTs);
       saveServerVersion(key, baseTs);
+      // 必须同时把本机兼容镜像改成删除后的内容。只更新内存基线时，页面上那份尚未
+      // 落盘的旧列表（另一个常驻标签页、启动期 IndexedDB 恢复、每 30 秒的脏键补传）
+      // 会把已删行当成“新增行”重新 upsert，导致转回收站看起来成功、实际又被写回。
+      writeMirror(key, remaining, baseTs);
+      lastSeenValue.set(key, JSON.stringify(remaining));
+      emitChanged();
     }
     consumeBusinessRecordDeletionAuthorization(key, deletes);
     return true;
-  } catch {
+  } catch (err: any) {
+    console.warn('[bizdata] 显式删除未完成:', err?.message || err);
     return false;
   }
 }
@@ -663,6 +714,7 @@ export async function upsertBusinessRecords(
   kind: BusinessRecordKind,
   owner: string,
   records: any[],
+  options: { revive?: boolean } = {},
 ): Promise<boolean> {
   if (!owner || !Array.isArray(records) || records.length === 0) return false;
   if (kind === 'products' && owner !== getSessionOwner()) return false;
@@ -676,7 +728,7 @@ export async function upsertBusinessRecords(
     upserts.map((record, index) => [recordKeyOf(kind, record), index]).filter(([id]) => !!id),
   );
   try {
-    const rejected = await postBatch(
+    const out = await postBatch(
       kind,
       owner,
       upserts,
@@ -685,8 +737,17 @@ export async function upsertBusinessRecords(
       undefined,
       baseTs,
       false,
+      // 回收站恢复是唯一合法的复活入口：不带 reviveKeys 时会被服务端墓碑守卫拦下。
+      options.revive ? upserts.map(record => recordKeyOf(kind, record)).filter(Boolean) : [],
     );
-    if (rejected.length > 0) return false;
+    if (out.rejected.length > 0) {
+      console.warn('[bizdata] 记录恢复被服务端拒绝:', out.rejected);
+      return false;
+    }
+    if (out.resurrectBlocked.length > 0) {
+      console.warn('[bizdata] 记录恢复未获放行:', out.resurrectBlocked);
+      return false;
+    }
 
     const current = recent.get(key);
     if (current) {
@@ -700,6 +761,17 @@ export async function upsertBusinessRecords(
         merged.map((record, index) => [recordKeyOf(kind, record), index]).filter(([id]) => !!id),
       );
       const updatedAt = Math.max(current.serverVersion, baseTs);
+      // 转回收站时申报过删除墓碑；恢复后必须作废这些申报，否则页面重载会按
+      // “本端已删除”把刚恢复的商品再次过滤掉（恢复后刷新又不见的一条通路）。
+      // 作废必须用页面申报时的同一套多口径（key/productKey/productCode/id），
+      // 只按行主键匹配会让缺 key 的历史行墓碑残留 7 天。
+      pruneTombstoneIds(key, upserts.flatMap((record) => [
+        recordKeyOf(kind, record),
+        record?.key,
+        record?.id,
+        record?.productKey,
+        record?.productCode,
+      ]));
       writeMirror(key, merged, updatedAt);
       setRecent(key, kind, merged, sortOrders, updatedAt);
       saveServerVersion(key, updatedAt);
@@ -773,11 +845,22 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
           clearDirty(key);
           dirty = false;
         } else if (local.hasValue) {
-          const ok = await pushValue(key, JSON.stringify(local.list));
-          lastSeenValue.set(key, JSON.stringify(local.list));
+          // 脏标记只代表“本机还有没推上去的编辑”，不代表服务器上的删除可以作废。
+          // 先把本次增量里已确认删除的行从本机副本剔除再回推，否则这台电脑会一边
+          // 反复上传别台电脑已经转进回收站的商品、一边永远显示它们。
+          const removedElsewhere = new Set(changes.deletes);
+          const localList = removedElsewhere.size > 0
+            ? local.list.filter(record => !removedElsewhere.has(recordKeyOf(kind, record)))
+            : local.list;
+          await pushValue(key, JSON.stringify(localList));
+          lastSeenValue.set(key, JSON.stringify(localList));
+          if (localList.length !== local.list.length) {
+            writeMirror(key, localList, changes.updatedAt);
+            emitChanged();
+          }
           return {
-            list: local.list,
-            total: local.list.length,
+            list: localList,
+            total: localList.length,
             updatedAt: Math.max(changes.updatedAt, local.updatedAt),
             hasMore: false,
             sortOrders: mergedSortOrders,

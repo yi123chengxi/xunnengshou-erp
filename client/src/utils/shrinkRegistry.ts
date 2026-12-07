@@ -139,14 +139,38 @@ export function isRowRemoved(key: string, row: any, set?: Set<string>): boolean 
 }
 
 /**
+ * 作废一批行 id 的删除痕迹：持久墓碑 + 尚未消费的一次性申报。
+ * 两层必须同时清：只清墓碑时，残留的 pending 申报仍会让 removedIdsFor 把这行算作已删。
+ */
+function dropIds(key: string, targets: Set<string>): void {
+  if (targets.size === 0) return;
+  const tombs = readTombs();
+  const map = tombs[key];
+  if (map && typeof map === 'object') {
+    let changed = false;
+    Object.keys(map).forEach((id) => {
+      if (targets.has(id)) { delete map[id]; changed = true; }
+    });
+    if (changed) {
+      if (Object.keys(map).length === 0) delete tombs[key]; else tombs[key] = map;
+      writeTombs(tombs);
+    }
+  }
+  const pending = pendingRemovedIds.get(key);
+  if (pending && pending.length > 0) {
+    const remaining = pending.filter(id => !targets.has(id));
+    if (remaining.length !== pending.length) {
+      if (remaining.length > 0) pendingRemovedIds.set(key, remaining); else pendingRemovedIds.delete(key);
+    }
+  }
+}
+
+/**
  * 作废重新出现在本地清单里的行墓碑（合法重建/他端已恢复）：
  * 墓碑只用于压制「陈旧副本把已删行并回来」，不得压制真实存在的行。
  */
 export function pruneTombstonesByRows(key: string, rows: any[]): void {
   if (!key || !hasLS()) return;
-  const tombs = readTombs();
-  const map = tombs[key];
-  if (!map || typeof map !== 'object') return;
   const present = new Set<string>();
   (rows || []).forEach((r) => {
     // 行重新出现时，它的主键与副身份都不应再当作已删除（旧副本可能缺 key，只有 id）
@@ -154,14 +178,19 @@ export function pruneTombstonesByRows(key: string, rows: any[]): void {
     const p = rowPrimaryId(r);
     if (p) present.add(p);
   });
-  let changed = false;
-  Object.keys(map).forEach((id) => {
-    if (present.has(id)) { delete map[id]; changed = true; }
-  });
-  if (changed) {
-    if (Object.keys(map).length === 0) delete tombs[key]; else tombs[key] = map;
-    writeTombs(tombs);
-  }
+  dropIds(key, present);
+}
+
+/**
+ * 按显式 id 作废删除申报与墓碑。
+ *
+ * pruneTombstonesByRows 只认行的 key/id 两个口径，但页面申报删除时会把同一行的
+ * 多个身份（key / productKey / productCode / id）一并登记，避免墓碑写到不存在的键上。
+ * 恢复这些行时必须按同样的多口径作废，否则缺 key 的历史行恢复后仍被当作「本端已删除」过滤掉。
+ */
+export function pruneTombstoneIds(key: string, ids: Array<string | number | null | undefined>): void {
+  if (!key || !hasLS()) return;
+  dropIds(key, new Set((ids || []).map((raw) => String(raw || '')).filter(Boolean)));
 }
 
 /** 取出并清空某键的申报（上传时调用，保证一次申报只随一次上传消费） */

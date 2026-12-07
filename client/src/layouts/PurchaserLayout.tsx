@@ -43,6 +43,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
 import { showNativeNotification, sendPushNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { recoverRechargeNotifications } from '../utils/rechargeNotification';
+import { pushBankTransaction } from '../utils/accountingBridge';
 import { showTaskNotify, closeTaskNotify, pruneTaskNotifs, hasWithdrawRecordAroundLaunch, TASK_NOTIFY_RESHOW_EVENT, WITHDRAW_TASK_NOTIF_PREFIXES, INVENTORY_TASK_NOTIF_PREFIXES } from '../utils/taskNotify';
 import { getFinancePendingCounts, isFinancePendingStorageKey, FinancePending } from '../utils/financePending';
 import { isShopPersonMe } from '../utils/shopScope';
@@ -829,38 +830,25 @@ const PurchaserLayout: React.FC = () => {
     return () => { clearTimeout(initTimer); clearInterval(interval); window.removeEventListener(TASK_NOTIFY_RESHOW_EVENT, onReshow); window.removeEventListener('sync-data-updated', onSyncUpdate); };
   }, [getDataOwner]);
 
-  const handleGlobalConfirmPay = () => {
+  const handleGlobalConfirmPay = async () => {
     if (!globalPayRecord) return;
     if (!globalPayBankKey) { message.warning('请选择付款银行账户'); return; }
     const owner = getDataOwner();
     const bank = globalBankAccounts.find((b: any) => b.key === globalPayBankKey);
-    // 写入银行支出明细
-    try {
-      const bankStorageKey = `pageData_finance_bank-account_${owner}`;
-      const accounts: any[] = JSON.parse(localStorage.getItem(bankStorageKey) || '[]');
-      const acc = accounts.find((a: any) => a.key === globalPayBankKey);
-      if (!acc) { message.error('银行账户数据中未找到该账户'); return; }
-      const txns = Array.isArray(acc.transactions) ? acc.transactions : [];
-      const prevBalance = Number(acc.balance) || 0;
-      txns.push({
-        key: `txn-rech-${Date.now()}`,
-        time: new Date().toLocaleString('zh-CN'),
-        type: 'out',
-        amount: globalPayRecord.amount,
-        balanceAfter: prevBalance - globalPayRecord.amount,
-        counterparty: globalPayRecord.shopName,
-        orderNo: '', orderId: '',
-        person: localStorage.getItem('username') || 'admin',
-        remark: `充值支出 — ${globalPayRecord.shopName} ${globalPayFmt(globalPayRecord.amount)}`,
-      });
-      acc.transactions = txns;
-      acc.balance = prevBalance - globalPayRecord.amount;
-      const json = JSON.stringify(accounts);
-      safeSetItem(bankStorageKey, json);
-      saveDataset(bankStorageKey, json);
-      safeSetItem(`${bankStorageKey}_ts`, String(Date.now()));
-    } catch (err) {
-      message.error('写入银行流水失败：' + (err as Error).message);
+    if (!bank) { message.error('银行账户数据中未找到该账户'); return; }
+    const bankOk = await pushBankTransaction(
+      owner,
+      bank.name || bank.shortName || '',
+      'out',
+      globalPayRecord.amount,
+      `充值支出 — ${globalPayRecord.shopName} ${globalPayFmt(globalPayRecord.amount)}`,
+      localStorage.getItem('username') || 'admin',
+      new Date().toLocaleString('zh-CN'),
+      String(bank.key || ''),
+      `recharge-payment:${globalPayRecord.key}`,
+    );
+    if (!bankOk) {
+      message.error('银行流水写入未确认，本次充值未完成');
       return;
     }
     // 更新充值记录状态

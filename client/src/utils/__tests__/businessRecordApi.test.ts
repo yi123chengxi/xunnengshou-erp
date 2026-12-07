@@ -9,6 +9,7 @@ let api: Api;
 let batches: any[];
 let snapshotPages: Record<string, any[][]>;
 let batchOk: boolean;
+let batchResponse: Record<string, any> | null;
 let forbiddenKinds: Set<string>;
 let deltaData: { list: any[]; deletes: string[]; sortOrders: Record<string, number>; updatedAt: number };
 let deltaTotal: number;
@@ -22,6 +23,7 @@ beforeEach(() => {
   batches = [];
   snapshotPages = { products: [[]], orders: [[]], bills: [[]] };
   batchOk = true;
+  batchResponse = null;
   forbiddenKinds = new Set();
   deltaData = { list: [], deletes: [], sortOrders: {}, updatedAt: 1000 };
   deltaTotal = 0;
@@ -31,7 +33,11 @@ beforeEach(() => {
     if (text.includes('/batch') || text.includes('/sync')) {
       if (!batchOk) return { ok: false, status: 503, json: async () => ({}) } as any;
       batches.push(JSON.parse(init?.body || '{}'));
-      return { ok: true, status: 200, json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [] } }) } as any;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [], ...(batchResponse || {}) } }),
+      } as any;
     }
     const match = text.match(/\/bizdata\/(products|orders|bills)\/snapshot/);
     const kind = match?.[1] || 'products';
@@ -230,6 +236,73 @@ describe('businessRecordApi 记录级同步', () => {
     expect(ok).toBe(true);
     const deleteBody = batches.find(body => (body.deletes || []).includes('p1'));
     expect(deleteBody?.allowBulkDelete).toBe(true);
+  });
+
+  it('显式删除成功后本机镜像同步收敛，不会只改内存基线而留下待回推的已删行', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    expect(await api.deleteBusinessRecordsExplicit('products', OWNER, ['p1'])).toBe(true);
+    // 仅更新内存快照时，兼容镜像仍会显示 p1，重启或另开标签页都会把它当新行推回去
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p2']);
+  });
+
+  it('服务端回答“已删 N 条”但整批未命中任何记录时判定失败，本机商品不被假成功移除', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    // 删除键口径与服务器 rec_key 不一致（例如只报了旧的 productCode 身份）
+    batchResponse = { deleted: 1, deleteMisses: ['NO-KEY-1'] };
+    const ok = await api.deleteBusinessRecordsExplicit('products', OWNER, ['NO-KEY-1']);
+    expect(ok).toBe(false);
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p1', 'p2']);
+  });
+
+  it('陈旧副本回推被服务端墓碑守卫拦下时，本机镜像按服务端结论收敛', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    // p1 已在其他电脑转进回收站，本机这份陈旧副本还带着它并试图改回写
+    batchResponse = { resurrectBlocked: ['p1'] };
+    const ok = await api.flushBusinessRecordUploadAsync(PRODUCT_KEY, JSON.stringify([
+      { key: 'p1', shortName: '商品1-陈旧副本' },
+      { key: 'p2', shortName: '商品2' },
+    ]));
+    expect(ok).toBe(true);
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p2']);
+  });
+
+  it('本机有未推送编辑时，水合仍会先剔除服务器已删除的商品再回推', async () => {
+    snapshotPages.products = [[
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2' },
+    ]];
+    await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+
+    // 本机镜像留着已被另一台电脑转进回收站的 p1，并带一个未推送的编辑
+    localStorage.setItem(PRODUCT_KEY, JSON.stringify([
+      { key: 'p1', shortName: '商品1' },
+      { key: 'p2', shortName: '商品2-本机修改' },
+    ]));
+    localStorage.setItem(`bizdata_dirty_v1_${PRODUCT_KEY}`, '1');
+    deltaData = { list: [], deletes: ['p1'], sortOrders: {}, updatedAt: 2000 };
+    deltaTotal = 1;
+
+    const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['p2']);
+    expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p2']);
+    const sentUpserts = batches.flatMap(body => (body.upserts || []).map((row: any) => row.key));
+    expect(sentUpserts).not.toContain('p1');
+    expect(sentUpserts).toContain('p2');
   });
 
   it('新电脑初始空白未获删除授权时，不会上传整表删除，后续水合恢复服务器副本', async () => {

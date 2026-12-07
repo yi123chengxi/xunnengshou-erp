@@ -18,7 +18,10 @@ import { safeSetItem } from '../utils/storageQuota';
 import { escapeHtml } from '../utils/printSafe';
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
-import { voidBankTransaction, hasBankAccount } from '../utils/accountingBridge';
+import {
+  applyBankTransactions, voidBankTransactions, hasBankAccount,
+  repairDailyBankTransactions, type BankTransactionVoidSelector,
+} from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
 
@@ -439,6 +442,21 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   useEffect(() => { loadBankAccounts(); }, [loadBankAccounts]);
   useEffect(() => { if (modalVisible) loadBankAccounts(); }, [modalVisible, loadBankAccounts]);
 
+  const bankRepairRef = useRef(false);
+  useEffect(() => {
+    if (bankRepairRef.current || records.length === 0 || bankAccounts.length === 0) return;
+    bankRepairRef.current = true;
+    void repairDailyBankTransactions(getDataOwner(), records).then(result => {
+      if (!result.ok) return;
+      if (result.added > 0 || result.adopted > 0) {
+        message.info(
+          `银行流水已自动校准：补记 ${result.added} 条，关联历史流水 ${result.adopted} 条`
+          + (result.ambiguous > 0 ? `，${result.ambiguous} 条因同日同金额存在多笔而等待人工核对` : ''),
+        );
+      }
+    });
+  }, [records, bankAccounts]);
+
   // 银行账户下拉统一选项（筛选栏 + 记账表单共用）：必须用银行账户唯一键作为 value，
   // 同名账户不能再共用“账户名称”值，否则选中项回显与筛选结果都会错位
   const bankAccountOptions = useMemo(
@@ -680,33 +698,50 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
 
   // 作废凭证对应的银行账户明细（保留流水行只打 voided 标记，并回滚余额；展示侧划灰字）
   // 定位口径与写入时一致：账户唯一键 key 优先，户名兜底（同户名多账户时只按户名会命中错误账户而静默漏作废）
-  const voidBankTransactions = (r: BookRecord): { voided: number; missed: number } => {
-    const res = { voided: 0, missed: 0 };
+  const voidBookBankTransactions = async (r: BookRecord): Promise<{ ok: boolean; voided: number; missed: number; reason?: string }> => {
     const owner = getDataOwner();
     const amt = Math.abs(Number(r.amount) || 0);
-    if (!owner || amt <= 0) return res;
+    if (!owner || amt <= 0) return { ok: true, voided: 0, missed: 0 };
     const txRemark = r.reversalOf ? `冲红-${r.reversalOf}（凭证${r.voucherNo}）` : `日常记账-${r.category}${r.counterparty ? `-${r.counterparty}` : ''}（凭证${r.voucherNo}）`;
-    const one = (accountName: string, accountKey: string | undefined, type: 'in' | 'out') => {
+    const sourceKeys = [`daily:${r.key}:in`, `daily:${r.key}:out`];
+    const result = await voidBankTransactions(owner, { sourceKeys });
+    if (!result.ok || result.voided > 0) {
+      return { ok: result.ok, voided: result.voided, missed: result.ok ? 0 : 1, reason: result.reason };
+    }
+    let voided = 0;
+    let missed = 0;
+    const one = async (accountName: string, accountKey: string | undefined, type: 'in' | 'out') => {
       if (!accountName && !accountKey) return;
-      // 账户不在银行账户列表（本人垫付的支付宝/收款码等）：本来就没写过流水，不算作废失败
       if (!hasBankAccount(owner, accountName || '', accountKey)) return;
-      if (voidBankTransaction(owner, accountName || '', type, amt, txRemark, accountKey)) res.voided++; else res.missed++;
+      const legacy = await voidBankTransactions(owner, {
+        accountName,
+        accountKey,
+        type,
+        amount: amt,
+        remark: txRemark,
+      });
+      if (!legacy.ok) missed++;
+      else if (legacy.voided > 0) voided += legacy.voided;
+      else missed++;
     };
-    // 与写入时口径一致：收款账户入账(in)、付款账户出账(out)，内部转账双向均作废
-    one(r.recvAccount || '', r.recvAccountKey, 'in');
-    one(r.payAccount || '', r.payAccountKey, 'out');
-    return res;
+    await one(r.recvAccount || '', r.recvAccountKey, 'in');
+    await one(r.payAccount || '', r.payAccountKey, 'out');
+    return { ok: missed === 0, voided, missed };
   };
 
   // 作废记录：同步作废银行账户中对应明细
-  const handleVoid = (r: BookRecord) => {
+  const handleVoid = async (r: BookRecord) => {
+    const bankResult = await voidBookBankTransactions(r);
+    if (!bankResult.ok) {
+      message.error(`作废失败：银行明细尚未确认撤销${bankResult.reason ? `（${bankResult.reason}）` : ''}`);
+      return;
+    }
     const updated = records.map(rec => rec.key === r.key ? { ...rec, isVoided: true } : rec);
     save(updated);
-    const res = voidBankTransactions(r);
-    if (res.missed > 0) {
+    if (bankResult.missed > 0) {
       message.warning(`凭证 ${r.voucherNo || r.key} 已作废，但未在银行账户中找到对应明细，请核对该账户流水`);
     } else {
-      message.success(`凭证 ${r.voucherNo || r.key} 已作废${res.voided > 0 ? '，对应银行明细已标记作废（保留可查）' : ''}`);
+      message.success(`凭证 ${r.voucherNo || r.key} 已作废${bankResult.voided > 0 ? '，对应银行明细已标记作废（保留可查）' : ''}`);
     }
   };
 
@@ -719,8 +754,10 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       const pending = records.filter(r => r.isVoided && !r.autoSourceKey && !closedMonths.includes((r.bookDate || '').substring(0, 7)));
       if (!pending.length) return;
       let fixed = 0;
-      pending.forEach(r => { fixed += voidBankTransactions(r).voided; });
-      if (fixed > 0) message.info(`已自动补标 ${fixed} 条作废凭证遗留的银行明细`);
+      void (async () => {
+        for (const r of pending) fixed += (await voidBookBankTransactions(r)).voided;
+        if (fixed > 0) message.info(`已自动补标 ${fixed} 条作废凭证遗留的银行明细`);
+      })();
     } catch { /* ignore */ }
   }, [records, closedMonths]);
 
@@ -890,7 +927,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     const showAdvance = (formType === '收入' && formIsReturn) || formType === '支出';
     if (!showAdvance && formIsAdvance) { setFormIsAdvance(false); setFormAdvanceRecv(''); }
   }, [formType, formIsReturn]);
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!formDate) { message.warning('请选择记账日期'); return; }
     if (!formType) { message.warning('请选择收支类型'); return; }
     if (!isTransfer && !isReversal && !formCategory) { message.warning('请选择分类'); return; }
@@ -960,29 +997,76 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     if (editRecord && rec.linkedReimbursementKey) {
       syncLinkedReimbursement(rec);
     }
-    // 新增时同步写入银行账户明细（收入→收款账户入账；支出→付款账户出账；内部转账→双向）
-    if (!editRecord) {
-      try {
-        const baKey = `pageData_finance_bank-account_${getDataOwner()}`;
-        const bas: any[] = JSON.parse(localStorage.getItem(baKey) || '[]');
-        const nowTime = `${rec.bookDate} ${new Date().toTimeString().slice(0, 8)}`;
-        const txRemark = isReversal ? `冲红-${rec.reversalOf}（凭证${rec.voucherNo}）` : `日常记账-${rec.category}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo}）`;
-        let changed = false;
-        const pushTx = (accountRef: string, type: 'in' | 'out', amt?: number) => {
-          const a = amt !== undefined ? amt : rec.amount;
-          let i = bas.findIndex((b: any) => String(b.key || b.id || '') === accountRef);
-          if (i < 0) i = bas.findIndex((b: any) => (b.name || b.shortName || '') === accountRef);
-          if (i < 0) return;
-          const bal = Number(bas[i].balance) || 0;
-          const nb = type === 'in' ? bal + a : bal - a;
-          bas[i].transactions = [...(bas[i].transactions || []), { time: nowTime, type, amount: a, balanceAfter: nb, remark: txRemark, person: rec.person }];
-          bas[i].balance = nb;
-          changed = true;
-        };
-        if (rec.recvAccountKey || rec.recvAccount) pushTx(rec.recvAccountKey || rec.recvAccount || '', 'in', isReversal ? Math.abs(rec.amount) : undefined);
-        if (rec.payAccountKey || rec.payAccount) pushTx(rec.payAccountKey || rec.payAccount || '', 'out', (isIncomeReturn || isReversal) ? Math.abs(rec.amount) : undefined);
-        if (changed) safeSetItem(baKey, JSON.stringify(bas));
-      } catch { /* ignore */ }
+    const nowTime = `${rec.bookDate} ${new Date().toTimeString().slice(0, 8)}`;
+    const txRemark = isReversal ? `冲红-${rec.reversalOf}（凭证${rec.voucherNo}）` : `日常记账-${rec.category}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo}）`;
+    const bankEntries: Parameters<typeof applyBankTransactions>[1] = [];
+    if (rec.recvAccountKey || rec.recvAccount) {
+      bankEntries.push({
+        accountName: rec.recvAccount || '',
+        accountKey: rec.recvAccountKey,
+        type: 'in' as const,
+        amount: Math.abs(Number(rec.amount) || 0),
+        remark: txRemark,
+        person: rec.person,
+        time: nowTime,
+        sourceKey: `daily:${rec.key}:in`,
+        voucherNo: rec.voucherNo || '',
+        counterparty: rec.counterparty,
+      });
+    }
+    if (rec.payAccountKey || rec.payAccount) {
+      bankEntries.push({
+        accountName: rec.payAccount || '',
+        accountKey: rec.payAccountKey,
+        type: 'out' as const,
+        amount: Math.abs(Number(rec.amount) || 0),
+        remark: txRemark,
+        person: rec.person,
+        time: nowTime,
+        sourceKey: `daily:${rec.key}:out`,
+        voucherNo: rec.voucherNo || '',
+        counterparty: rec.counterparty,
+      });
+    }
+    const replaceSourceKeys = [
+      `daily:${rec.key}:in`,
+      `daily:${rec.key}:out`,
+      ...(editRecord ? [`daily:${editRecord.key}:in`, `daily:${editRecord.key}:out`] : []),
+    ];
+    const replaceLegacy: BankTransactionVoidSelector[] = [];
+    if (editRecord) {
+      const oldRemark = editRecord.reversalOf
+        ? `冲红-${editRecord.reversalOf}（凭证${editRecord.voucherNo}）`
+        : `日常记账-${editRecord.category}${editRecord.counterparty ? `-${editRecord.counterparty}` : ''}（凭证${editRecord.voucherNo}）`;
+      if (editRecord.recvAccount || editRecord.recvAccountKey) {
+        replaceLegacy.push({
+          accountName: editRecord.recvAccount,
+          accountKey: editRecord.recvAccountKey,
+          type: 'in',
+          amount: Math.abs(Number(editRecord.amount) || 0),
+          remark: oldRemark,
+        });
+      }
+      if (editRecord.payAccount || editRecord.payAccountKey) {
+        replaceLegacy.push({
+          accountName: editRecord.payAccount,
+          accountKey: editRecord.payAccountKey,
+          type: 'out',
+          amount: Math.abs(Number(editRecord.amount) || 0),
+          remark: oldRemark,
+        });
+      }
+    }
+    if (bankEntries.length > 0 || editRecord) {
+      const bankResult = await applyBankTransactions(
+        getDataOwner(),
+        bankEntries,
+        editRecord ? { replaceSourceKeys, replaceLegacy } : {},
+      );
+      if (!bankResult.ok) {
+        message.error(`保存失败：银行明细写入未确认${bankResult.reason ? `（${bankResult.reason}）` : ''}`);
+        return;
+      }
     }
     save(editRecord ? records.map(r => r.key === rec.key ? rec : r) : [rec, ...records]);
     setModalVisible(false);

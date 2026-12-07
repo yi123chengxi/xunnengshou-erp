@@ -19,7 +19,7 @@ import { flushDatasetUpload, fetchServerDataset, pullDatasetsForPath } from '../
 import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
-import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
+import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
@@ -127,6 +127,7 @@ interface ReimbursementRecord {
   // 支付信息
   payDate?: string;
   payBankAccount?: string;
+  payBankKey?: string;
   payBankName?: string;
   payScreenshots?: string[];  // 支付截图
   payBatchKey?: string;       // 关联支付批次
@@ -920,7 +921,7 @@ const ReimbursementPage: React.FC = () => {
     setPayVisible(true);
   };
 
-  const handlePayConfirm = () => {
+  const handlePayConfirm = async () => {
     if (!payRecord) return;
     if (!payBankKey) { message.warning('请选择支付银行账户'); return; }
     if (payScreenshots.length === 0) { message.warning('请上传支付截图凭证'); return; }
@@ -928,6 +929,18 @@ const ReimbursementPage: React.FC = () => {
     if (!bank) { message.error('未找到所选银行账户'); return; }
     const now = new Date().toISOString();
     const payDate = dayjs().format('YYYY-MM-DD');
+    const bankOk = await writeBankTransaction(
+      bank,
+      payRecord.amount,
+      payDate,
+      `报销支付-${payRecord.title}`,
+      getDisplayName(),
+      `reimbursement-payment:${payRecord.key}`,
+    );
+    if (!bankOk) {
+      message.error('银行明细写入未确认，本次支付未完成');
+      return;
+    }
     // 更新报销记录
     saveRecords(records.map(r => r.key === payRecord.key ? {
       ...r,
@@ -935,14 +948,14 @@ const ReimbursementPage: React.FC = () => {
       payDate,
       payBankAccount: bank.name || bank.shortName || '',
       payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
+      payBankKey: String(bank.key || ''),
       payScreenshots: [...payScreenshots],
       payOperator: getDisplayName(),
       payRemark: payRemark.trim(),
       updatedAt: now,
     } : r));
     // 更新记账凭证
-    const payVoucherNo = updateDailyBookkeeping(payRecord, bank, payDate);
-    writeBankTransaction(bank, payRecord.amount, payDate, `报销支付-${payRecord.title}${payVoucherNo ? `（凭证${payVoucherNo}）` : ''}`, getDisplayName());
+    updateDailyBookkeeping(payRecord, bank, payDate);
     // 会计账薄版本：支付后自动生成借贷两条会计分录（摘要含付款说明）
     if (isAccountingMode(getDataOwner())) {
       writeAutoEntries(getDataOwner(), {
@@ -993,7 +1006,7 @@ const ReimbursementPage: React.FC = () => {
     setBatchPayVisible(true);
   };
 
-  const handleBatchPayConfirm = () => {
+  const handleBatchPayConfirm = async () => {
     const selectedRecs = batchRecords.filter(r => batchSelectedKeys.includes(r.key));
     if (selectedRecs.length === 0) { message.warning('请至少选择一笔报销'); return; }
     if (!batchBankKey) { message.warning('请选择支付银行账户'); return; }
@@ -1018,6 +1031,19 @@ const ReimbursementPage: React.FC = () => {
       operator: getDisplayName(),
       remark: batchRemark.trim(),
     };
+    // 写入银行账户明细（合并为一笔）
+    const bankOk = await writeBankTransaction(
+      bank,
+      totalAmount,
+      payDate,
+      `报销合并支付-${selectedRecs.length}笔-${selectedRecs[0].applicantName}`,
+      getDisplayName(),
+      `reimbursement-batch:${batchKey}`,
+    );
+    if (!bankOk) {
+      message.error('银行明细写入未确认，本次合并支付未完成');
+      return;
+    }
     savePayments([batch, ...payments]);
     // 更新所有选中报销记录
     saveRecords(records.map(r => {
@@ -1028,6 +1054,7 @@ const ReimbursementPage: React.FC = () => {
         payDate,
         payBankAccount: bank.name || bank.shortName || '',
         payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
+        payBankKey: String(bank.key || ''),
         payScreenshots: [...batchScreenshots],
         payBatchKey: batchKey,
         payOperator: batch.operator,
@@ -1035,10 +1062,8 @@ const ReimbursementPage: React.FC = () => {
         updatedAt: now,
       };
     }));
-    // 为每笔报销更新记账凭证（收集凭证编号写入银行明细备注）
-    const batchVoucherNos = selectedRecs.map(r => updateDailyBookkeeping(r, bank, payDate)).filter(Boolean);
-    // 写入银行账户明细（合并为一笔）
-    writeBankTransaction(bank, totalAmount, payDate, `报销合并支付-${selectedRecs.length}笔-${selectedRecs[0].applicantName}${batchVoucherNos.length ? `（凭证${batchVoucherNos.join('、')}）` : ''}`, getDisplayName());
+    // 为每笔报销更新记账凭证
+    selectedRecs.forEach(r => updateDailyBookkeeping(r, bank, payDate));
     // 会计账薄版本：合并支付后为每笔报销分别自动生成借贷两条会计分录
     if (isAccountingMode(getDataOwner())) {
       selectedRecs.forEach(r => {
@@ -1060,22 +1085,24 @@ const ReimbursementPage: React.FC = () => {
   };
 
   // ==================== 写入银行账户 ====================
-  const writeBankTransaction = (bank: any, amount: number, payDate: string, remark: string, person: string) => {
-    try {
-      const baKey = `pageData_finance_bank-account_${getDataOwner()}`;
-      const bas: any[] = JSON.parse(localStorage.getItem(baKey) || '[]');
-      const i = bas.findIndex((b: any) => b.key === bank.key);
-      if (i < 0) return;
-      const nowTime = `${payDate} ${new Date().toTimeString().slice(0, 8)}`;
-      const bal = Number(bas[i].balance) || 0;
-      const nb = bal - amount;
-      bas[i].transactions = [...(bas[i].transactions || []), {
-        time: nowTime, type: 'out', amount, balanceAfter: nb, remark, person,
-      }];
-      bas[i].balance = nb;
-      safeSetItem(baKey, JSON.stringify(bas));
-    } catch { /* ignore */ }
-  };
+  const writeBankTransaction = async (
+    bank: any,
+    amount: number,
+    payDate: string,
+    remark: string,
+    person: string,
+    sourceKey: string,
+  ): Promise<boolean> => pushBankTransaction(
+    getDataOwner(),
+    bank.name || bank.shortName || '',
+    'out',
+    amount,
+    remark,
+    person,
+    `${payDate} ${new Date().toTimeString().slice(0, 8)}`,
+    String(bank.key || ''),
+    sourceKey,
+  );
 
   // ==================== 写入日常记账 ====================
 
@@ -1127,7 +1154,14 @@ const ReimbursementPage: React.FC = () => {
         const bks: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
         const idx = bks.findIndex((b: any) => b.key === rec.sourceBookKey);
         if (idx >= 0) {
-          bks[idx] = { ...bks[idx], payAccount: bank.name || bank.shortName || '', payBank: bank.bankName || '', cashier: getDisplayName() };
+          bks[idx] = {
+            ...bks[idx],
+            payAccount: bank.name || bank.shortName || '',
+            payAccountKey: String(bank.key || ''),
+            payBank: bank.bankName || '',
+            cashier: getDisplayName(),
+            bankTxnSourceKey: `reimbursement-payment:${rec.key}`,
+          };
           safeSetItem(bkKey, JSON.stringify(bks));
           return bks[idx].voucherNo || '';
         }
@@ -1150,7 +1184,9 @@ const ReimbursementPage: React.FC = () => {
           bookDate: payDate,
           category: rec.mainCategory ? `${rec.mainCategory}-${rec.category}` : bks[idx].category,
           payAccount: bank.name || bank.shortName || '',
+          payAccountKey: String(bank.key || ''),
           payBank: bank.bankName || '',
+          bankTxnSourceKey: `reimbursement-payment:${rec.key}`,
           image: rec.payScreenshots?.[0] || bks[idx].image || '',
           remark: `报销-${rec.title}`,
           auditor: rec.financeReviewer || bks[idx].auditor || getDisplayName(),  // 审核人
@@ -1173,9 +1209,11 @@ const ReimbursementPage: React.FC = () => {
           auditor: rec.financeReviewer || getDisplayName(),  // 审核人
           cashier: getDisplayName(),  // 出纳即支付操作人
           payAccount: bank.name || bank.shortName || '',
+          payAccountKey: String(bank.key || ''),
           recvAccount: '',
           recvBank: '',
           payBank: bank.bankName || '',
+          bankTxnSourceKey: `reimbursement-payment:${rec.key}`,
           image: rec.payScreenshots?.[0] || '',
           createdAt: new Date().toISOString(),
         });

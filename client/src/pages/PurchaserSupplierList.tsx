@@ -684,7 +684,7 @@ const PurchaserSupplierList: React.FC = () => {
   }, [payModalVisible]);
 
   // 付货款保存：原子写入（台账追加 + 快照增量 + 银行账户出账明细，异常整体回滚）
-  const handlePaySubmit = () => {
+  const handlePaySubmit = async () => {
     if (!payTarget) return;
     if (payAmount === null || !(payAmount > 0)) { message.warning('请输入大于 0 的付款金额'); return; }
     if (!payBank) { message.warning('请选择付款银行账户'); return; }
@@ -697,7 +697,7 @@ const PurchaserSupplierList: React.FC = () => {
       const u = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).find(x => x.username === username);
       if (u?.displayName || u?.contactPerson || u?.name) operator = u.displayName || u.contactPerson || u.name;
     } catch { /* ignore */ }
-    const res = recordSupplierPayment({
+    const res = await recordSupplierPayment({
       owner: getDataOwner(), supplierName: payTarget.supplierName, amountYuan: payAmount,
       bankAccount: payBankName, bankAccountKey: payBank, screenshot: payShot, operator,
     });

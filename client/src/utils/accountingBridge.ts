@@ -1,5 +1,6 @@
 // 会计账薄桥接工具：账薄模式互斥开关 + 业务单据自动生成会计分录 + 银行账户明细写入
 // 模式：'simple' 简易账薄版本（修改前行为）；'accounting' 会计账薄版本（启用借/贷科目与自动分录联动）
+import { mutateGenericRecordsAtomic } from './genericRecordApi';
 
 export type LedgerMode = 'simple' | 'accounting';
 
@@ -187,62 +188,425 @@ const findBankIndex = (bas: any[], accountName: string, accountKey?: string): nu
 export const hasBankAccount = (owner: string, accountName: string, accountKey?: string): boolean =>
   findBankIndex(loadJson(`pageData_finance_bank-account_${owner}`), accountName, accountKey) >= 0;
 
-/** 向银行账户追加一条收支明细并更新余额（账户不存在时返回 false） */
-export const pushBankTransaction = (
-  owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, person?: string, time?: string, accountKey?: string,
-): boolean => {
-  const amt = Math.abs(Number(amount) || 0);
-  if ((!accountName && !accountKey) || amt <= 0) return false;
-  const baKey = `pageData_finance_bank-account_${owner}`;
-  const bas = loadJson(baKey);
-  const i = findBankIndex(bas, accountName, accountKey);
-  if (i < 0) return false;
-  const bal = Number(bas[i].balance) || 0;
-  const nb = type === 'in' ? bal + amt : bal - amt;
-  const nowTime = time || `${new Date().toISOString().slice(0, 10)} ${new Date().toTimeString().slice(0, 8)}`;
-  bas[i].transactions = [...(bas[i].transactions || []), { time: nowTime, type, amount: amt, balanceAfter: nb, remark, person: person || '' }];
-  bas[i].balance = nb;
-  saveJson(baKey, bas);
-  return true;
+export interface BankTransactionEntry {
+  accountName: string;
+  accountKey?: string;
+  accountNo?: string;
+  type: 'in' | 'out';
+  amount: number;
+  remark: string;
+  person?: string;
+  time?: string;
+  sourceKey?: string;
+  voucherNo?: string;
+  orderNo?: string;
+  orderId?: string;
+  counterparty?: string;
+}
+
+export interface BankTransactionWriteResult {
+  ok: boolean;
+  changed: boolean;
+  duplicate?: boolean;
+  reason?: string;
+}
+
+export interface BankTransactionVoidSelector {
+  sourceKey?: string;
+  sourceKeys?: string[];
+  orderNo?: string;
+  voucherNo?: string;
+  accountName?: string;
+  accountKey?: string;
+  type?: 'in' | 'out';
+  amount?: number;
+  remark?: string;
+}
+
+const roundMoney = (value: number): number => Math.round((Number(value) || 0) * 100) / 100;
+const bankTxnKey = (entry: BankTransactionEntry): string => {
+  const source = String(entry.sourceKey || '').trim();
+  if (source) return `txn-src-${source.replace(/[^a-zA-Z0-9:_-]/g, '_').slice(0, 150)}`;
+  return `txn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 };
 
 /**
- * 作废指定账户中匹配备注+金额+方向的最近一条未作废明细（保留行仅打标记，同时回退余额）
- * 候选账户：key 命中优先，再按户名补充（历史记录无 key 且同户名多账户时，取真正含该流水的那个）
- * balance 是账户上的存储字段而非由流水实时求和，所以作废仍须回滚余额，各统计出口另行排除 voided 行
+ * 统一银行流水入口：服务端最新快照 + 行版本提交 + 冲突重读重放。
+ * 同一 sourceKey 幂等；同一批次的多个账户修改在一次记录事务中提交。
  */
-export const voidBankTransaction = (owner: string, accountName: string, type: 'in' | 'out', amount: number, remark: string, accountKey?: string): boolean => {
-  const amt = Math.abs(Number(amount) || 0);
-  if (amt <= 0) return false;
-  const baKey = `pageData_finance_bank-account_${owner}`;
-  const bas = loadJson(baKey);
-  const key = String(accountKey || '').trim();
-  const name = String(accountName || '').trim();
-  const cand: number[] = [];
-  if (key) {
-    const i = bas.findIndex((b: any) => String(b.key || b.id || '') === key);
-    if (i >= 0) cand.push(i);
+export const applyBankTransactions = async (
+  owner: string,
+  entries: BankTransactionEntry[],
+  options: { replaceSourceKeys?: string[]; replaceLegacy?: BankTransactionVoidSelector[] } = {},
+): Promise<BankTransactionWriteResult> => {
+  const wanted = (Array.isArray(entries) ? entries : [])
+    .map(entry => ({ ...entry, amount: Math.abs(Number(entry.amount) || 0) }))
+    .filter(entry => entry.amount > 0 && (entry.accountKey || entry.accountName || entry.accountNo));
+  const replaceSourceKeys = (options.replaceSourceKeys || [])
+    .map(value => String(value || '').trim())
+    .filter(Boolean);
+  const replaceLegacy = Array.isArray(options.replaceLegacy) ? options.replaceLegacy : [];
+  if (!owner || (wanted.length === 0 && replaceSourceKeys.length === 0 && replaceLegacy.length === 0)) {
+    return { ok: false, changed: false, reason: '缺少银行账户或金额' };
   }
-  if (name) {
-    bas.forEach((b: any, i: number) => {
-      if ((b.name || b.shortName || '') === name && !cand.includes(i)) cand.push(i);
-    });
-  }
-  if (!cand.length) return false;
-  for (const i of cand) {
-    const txs: any[] = bas[i].transactions || [];
-    for (let j = txs.length - 1; j >= 0; j--) {
-      const t: any = txs[j];
-      if (t?.voided) continue;
-      if (t?.type === type && Math.abs(Number(t.amount) || 0) === amt && (t.remark || '') === remark) {
-        t.voided = true;
-        t.voidedAt = new Date().toISOString();
-        bas[i].transactions = txs;
-        bas[i].balance = type === 'in' ? (Number(bas[i].balance) || 0) - amt : (Number(bas[i].balance) || 0) + amt;
-        saveJson(baKey, bas);
-        return true;
+
+  const mutation = await mutateGenericRecordsAtomic(
+    `pageData_finance_bank-account_${owner}`,
+    rows => {
+      let changed = false;
+      let duplicate = false;
+      const nextRows = rows;
+      const replaceSet = new Set(replaceSourceKeys);
+      if (replaceSet.size > 0) {
+        nextRows.forEach(account => {
+          const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+          txns.forEach(txn => {
+            if (txn?.voided || !replaceSet.has(String(txn?.sourceKey || ''))) return;
+            txn.voided = true;
+            txn.voidedAt = new Date().toISOString();
+            const signed = txn.type === 'in' ? Math.abs(Number(txn.amount) || 0) : -Math.abs(Number(txn.amount) || 0);
+            account.balance = roundMoney((Number(account.balance) || 0) - signed);
+            account.updatedAtTs = Date.now();
+            changed = true;
+          });
+        });
       }
-    }
+      if (replaceLegacy.length > 0) {
+        nextRows.forEach(account => {
+          const accountKey = String(account?.key || account?.id || '');
+          const accountNames = [account?.name, account?.shortName].map(value => String(value || '').trim());
+          const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+          txns.forEach(txn => {
+            if (txn?.voided) return;
+            const matched = replaceLegacy.some(selector => {
+              if (selector.accountKey && accountKey !== String(selector.accountKey)) return false;
+              if (selector.accountName && !accountNames.includes(String(selector.accountName).trim())) return false;
+              if (selector.orderNo && String(txn?.orderNo || '') !== String(selector.orderNo)) return false;
+              if (selector.voucherNo && String(txn?.voucherNo || '') !== String(selector.voucherNo)) return false;
+              if (selector.type && txn?.type !== selector.type) return false;
+              if (selector.amount !== undefined && Math.abs(Number(txn?.amount) || 0) !== Math.abs(Number(selector.amount) || 0)) return false;
+              if (selector.remark && String(txn?.remark || '') !== String(selector.remark)) return false;
+              return true;
+            });
+            if (!matched) return;
+            txn.voided = true;
+            txn.voidedAt = new Date().toISOString();
+            const signed = txn.type === 'in' ? Math.abs(Number(txn.amount) || 0) : -Math.abs(Number(txn.amount) || 0);
+            account.balance = roundMoney((Number(account.balance) || 0) - signed);
+            account.updatedAtTs = Date.now();
+            changed = true;
+          });
+        });
+      }
+      for (const entry of wanted) {
+        const key = String(entry.accountKey || '').trim();
+        const name = String(entry.accountName || '').trim();
+        const accountNo = String(entry.accountNo || '').replace(/\s+/g, '');
+        let index = key
+          ? nextRows.findIndex(account => String(account?.key || account?.id || '') === key)
+          : -1;
+        if (index < 0 && accountNo) {
+          index = nextRows.findIndex(account => String(account?.bankAccountNo || '').replace(/\s+/g, '') === accountNo);
+        }
+        if (index < 0 && name) {
+          const matches = nextRows
+            .map((account, i) => ({ account, i }))
+            .filter(({ account }) => [account?.name, account?.shortName].some(v => String(v || '').trim() === name));
+          if (matches.length > 1) {
+            throw Object.assign(
+              new Error(`账户“${name}”存在多个同名账户，请按账户唯一键入账`),
+              { nonRetryable: true },
+            );
+          }
+          index = matches[0]?.i ?? -1;
+        }
+        if (index < 0) {
+          throw Object.assign(
+            new Error(`银行账户不存在：${name || key || accountNo}`),
+            { nonRetryable: true },
+          );
+        }
+
+        const account = nextRows[index];
+        const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+        const sourceKey = String(entry.sourceKey || '').trim();
+        let existing = sourceKey
+          ? txns.find(txn => String(txn?.sourceKey || '') === sourceKey)
+          : undefined;
+        if (!existing && sourceKey) {
+          existing = txns.find(txn => {
+            if (txn?.voided || txn?.type !== entry.type) return false;
+            if (Math.abs(Number(txn?.amount) || 0) !== entry.amount) return false;
+            if (entry.voucherNo && txn?.voucherNo) return String(txn.voucherNo) === String(entry.voucherNo);
+            return String(txn?.remark || '') === String(entry.remark || '');
+          });
+          if (existing) {
+            existing.sourceKey = sourceKey;
+            existing.updatedAt = new Date().toISOString();
+            changed = true;
+          }
+        }
+        const signed = entry.type === 'in' ? entry.amount : -entry.amount;
+        const nextTime = entry.time || `${new Date().toISOString().slice(0, 10)} ${new Date().toTimeString().slice(0, 8)}`;
+
+        if (existing) {
+          duplicate = true;
+          const oldSigned = existing.voided ? 0 : (existing.type === 'in' ? 1 : -1) * (Math.abs(Number(existing.amount) || 0));
+          const delta = roundMoney(signed - oldSigned);
+          if (delta !== 0 || existing.voided) {
+            const balance = roundMoney((Number(account.balance) || 0) + delta);
+            Object.assign(existing, {
+              type: entry.type,
+              amount: entry.amount,
+              balanceAfter: balance,
+              remark: entry.remark,
+              person: entry.person || '',
+              time: nextTime,
+              voided: false,
+              voidedAt: '',
+              updatedAt: new Date().toISOString(),
+            });
+            account.balance = balance;
+            changed = true;
+          }
+          continue;
+        }
+
+        const balance = roundMoney((Number(account.balance) || 0) + signed);
+        txns.push({
+          key: bankTxnKey(entry),
+          time: nextTime,
+          type: entry.type,
+          amount: entry.amount,
+          balanceAfter: balance,
+          counterparty: entry.counterparty || '',
+          orderNo: entry.orderNo || '',
+          orderId: entry.orderId || '',
+          voucherNo: entry.voucherNo || '',
+          sourceKey,
+          person: entry.person || '',
+          remark: entry.remark,
+          voided: false,
+          createdAt: new Date().toISOString(),
+        });
+        account.transactions = txns;
+        account.balance = balance;
+        account.updatedAtTs = Date.now();
+        changed = true;
+      }
+      return { rows: nextRows, changed, result: { duplicate } };
+    },
+  );
+  return {
+    ok: mutation.ok,
+    changed: mutation.changed,
+    duplicate: mutation.result?.duplicate,
+    reason: mutation.reason,
+  };
+};
+
+/** 向银行账户追加一条收支明细并更新余额。 */
+export const pushBankTransaction = async (
+  owner: string,
+  accountName: string,
+  type: 'in' | 'out',
+  amount: number,
+  remark: string,
+  person?: string,
+  time?: string,
+  accountKey?: string,
+  sourceKey?: string,
+): Promise<boolean> => {
+  const result = await applyBankTransactions(owner, [{
+    accountName,
+    accountKey,
+    type,
+    amount,
+    remark,
+    person,
+    time,
+    sourceKey,
+  }]);
+  return result.ok;
+};
+
+/** 按业务来源或兼容字段批量作废流水；只打作废标记并回滚余额。 */
+export const voidBankTransactions = async (
+  owner: string,
+  selector: BankTransactionVoidSelector,
+): Promise<{ ok: boolean; voided: number; reason?: string }> => {
+  if (!owner) return { ok: false, voided: 0, reason: '缺少账号归属' };
+  const sourceKeys = new Set(
+    [selector.sourceKey, ...(selector.sourceKeys || [])]
+      .map(value => String(value || '').trim())
+      .filter(Boolean),
+  );
+  const amount = selector.amount === undefined ? null : Math.abs(Number(selector.amount) || 0);
+  const mutation = await mutateGenericRecordsAtomic(
+    `pageData_finance_bank-account_${owner}`,
+    rows => {
+      let voided = 0;
+      rows.forEach(account => {
+        if (selector.accountKey) {
+          if (String(account?.key || account?.id || '') !== String(selector.accountKey)) return;
+        } else if (selector.accountName) {
+          if (![account?.name, account?.shortName].some(v => String(v || '').trim() === String(selector.accountName).trim())) return;
+        }
+        const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+        txns.forEach(txn => {
+          if (txn?.voided) return;
+          if (sourceKeys.size > 0 && !sourceKeys.has(String(txn?.sourceKey || ''))) return;
+          if (sourceKeys.size === 0) {
+            if (selector.orderNo && String(txn?.orderNo || '') !== String(selector.orderNo)) return;
+            if (selector.voucherNo && String(txn?.voucherNo || '') !== String(selector.voucherNo)) return;
+            if (selector.type && txn?.type !== selector.type) return;
+            if (amount !== null && Math.abs(Number(txn?.amount) || 0) !== amount) return;
+            if (selector.remark && String(txn?.remark || '') !== selector.remark) return;
+            if (!selector.orderNo && !selector.voucherNo && amount === null && !selector.remark) return;
+          }
+          txn.voided = true;
+          txn.voidedAt = new Date().toISOString();
+          const signed = txn.type === 'in' ? Math.abs(Number(txn.amount) || 0) : -Math.abs(Number(txn.amount) || 0);
+          account.balance = roundMoney((Number(account.balance) || 0) - signed);
+          account.updatedAtTs = Date.now();
+          voided++;
+        });
+      });
+      return { rows, changed: voided > 0, result: { voided } };
+    },
+  );
+  return {
+    ok: mutation.ok,
+    voided: Number(mutation.result?.voided) || 0,
+    reason: mutation.reason,
+  };
+};
+
+/** 兼容旧调用：按账户/方向/金额/备注定位最近一条并作废。 */
+export const voidBankTransaction = async (
+  owner: string,
+  accountName: string,
+  type: 'in' | 'out',
+  amount: number,
+  remark: string,
+  accountKey?: string,
+  sourceKey?: string,
+): Promise<boolean> => {
+  const result = await voidBankTransactions(owner, {
+    sourceKey,
+    accountName,
+    accountKey,
+    type: sourceKey ? undefined : type,
+    amount: sourceKey ? undefined : amount,
+    remark: sourceKey ? undefined : remark,
+  });
+  return result.ok && result.voided > 0;
+};
+
+/**
+ * 历史日常记账补记：只处理有账户、已启用、非本人垫付的有效记录。
+ * 优先按来源键、凭证号、完整备注、唯一“日期+方向+金额”匹配并认领旧流水；
+ * 匹配到多条时跳过，避免把历史流水错误绑定或重复添加。
+ */
+export const repairDailyBankTransactions = async (
+  owner: string,
+  records: any[],
+): Promise<{ ok: boolean; added: number; adopted: number; ambiguous: number; reason?: string }> => {
+  if (!owner || !Array.isArray(records) || records.length === 0) {
+    return { ok: true, added: 0, adopted: 0, ambiguous: 0 };
   }
-  return false;
+  const mutation = await mutateGenericRecordsAtomic(
+    `pageData_finance_bank-account_${owner}`,
+    rows => {
+      let added = 0;
+      let adopted = 0;
+      let ambiguous = 0;
+      let changed = false;
+      for (const rec of records) {
+        if (!rec || rec.isVoided || rec.isPersonalAdvance) continue;
+        const amount = Math.abs(Number(rec.amount) || 0);
+        const date = String(rec.bookDate || '').slice(0, 10);
+        if (amount <= 0 || !date) continue;
+        const directions: Array<{ type: 'in' | 'out'; name: string; key: string }> = [];
+        if (rec.recvAccount || rec.recvAccountKey) {
+          directions.push({ type: 'in', name: String(rec.recvAccount || ''), key: String(rec.recvAccountKey || '') });
+        }
+        if (rec.payAccount || rec.payAccountKey) {
+          directions.push({ type: 'out', name: String(rec.payAccount || ''), key: String(rec.payAccountKey || '') });
+        }
+        for (const direction of directions) {
+          const accounts = rows
+            .map((account, index) => ({ account, index }))
+            .filter(({ account }) => direction.key
+              ? String(account?.key || account?.id || '') === direction.key
+              : [account?.name, account?.shortName].some(value => String(value || '').trim() === direction.name.trim()));
+          if (accounts.length !== 1) {
+            if (accounts.length > 1) ambiguous++;
+            continue;
+          }
+          const { account } = accounts[0];
+          const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+          const sourceKey = String(rec.bankTxnSourceKey || `daily:${rec.key}:${direction.type}`);
+          let existing = txns.find(txn => !txn?.voided && String(txn?.sourceKey || '') === sourceKey);
+          if (!existing && rec.voucherNo) {
+            existing = txns.find(txn => !txn?.voided && String(txn?.voucherNo || '') === String(rec.voucherNo));
+          }
+          if (!existing) {
+            const sameDayAmount = txns.filter(txn =>
+              !txn?.voided
+              && txn?.type === direction.type
+              && Math.abs(Number(txn?.amount) || 0) === amount
+              && String(txn?.time || '').slice(0, 10) === date,
+            );
+            if (sameDayAmount.length === 1) existing = sameDayAmount[0];
+            else if (sameDayAmount.length > 1) {
+              ambiguous++;
+              continue;
+            }
+          }
+          if (existing) {
+            if (String(existing.sourceKey || '') !== sourceKey) {
+              existing.sourceKey = sourceKey;
+              existing.updatedAt = new Date().toISOString();
+              account.updatedAtTs = Date.now();
+              adopted++;
+              changed = true;
+            }
+            continue;
+          }
+          const balance = roundMoney((Number(account.balance) || 0) + (direction.type === 'in' ? amount : -amount));
+          const remark = rec.reversalOf
+            ? `冲红-${rec.reversalOf}（凭证${rec.voucherNo || rec.key}）`
+            : `日常记账-${rec.category || ''}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo || rec.key}）`;
+          txns.push({
+            key: `txn-src-${sourceKey.replace(/[^a-zA-Z0-9:_-]/g, '_').slice(0, 150)}`,
+            time: `${date} 00:00:00`,
+            type: direction.type,
+            amount,
+            balanceAfter: balance,
+            counterparty: rec.counterparty || '',
+            voucherNo: rec.voucherNo || '',
+            sourceKey,
+            person: rec.person || '',
+            remark,
+            voided: false,
+            createdAt: new Date().toISOString(),
+          });
+          account.transactions = txns;
+          account.balance = balance;
+          account.updatedAtTs = Date.now();
+          added++;
+          changed = true;
+        }
+      }
+      return { rows, changed, result: { added, adopted, ambiguous } };
+    },
+  );
+  return {
+    ok: mutation.ok,
+    added: Number(mutation.result?.added) || 0,
+    adopted: Number(mutation.result?.adopted) || 0,
+    ambiguous: Number(mutation.result?.ambiguous) || 0,
+    reason: mutation.reason,
+  };
 };

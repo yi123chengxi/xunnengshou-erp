@@ -9,6 +9,7 @@
 import { buildCredIndex } from './nameSync';
 import type { CredIndex } from './nameSync';
 import { readFreshDataset } from './dataStore';
+import { pushBankTransaction } from './accountingBridge';
 
 export interface SupplierSummaryEntry { purchaseTotal: number; paidTotal: number; paidCount: number; updatedAt: string; }
 export interface CustomerSummaryEntry { purchaseTotal: number; receivedTotal: number; receivedCount: number; updatedAt: string; }
@@ -237,7 +238,9 @@ export interface SupplierPaymentInput {
   bankAccountKey?: string;
   screenshot?: string; operator?: string;
 }
-export const recordSupplierPayment = (input: SupplierPaymentInput): { ok: boolean; msg?: string; key?: string } => {
+export const recordSupplierPayment = async (
+  input: SupplierPaymentInput,
+): Promise<{ ok: boolean; msg?: string; key?: string }> => {
   const cents = toCents(input.amountYuan);
   if (cents <= 0) return { ok: false, msg: '付款金额必须大于 0' };
   if (!trimName(input.supplierName)) return { ok: false, msg: '供应商缺失' };
@@ -286,18 +289,19 @@ export const recordSupplierPayment = (input: SupplierPaymentInput): { ok: boolea
     const e = ensureSup(summary, rec.supplierName);
     e.paidTotal += cents; e.paidCount += 1; e.updatedAt = nowIso();
     writeJson(sumKey, summary);
-    // 银行账户出账明细（余额递减 + balanceAfter，与账户明细弹窗口径一致）
-    if (acc) {
-      const prev = Number(acc.balance) || 0;
-      const nb = Math.round((prev - toYuan(cents)) * 100) / 100;
-      acc.balance = nb;
-      acc.transactions = [...(acc.transactions || []), {
-        key: `txn-${now.getTime()}`, time: rec.payDate, type: 'out', amount: toYuan(cents),
-        balanceAfter: nb, counterparty: rec.supplierName, orderNo: '', orderId: '',
-        person: rec.operator || '', remark: `付货款 — ${rec.supplierName}`,
-      }];
-      writeJson(bk, banks);
-    }
+    // 银行账户出账通过统一原子流水通道写入，失败时回滚台账与快照。
+    const bankOk = await pushBankTransaction(
+      input.owner,
+      shownBank,
+      'out',
+      toYuan(cents),
+      `付货款 — ${rec.supplierName}`,
+      rec.operator || '',
+      rec.payDate,
+      wantKey || trimName(acc?.key),
+      `supplier-payment:${rec.key}`,
+    );
+    if (!bankOk) throw new Error('银行流水写入未确认');
     return { ok: true, key: rec.key };
   } catch (err) {
     rollback();

@@ -212,6 +212,44 @@ export async function getBusinessRecord(
   ).get(owner, recKey) as BusinessRecordRow | undefined;
 }
 
+/**
+ * 批量读取指定 rec_key 的当前状态（含墓碑行）。
+ *
+ * upsert 前用它判断哪些行已被别的电脑删除：记录表按版本大小覆盖，而版本号由
+ * reserveBusinessRecordVersion 单调分配，陈旧浏览器整表回推总能拿到最大版本，
+ * 于是会把墓碑写活（商品转回收站后另一台电脑又把商品推回来的根因）。
+ */
+export async function findBusinessRecordStates(
+  kind: BusinessRecordKind,
+  owner: string,
+  keys: string[],
+): Promise<Map<string, { deleted: boolean; updatedAt: number }>> {
+  const list = Array.from(new Set((keys || []).map(key => String(key || '')).filter(Boolean)));
+  const out = new Map<string, { deleted: boolean; updatedAt: number }>();
+  if (list.length === 0) return out;
+  const table = tableOf(kind);
+  const chunk = 500;
+  for (let i = 0; i < list.length; i += chunk) {
+    const part = list.slice(i, i + chunk);
+    const placeholders = part.map(() => '?').join(',');
+    const sql = `SELECT rec_key, deleted, updated_at FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
+    let rows: Array<{ rec_key: string; deleted: number; updated_at: number }>;
+    if (STORE_DRIVER === 'mysql') {
+      await ensureMySqlTables();
+      rows = await q(sql, [owner, ...part]);
+    } else {
+      rows = sqliteStmt(sql).all(owner, ...part);
+    }
+    for (const row of rows) {
+      out.set(String(row.rec_key), {
+        deleted: Number(row.deleted) === 1,
+        updatedAt: Number(row.updated_at) || 0,
+      });
+    }
+  }
+  return out;
+}
+
 /** 批量 upsert：MySQL 单事务、SQLite 单事务，避免几百条记录逐条往返。 */
 export async function upsertBusinessRecordsBulk(
   kind: BusinessRecordKind,
@@ -261,6 +299,13 @@ export async function upsertBusinessRecordsBulk(
   tx(rows);
 }
 
+/**
+ * 写删除墓碑。
+ *
+ * 只更新已存在的行，不再 INSERT 兜底：一个从未存在过的 rec_key（页面多口径申报时
+ * 常见的副身份、或已彻底清理过的旧行）没有任何可复活的内容，插入空记录徒然污染表；
+ * 更关键的是它会永久抹掉这次“未命中”的事实，使调用方后续再也无法察觉删除键口径失配。
+ */
 export async function deleteBusinessRecordsBulk(
   kind: BusinessRecordKind,
   owner: string,
@@ -275,13 +320,10 @@ export async function deleteBusinessRecordsBulk(
       await conn.beginTransaction();
       for (const row of mutations) {
         await conn.execute(
-          `INSERT INTO ${table} (owner, rec_key, record_json, updated_at, sort_order, deleted)
-           VALUES (?, ?, '', ?, 0, 1)
-           ON DUPLICATE KEY UPDATE
-             record_json = IF(VALUES(updated_at) >= updated_at, '', record_json),
-             deleted = IF(VALUES(updated_at) >= updated_at, 1, deleted),
-             updated_at = GREATEST(updated_at, VALUES(updated_at))`,
-          [owner, row.recKey, row.updatedAt],
+          `UPDATE ${table}
+              SET record_json = '', deleted = 1, updated_at = ?
+            WHERE owner = ? AND rec_key = ? AND updated_at <= ?`,
+          [row.updatedAt, owner, row.recKey, row.updatedAt],
         );
       }
       await conn.commit();
@@ -294,15 +336,12 @@ export async function deleteBusinessRecordsBulk(
     return;
   }
   const stmt = sqliteStmt(
-    `INSERT INTO ${table} (owner, rec_key, record_json, updated_at, sort_order, deleted)
-     VALUES (?, ?, '', ?, 0, 1)
-     ON CONFLICT(owner, rec_key) DO UPDATE SET
-       record_json = CASE WHEN excluded.updated_at >= updated_at THEN '' ELSE record_json END,
-       deleted = CASE WHEN excluded.updated_at >= updated_at THEN 1 ELSE deleted END,
-       updated_at = MAX(updated_at, excluded.updated_at)`,
+    `UPDATE ${table}
+        SET record_json = '', deleted = 1, updated_at = ?
+      WHERE owner = ? AND rec_key = ? AND updated_at <= ?`,
   );
   const tx = sqliteDb.transaction((items: Array<{ recKey: string; updatedAt: number }>) => {
-    for (const row of items) stmt.run(owner, row.recKey, row.updatedAt);
+    for (const row of items) stmt.run(row.updatedAt, owner, row.recKey, row.updatedAt);
   });
   tx(mutations);
 }

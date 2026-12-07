@@ -16,6 +16,7 @@ export interface PayRecord {
   time: string;
   amount: number;
   account: string;          // 银行账户名称（登记方选择）
+  accountKey?: string;      // 银行账户唯一键（同名账户必须使用）
   screenshot?: string;
   note?: string;
   operator: string;
@@ -142,7 +143,7 @@ export interface PostInstallmentOpts {
  * 采购商侧：recordSupplierPayment 原子写（付款台账+已付快照+银行出账）；分录 借预付账款/贷银行存款。
  * 摘要/备注统一带订单号。
  */
-export const postInstallmentEffects = (opts: PostInstallmentOpts): { ok: boolean; msg?: string } => {
+export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise<{ ok: boolean; msg?: string }> => {
   const { owner, side, orderId, record, counterparty, customerId } = opts;
   const amt = Math.round((Number(record?.amount) || 0) * 100) / 100;
   if (!record?.key || amt <= 0) return { ok: false, msg: '分期金额无效' };
@@ -151,7 +152,20 @@ export const postInstallmentEffects = (opts: PostInstallmentOpts): { ok: boolean
 
   // 1) 银行明细 + 业务台账
   if (side === 'supplier') {
-    if (record.account) pushBankTransaction(owner, record.account, 'in', amt, `订单收款 — ${orderId}`, record.operator, record.time);
+    if (record.account || record.accountKey) {
+      const bankOk = await pushBankTransaction(
+        owner,
+        record.account,
+        'in',
+        amt,
+        `订单收款 — ${orderId}`,
+        record.operator,
+        record.time,
+        record.accountKey,
+        `installment:supplier:${record.key}`,
+      );
+      if (!bankOk) return { ok: false, msg: '银行明细写入未确认' };
+    }
     const rk = `customerReceipts_${owner}`;
     const list: any[] = readJson(rk, []);
     if (!list.some((r: any) => r.key === `cr-${record.key}`)) {
@@ -178,7 +192,7 @@ export const postInstallmentEffects = (opts: PostInstallmentOpts): { ok: boolean
     }
   } else {
     const res = record.account
-      ? recordSupplierPayment({ owner, supplierName: counterparty, amountYuan: amt, bankAccount: record.account, screenshot: record.screenshot || '', operator: record.operator || '' })
+      ? await recordSupplierPayment({ owner, supplierName: counterparty, amountYuan: amt, bankAccount: record.account, bankAccountKey: record.accountKey, screenshot: record.screenshot || '', operator: record.operator || '' })
       : { ok: false as const };
     if (!res.ok) {
       // 付款账户缺失（对方代登记场景）：仅写付款台账 + 单对象重算快照，不写银行明细

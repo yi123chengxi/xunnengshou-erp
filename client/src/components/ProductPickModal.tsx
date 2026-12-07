@@ -12,6 +12,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Modal, Input, Table, Button, Segmented } from 'antd';
 import { SearchOutlined, ShopOutlined } from '@ant-design/icons';
 import { loadSupplierProducts, loadSupplierFinishedProducts } from '../utils/supplierProducts';
+import { productStoredShortName } from '../utils/productShortName';
 
 export interface ProductPickRow {
   key: string;
@@ -112,7 +113,9 @@ const ProductPickModal: React.FC<{
       seen.add(code);
       out.push({
         key: code, code,
-        name: p.shortName || p.name || '',
+        // 商品简称只取商品主数据中的 shortName；导入商品未填简称时必须留空，
+        // 不能再回退到自动生成的 name“产品-编码”。
+        name: productStoredShortName(p),
         style: p.styleCode || '',
         supplier: p.supplierName || p.supplier || '',
         cost: Number(p.costPrice) || 0,

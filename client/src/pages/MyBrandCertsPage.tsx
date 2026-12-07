@@ -160,7 +160,7 @@ const MyBrandCertsPage: React.FC = () => {
   };
 
   // 简易账薄-日常记账登记（幂等键写入前先过滤同键旧记录，凭证号按当日 PZ 递增）
-  const writeDailyBook = (bookKey: string, type: '收入' | '支出', amount: number, counterparty: string, remark: string, accountName: string, bankName: string, image: string) => {
+  const writeDailyBook = (bookKey: string, type: '收入' | '支出', amount: number, counterparty: string, remark: string, accountName: string, bankName: string, image: string, accountKey = '') => {
     try {
       const bkKey = `daily_bookkeeping_${owner}`;
       const bkList: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
@@ -172,8 +172,11 @@ const MyBrandCertsPage: React.FC = () => {
         key: bookKey, voucherNo: `${prefix}-${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`,
         bookDate: today, bookType: type, category: type === '收入' ? '其他业务收入-其他收入' : '财务费用-其他支出',
         amount, counterparty, remark, person: meName,
-        recvAccount: type === '收入' ? accountName : '', recvBank: type === '收入' ? bankName : '',
-        payAccount: type === '支出' ? accountName : '', payBank: type === '支出' ? bankName : '',
+        recvAccount: type === '收入' ? accountName : '', recvAccountKey: type === '收入' ? accountKey : '',
+        recvBank: type === '收入' ? bankName : '',
+        payAccount: type === '支出' ? accountName : '', payAccountKey: type === '支出' ? accountKey : '',
+        payBank: type === '支出' ? bankName : '',
+        bankTxnSourceKey: String(bookKey).replace(/^bk-agrrefund-/, 'brand-deposit-refund:'),
         image: image || '', isPersonalAdvance: false, isReturn: false, advanceRecvAccount: '',
         linkedReimbursementKey: '', department: '', auditor: meName, cashier: meName,
         createdAt: new Date().toISOString(), autoSourceKey: bookKey,
@@ -185,7 +188,7 @@ const MyBrandCertsPage: React.FC = () => {
   const [refundDetail, setRefundDetail] = useState<{ row: CertRow; req: BrandRefundReq } | null>(null);
   const openRefundDetail = (r: CertRow, req: BrandRefundReq) => setRefundDetail({ row: r, req });
   // 确认到账：银行明细收入（手输账户无匹配则忽略）+ 简易账薄日记账收入 / 会计账薄分录（借银行存款 贷其他应收款）；幂等键防重复记
-  const confirmRefundRecv = (req: BrandRefundReq) => {
+  const confirmRefundRecv = async (req: BrandRefundReq) => {
     const bookedKey = `brandauth_refundbooked_${owner}`;
     const booked = safeJson<string[]>(bookedKey, []);
     const amt = Number(req.amount) || 0;
@@ -194,7 +197,23 @@ const MyBrandCertsPage: React.FC = () => {
     const accName = acc ? (acc.name || acc.shortName || '') : '';
     const brandInfo = req.brandCompany || '';
     if (!booked.includes(req.key)) {
-      if (accName && amt > 0) pushBankTransaction(owner, accName, 'in', amt, `保证金退回收入 — ${brandInfo}`, meName);
+      if (accName && amt > 0) {
+        const bankOk = await pushBankTransaction(
+          owner,
+          accName,
+          'in',
+          amt,
+          `保证金退回收入 — ${brandInfo}`,
+          meName,
+          undefined,
+          String(acc?.key || ''),
+          `brand-deposit-refund:${req.key}`,
+        );
+        if (!bankOk) {
+          message.error('银行明细写入未确认，暂不能确认到账');
+          return;
+        }
+      }
       if (isAccountingMode(owner)) {
         if (amt > 0) writeAutoEntries(owner, {
           sourceKey: `ba-refundrecv-${req.key}`, debitSubject: '银行存款', creditSubject: '其他应收款',
@@ -202,7 +221,7 @@ const MyBrandCertsPage: React.FC = () => {
           bookkeeper: meName, auditor: meName,
         });
       } else if (amt > 0) {
-        writeDailyBook(`bk-agrrefund-${req.key}`, '收入', amt, brandInfo, `保证金退回 — ${brandInfo}`, accName || req.agentBank || '', acc?.bankName || '', req.refundShot || '');
+        writeDailyBook(`bk-agrrefund-${req.key}`, '收入', amt, brandInfo, `保证金退回 — ${brandInfo}`, accName || req.agentBank || '', acc?.bankName || '', req.refundShot || '', String(acc?.key || ''));
       }
       booked.push(req.key);
       writeJson(bookedKey, booked);

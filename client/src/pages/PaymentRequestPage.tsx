@@ -20,7 +20,7 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import { accountRootOf } from '../utils/dataOwner';
 import { sumPayRecords, installmentStatusOf } from '../utils/receiptWrite';
 import { isNotificationTypeEnabled } from '../utils/pushNotification';
-import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
+import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
@@ -557,7 +557,7 @@ const PaymentRequestPage: React.FC = () => {
   };
 
   // ========== 出纳支付 ==========
-  const handlePayConfirm = () => {
+  const handlePayConfirm = async () => {
     if (!payTarget) return;
     if (!payBankKey) { message.warning('请选择付款账户'); return; }
     const bank = bankAccounts.find(b => b.key === payBankKey);
@@ -566,7 +566,7 @@ const PaymentRequestPage: React.FC = () => {
     const payerName = getDisplayName();
     // 1. 银行出账：供应商来源走付货款原子写入（含已付货款台账+快照）；普通申请写出账流水
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
-      const res = recordSupplierPayment({
+      const res = await recordSupplierPayment({
         owner, supplierName: payTarget.supplierName, amountYuan: payTarget.amount,
         // 必须带 key：同户名多账户时只传户名会被 paySummary 按 find-first 命中另一个账户
         bankAccount: bank.name, bankAccountKey: String(bank.key || ''),
@@ -574,22 +574,21 @@ const PaymentRequestPage: React.FC = () => {
       });
       if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
     } else {
-      try {
-        const bankStorageKey = `pageData_finance_bank-account_${owner}`;
-        const accounts: any[] = JSON.parse(localStorage.getItem(bankStorageKey) || '[]');
-        const acc = accounts.find((a: any) => a.key === bank.key);
-        if (!acc) { message.error('银行账户数据中未找到该账户'); return; }
-        const prevBalance = Number(acc.balance) || 0;
-        acc.transactions = [...(acc.transactions || []), {
-          key: `txn-payreq-${Date.now()}`, time: new Date().toLocaleString('zh-CN'), type: 'out',
-          amount: payTarget.amount, balanceAfter: prevBalance - payTarget.amount,
-          counterparty: payTarget.recvAccountName, orderNo: '', orderId: '',
-          person: username || 'admin', remark: `付款申请 — ${payTarget.requestNo} ${payTarget.description}`,
-        }];
-        acc.balance = prevBalance - payTarget.amount;
-        const json = JSON.stringify(accounts);
-        safeSetItem(bankStorageKey, json);
-      } catch (err) { message.error('写入银行流水失败：' + (err as Error).message); return; }
+      const bankOk = await pushBankTransaction(
+        owner,
+        bank.name || bank.shortName || '',
+        'out',
+        payTarget.amount,
+        `付款申请 — ${payTarget.requestNo} ${payTarget.description}`,
+        payerName,
+        new Date().toLocaleString('zh-CN'),
+        String(bank.key || ''),
+        `payment-request:${payTarget.key}`,
+      );
+      if (!bankOk) {
+        message.error('银行流水写入未确认，本次付款未完成');
+        return;
+      }
     }
     // 2. 日常记账（支出，幂等键 bk-pay-）——仅简易账薄开启时登记；会计账薄模式走会计分录联动
     const bookKey = `bk-pay-${payTarget.key}`;
@@ -612,6 +611,8 @@ const PaymentRequestPage: React.FC = () => {
             remark: `付款申请-${payTarget.requestNo}（支付）`,
             person: payerName,
             payAccount: bank.name || '',
+            payAccountKey: String(bank.key || ''),
+            bankTxnSourceKey: `payment-request:${payTarget.key}`,
             recvAccount: '',
             recvBank: '',
             payBank: bank.bankName || '',
@@ -855,7 +856,7 @@ const PaymentRequestPage: React.FC = () => {
     message.success('收款记录已添加，等待确认到账');
   };
 
-  const handleConfirmReceipt = (r: PaymentRequestRec) => {
+  const handleConfirmReceipt = async (r: PaymentRequestRec) => {
     const owner = getDataOwner();
     const bankKey = r.recvBankKey || confirmReceiptBankKey;
     if (!bankKey) { message.warning('请选择收款银行账户'); return; }
@@ -873,7 +874,25 @@ const PaymentRequestPage: React.FC = () => {
     }
     const isRecvAuth = !!authRec && authRec.shopType === '分销商店铺' && authRec.depositTo === '我方收';
 
-    // 1. 写入客户收款明细台账（customerReceipts_）
+    // 1. 先确认银行到账；失败时不写客户台账、不更新申请状态。
+    const selectedReceiptBank = bankAccounts.find((b: any) => b.key === bankKey);
+    const receiptBankOk = await pushBankTransaction(
+      owner,
+      selectedReceiptBank?.name || selectedReceiptBank?.shortName || '',
+      'in',
+      r.amount,
+      `客户收款确认 — ${customerName}（${r.requestNo}）`,
+      getDisplayName(),
+      nowTime,
+      bankKey,
+      `receipt-confirm:${r.key}`,
+    );
+    if (!receiptBankOk) {
+      message.error('银行明细写入未确认，本次到账未确认');
+      return;
+    }
+
+    // 2. 写入客户收款明细台账（customerReceipts_）
     try {
       const crKey = `customerReceipts_${owner}`;
       const crList: any[] = JSON.parse(localStorage.getItem(crKey) || '[]');
@@ -902,33 +921,8 @@ const PaymentRequestPage: React.FC = () => {
       try { window.dispatchEvent(new CustomEvent('customer-receipts-updated', { detail: { owner, key: crKey } })); } catch { /* ignore */ }
     } catch { /* ignore */ }
 
-    // 2. 客户已收货款快照增量
+    // 3. 客户已收货款快照增量
     incrementCustomerReceived(owner, customerName, r.amount);
-
-    // 3. 银行明细写入收入
-    try {
-      const baKey = `pageData_finance_bank-account_${owner}`;
-      const bas: any[] = JSON.parse(localStorage.getItem(baKey) || '[]');
-      const idx = bas.findIndex((b: any) => b.key === bankKey);
-      if (idx >= 0) {
-        const bal = Number(bas[idx].balance) || 0;
-        const nb = bal + r.amount;
-        bas[idx].transactions = [...(bas[idx].transactions || []), {
-          key: `txn-${Date.now()}`,
-          time: nowTime,
-          type: 'in',
-          amount: r.amount,
-          balanceAfter: nb,
-          counterparty: customerName,
-          orderNo: r.requestNo,
-          orderId: '',
-          person: getDisplayName(),
-          remark: `客户收款确认 — ${customerName}（${r.requestNo}）`,
-        }];
-        bas[idx].balance = nb;
-        safeSetItem(baKey, JSON.stringify(bas));
-      }
-    } catch { /* ignore */ }
 
     // 4a. 会计账薄模式：生成2条会计分录（品牌保证金：借银行存款 贷其他应付款；普通收款：借银行存款 贷应收账款）
     if (isAccountingMode(owner)) {
@@ -969,6 +963,8 @@ const PaymentRequestPage: React.FC = () => {
             remark: r.orderId ? `收款确认 — 订单 ${r.orderId} 分段付款收款（${r.requestNo}）` : `收款确认 — ${customerName}（${r.requestNo}）`,
             person: r.applicantName || getDisplayName(),
             recvAccount: bankAccounts.find((b: any) => b.key === bankKey)?.name || '',
+            recvAccountKey: bankKey,
+            bankTxnSourceKey: `receipt-confirm:${r.key}`,
             recvBank: bankAccounts.find((b: any) => b.key === bankKey)?.bankName || '',
             payAccount: '',
             payBank: '',

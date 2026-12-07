@@ -8,6 +8,7 @@ import {
   upsertBusinessRecordsBulk,
   deleteBusinessRecordsBulk,
   getBusinessRecord,
+  findBusinessRecordStates,
   countBusinessRecords,
 } from '../database/business-record-store';
 import {
@@ -162,6 +163,27 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
       requestedVersion,
     );
     const rejected: Array<{ key: string; reason: string }> = [];
+    // 墓碑防复活：版本号总是新的，所以“哪台电脑先推”不能决定结果，必须由服务端裁定
+    // 已删除的行不允许被一次普通 upsert 写活。仅回收站恢复这类显式 revive 请求可覆盖。
+    const reviveKeys = new Set<string>(
+      Array.isArray(req.body?.reviveKeys)
+        ? req.body.reviveKeys.map((key: any) => String(key || '').trim()).filter(Boolean)
+        : [],
+    );
+    const resurrectBlocked: string[] = [];
+    const deleteMisses: string[] = [];
+    let tombstoned = new Set<string>();
+    const guardKeys = normalized.map(row => row.key).filter(key => !reviveKeys.has(key));
+    const guardKeySet = new Set(guardKeys);
+    // 一次批量读取同时服务两个守卫：哪些 upsert 会复活墓碑、哪些 delete 根本没命中任何行。
+    const knownStates = await findBusinessRecordStates(kind, targetOwner, [...guardKeys, ...deletes]);
+    if (guardKeys.length > 0) {
+      tombstoned = new Set(
+        Array.from(knownStates.entries())
+          .filter(([key, state]) => state.deleted && guardKeySet.has(key))
+          .map(([key]) => key),
+      );
+    }
     const positions = req.body?.positions && typeof req.body.positions === 'object'
       ? req.body.positions as Record<string, unknown>
       : {};
@@ -181,6 +203,10 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
       sortOrder: number;
     }> = [];
     for (const row of normalized) {
+      if (tombstoned.has(row.key)) {
+        resurrectBlocked.push(row.key);
+        continue;
+      }
       if (crossTenant) {
         const pointsToActor = recordReferencesRoot(kind, row.record, actorRoot, rootOf);
         const existingRow = await getBusinessRecord(kind, targetOwner, row.key);
@@ -234,6 +260,11 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     }
     await deleteBusinessRecordsBulk(kind, targetOwner, authorizedDeletes);
     const deleted = authorizedDeletes.length;
+    // 页面会为同一行同时上报 key/productKey/id 等多个身份，部分 miss 是正常的；
+    // 但“一个都没命中”说明删除的键与实际 rec_key 口径不一致，必须让调用方知道此次真的没删掉任何东西。
+    authorizedDeletes.forEach((row) => {
+      if (!knownStates.has(row.recKey)) deleteMisses.push(row.recKey);
+    });
 
     const order: string[] = Array.isArray(req.body?.order)
       ? Array.from(new Set<string>(
@@ -260,6 +291,8 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
         deleted,
         reordered: crossTenant ? 0 : order.length,
         rejected,
+        resurrectBlocked,
+        deleteMisses,
         updatedAt: updatedAt + written + deleted,
       },
     });

@@ -28,7 +28,10 @@ import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWit
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
-import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions } from '../utils/accountingBridge';
+import {
+  isAccountingMode, pushBankTransaction, voidBankTransactions,
+  writeAutoEntries, removeAutoEntries, loadSubjectOptions,
+} from '../utils/accountingBridge';
 import { getSessionOwner } from '../utils/dataOwner';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 
@@ -111,6 +114,7 @@ interface RechargeRecord {
   accountName: string;       // 账户名称
   bankName: string;          // 开户银行
   bankAccountNo: string;     // 银行账号
+  bankAccountKey?: string;   // 银行账户唯一键
   applicant: string;         // 申请人
   operator: string;          // 操作人
   financePerson: string;     // 财务负责人
@@ -711,47 +715,33 @@ const WithdrawalRecordPage: React.FC = () => {
     setApplyShop(''); setApplyAmount(0); setApplyQrcode(''); setApplyFinancePerson('');
   };
 
-  const handleConfirmPay = () => {
+  const handleConfirmPay = async () => {
     if (!payRecord) return;
     if (!payBankKey) { message.warning('请选择付款银行账户'); return; }
     const bank = bankAccounts.find(b => b.key === payBankKey);
 
-    // 写入银行账户支出明细
-    try {
-      const bankStorageKey = `pageData_finance_bank-account_${owner}`;
-      const accounts: any[] = JSON.parse(localStorage.getItem(bankStorageKey) || '[]');
-      const acc = accounts.find((a: any) => a.key === payBankKey);
-      if (!acc) { message.error('银行账户数据中未找到该账户'); return; }
-
-      const txns = Array.isArray(acc.transactions) ? acc.transactions : [];
-      const prevBalance = Number(acc.balance) || 0;
-      txns.push({
-        key: `txn-rech-${Date.now()}`,
-        time: new Date().toLocaleString('zh-CN'),
-        type: 'out',
-        amount: payRecord.amount,
-        balanceAfter: prevBalance - payRecord.amount,
-        counterparty: payRecord.shopName,
-        orderNo: '',
-        orderId: '',
-        person: localStorage.getItem('username') || 'admin',
-        remark: `充值支出 — ${payRecord.shopName} ${fmt(payRecord.amount)}`,
-      });
-      acc.transactions = txns;
-      acc.balance = prevBalance - payRecord.amount;
-      const json = JSON.stringify(accounts);
-      safeSetItem(bankStorageKey, json);
-      saveDataset(bankStorageKey, json);
-      safeSetItem(`${bankStorageKey}_ts`, String(Date.now()));
-    } catch (err) {
-      message.error('写入银行流水失败：' + (err as Error).message);
+    if (!bank) { message.error('银行账户数据中未找到该账户'); return; }
+    const bankOk = await pushBankTransaction(
+      owner,
+      bank.name || (bank as any).shortName || '',
+      'out',
+      payRecord.amount,
+      `充值支出 — ${payRecord.shopName} ${fmt(payRecord.amount)}`,
+      localStorage.getItem('username') || 'admin',
+      new Date().toLocaleString('zh-CN'),
+      String(bank.key || ''),
+      `recharge-payment:${payRecord.key}`,
+    );
+    if (!bankOk) {
+      message.error('银行流水写入未确认，本次充值未完成');
       return;
     }
 
     const updated = rechargeRecords.map(r => r.key === payRecord.key ? {
       ...r, status: 'paid' as RechargeStatus, operator: localStorage.getItem('username') || '',
       accountName: bank?.name || '', bankName: bank ? `${bank.bankName}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : '',
-      bankAccountNo: bank?.bankAccountNo || '', paidAt: dayjs().format('YYYY-MM-DD HH:mm:ss'), updatedAt: new Date().toLocaleString('zh-CN'),
+      bankAccountNo: bank?.bankAccountNo || '', bankAccountKey: String(bank?.key || ''),
+      paidAt: dayjs().format('YYYY-MM-DD HH:mm:ss'), updatedAt: new Date().toLocaleString('zh-CN'),
     } : r);
     saveRechRecords(updated);
     writeRechargeBookkeeping(payRecord, bank);
@@ -786,40 +776,32 @@ const WithdrawalRecordPage: React.FC = () => {
       title: '确认撤回此充值记录？',
       content: '撤回后将还原充值状态为“待审核”，同时撤回对应的银行支出明细并清空充值日期。',
       okText: '确认撤回', okType: 'danger', cancelText: '取消',
-      onOk: () => {
-        // 1. 撤回银行流水：根据充值金额和店铺名称匹配
-        try {
-          const accounts: any[] = JSON.parse(localStorage.getItem(bankKey) || '[]');
-          // 根据记录的bankName找到对应银行账户
-          const acc = accounts.find((a: any) => {
-            const fullBankName = `${a.bankName}${a.branchName ? '(' + a.branchName + ')' : ''}`;
-            return fullBankName === record.bankName && a.bankAccountNo === record.bankAccountNo;
+      onOk: async () => {
+        // 1. 撤回银行流水：优先按来源键，历史记录回退金额/备注匹配
+        const sourceVoid = await voidBankTransactions(owner, {
+          sourceKey: `recharge-payment:${record.key}`,
+          accountKey: record.bankAccountKey,
+        });
+        if (!sourceVoid.ok) {
+          message.error('银行流水撤回未确认');
+          return;
+        }
+        if (sourceVoid.voided === 0) {
+          const legacyVoid = await voidBankTransactions(owner, {
+            accountName: record.accountName,
+            type: 'out',
+            amount: record.amount,
+            remark: `充值支出 — ${record.shopName} ${fmt(record.amount)}`,
           });
-          if (acc && Array.isArray(acc.transactions)) {
-            // 查找对应的支出交易（按金额+店铺+备注匹配）
-            const txIdx = acc.transactions.findIndex((tx: any) =>
-              tx.type === 'out' &&
-              Number(tx.amount) === Number(record.amount) &&
-              (tx.counterparty === record.shopName || (tx.remark && tx.remark.includes(record.shopName))) &&
-              tx.key && tx.key.startsWith('txn-rech-')
-            );
-            if (txIdx >= 0) {
-              const prevBalance = Number(acc.balance) || 0;
-              acc.transactions.splice(txIdx, 1);
-              acc.balance = prevBalance + Number(record.amount);
-              const json = JSON.stringify(accounts);
-              safeSetItem(bankKey, json);
-              saveDataset(bankKey, json);
-              safeSetItem(`${bankKey}_ts`, String(Date.now()));
-            }
+          if (!legacyVoid.ok) {
+            message.error('银行流水撤回未确认');
+            return;
           }
-        } catch (err) {
-          console.error('撤回银行流水失败', err);
         }
         // 2. 还原充值记录状态
         const updated = rechargeRecords.map(r => r.key === record.key ? {
           ...r, status: 'pending' as RechargeStatus,
-          operator: '', accountName: '', bankName: '', bankAccountNo: '', paidAt: '',
+          operator: '', accountName: '', bankName: '', bankAccountNo: '', bankAccountKey: '', paidAt: '',
           updatedAt: new Date().toLocaleString('zh-CN'),
         } : r);
         saveRechRecords(updated);
@@ -1015,7 +997,9 @@ const WithdrawalRecordPage: React.FC = () => {
           counterparty: record.shopName || '',
           remark: `提现-${record.shopName || ''}（确认到账）`,
           recvAccount: record.accountName || '',
+          recvAccountKey: String(bankAcc?.key || record.bankAccountKey || ''),
           recvBank: bankAcc?.bankName || '',
+          bankTxnSourceKey: `withdrawal-receipt:${record.key}`,
           image: record.screenshot || '',
           person: getDisplayName(localStorage.getItem('username') || ''),
           isVoided: false,
@@ -1036,7 +1020,9 @@ const WithdrawalRecordPage: React.FC = () => {
         person: getDisplayName(localStorage.getItem('username') || ''),
         payAccount: '',
         recvAccount: record.accountName || '',
+        recvAccountKey: String(bankAcc?.key || record.bankAccountKey || ''),
         recvBank: bankAcc?.bankName || '',
+        bankTxnSourceKey: `withdrawal-receipt:${record.key}`,
         payBank: '',
         image: record.screenshot || '',
         isPersonalAdvance: false,
@@ -1076,7 +1062,9 @@ const WithdrawalRecordPage: React.FC = () => {
           counterparty: record.shopName || '',
           remark: `充值-${record.shopName || ''}（确认支付）`,
           payAccount: bank?.name || record.accountName || '',
+          payAccountKey: String(bank?.key || record.bankAccountKey || ''),
           payBank: bank ? `${bank.bankName || ''}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : (record.bankName || ''),
+          bankTxnSourceKey: `recharge-payment:${record.key}`,
           person: getDisplayName(localStorage.getItem('username') || ''),
           isVoided: false,
         };
@@ -1094,9 +1082,11 @@ const WithdrawalRecordPage: React.FC = () => {
         remark: `充值-${record.shopName || ''}（确认支付）`,
         person: getDisplayName(localStorage.getItem('username') || ''),
         payAccount: bank?.name || record.accountName || '',
+        payAccountKey: String(bank?.key || record.bankAccountKey || ''),
         recvAccount: '',
         recvBank: '',
         payBank: bank ? `${bank.bankName || ''}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : (record.bankName || ''),
+        bankTxnSourceKey: `recharge-payment:${record.key}`,
         image: '',
         isPersonalAdvance: false,
         isReturn: false,
@@ -1119,40 +1109,29 @@ const WithdrawalRecordPage: React.FC = () => {
   };
 
   // ===================== 确认到账 =====================
-  const handleConfirmReceipt = (record: WithdrawalRecord) => {
+  const handleConfirmReceipt = async (record: WithdrawalRecord) => {
     if (record.confirmed) { message.warning('该记录已确认到账'); return; }
     // 查找对应的银行账户
     const bankAcc = bankAccounts.find(b => b.key === record.bankAccountKey)
       || bankAccounts.find(b => b.name === record.accountName);
     if (!bankAcc) { message.error('未找到对应银行账户，请确认银行账户是否存在'); return; }
 
-    // 写入银行流水
+    const bankOk = await pushBankTransaction(
+      owner,
+      bankAcc.name || (bankAcc as any).shortName || '',
+      'in',
+      record.amount,
+      `提现到账 — ${record.shopName} ${fmt(record.amount)}`,
+      localStorage.getItem('username') || 'admin',
+      new Date().toLocaleString('zh-CN'),
+      String(bankAcc.key || ''),
+      `withdrawal-receipt:${record.key}`,
+    );
+    if (!bankOk) {
+      message.error('银行流水写入未确认，本次到账未确认');
+      return;
+    }
     try {
-      const bankStorageKey = `pageData_finance_bank-account_${owner}`;
-      const accounts: any[] = JSON.parse(localStorage.getItem(bankStorageKey) || '[]');
-      const acc = accounts.find((a: any) => a.key === bankAcc.key);
-      if (!acc) { message.error('银行账户数据中未找到该账户'); return; }
-
-      const txns = Array.isArray(acc.transactions) ? acc.transactions : [];
-      const prevBalance = Number(acc.balance) || 0;
-      txns.push({
-        key: `txn-wd-${Date.now()}`,
-        time: new Date().toLocaleString('zh-CN'),
-        type: 'in',
-        amount: record.amount,
-        balanceAfter: prevBalance + record.amount,
-        counterparty: record.shopName,
-        orderNo: '',
-        orderId: '',
-        person: localStorage.getItem('username') || 'admin',
-        remark: `提现到账 — ${record.shopName} ${fmt(record.amount)}`,
-      });
-      acc.transactions = txns;
-      acc.balance = prevBalance + record.amount;
-      const json = JSON.stringify(accounts);
-      safeSetItem(bankStorageKey, json);
-      saveDataset(bankStorageKey, json);
-      safeSetItem(`${bankStorageKey}_ts`, String(Date.now()));
 
       // 标记提现记录为已确认
       const updated = records.map(r =>
@@ -1177,26 +1156,31 @@ const WithdrawalRecordPage: React.FC = () => {
   };
 
   // ===================== 撤回 =====================
-  const handleRevoke = (record: WithdrawalRecord) => {
+  const handleRevoke = async (record: WithdrawalRecord) => {
     if (!record.confirmed) { message.warning('该记录未确认，无需撤回'); return; }
     // 撤销银行流水
     try {
-      const bankStorageKey = `pageData_finance_bank-account_${owner}`;
-      const accounts: any[] = JSON.parse(localStorage.getItem(bankStorageKey) || '[]');
       const bankAcc = bankAccounts.find(b => b.key === record.bankAccountKey)
         || bankAccounts.find(b => b.name === record.accountName);
-      if (bankAcc) {
-        const acc = accounts.find((a: any) => a.key === bankAcc.key);
-        if (acc) {
-          // 删除对应的流水记录
-          const txns = Array.isArray(acc.transactions) ? acc.transactions : [];
-          acc.transactions = txns.filter((t: any) => !(t.key && t.key.startsWith('txn-wd-') && t.amount === record.amount && t.counterparty === record.shopName));
-          // 回滚余额
-          acc.balance = (Number(acc.balance) || 0) - record.amount;
-          const json = JSON.stringify(accounts);
-          safeSetItem(bankStorageKey, json);
-          saveDataset(bankStorageKey, json);
-          safeSetItem(`${bankStorageKey}_ts`, String(Date.now()));
+      const sourceVoid = await voidBankTransactions(owner, {
+        sourceKey: `withdrawal-receipt:${record.key}`,
+        accountKey: bankAcc?.key || record.bankAccountKey,
+      });
+      if (!sourceVoid.ok) {
+        message.error('银行流水撤回未确认');
+        return;
+      }
+      if (sourceVoid.voided === 0) {
+        const legacyVoid = await voidBankTransactions(owner, {
+          accountName: bankAcc?.name || record.accountName,
+          accountKey: bankAcc?.key || record.bankAccountKey,
+          type: 'in',
+          amount: record.amount,
+          remark: `提现到账 — ${record.shopName} ${fmt(record.amount)}`,
+        });
+        if (!legacyVoid.ok) {
+          message.error('银行流水撤回未确认');
+          return;
         }
       }
       // 标记为未确认

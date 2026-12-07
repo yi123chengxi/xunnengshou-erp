@@ -87,7 +87,8 @@ const ProductRecycleBinPage: React.FC = () => {
     try {
       const outcome = await runProductMutation(async () => {
         const restored = targets.map(stripRecycleMetadata);
-        const uploaded = await upsertBusinessRecords('products', owner, restored);
+        // revive=true：这条商品在正式记录表里是墓碑行，服务端墓碑守卫只放行显式恢复请求
+        const uploaded = await upsertBusinessRecords('products', owner, restored, { revive: true });
         if (!uploaded) return { uploaded: false, cleared: false, keys: [] as string[] };
         const keys = targets.map(productIdentity).filter(Boolean);
         const cleared = await removeRestoredRowsFromRecycleBin(owner, keys);

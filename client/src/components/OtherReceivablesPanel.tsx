@@ -171,10 +171,10 @@ const OtherReceivablesPanel: React.FC = () => {
   [bankAccounts]);
 
   // 应收款付出/收款联动：银行明细 + 双路账薄（会计模式写分录，简易模式写日常记账）
-  const writeReceiveLink = (opts: {
+  const writeReceiveLink = async (opts: {
     bookKey: string; sourceKey: string; type: 'in' | 'out'; amount: number;
     accountName: string; accountKey?: string; counterparty: string; remarkPlain: string;
-  }) => {
+  }): Promise<boolean> => {
     try {
       // key 优先：同户名多账户时 find-first 会落到另一个账户
       const bankAcc = findBankAccountByKey(bankAccounts, opts.accountKey)
@@ -192,14 +192,19 @@ const OtherReceivablesPanel: React.FC = () => {
           date: today,
           bookkeeper: person, cashier: person,
         });
-        pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey);
-        return;
+        const ok = await pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, `${opts.remarkPlain}（凭证${vNo || '—'}）`, person, undefined, opts.accountKey, opts.sourceKey);
+        if (!ok) message.error('银行明细写入未确认，本次登记未保存');
+        return ok;
       }
       const bkKey = `daily_bookkeeping_${owner}`;
       const books: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
       const voucherNo = genBookVoucherNo(books, today);
       const txRemark = `${opts.remarkPlain}（凭证${voucherNo}）`;
-      pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey);
+      const bankOk = await pushBankTransaction(owner, opts.accountName, opts.type, opts.amount, txRemark, person, undefined, opts.accountKey, opts.sourceKey);
+      if (!bankOk) {
+        message.error('银行明细写入未确认，本次登记未保存');
+        return false;
+      }
       const rec: any = {
         key: opts.bookKey,
         voucherNo,
@@ -226,7 +231,12 @@ const OtherReceivablesPanel: React.FC = () => {
         createdAt: new Date().toISOString(),
       };
       safeSetItem(bkKey, JSON.stringify([rec, ...books]));
-    } catch (err) { console.error('其他应收款联动写入失败', err); }
+      return true;
+    } catch (err) {
+      console.error('其他应收款联动写入失败', err);
+      message.error('其他应收款联动写入失败，本次登记未保存');
+      return false;
+    }
   };
 
   const save = (list: ReceivableRec[]) => {
@@ -275,11 +285,10 @@ const OtherReceivablesPanel: React.FC = () => {
           remark: values.remark || '',
           createdAt: now,
         };
-        const commit = () => {
-          save([rec, ...records]);
+        const commit = async () => {
           if (rec.bankAccount || rec.bankAccountKey) {
             // 联动：所选银行账户写付出明细 + 自动记账
-            writeReceiveLink({
+            const ok = await writeReceiveLink({
               bookKey: `bk-orec-${rec.key}`,
               sourceKey: `orec-${rec.key}`,
               type: 'out',
@@ -289,7 +298,9 @@ const OtherReceivablesPanel: React.FC = () => {
               counterparty: rec.counterparty,
               remarkPlain: `其他应收款-${rec.category}-${rec.counterparty}`,
             });
+            if (!ok) return;
           }
+          save([rec, ...records]);
           message.success('其他应收款已登记');
           setModalVisible(false);
         };
@@ -301,7 +312,7 @@ const OtherReceivablesPanel: React.FC = () => {
             okText: '继续保存', cancelText: '去选择', onOk: commit,
           });
         } else {
-          commit();
+          await commit();
         }
         return;
       }
@@ -334,6 +345,18 @@ const OtherReceivablesPanel: React.FC = () => {
         image: receiveImageData,
         createdAt: new Date().toLocaleString('zh-CN'),
       };
+      // 联动：所选银行账户写到账明细 + 自动记账
+      const bankOk = await writeReceiveLink({
+        bookKey: `bk-orecr-${receiveTarget.key}-${evtTs}`,
+        sourceKey: `orec-recv-${receiveTarget.key}-${evtTs}`,
+        type: 'in',
+        amount: amt,
+        accountName: bankName,
+        accountKey: bankKey,
+        counterparty: receiveTarget.counterparty,
+        remarkPlain: `其他应收款收款-${receiveTarget.counterparty}`,
+      });
+      if (!bankOk) return;
       save(records.map(r => {
         if (r.key !== receiveTarget.key) return r;
         const withReceipt = appendReceivableReceipt(r, receipt);
@@ -344,17 +367,6 @@ const OtherReceivablesPanel: React.FC = () => {
             : r.remark,
         };
       }));
-      // 联动：所选银行账户写到账明细 + 自动记账
-      writeReceiveLink({
-        bookKey: `bk-orecr-${receiveTarget.key}-${evtTs}`,
-        sourceKey: `orec-recv-${receiveTarget.key}-${evtTs}`,
-        type: 'in',
-        amount: amt,
-        accountName: bankName,
-        accountKey: bankKey,
-        counterparty: receiveTarget.counterparty,
-        remarkPlain: `其他应收款收款-${receiveTarget.counterparty}`,
-      });
       message.success(`已登记收款 ¥${amt.toFixed(2)}`);
       setReceiveTarget(null);
       setReceiveImageData('');

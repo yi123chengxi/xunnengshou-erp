@@ -20,6 +20,7 @@ import { loadProductMasterMap, resolveItemColorSpec } from '../utils/billItemsEx
 import { loadSupplierProducts } from '../utils/supplierProducts';
 import { accountOfValue } from '../utils/returnRegister';
 import ProductPickModal, { ProductPickRow } from './ProductPickModal';
+import { productStoredShortName } from '../utils/productShortName';
 
 const { Text } = Typography;
 
@@ -59,7 +60,7 @@ const emptyRow = (): ReturnRegisterItem => ({ productCode: '', productName: '', 
 // 明细表字段定义（显示字段控制口径）
 const ALL_COLS = [
   { key: 'productCode', title: '商品编码' },
-  { key: 'productName', title: '商品名称' },
+  { key: 'productName', title: '商品简称' },
   { key: 'color', title: '颜色' },
   { key: 'spec', title: '规格' },
   { key: 'quantity', title: '退货数量' },
@@ -187,7 +188,7 @@ const ReturnRegisterModal: React.FC<{
       const hasCost = p.costPrice !== undefined && p.costPrice !== null && String(p.costPrice).trim() !== '';
       return {
         productCode: code,
-        productName: cs.productName || String(row.name || ''),
+        productName: row.raw ? productStoredShortName(row.raw) : String(row.name || '').trim(),
         color: cs.color || '',
         spec: cs.spec || '',
         quantity: null,
@@ -268,7 +269,7 @@ const ReturnRegisterModal: React.FC<{
   // 明细表列定义（按显示字段配置过滤）
   const colDefs: Record<string, any> = {
     productCode: { title: '商品编码', dataIndex: 'productCode', width: 130, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { productCode: e.target.value })} placeholder="商品编码" /> },
-    productName: { title: '商品名称', dataIndex: 'productName', width: 120, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { productName: e.target.value })} placeholder="名称" /> },
+    productName: { title: '商品简称', dataIndex: 'productName', width: 120, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { productName: e.target.value })} placeholder="简称" /> },
     color: { title: '颜色', dataIndex: 'color', width: 80, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { color: e.target.value })} /> },
     spec: { title: '规格', dataIndex: 'spec', width: 90, render: (v: string, _r: ReturnRegisterItem, i: number) => <Input size="small" value={v} onChange={e => updateItem(i, { spec: e.target.value })} /> },
     quantity: { title: '退货数量', dataIndex: 'quantity', width: 90, render: (v: number | null, _r: ReturnRegisterItem, i: number) => <InputNumber size="small" controls={false} min={0} value={v ?? undefined} onChange={val => updateItem(i, { quantity: val === null || val === undefined ? null : Number(val) || 0 })} style={{ width: '100%' }} /> },

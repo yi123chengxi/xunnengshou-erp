@@ -250,15 +250,27 @@ const BrandApplyPage: React.FC = () => {
           const accName = acc ? (acc.name || acc.shortName || '') : '';
           if (accName) {
             const person = me?.companyName || me?.username || '';
-            pushBankTransaction(meOwner, accName, 'out', payAmt, `品牌授权保证金缴纳 — ${pub?.companyName || ''}`, person);
-            if (isAccountingMode(meOwner)) {
+            const bankOk = await pushBankTransaction(
+              meOwner,
+              accName,
+              'out',
+              payAmt,
+              `品牌授权保证金缴纳 — ${pub?.companyName || ''}`,
+              person,
+              undefined,
+              String(acc?.key || ''),
+              `brand-deposit-payment:${app.key}`,
+            );
+            if (!bankOk) {
+              message.warning('申请已提交，但付款账户银行明细写入未确认，请检查银行账户流水');
+            } else if (isAccountingMode(meOwner)) {
               writeAutoEntries(meOwner, {
                 sourceKey: `ba-depositpay-${app.key}`, debitSubject: '其他应收款', creditSubject: '银行存款',
                 amount: payAmt, summary: `品牌授权保证金${pub?.companyName || ''}`, date: todayIso(),
                 bookkeeper: person, auditor: person,
               });
             } else {
-              writeDailyBook(`bk-depositpay-${app.key}`, '支出', payAmt, pub?.companyName || '', `品牌授权保证金缴纳 — ${pub?.companyName || ''}`, accName, acc?.bankName || '', v.payShot || '');
+              writeDailyBook(`bk-depositpay-${app.key}`, '支出', payAmt, pub?.companyName || '', `品牌授权保证金缴纳 — ${pub?.companyName || ''}`, accName, acc?.bankName || '', v.payShot || '', String(acc?.key || ''));
             }
           }
         }
@@ -280,7 +292,7 @@ const BrandApplyPage: React.FC = () => {
   const composeBankValue = (b: any): string =>
     [b.name || b.shortName || '', b.bankName || '', b.branchName || '', b.bankAccountNo || ''].filter(Boolean).join(' / ');
   // 简易账薄-日常记账登记（幂等键写入前先过滤同键旧记录，凭证号按当日 PZ 递增）
-  const writeDailyBook = (bookKey: string, type: '收入' | '支出', amount: number, counterparty: string, remark: string, accountName: string, bankName: string, image: string) => {
+  const writeDailyBook = (bookKey: string, type: '收入' | '支出', amount: number, counterparty: string, remark: string, accountName: string, bankName: string, image: string, accountKey = '') => {
     if (!meOwner) return;
     try {
       const bkKey = `daily_bookkeeping_${meOwner}`;
@@ -294,8 +306,11 @@ const BrandApplyPage: React.FC = () => {
         key: bookKey, voucherNo: `${prefix}-${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`,
         bookDate: today, bookType: type, category: type === '收入' ? '其他业务收入-其他收入' : '财务费用-其他支出',
         amount, counterparty, remark, person,
-        recvAccount: type === '收入' ? accountName : '', recvBank: type === '收入' ? bankName : '',
-        payAccount: type === '支出' ? accountName : '', payBank: type === '支出' ? bankName : '',
+        recvAccount: type === '收入' ? accountName : '', recvAccountKey: type === '收入' ? accountKey : '',
+        recvBank: type === '收入' ? bankName : '',
+        payAccount: type === '支出' ? accountName : '', payAccountKey: type === '支出' ? accountKey : '',
+        payBank: type === '支出' ? bankName : '',
+        bankTxnSourceKey: String(bookKey).replace(/^bk-depositpay-/, 'brand-deposit-payment:'),
         image: image || '', isPersonalAdvance: false, isReturn: false, advanceRecvAccount: '',
         linkedReimbursementKey: '', department: '', auditor: person, cashier: person,
         createdAt: new Date().toISOString(), autoSourceKey: bookKey,
