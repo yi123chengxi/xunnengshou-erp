@@ -8,6 +8,15 @@ import { API_ORIGIN as API_BASE } from './apiBase';
 // VAPID 公钥缓存
 let cachedPublicKey: string | null = null;
 
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers = { ...extra };
+  try {
+    const token = localStorage.getItem('token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch { /* ignore */ }
+  return headers;
+}
+
 /**
  * 获取 VAPID 公钥（从后端）
  */
@@ -131,7 +140,7 @@ async function sendSubscriptionToServer(username: string, subscription: PushSubs
   try {
     const res = await fetch(`${API_BASE}/api/push/subscribe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         username,
         subscription: subscription.toJSON(),
@@ -164,7 +173,7 @@ export async function sendPushNotification(
   try {
     const res = await fetch(`${API_BASE}/api/push/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         username: targetUsername,
         title,
@@ -187,6 +196,26 @@ export async function sendPushNotification(
     }
   } catch (err) {
     console.error('[Push] 发送推送通知失败:', err);
+  }
+}
+
+/** 向指定账号正在运行的打印客户端发送业务提醒。 */
+export async function sendPrintClientNotification(
+  targetUsername: string,
+  title: string,
+  body: string,
+  data?: Record<string, any>,
+): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/api/print/notify`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ username: targetUsername, title, body, data }),
+    });
+    const json = await res.json().catch(() => null);
+    return res.ok && json?.code === 0;
+  } catch {
+    return false;
   }
 }
 

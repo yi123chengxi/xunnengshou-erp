@@ -15,6 +15,7 @@ export interface PrintAPI {
   onStatusChange(callback: (status: string) => void): () => void;
   onJobLog(callback: (log: any) => void): () => void;
   onJobLogRemove(callback: (jobId: string) => void): () => void;
+  onErpNotification(callback: (notification: any) => void): () => void;
   onPrintersUpdated(callback: (printers: { name: string; isDefault: boolean }[]) => void): () => void;
   getSharedPrinters(): Promise<any[]>;
   onSharedPrinters(callback: (printers: any[]) => void): () => void;
@@ -49,6 +50,12 @@ contextBridge.exposeInMainWorld('printAPI', {
     const handler = (_event: any, jobId: string) => callback(jobId);
     ipcRenderer.on('job-log-remove', handler);
     return () => ipcRenderer.removeListener('job-log-remove', handler);
+  },
+
+  onErpNotification: (callback: (notification: any) => void) => {
+    const handler = (_event: any, notification: any) => callback(notification);
+    ipcRenderer.on('erp-notification', handler);
+    return () => ipcRenderer.removeListener('erp-notification', handler);
   },
 
   onPrintersUpdated: (callback: (printers: { name: string; isDefault: boolean }[]) => void) => {

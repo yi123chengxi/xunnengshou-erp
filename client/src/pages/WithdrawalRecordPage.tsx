@@ -15,8 +15,14 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
-import { sendPushNotification, showNativeNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
+import { declareShrink, ensureDatasetFromServer, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import {
+  sendPrintClientNotification,
+  sendPushNotification,
+  showNativeNotification,
+  isNotificationBlocked,
+  isNotificationTypeEnabled,
+} from '../utils/pushNotification';
 import { showRechargeNotification } from '../utils/rechargeNotification';
 import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
@@ -656,6 +662,12 @@ const WithdrawalRecordPage: React.FC = () => {
           `${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
           { recordKey: applyEditKey, url: window.location.origin + '/purchaser/finance/shop-management' }
         );
+        void sendPrintClientNotification(
+          applyFinancePerson,
+          '【充值审批】' + (shop?.shopName || ''),
+          `${shop?.shopName || ''} ${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
+          { type: 'recharge', recordKey: applyEditKey, url: window.location.origin + '/purchaser/finance/shop-management' },
+        );
       }
       message.success(isRejected ? '已重新提交充值申请' : '充值记录已更新');
     } else {
@@ -685,6 +697,12 @@ const WithdrawalRecordPage: React.FC = () => {
           '【充值审批】' + (shop?.shopName || ''),
           `申请充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
           { recordKey: rec.key, url: window.location.origin + '/purchaser/finance/shop-management' }
+        );
+        void sendPrintClientNotification(
+          applyFinancePerson,
+          '【充值审批】' + (shop?.shopName || ''),
+          `${shop?.shopName || ''} 申请充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
+          { type: 'recharge', recordKey: rec.key, url: window.location.origin + '/purchaser/finance/shop-management' },
         );
       }
       message.success('充值申请已提交');
@@ -1284,6 +1302,16 @@ const WithdrawalRecordPage: React.FC = () => {
   const bankOptions = useMemo(() => {
     return buildBankAccountOptions(bankAccounts, bank => String(bank.key || ''));
   }, [bankAccounts]);
+  const refreshPayBankAccounts = useCallback(async () => {
+    try {
+      await ensureDatasetFromServer(bankKey);
+      const fresh = await readFreshDataset(bankKey);
+      if (fresh) applyIfChanged(setBankAccounts, readList<BankAccount>(fresh));
+    } catch { /* 保留当前银行账户列表 */ }
+  }, [bankKey]);
+  useEffect(() => {
+    if (payVisible) void refreshPayBankAccounts();
+  }, [payVisible, refreshPayBankAccounts]);
 
   const handleBankSelect = useCallback((bankKey: string) => {
     setFormBankKey(bankKey);
@@ -1755,7 +1783,7 @@ const WithdrawalRecordPage: React.FC = () => {
                 <Space size="small" wrap>
                   {r.status === 'pending' && (<>
                     <Button type="link" size="small" icon={<EditOutlined />} disabled={!editable} onClick={() => handleRechEdit(r)}>编辑</Button>
-                    <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }} disabled={!editable} onClick={() => { setPayRecord(r); setPayBankKey(''); setRechDebit('销售费用'); setRechCredit('银行存款'); setPayVisible(true); }}>确认支付</Button>
+                    <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }} disabled={!editable} onClick={() => { setPayRecord(r); setPayBankKey(''); setRechDebit('销售费用'); setRechCredit('银行存款'); setPayVisible(true); void refreshPayBankAccounts(); }}>确认支付</Button>
                     <Button type="link" size="small" danger icon={<CloseCircleOutlined />} disabled={!editable} onClick={() => { setRejectRecord(r); setRejectReason(''); setRejectVisible(true); }}>驳回</Button>
                   </>)}
                   {r.status === 'paid' && (<>
@@ -1784,7 +1812,9 @@ const WithdrawalRecordPage: React.FC = () => {
             <Col span={12}>
               <Text style={{ display: 'block', marginBottom: 4 }}>店铺名称 <Text type="danger">*</Text></Text>
               <Select value={applyShop || undefined} onChange={v => setApplyShop(v)} style={{ width: '100%' }}
-                options={myShops.map(s => ({ value: s.key, label: s.shopName }))} placeholder="选择店铺" />
+                showSearch optionFilterProp="label"
+                filterOption={(input, option) => String(option?.label || '').toLowerCase().includes(input.trim().toLowerCase())}
+                options={myShops.map(s => ({ value: s.key, label: s.shopName }))} placeholder="输入店铺名称搜索" />
             </Col>
             <Col span={12}>
               <Text style={{ display: 'block', marginBottom: 4 }}>店铺编号</Text>
@@ -1889,8 +1919,9 @@ const WithdrawalRecordPage: React.FC = () => {
             <div style={{ marginTop: 16 }}>
               <Text style={{ display: 'block', marginBottom: 4 }}>选择付款银行账户 <Text type="danger">*</Text></Text>
               <Select value={payBankKey || undefined} onChange={v => setPayBankKey(v)} style={{ width: '100%' }}
-                options={bankOptions} placeholder="选择银行账户" showSearch
-                filterOption={filterBankAccountOption} />
+                options={bankOptions} placeholder="点击下拉或输入检索付款账户" showSearch allowClear
+                filterOption={filterBankAccountOption} popupMatchSelectWidth={false}
+                dropdownStyle={{ width: 560 }} onDropdownVisibleChange={open => { if (open) void refreshPayBankAccounts(); }} />
             </div>
             {acctMode && (<>
               <Row gutter={12} style={{ marginTop: 16 }}>

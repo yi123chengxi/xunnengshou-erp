@@ -8,7 +8,7 @@
  *   4. 静默打印（URL 或 PDF）
  *   5. 系统托盘 + 断线自动重连
  */
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog, Notification } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -130,6 +130,7 @@ const jobLogs: JobLog[] = [];
 
 // 待取消的任务 ID 集合（前端发起取消时加入，handlePrintJob 检查后移除）
 const cancelledJobs = new Set<string>();
+const shownErpNotifications = new Map<string, number>();
 
 // 服务端推送的租户打印机快照（含归属电脑名，共享打印用）
 let sharedSnapshot: any[] = [];
@@ -156,6 +157,49 @@ function removeJobLog(jobId: string) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('job-log-remove', jobId);
   }
+}
+
+function openErpNotificationTarget(notification: any): void {
+  try {
+    const target = new URL(String(notification?.data?.url || ''));
+    const base = new URL(serverUrl || DEFAULT_SERVER_URL);
+    if ((target.protocol === 'https:' || target.protocol === 'http:') && target.host === base.host) {
+      void shell.openExternal(target.toString());
+      return;
+    }
+  } catch { /* 无效链接时只显示客户端窗口 */ }
+  mainWindow?.show();
+  mainWindow?.focus();
+}
+
+function showErpNotification(payload: any): void {
+  const notification = payload?.notification;
+  if (!notification || typeof notification !== 'object') return;
+  const id = String(notification.id || `erp-notify-${Date.now()}`);
+  const title = String(notification.title || '').trim().slice(0, 120);
+  const body = String(notification.body || '').trim().slice(0, 500);
+  if (!title || !body) return;
+  const now = Date.now();
+  for (const [key, ts] of shownErpNotifications) {
+    if (now - ts > 60_000) shownErpNotifications.delete(key);
+  }
+  if (shownErpNotifications.has(id)) return;
+  shownErpNotifications.set(id, now);
+  writeLog('NOTIFY', `${title} - ${body}`);
+
+  const event = { ...notification, id, title, body, receivedAt: now };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('erp-notification', event);
+  }
+  if (!Notification.isSupported()) return;
+  const native = new Notification({
+    title,
+    body,
+    icon: nativeImage.createFromDataURL(APP_ICON_DATAURL),
+    silent: false,
+  });
+  native.on('click', () => openErpNotificationTarget(event));
+  native.show();
 }
 
 // ============ 自动更新 ============
@@ -371,6 +415,10 @@ function connectWebSocket() {
 
       case 'print_job':
         handlePrintJob(msg);
+        break;
+
+      case 'erp_notification':
+        showErpNotification(msg);
         break;
 
       case 'printers_snapshot': {
@@ -763,6 +811,7 @@ function setupChineseMenu() {
 }
 
 app.whenReady().then(() => {
+  if (process.platform === 'win32') app.setAppUserModelId('com.xunnengshou.print-client');
   console.log(`[app] 启动 v${app.getVersion()}，日志目录: ${logDir()}`);
   setupChineseMenu();
   createWindow();

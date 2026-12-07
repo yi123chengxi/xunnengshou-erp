@@ -32,6 +32,14 @@ export interface PrinterInfo {
   clientName?: string;   // 打印机归属的客户端电脑名（共享来源标识）
 }
 
+export interface PrintClientNotification {
+  id: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  data?: Record<string, unknown>;
+}
+
 interface PrintClientMeta {
   ws: WebSocket;
   tenantId: string;       // username
@@ -156,6 +164,25 @@ function broadcastPrintersSnapshot(tenantId: string) {
 /** 获取指定租户的在线客户端数量 */
 export function getTenantClientCount(tenantId: string): number {
   return tenantConnections.get(tenantId)?.size || 0;
+}
+
+/** 向指定账号登录的所有打印客户端投递业务提醒。 */
+export function notifyPrintClients(
+  targetUsername: string,
+  notification: PrintClientNotification,
+): number {
+  const clients = tenantConnections.get(targetUsername);
+  if (!clients) return 0;
+  let sent = 0;
+  for (const client of clients) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
+    client.ws.send(JSON.stringify({
+      type: 'erp_notification',
+      notification,
+    }));
+    sent++;
+  }
+  return sent;
 }
 
 // ============ WebSocket 服务初始化 ============

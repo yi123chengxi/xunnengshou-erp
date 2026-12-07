@@ -626,6 +626,17 @@ test('12. 用户 A 不能向用户 B 的打印客户端投递任务（403）', a
   assert.equal(r.status, 403, '跨租户投递打印任务必须 403');
 });
 
+test('12a. 打印客户端业务通知必须鉴权且不能跨租户投递', async () => {
+  const payload = { title: '充值审批', body: '测试充值申请' };
+  const anonymous = await POST('/api/print/notify', { ...payload, username: A });
+  assert.equal(anonymous.status, 401);
+  const otherTenant = await POST('/api/print/notify', { ...payload, username: B }, tokA);
+  assert.equal(otherTenant.status, 403);
+  const self = await POST('/api/print/notify', { ...payload, username: A }, tokA);
+  assert.equal(self.status, 200, JSON.stringify(self.json));
+  assert.equal(self.json?.data?.sent, 0);
+});
+
 test('13. 打印 URL 拒绝 file:/javascript:/私网/未授权域名（400）', async () => {
   for (const bad of ['file:///etc/passwd', 'javascript:alert(1)', 'http://10.0.0.1/api/print/render/x', 'http://169.254.169.254/latest/meta-data/', 'https://evil.example.com/api/print/render/x']) {
     const r = await POST('/api/print/job', { type: 'url', content: bad }, tokA);

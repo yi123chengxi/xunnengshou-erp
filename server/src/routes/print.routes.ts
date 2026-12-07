@@ -15,7 +15,14 @@ import { verifyJWT, JWTPayload } from './auth.routes';
 import { readSyncUser } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { createJob, getJob } from '../ws/print-job-store';
-import { sendPrintJob, getTenantPrinters, getTenantClientCount, cancelPrintJob } from '../ws/print-ws';
+import {
+  sendPrintJob,
+  getTenantPrinters,
+  getTenantClientCount,
+  cancelPrintJob,
+  notifyPrintClients,
+} from '../ws/print-ws';
+import { companyIndex, rootOfAccount } from './cooperation.routes';
 
 const router = Router();
 
@@ -279,6 +286,62 @@ router.post('/job/:id/cancel', (req: Request, res: Response) => {
     res.json({ code: 0, message: '取消指令已发送' });
   } else {
     res.status(503).json({ code: 503, message: '无在线打印客户端' });
+  }
+});
+
+/**
+ * POST /api/print/notify
+ * 向指定财务负责人的在线打印客户端发送业务提醒。
+ * 目标账号必须与申请人属于同一租户，避免跨租户弹窗骚扰。
+ */
+router.post('/notify', async (req: Request, res: Response) => {
+  const jwtUser = readSyncUser(req) as unknown as JWTPayload | null;
+  if (!jwtUser) {
+    res.status(401).json({ code: 401, message: '未登录或登录已过期' });
+    return;
+  }
+  const targetUsername = String(req.body?.username || '').trim();
+  const title = String(req.body?.title || '').trim().slice(0, 120);
+  const body = String(req.body?.body || '').trim().slice(0, 500);
+  if (!targetUsername || !title || !body) {
+    res.status(400).json({ code: 400, message: '缺少通知目标、标题或内容' });
+    return;
+  }
+  try {
+    let sameTenant = jwtUser.role === 'dev' || targetUsername === jwtUser.username;
+    const idx = await companyIndex();
+    const actorRoot = rootOfAccount(idx, jwtUser.username)
+      || String((jwtUser as any).owner || jwtUser.username);
+    const targetRoot = rootOfAccount(idx, targetUsername) || targetUsername;
+    if (!sameTenant) {
+      sameTenant = actorRoot === targetRoot;
+    }
+    if (!sameTenant) {
+      res.status(403).json({ code: 403, message: '无权向其他租户发送打印客户端通知' });
+      return;
+    }
+    const sourceData = req.body?.data && typeof req.body.data === 'object' ? req.body.data : {};
+    const data: Record<string, unknown> = {};
+    ['type', 'recordKey', 'url', 'shopName', 'amount'].forEach((key) => {
+      const value = (sourceData as any)[key];
+      if (typeof value === 'string' || typeof value === 'number') data[key] = value;
+    });
+    const notification = {
+      id: `print-notify-${uuidv4()}`,
+      title,
+      body,
+      createdAt: Date.now(),
+      data,
+    };
+    let sent = notifyPrintClients(targetUsername, notification);
+    // 子账号电脑未在线时回退到同租户主账号的打印客户端，避免负责人账号口径不一致导致静默丢失。
+    if (sent === 0 && targetRoot && targetRoot !== targetUsername) {
+      sent = notifyPrintClients(targetRoot, notification);
+    }
+    res.json({ code: 0, data: { sent, online: sent > 0 } });
+  } catch (err: any) {
+    console.error('[print] notify error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '打印客户端通知发送失败' });
   }
 });
 
