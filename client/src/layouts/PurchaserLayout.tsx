@@ -41,7 +41,7 @@ import { STORAGE_SUBSCRIBE_DISABLED } from '../utils/billingPolicy';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
-import { showNativeNotification, sendPushNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
+import { showNativeNotification, sendPrintClientNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { recoverRechargeNotifications } from '../utils/rechargeNotification';
 import { pushBankTransaction } from '../utils/accountingBridge';
 import { showTaskNotify, closeTaskNotify, pruneTaskNotifs, hasWithdrawRecordAroundLaunch, TASK_NOTIFY_RESHOW_EVENT, WITHDRAW_TASK_NOTIF_PREFIXES, INVENTORY_TASK_NOTIF_PREFIXES } from '../utils/taskNotify';
@@ -59,6 +59,8 @@ const { Text } = Typography;
 
 // 统一的蓝色系配色（采购商使用不同的配色以区分）
 const PRIMARY = '#1890ff';  // 采购商使用蓝色
+// 业务提醒统一由打印客户端弹出，网页端不再显示原生/页内提醒。
+const PRINT_CLIENT_ONLY_NOTIFICATIONS = true;
 const SIDER_BG = '#001529';
 const SIDER_SUB_BG = '#000d1a';
 const HEADER_BG = '#ffffff';
@@ -719,6 +721,7 @@ const PurchaserLayout: React.FC = () => {
   // 已支付通知：5秒自动关闭
   // 逻辑已抽至共享模块 rechargeNotification（含 antd 降级），与 MainLayout 成对挂载防单侧断链
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = getDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;
@@ -739,6 +742,7 @@ const PurchaserLayout: React.FC = () => {
   // 负责人浏览器轮询拉取到任务后，若本人是店铺负责人且发布时刻前后 3 天内无提现记录，则系统级弹窗提醒，
   // 直到提现完成。此前仅在发布端本地弹窗，负责人在另一台电脑收不到。
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = getDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;
@@ -787,6 +791,7 @@ const PurchaserLayout: React.FC = () => {
   // 发布端写入 month_end_check_task_status_<owner>（随 month_end_check_ 前缀同步），
   // 负责人浏览器轮询拉取到任务后，若本人是店铺负责人且该月份无盘点记录则系统级弹窗提醒，直到盘点完成。
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = getDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;
@@ -872,14 +877,17 @@ const PurchaserLayout: React.FC = () => {
     } catch {}
     setGlobalPayVisible(false);
     notification.destroy(`rech-notify-${globalPayRecord.key}`);
-    // 通知申请人“已支付”：此处为采购商端点击确认支付，不能在本机弹“已支付”（弹错端），
-    // 申请人端的页内 5 秒自动关闭弹窗由其本机布局层恢复逻辑负责；此处仅向申请人定向 Web Push（关标签页也可达）
+    // 通知申请人“已支付”：只发送到申请人登录的打印客户端，网页端不弹提醒。
     if (globalPayRecord.applicant && !isNotificationBlocked(globalPayRecord.applicant)) {
-      sendPushNotification(
+      void sendPrintClientNotification(
         globalPayRecord.applicant,
         '【充值已支付】' + (globalPayRecord.shopName || ''),
         `${globalPayRecord.shopName} 充值 ${globalPayFmt(globalPayRecord.amount)} 已由财务确认支付`,
-        { recordKey: globalPayRecord.key, url: window.location.origin + '/purchaser/finance/shop-management' }
+        {
+          type: 'recharge-paid',
+          recordKey: globalPayRecord.key,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        }
       );
     }
     message.success(`已确认支付 ${globalPayFmt(globalPayRecord.amount)}，银行支出明细已记录`);

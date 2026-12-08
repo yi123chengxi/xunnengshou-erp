@@ -137,8 +137,7 @@ import {
   scopeShopRecords, scopeShops, canEditShopData, isShopPersonMe,
   resolvePersonToUsername, resolveShopPersonDisplayName,
 } from '../utils/shopScope';
-import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
-import { showTaskNotify } from '../utils/taskNotify';
+import { sendPrintClientNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
 
 // ===================== 主组件 =====================
 const MonthEndCheckPage: React.FC = () => {
@@ -280,20 +279,14 @@ const MonthEndCheckPage: React.FC = () => {
     const notifBody = (name: string) => `店铺「${name}」有 ${taskMonth} 盘点任务，请及时录入盘点记录`;
     selectedShops.forEach(shop => {
       if (!isNotificationTypeEnabled('inventory-task')) return;
-      const onClickHandler = () => {
-        window.focus();
-        sessionStorage.setItem('navigate_check_month', taskMonth);
-        window.dispatchEvent(new CustomEvent('navigate-to-inventory-check'));
-      };
-      // 发布端本人恰为负责人时本地立即弹窗（原生通知不可用则降级页内通知）
-      if (isShopPersonMe(owner, shop.person)) {
-        const native = showNativeNotification(notifTitle, notifBody(shop.shopName), onClickHandler, `inv-task-${shop.key}`);
-        if (!native) showTaskNotify(`inv-task-${shop.key}`, notifTitle, notifBody(shop.shopName), onClickHandler);
-      }
-      // Web Push 推送（HTTPS 环境下关闭浏览器也能送达；push 按 username 定向，需从显示名反查）
+      // 盘点任务只通知负责人登录的打印客户端，网页端不弹提醒。
       const uname = resolvePersonToUsername(owner, shop.person || '');
       if (uname) {
-        sendPushNotification(uname, notifTitle, notifBody(shop.shopName), { url: window.location.origin + '/finance/shop-management/check' });
+        void sendPrintClientNotification(uname, notifTitle, notifBody(shop.shopName), {
+          type: 'inventory-task',
+          recordKey: shop.key,
+          url: window.location.origin + '/finance/shop-management/check',
+        });
       }
     });
     message.success(`已向 ${selectedShops.length} 个店铺负责人发布 ${taskMonth} 盘点任务`);

@@ -78,91 +78,18 @@ router.post('/unsubscribe', verifyJWT, async (req: Request, res: Response) => {
 // ============ POST /api/push/send ============
 // 向指定用户发送推送通知
 router.post('/send', verifyJWT, async (req: Request, res: Response) => {
-  try {
-    if (!VAPID_PUBLIC_KEY) {
-      return res.status(500).json({ code: 500, message: 'VAPID 未配置' });
-    }
-    const { username, title, body, data } = req.body;
-    if (!username) {
-      return res.status(400).json({ code: 400, message: '缺少 username' });
-    }
-
-    const subs: any[] = await store.getSubsByUsername(username);
-    if (subs.length === 0) {
-      return res.json({ code: 0, message: '该用户无推送订阅', sent: 0 });
-    }
-
-    const payload = JSON.stringify({
-      title: title || '系统通知',
-      body: body || '',
-      data: data || {},
-      icon: '/LOGO.jpg',
-      badge: '/LOGO.jpg',
-    });
-
-    let sent = 0;
-    const failedEndpoints: string[] = [];
-
-    for (const sub of subs) {
-      const pushSubscription = {
-        endpoint: sub.endpoint,
-        keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth },
-      };
-      try {
-        await webpush.sendNotification(pushSubscription, payload);
-        sent++;
-      } catch (err: any) {
-        console.error(`推送失败 [${sub.endpoint}]:`, err.message);
-        // 410 Gone 或 404 → 订阅已失效，自动清理
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await store.deletePushSub(sub.endpoint);
-          console.log(`🗑️  已清理失效订阅: ${sub.endpoint}`);
-        }
-        failedEndpoints.push(sub.endpoint);
-      }
-    }
-
-    res.json({ code: 0, message: `推送完成`, sent, total: subs.length, failed: failedEndpoints.length });
-  } catch (err: any) {
-    console.error('发送推送失败:', err.message);
-    res.status(500).json({ code: 500, message: err.message });
-  }
+  // 业务提醒已统一迁移到打印客户端，保留接口返回成功以避免旧版网页重试报错。
+  res.json({ code: 0, message: '浏览器提醒已停用，请使用打印客户端', sent: 0, total: 0 });
 });
 
 // ============ 内部调用函数：向指定用户推送通知 ============
 export async function sendPushToUser(
-  username: string,
-  title: string,
-  body: string,
-  data?: Record<string, any>
+  _username: string,
+  _title: string,
+  _body: string,
+  _data?: Record<string, any>
 ): Promise<{ sent: number; total: number }> {
-  if (!VAPID_PUBLIC_KEY) return { sent: 0, total: 0 };
-
-  const subs: any[] = await store.getSubsByUsername(username);
-  const payload = JSON.stringify({
-    title,
-    body,
-    data: data || {},
-    icon: '/LOGO.jpg',
-    badge: '/LOGO.jpg',
-  });
-
-  let sent = 0;
-  for (const sub of subs) {
-    const pushSubscription = {
-      endpoint: sub.endpoint,
-      keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth },
-    };
-    try {
-      await webpush.sendNotification(pushSubscription, payload);
-      sent++;
-    } catch (err: any) {
-      if (err.statusCode === 410 || err.statusCode === 404) {
-        await store.deletePushSub(sub.endpoint);
-      }
-    }
-  }
-  return { sent, total: subs.length };
+  return { sent: 0, total: 0 };
 }
 
 export default router;

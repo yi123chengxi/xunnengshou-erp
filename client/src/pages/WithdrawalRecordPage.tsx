@@ -18,13 +18,10 @@ import { safeSetItem } from '../utils/storageQuota';
 import { declareShrink, ensureDatasetFromServer, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import {
   sendPrintClientNotification,
-  sendPushNotification,
-  showNativeNotification,
   isNotificationBlocked,
   isNotificationTypeEnabled,
 } from '../utils/pushNotification';
-import { showRechargeNotification } from '../utils/rechargeNotification';
-import { showTaskNotify, closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
+import { closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
@@ -476,16 +473,19 @@ const WithdrawalRecordPage: React.FC = () => {
           if (isNotificationTypeEnabled('withdraw-task') && isShopPersonMe(owner, shop?.person)) {
             const remindTitle = '提现任务提醒';
             const remindBody = `店铺「${shopName}」提现任务仍未完成，请及时处理`;
-            const onClickHandler = () => {
-              window.focus();
-              sessionStorage.setItem('navigate_withdrawal_tab', '1');
-              window.dispatchEvent(new CustomEvent('navigate-to-recharge'));
-            };
-            const nativeNotif = showNativeNotification(
-              remindTitle, remindBody, onClickHandler,
-              `withdraw-task-remind-${shopKey}-${Date.now()}`
-            );
-            if (!nativeNotif) showTaskNotify(`withdraw-task-remind-${shopKey}`, remindTitle, remindBody, onClickHandler);
+            const person = resolvePersonToUsername(owner, shop?.person || '');
+            if (person) {
+              void sendPrintClientNotification(
+                person,
+                remindTitle,
+                remindBody,
+                {
+                  type: 'withdraw-task',
+                  recordKey: shopKey,
+                  url: window.location.origin + '/purchaser/finance/shop-management',
+                },
+              );
+            }
           }
         }
       });
@@ -552,25 +552,14 @@ const WithdrawalRecordPage: React.FC = () => {
       if (isNotificationTypeEnabled('withdraw-task')) {
         const notifTitle = '提现任务通知';
         const notifBody = `店铺「${shop.shopName}」有新的提现任务，请及时处理`;
-        const onClickHandler = () => {
-          window.focus();
-          sessionStorage.setItem('navigate_withdrawal_tab', '1');
-          window.dispatchEvent(new CustomEvent('navigate-to-recharge'));
-        };
-        // 仅当当前用户是负责人时才显示本地通知（原生通知 + 页面内通知兆底；shop.person 存显示名，需用别名匹配）
-        if (isShopPersonMe(owner, shop.person)) {
-          const nativeNotif = showNativeNotification(
-            notifTitle, notifBody, onClickHandler, `withdraw-task-${shop.key}`
-          );
-          if (!nativeNotif) showTaskNotify(`withdraw-task-${shop.key}`, notifTitle, notifBody, onClickHandler);
-        }
-        // Web Push 推送（关闭浏览器也能收到，始终发送给负责人；push 按 username 定向，需反查）
+        // 仅发送到负责人登录的打印客户端；网页端不再弹提醒。
         const person = resolvePersonToUsername(owner, shop.person || '');
         if (person) {
-          sendPushNotification(
-            person, notifTitle, notifBody,
-            { url: window.location.origin + '/purchaser/finance/shop-management' }
-          );
+          void sendPrintClientNotification(person, notifTitle, notifBody, {
+            type: 'withdraw-task',
+            recordKey: shop.key,
+            url: window.location.origin + '/purchaser/finance/shop-management',
+          });
         }
       }
     });
@@ -649,23 +638,8 @@ const WithdrawalRecordPage: React.FC = () => {
           localStorage.setItem(rejKey, JSON.stringify(shown.filter(k => k !== applyEditKey)));
         } catch {}
       }
-      // 通知财务负责人（系统级通知 + antd 降级 + Web Push，已屏蔽则跳过）
-      // HTTP 非安全上下文下原生通知恒被浏览器拒绝，不降级则静默丢失
+      // 审批提醒只发送到财务负责人登录的打印客户端，网页端不弹提醒。
       if (applyFinancePerson && !isNotificationBlocked(applyFinancePerson)) {
-        showRechargeNotification(
-          'warning',
-          `rech-pending-${applyEditKey}`,
-          '【充值审批】' + (shop?.shopName || ''),
-          `${shop?.shopName} ${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
-          0,
-          () => window.dispatchEvent(new CustomEvent('show-recharge-pay', { detail: { recordKey: applyEditKey } })),
-        );
-        sendPushNotification(
-          applyFinancePerson,
-          '【充值审批】' + (shop?.shopName || ''),
-          `${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
-          { recordKey: applyEditKey, url: window.location.origin + '/purchaser/finance/shop-management' }
-        );
         void sendPrintClientNotification(
           applyFinancePerson,
           '【充值审批】' + (shop?.shopName || ''),
@@ -686,22 +660,8 @@ const WithdrawalRecordPage: React.FC = () => {
         createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '',
       };
       saveRechRecords([rec, ...rechargeRecords]);
-      // 通知财务负责人（系统级通知 + antd 降级 + Web Push，已屏蔽则跳过）
+      // 审批提醒只发送到财务负责人登录的打印客户端，网页端不弹提醒。
       if (applyFinancePerson && !isNotificationBlocked(applyFinancePerson)) {
-        showRechargeNotification(
-          'warning',
-          `rech-pending-${rec.key}`,
-          '【充值审批】' + (shop?.shopName || ''),
-          `${shop?.shopName} 申请充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
-          0,
-          () => window.dispatchEvent(new CustomEvent('show-recharge-pay', { detail: { recordKey: rec.key } })),
-        );
-        sendPushNotification(
-          applyFinancePerson,
-          '【充值审批】' + (shop?.shopName || ''),
-          `申请充值 ¥${applyAmount.toFixed(2)}，请点击处理`,
-          { recordKey: rec.key, url: window.location.origin + '/purchaser/finance/shop-management' }
-        );
         void sendPrintClientNotification(
           applyFinancePerson,
           '【充值审批】' + (shop?.shopName || ''),
@@ -757,14 +717,17 @@ const WithdrawalRecordPage: React.FC = () => {
     }
     setPayVisible(false); setPayRecord(null);
     notification.destroy(`rech-notify-${payRecord.key}`);
-    // 通知申请人“已支付”：本方法是财务/操作人点击确认支付，不能在本机弹“已支付”（弹错端），
-    // 申请人端的页内 5 秒自动关闭弹窗由其本机布局层恢复逻辑负责；此处仅向申请人定向 Web Push（关标签页也可达）
+    // 通知申请人“已支付”：只发送到申请人登录的打印客户端，网页端不弹提醒。
     if (payRecord.applicant && !isNotificationBlocked(payRecord.applicant)) {
-      sendPushNotification(
+      void sendPrintClientNotification(
         payRecord.applicant,
         '【充值已支付】' + (payRecord.shopName || ''),
         `${payRecord.shopName} 充值 ${fmt(payRecord.amount)} 已由财务确认支付`,
-        { recordKey: payRecord.key, url: window.location.origin + '/purchaser/finance/shop-management' }
+        {
+          type: 'recharge-paid',
+          recordKey: payRecord.key,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        },
       );
     }
     message.success(`已确认支付 ${fmt(payRecord.amount)}，银行支出明细已记录，日常记账已生成`);
@@ -823,15 +786,17 @@ const WithdrawalRecordPage: React.FC = () => {
     saveRechRecords(updated);
     setRejectVisible(false); setRejectRecord(null); setRejectReason('');
     notification.destroy(`rech-notify-${rejectRecord.key}`);
-    // 通知申请人（系统级通知 + antd 降级，已屏蔽则跳过；与负责人端恢复 effect 同 key，去重不双弹）
+    // 驳回提醒只发送到申请人登录的打印客户端，网页端不弹提醒。
     if (rejectRecord.applicant && !isNotificationBlocked(rejectRecord.applicant)) {
-      showRechargeNotification(
-        'warning',
-        `rech-rejected-${rejectRecord.key}`,
+      void sendPrintClientNotification(
+        rejectRecord.applicant,
         '【充值被驳回】' + (rejectRecord.shopName || ''),
         `${rejectRecord.shopName} 的充值申请已被驳回，原因：${rejectReason.trim()}`,
-        0,
-        () => { sessionStorage.setItem('navigate_recharge_tab', '1'); window.dispatchEvent(new CustomEvent('navigate-to-recharge')); },
+        {
+          type: 'recharge-rejected',
+          recordKey: rejectRecord.key,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        },
       );
     }
     message.success('已驳回');

@@ -141,8 +141,7 @@ installCustomerSync();
 // 启动后延迟主动配额清理：存储占用过高时提前释放，避免关键数据写入静默失败
 setTimeout(() => proactiveQuotaCleanup(), 2000);
 
-// Web Push：注册 Service Worker + 请求通知权限 + 创建订阅
-// 登录成功后会再次调用以确保订阅与当前用户绑定
+// 停用旧版浏览器 Web Push；业务提醒统一由打印客户端显示
 initPushNotifications();
 
 // 会话身份自愈：注册表行被修复（主账号曾被陈旧副本误标为子账号）后，登录时写入的

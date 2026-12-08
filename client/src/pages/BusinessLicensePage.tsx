@@ -20,7 +20,7 @@ import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
-import { sendPushNotification, showNativeNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
+import { sendPrintClientNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { compressImageFile } from '../utils/imageCompress';
 import * as XLSX from 'xlsx';
 import {
@@ -155,29 +155,19 @@ const BusinessLicensePage: React.FC = () => {
       message.warning('请至少选择一个统计月份'); return;
     }
     const selectedShops = shops.filter(s => salesTaskSelected.includes(s.key));
-    const currentUser = localStorage.getItem('username') || '';
     const monthsLabel = salesTaskMonths.join('、');
     selectedShops.forEach(shop => {
       if (isNotificationTypeEnabled('sales-task')) {
         const notifTitle = '销售额统计任务通知';
         const notifBody = `店铺「${shop.shopName}」有新的销售额统计任务（${monthsLabel}），请及时处理`;
-        const onClickHandler = () => { window.focus(); };
-        if (shop.person === currentUser) {
-          const nativeNotif = showNativeNotification(notifTitle, notifBody, onClickHandler, `sales-task-${shop.key}`);
-          if (!nativeNotif) {
-            notification.warning({
-              key: `sales-task-${shop.key}`,
-              message: notifTitle,
-              description: notifBody,
-              closeIcon: false,
-              duration: 0,
-              onClick: onClickHandler,
-            });
-          }
-        }
+        // 业务任务提醒只发打印客户端，网页端不再弹窗。
         const person = shop.person;
         if (person) {
-          sendPushNotification(person, notifTitle, notifBody, { url: window.location.origin + '/purchaser/finance/shop-management' });
+          void sendPrintClientNotification(person, notifTitle, notifBody, {
+            type: 'sales-task',
+            recordKey: shop.key,
+            url: window.location.origin + '/purchaser/finance/shop-management',
+          });
         }
       }
     });

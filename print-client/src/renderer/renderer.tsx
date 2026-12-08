@@ -19,7 +19,6 @@ declare global {
       onStatusChange(cb: (s: string) => void): () => void;
       onJobLog(cb: (log: any) => void): () => void;
       onJobLogRemove(cb: (jobId: string) => void): () => void;
-      onErpNotification(cb: (notification: any) => void): () => void;
       onPrintersUpdated(cb: (p: any[]) => void): () => void;
       getSharedPrinters(): Promise<any[]>;
       onSharedPrinters(cb: (p: any[]) => void): () => void;
@@ -130,8 +129,6 @@ function MainPage() {
   const [sharedPrinters, setSharedPrinters] = useState<any[]>([]);
   const [sharedNames, setSharedNames] = useState<string[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
-  const [erpNotifications, setErpNotifications] = useState<any[]>([]);
-  const notificationTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const [update, setUpdate] = useState<any>(null);
 
   // 共享/取消共享本机打印机：持久化到本地并通知主进程重新上报（仅共享名单进入同租户共享池）
@@ -170,19 +167,6 @@ function MainPage() {
       return [log, ...prev].slice(0, 100);
     }));
     const unsubLogRemove = api.onJobLogRemove((jobId) => setLogs(prev => prev.filter(l => l.id !== jobId)));
-    const unsubErpNotification = api.onErpNotification((notification) => {
-      const id = String(notification?.id || `erp-${Date.now()}`);
-      setErpNotifications(prev => [
-        { ...notification, id },
-        ...prev.filter(item => item.id !== id),
-      ].slice(0, 5));
-      const previous = notificationTimers.current.get(id);
-      if (previous) clearTimeout(previous);
-      notificationTimers.current.set(id, setTimeout(() => {
-        setErpNotifications(prev => prev.filter(item => item.id !== id));
-        notificationTimers.current.delete(id);
-      }, 15_000));
-    });
     const unsubPrinters = api.onPrintersUpdated(setPrinters);
     const unsubShared = api.onSharedPrinters((list) => setSharedPrinters(Array.isArray(list) ? list : []));
     const unsubUpdate = api.onUpdateEvent((e: any) => {
@@ -195,10 +179,8 @@ function MainPage() {
     });
 
     return () => {
-      unsubStatus(); unsubLog(); unsubLogRemove(); unsubErpNotification();
+      unsubStatus(); unsubLog(); unsubLogRemove();
       unsubPrinters(); unsubShared(); unsubUpdate();
-      notificationTimers.current.forEach(timer => clearTimeout(timer));
-      notificationTimers.current.clear();
     };
   }, []);
 
@@ -342,23 +324,6 @@ function MainPage() {
         <button className="logout-btn" onClick={handleLogout}>退出登录</button>
       </div>
 
-      <div className="erp-notification-stack">
-        {erpNotifications.map(notification => (
-          <div key={notification.id} className="erp-notification-card">
-            <button
-              className="erp-notification-close"
-              onClick={() => {
-                setErpNotifications(prev => prev.filter(item => item.id !== notification.id));
-                const timer = notificationTimers.current.get(notification.id);
-                if (timer) clearTimeout(timer);
-                notificationTimers.current.delete(notification.id);
-              }}
-            >×</button>
-            <div className="erp-notification-title">{notification.title}</div>
-            <div className="erp-notification-body">{notification.body}</div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }

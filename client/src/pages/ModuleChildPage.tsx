@@ -134,6 +134,7 @@ import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegist
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
+import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { normBillDay } from '../utils/billDate';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
@@ -17523,7 +17524,7 @@ const handleBatchAttrsConfirm = () => {
                                         </div>
                                       </td>}
                                       {showField('name') && <td style={{ padding: '8px 10px' }}>
-                                        <Text style={{ fontSize: 12 }} ellipsis>{product?.shortName || product?.name || '待录入商品'}</Text>
+                                        <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : ((item as any).productName || '')}</Text>
                                         {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
                                       </td>}
                                       {showField('productCode') && <td style={{ padding: '8px 10px' }}>
@@ -18550,7 +18551,7 @@ const handleBatchAttrsConfirm = () => {
                                     )}
                                     {showField('name') && (
                                       <td style={{ padding: '8px 10px' }}>
-                                        <Text style={{ fontSize: 12 }} ellipsis>{product?.shortName || product?.name || '待录入商品'}</Text>
+                                        <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : ((item as any).productName || '')}</Text>
                                         {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
                                       </td>
                                     )}
@@ -18921,7 +18922,7 @@ const handleBatchAttrsConfirm = () => {
                               )}
                               {showCol('name') && (
                                 <td style={tdStyle}>
-                                  <Text style={{ fontSize: 12 }} ellipsis>{product?.shortName || product?.name || item.productName || '待录入商品'}</Text>
+                                  <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : (item.productName || '')}</Text>
                                   {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
                                 </td>
                               )}
@@ -19429,7 +19430,7 @@ const handleBatchAttrsConfirm = () => {
                                 : '—'}
                             </td>
                           );
-                          if (c.key === 'name') return <td key={c.key} style={{ padding: '6px 10px' }}>{product?.shortName || product?.name || '—'}</td>;
+                          if (c.key === 'name') return <td key={c.key} style={{ padding: '6px 10px' }}>{product ? productStoredShortName(product) : (item.productName || '')}</td>;
                           {/* 数量：去掉上下调整控件，直接输入 */}
                           if (c.key === 'quantity') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}><InputNumber size="small" min={1} precision={0} value={qty} style={{ width: 60 }} disabled={isOrderMode} controls={false} onChange={(v) => updatePopupItem(idx, isPlanMode ? { productionQty: v || 1 } : { quantity: v || 1 })} /></td>;
                           if (c.key === 'status') return (
@@ -19583,7 +19584,7 @@ const handleBatchAttrsConfirm = () => {
                               {imgSrc ? <img src={imgSrc} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'zoom-in' }} onClick={(e) => { e.stopPropagation(); setPreviewImgSrc(imgSrc); }} /> : <PictureOutlined style={{ fontSize: 16, color: '#bbb' }} />}
                             </div>
                           </td>
-                          <td style={tdStyle}>{product?.shortName || item.productName || '—'}</td>
+                          <td style={tdStyle}>{product ? productStoredShortName(product) : (item.productName || '')}</td>
                           <td style={tdStyle}><Input size="small" value={item.productCode} style={{ width: 140, color: '#000' }} disabled /></td>
                           <td style={tdStyle}>{product?.productType ? <Tag color={ptColors[product.productType] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product.productType}</Tag> : '—'}</td>
                           <td style={{ ...tdStyle, textAlign: 'center' }}>{product?.moldCode || '—'}</td>
@@ -24577,7 +24578,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
         {/* 按字段搜索 */}
         <div style={{ marginBottom: 12, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <Space size={4}><Text style={{ fontSize: 12 }}>商品编码</Text><Input size="small" placeholder="编码" value={psSearchCode} onChange={e => setPsSearchCode(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 120 }} allowClear /></Space>
-          <Space size={4}><Text style={{ fontSize: 12 }}>商品名称</Text><Input size="small" placeholder="名称" value={psSearchName} onChange={e => setPsSearchName(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 120 }} allowClear /></Space>
+          <Space size={4}><Text style={{ fontSize: 12 }}>商品简称</Text><Input size="small" placeholder="简称" value={psSearchName} onChange={e => setPsSearchName(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 120 }} allowClear /></Space>
           <Space size={4}><Text style={{ fontSize: 12 }}>款式编码</Text><Input size="small" placeholder="款式" value={psSearchStyle} onChange={e => setPsSearchStyle(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 100 }} allowClear /></Space>
           <Space size={4}><Text style={{ fontSize: 12 }}>颜色</Text><Input size="small" placeholder="颜色" value={psSearchColor} onChange={e => setPsSearchColor(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 80 }} allowClear /></Space>
           <Space size={4}><Text style={{ fontSize: 12 }}>规格</Text><Input size="small" placeholder="规格" value={psSearchSpec} onChange={e => setPsSearchSpec(e.target.value)} onPressEnter={applyPsSearch} style={{ width: 80 }} allowClear /></Space>
@@ -24603,7 +24604,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 const aSupplier = psAppliedSupplier.toLowerCase();
                 const aTag = psAppliedTag.toLowerCase();
                 if (ac && !safeSearchText(p?.productCode).includes(ac)) return false;
-                if (an && !safeSearchText(p?.name).includes(an) && !safeSearchText(p?.shortName).includes(an)) return false;
+                if (an && !safeSearchText(productStoredShortName(p)).includes(an)) return false;
                 if (as2 && !safeSearchText(p?.styleCode).includes(as2)) return false;
                 if (aColor && !safeSearchText(p?.color).includes(aColor)) return false;
                 if (aSpec && !safeSearchText(p?.spec).includes(aSpec)) return false;
@@ -24640,7 +24641,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                       />
                     </th>
                     <th style={{ padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #f0f0f0' }}>商品编码</th>
-                    <th style={{ padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #f0f0f0' }}>商品名称</th>
+                    <th style={{ padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #f0f0f0' }}>商品简称</th>
                     <th style={{ padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #f0f0f0' }}>款式编码</th>
                     <th style={{ padding: '8px 10px', textAlign: 'center', borderBottom: '1px solid #f0f0f0' }}>颜色</th>
                     <th style={{ padding: '8px 10px', textAlign: 'center', borderBottom: '1px solid #f0f0f0' }}>规格</th>
@@ -24675,7 +24676,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                           <input type="checkbox" checked={isSelected} readOnly style={{ cursor: 'pointer' }} />
                         </td>
                         <td style={{ padding: '8px 10px' }}>{p.productCode || '—'}</td>
-                        <td style={{ padding: '8px 10px' }}>{p.name || p.shortName || '—'}</td>
+                        <td style={{ padding: '8px 10px' }}>{productStoredShortName(p)}</td>
                         <td style={{ padding: '8px 10px' }}>{p.styleCode || '—'}</td>
                         <td style={{ padding: '8px 10px', textAlign: 'center' }}>{p.color || '—'}</td>
                         <td style={{ padding: '8px 10px', textAlign: 'center' }}>{p.spec || '—'}</td>

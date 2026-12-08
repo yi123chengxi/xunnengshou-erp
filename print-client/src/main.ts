@@ -8,7 +8,7 @@
  *   4. 静默打印（URL 或 PDF）
  *   5. 系统托盘 + 断线自动重连
  */
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog, Notification } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog, screen } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -131,6 +131,7 @@ const jobLogs: JobLog[] = [];
 // 待取消的任务 ID 集合（前端发起取消时加入，handlePrintJob 检查后移除）
 const cancelledJobs = new Set<string>();
 const shownErpNotifications = new Map<string, number>();
+const erpToastWindows = new Map<string, BrowserWindow>();
 
 // 服务端推送的租户打印机快照（含归属电脑名，共享打印用）
 let sharedSnapshot: any[] = [];
@@ -172,34 +173,173 @@ function openErpNotificationTarget(notification: any): void {
   mainWindow?.focus();
 }
 
+function notificationHistoryPath(): string {
+  return path.join(app.getPath('userData'), 'erp-notification-history.json');
+}
+
+function loadNotificationHistory(): Map<string, number> {
+  const out = new Map<string, number>();
+  try {
+    const raw = fs.readFileSync(notificationHistoryPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      Object.entries(parsed).forEach(([id, ts]) => {
+        const value = Number(ts) || 0;
+        if (id && value > 0) out.set(id, value);
+      });
+    }
+  } catch { /* 首次运行或文件损坏时从空历史开始 */ }
+  return out;
+}
+
+function persistNotificationHistory(): void {
+  try {
+    fs.mkdirSync(path.dirname(notificationHistoryPath()), { recursive: true });
+    fs.writeFileSync(
+      notificationHistoryPath(),
+      JSON.stringify(Object.fromEntries(shownErpNotifications), null, 2),
+      'utf8',
+    );
+  } catch (err: any) {
+    writeLog('WARN', `通知历史保存失败: ${err?.message || err}`);
+  }
+}
+
+function escapeNotificationHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function notificationToastHtml(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
+body{font-family:"Microsoft YaHei","Segoe UI",sans-serif;padding:10px}
+.toast{position:relative;height:100%;border:1px solid #8ec5ff;border-left:5px solid #1677ff;border-radius:12px;
+background:linear-gradient(135deg,#ffffff 0%,#f3f8ff 100%);box-shadow:0 12px 38px rgba(0,0,0,.32);
+padding:18px 46px 16px 18px;color:#1f2937}
+.app{font-size:12px;color:#1677ff;font-weight:700;letter-spacing:.5px;margin-bottom:8px}
+.title{font-size:16px;font-weight:800;line-height:1.35;color:#153b66;margin-bottom:8px;word-break:break-all}
+.body{font-size:13px;line-height:1.55;color:#4b5563;word-break:break-all;max-height:74px;overflow:hidden}
+.bar{position:absolute;left:0;bottom:0;height:4px;width:100%;background:linear-gradient(90deg,#1677ff,#36cfc9)}
+.close{position:absolute;right:10px;top:9px;width:28px;height:28px;border:0;border-radius:50%;
+background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;font-weight:700}
+.close:hover{background:#ff4d4f;color:#fff}
+.hint{font-size:11px;color:#8c8c8c;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="toast">
+  <button class="close" id="close" title="关闭通知">×</button>
+  <div class="app">讯能手 ERP 打印客户端</div>
+  <div class="title">${escapeNotificationHtml(title)}</div>
+  <div class="body">${escapeNotificationHtml(body)}</div>
+  <div class="hint">请手动关闭，本提醒关闭后不再出现</div>
+  <div class="bar"></div>
+</div>
+<script>document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close'});</script>
+</body>
+</html>`;
+}
+
+function layoutErpToastWindows(): void {
+  if (erpToastWindows.size === 0) return;
+  const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const gap = 10;
+  const margin = 16;
+  let bottom = workArea.y + workArea.height - margin;
+  Array.from(erpToastWindows.values()).reverse().forEach(win => {
+    if (!win || win.isDestroyed()) return;
+    const [width, height] = win.getSize();
+    bottom -= height;
+    const x = workArea.x + workArea.width - width - margin;
+    const y = Math.max(workArea.y + margin, bottom);
+    win.setPosition(Math.round(x), Math.round(y), false);
+    bottom = y - gap;
+  });
+}
+
+function showSystemNotificationWindow(event: any): void {
+  const id = String(event.id);
+  const existing = erpToastWindows.get(id);
+  if (existing && !existing.isDestroyed()) {
+    existing.showInactive();
+    layoutErpToastWindows();
+    return;
+  }
+  const win = new BrowserWindow({
+    width: 390,
+    height: 178,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: true,
+    focusable: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (navigationEvent, targetUrl) => {
+    navigationEvent.preventDefault();
+    if (targetUrl === 'erp-toast://close') win.close();
+  });
+  win.on('closed', () => {
+    erpToastWindows.delete(id);
+    layoutErpToastWindows();
+  });
+  erpToastWindows.set(id, win);
+  void win.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(
+    notificationToastHtml(String(event.title || ''), String(event.body || '')),
+  )}`).then(() => {
+    layoutErpToastWindows();
+    win.showInactive();
+    win.setAlwaysOnTop(true, 'screen-saver');
+  }).catch((err: any) => {
+    writeLog('ERROR', `系统级通知窗口加载失败: ${err?.message || err}`);
+    try { win.close(); } catch { /* ignore */ }
+  });
+}
+
 function showErpNotification(payload: any): void {
   const notification = payload?.notification;
   if (!notification || typeof notification !== 'object') return;
-  const id = String(notification.id || `erp-notify-${Date.now()}`);
+  // 同一业务记录使用稳定键：即使服务端重新投递、客户端重连或同一单据多次更新，
+  // 只要此前已经弹出过，就不再重复提醒。无业务键时才使用服务端通知 ID。
+  const eventType = String(notification?.data?.type || '').trim();
+  const recordKey = String(notification?.data?.recordKey || '').trim();
+  const id = eventType && recordKey
+    ? `erp-business-${eventType}-${recordKey}`
+    : String(notification.id || `erp-notify-${Date.now()}`);
   const title = String(notification.title || '').trim().slice(0, 120);
   const body = String(notification.body || '').trim().slice(0, 500);
   if (!title || !body) return;
   const now = Date.now();
-  for (const [key, ts] of shownErpNotifications) {
-    if (now - ts > 60_000) shownErpNotifications.delete(key);
-  }
   if (shownErpNotifications.has(id)) return;
   shownErpNotifications.set(id, now);
+  persistNotificationHistory();
   writeLog('NOTIFY', `${title} - ${body}`);
 
   const event = { ...notification, id, title, body, receivedAt: now };
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('erp-notification', event);
-  }
-  if (!Notification.isSupported()) return;
-  const native = new Notification({
-    title,
-    body,
-    icon: nativeImage.createFromDataURL(APP_ICON_DATAURL),
-    silent: false,
-  });
-  native.on('click', () => openErpNotificationTarget(event));
-  native.show();
+  showSystemNotificationWindow(event);
 }
 
 // ============ 自动更新 ============
@@ -813,6 +953,7 @@ function setupChineseMenu() {
 app.whenReady().then(() => {
   if (process.platform === 'win32') app.setAppUserModelId('com.xunnengshou.print-client');
   console.log(`[app] 启动 v${app.getVersion()}，日志目录: ${logDir()}`);
+  for (const [id, ts] of loadNotificationHistory()) shownErpNotifications.set(id, ts);
   setupChineseMenu();
   createWindow();
   createTray();

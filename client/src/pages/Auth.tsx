@@ -405,7 +405,7 @@ const Auth: React.FC = () => {
 
     recordLoginLog(foundUser.username, true, '新设备验证通过（设备凭证/IP 信任未命中），登录成功');
 
-    // 登录成功后初始化 Web Push 推送订阅
+    // 清理旧版浏览器 Web Push 订阅；业务提醒统一由打印客户端显示
     initPushNotifications();
 
     // 待受理供应商合作邀约：登录后直达供应商列表页弹窗确认

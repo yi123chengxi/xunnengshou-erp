@@ -71,6 +71,8 @@ import { getFinancePendingCounts, isFinancePendingStorageKey, FinancePending } f
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
+// 业务提醒统一由打印客户端弹出，网页端不再显示原生/页内提醒。
+const PRINT_CLIENT_ONLY_NOTIFICATIONS = true;
 
 // 统一的蓝色系配色
 const PRIMARY = '#1e4a7e';
@@ -492,6 +494,7 @@ const MainLayout: React.FC = () => {
   // 恢复逻辑抽至共享模块（含 antd 降级：HTTP 非安全上下文原生通知恒 denied，否则静默丢失），
   // 与 PurchaserLayout 成对挂载；防重靠同 key 去重 + localStorage 已显示标记，互斥路由不会双弹。
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = sessionDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;
@@ -511,6 +514,7 @@ const MainLayout: React.FC = () => {
   // 与 PurchaserLayout 同构：发起端写入 withdrawal_task_status_<owner> 后，
   // 负责人在本平台任意页面周期检查；若本人是店铺负责人且发布时刻前 3 天内及之后均无提现记录则弹窗提醒，直到提现完成（提现后不再催，不设上限）。
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = sessionDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;
@@ -561,6 +565,7 @@ const MainLayout: React.FC = () => {
   // 发布端写入 month_end_check_task_status_<owner>（随 month_end_check_ 前缀同步），
   // 负责人在本平台任意页面周期检查：本人是店铺负责人且该月份无盘点记录则弹窗提醒，直到盘点完成。
   useEffect(() => {
+    if (PRINT_CLIENT_ONLY_NOTIFICATIONS) return;
     const owner = sessionDataOwner();
     const currentUser = localStorage.getItem('username') || '';
     if (!owner || !currentUser) return;

@@ -220,34 +220,36 @@ export async function sendPrintClientNotification(
 }
 
 /**
- * 初始化推送：注册 SW + 请求权限 + 订阅
- * 在登录成功或页面加载后调用
+ * 停用旧版浏览器 Web Push。
+ * 业务提醒现统一投递到打印客户端；此函数只清理历史订阅，不再申请浏览器通知权限。
  */
 export async function initPushNotifications(): Promise<void> {
-  const username = localStorage.getItem('username');
-  if (!username) {
-    console.warn('[Push] 未登录，跳过推送初始化');
-    return;
-  }
-
-  // 注册 SW
-  await registerPushServiceWorker();
-
-  // 订阅推送
-  const success = await subscribePush(username);
-  if (success) {
-    console.log('[Push] 推送通知已就绪');
-  }
-
-  // 监听来自 Service Worker 的点击消息
-  // 守卫：HTTP 环境（生产 IP 直连）下 navigator.serviceWorker 为 undefined，
-  // 裸调 addEventListener 会抛未捕获 TypeError（控制台红色报错的历史缺陷）
   if (!('serviceWorker' in navigator) || !navigator.serviceWorker) return;
-  navigator.serviceWorker.addEventListener('message', (event) => {
-    if (event.data?.type === 'PUSH_NOTIFICATION_CLICK') {
-      handlePushNotificationClick(event.data);
+  try {
+    const registration = await navigator.serviceWorker.getRegistration('/');
+    const subscription = registration ? await registration.pushManager.getSubscription() : null;
+    if (subscription) {
+      try {
+        await fetch(`${API_BASE}/api/push/unsubscribe`, {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+      } catch { /* 本地仍继续取消订阅 */ }
+      await subscription.unsubscribe().catch(() => false);
     }
-  });
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    for (const item of registrations) {
+      const scriptUrl = item.active?.scriptURL || item.waiting?.scriptURL || item.installing?.scriptURL || '';
+      try {
+        if (scriptUrl && new URL(scriptUrl).pathname === '/sw.js') {
+          await item.unregister();
+        }
+      } catch { /* ignore */ }
+    }
+  } catch (err) {
+    console.warn('[Push] 清理旧浏览器提醒失败:', err);
+  }
 }
 
 /**

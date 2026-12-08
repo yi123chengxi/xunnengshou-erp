@@ -5,7 +5,7 @@
  */
 import express, { Router, Request, Response } from 'express';
 import { store, STORE_DRIVER } from '../database/store';
-import { sendPushToUser } from './push.routes';
+import { notifyPrintClients } from '../ws/print-ws';
 import {
   applyUsageDeltaForWrite, getCompanyUsageBytes, getAllUsageBytesByCompany, recomputeUsage, getDatasetJson,
   resolveCompanyRoot,
@@ -350,7 +350,18 @@ async function notifyNewPayRequests(key: string, oldJson: string, newJson: strin
       const cat = rec.recordType === 'receipt' ? 'receipt' : rec.status === 'pending_review' ? 'review' : 'pay';
       const title = cat === 'receipt' ? '收款确认提醒' : cat === 'review' ? '付款审核提醒' : '待支付提醒';
       const who = String(rec.payerName || rec.supplierName || rec.applicantName || rec.description || '');
-      const body = `${rec.requestNo || ''} ${who} ¥${Number(rec.amount || 0).toFixed(2)} 待处理，点击可直接处理`;
+      const body = `${rec.requestNo || ''} ${who} ¥${Number(rec.amount || 0).toFixed(2)} 待处理`;
+      const notification = {
+        id: `payreq-${rk}-${cat}-${nowTs}`,
+        title,
+        body,
+        createdAt: nowTs,
+        data: {
+          type: `payment-request-${cat}`,
+          recordKey: rk,
+          url: `/finance/payment-request?payreq=${encodeURIComponent(rk)}&tab=${cat}`,
+        },
+      };
       let targets: string[] = Array.isArray(managers[cat]) ? managers[cat].filter((x: any) => !!x) : [];
       if (targets.length === 0) targets = [owner];
       for (const u of targets) {
@@ -362,13 +373,10 @@ async function notifyNewPayRequests(key: string, oldJson: string, newJson: strin
             if (s['pay-request'] === false) continue;
           }
         } catch { /* ignore */ }
-        sendPushToUser(u, title, body, {
-          url: `/finance/payment-request?payreq=${encodeURIComponent(rk)}&tab=${cat}`,
-          tag: `payreq-${rk}`,
-          payreqKey: rk,
-          payreqTab: cat,
-          actions: [{ action: 'handle', title: '立即处理' }, { action: 'dismiss', title: '稍后处理' }],
-        }).catch(() => { /* ignore */ });
+        let sent = notifyPrintClients(u, notification);
+        if (sent === 0 && owner && owner !== u) {
+          sent = notifyPrintClients(owner, notification);
+        }
       }
     }
   } catch { /* ignore */ }

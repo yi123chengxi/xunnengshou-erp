@@ -19,7 +19,6 @@ import { recompressDataUrl, compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { accountRootOf } from '../utils/dataOwner';
 import { sumPayRecords, installmentStatusOf } from '../utils/receiptWrite';
-import { isNotificationTypeEnabled } from '../utils/pushNotification';
 import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
@@ -267,120 +266,6 @@ const PaymentRequestPage: React.FC = () => {
     }, 3000);
     return () => clearInterval(timer);
   }, [load, storageKey]);
-
-  // ========== 系统级通知提醒 ==========
-  const notifiedKey = `payment_notified_${getDataOwner()}`;
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Web Push 订阅存在时由服务端推送统一弹窗，页内不再重复 Notification
-  const pushSubRef = useRef<boolean | null>(null);
-
-  const checkAndNotify = useCallback(() => {
-    try {
-      const allRecords: PaymentRequestRec[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      const notified: string[] = JSON.parse(localStorage.getItem(notifiedKey) || '[]');
-      const notifiedSet = new Set(notified);
-
-      // 读取负责人设置，判断当前用户是否为各标签页负责人
-      const mgrs: Record<string, string[]> = JSON.parse(localStorage.getItem(managersKey) || '{}');
-      const isReceiptMgr = (mgrs.receipt || []).length === 0 || (mgrs.receipt || []).includes(username);
-      const isReviewMgr  = (mgrs.review  || []).length === 0 || (mgrs.review  || []).includes(username);
-      const isPayMgr     = (mgrs.pay     || []).length === 0 || (mgrs.pay     || []).includes(username);
-      if (!isReceiptMgr && !isReviewMgr && !isPayMgr) return; // 当前用户不是任何标签页负责人
-      // 弹窗设置开关：关闭后不再弹出收/付申请待处理提醒
-      if (!isNotificationTypeEnabled('pay-request')) return;
-
-      // 筛选待处理记录（仅当前用户负责的标签页）
-      const pendingReceipts = isReceiptMgr ? allRecords.filter(r => (r as any).recordType === 'receipt' && r.status === 'pending_confirm') : [];
-      const pendingReviews  = isReviewMgr  ? allRecords.filter(r => r.status === 'pending_review') : [];
-      const pendingPayments = isPayMgr     ? allRecords.filter(r => r.status === 'approved') : [];
-
-      const newReceipts = pendingReceipts.filter(r => !notifiedSet.has(r.key));
-      const newReviews  = pendingReviews.filter(r => !notifiedSet.has(r.key));
-      const newPayments = pendingPayments.filter(r => !notifiedSet.has(r.key));
-
-      if (newReceipts.length + newReviews.length + newPayments.length === 0) return;
-      // 已订阅 Web Push：服务端统一推送系统通知（关闭浏览器也能弹），页内仅记账去重
-      if (pushSubRef.current === true) {
-        const allNewKeys0 = [...newReceipts, ...newReviews, ...newPayments].map(r => r.key);
-        safeSetItem(notifiedKey, JSON.stringify([...notified, ...allNewKeys0].slice(-500)));
-        return;
-      }
-      if (Notification.permission !== 'granted') return;
-
-      // 收款确认通知
-      if (newReceipts.length > 0) {
-        const n = new Notification('收/付申请 - 收款确认', {
-          body: `有 ${newReceipts.length} 笔新收款待确认${newReceipts.length === 1 ? `：${newReceipts[0].payerName || ''} ¥${Number(newReceipts[0].amount).toFixed(2)}` : ''}`,
-          icon: '/favicon.ico',
-          tag: `receipt-${newReceipts.map(r => r.key).join(',')}`,
-          requireInteraction: true,
-        });
-        n.onclick = () => { window.focus(); window.location.href = `/finance/payment-request?payreq=${encodeURIComponent(newReceipts[0].key)}&tab=receipt`; };
-      }
-
-      // 待审核通知
-      if (newReviews.length > 0) {
-        const n = new Notification('收/付申请 - 付款审核', {
-          body: `有 ${newReviews.length} 笔付款申请待审核${newReviews.length === 1 ? `：${newReviews[0].description || ''} ¥${Number(newReviews[0].amount).toFixed(2)}` : ''}`,
-          icon: '/favicon.ico',
-          tag: `review-${newReviews.map(r => r.key).join(',')}`,
-          requireInteraction: true,
-        });
-        n.onclick = () => { window.focus(); window.location.href = `/finance/payment-request?payreq=${encodeURIComponent(newReviews[0].key)}&tab=review`; };
-      }
-
-      // 待支付通知
-      if (newPayments.length > 0) {
-        const n = new Notification('收/付申请 - 待支付', {
-          body: `有 ${newPayments.length} 笔付款申请待支付${newPayments.length === 1 ? `：${newPayments[0].description || ''} ¥${Number(newPayments[0].amount).toFixed(2)}` : ''}`,
-          icon: '/favicon.ico',
-          tag: `pay-${newPayments.map(r => r.key).join(',')}`,
-          requireInteraction: true,
-        });
-        n.onclick = () => { window.focus(); window.location.href = `/finance/payment-request?payreq=${encodeURIComponent(newPayments[0].key)}&tab=pay`; };
-      }
-
-      // 更新已通知列表（保留最近500条，防止无限增长）
-      const allNewKeys = [...newReceipts, ...newReviews, ...newPayments].map(r => r.key);
-      const updatedNotified = [...notified, ...allNewKeys].slice(-500);
-      safeSetItem(notifiedKey, JSON.stringify(updatedNotified));
-    } catch { /* ignore */ }
-  }, [storageKey, notifiedKey, managersKey, username]);
-
-  useEffect(() => {
-    // 请求通知权限
-    if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
-    }
-    // 初始检查 + 定时轮询（每30秒）
-    checkAndNotify();
-    pollRef.current = setInterval(checkAndNotify, 30000);
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, [checkAndNotify]);
-
-  // 数据变化时立即检查（storage事件触发）
-  useEffect(() => {
-    const onStorageNotify = (e: StorageEvent) => {
-      if (e.key === storageKey) {
-        setTimeout(checkAndNotify, 500); // 延迟确保数据已写入
-      }
-    };
-    window.addEventListener('storage', onStorageNotify);
-    return () => window.removeEventListener('storage', onStorageNotify);
-  }, [checkAndNotify, storageKey]);
-
-  // 检测 Web Push 订阅状态（订阅存在时页内不再重复弹窗）
-  useEffect(() => {
-    (async () => {
-      try {
-        const reg = await navigator.serviceWorker?.getRegistration();
-        const sub = reg ? await reg.pushManager.getSubscription() : null;
-        pushSubRef.current = !!sub;
-      } catch { pushSubRef.current = false; }
-    })();
-  }, []);
 
   // ========== 通知点击深链：打开详情弹窗并可直接处理 ==========
   const openProcessRef = useRef<string | null>(null);
