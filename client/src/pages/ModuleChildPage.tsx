@@ -118,7 +118,7 @@ import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '..
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
 import {
   authorizeBusinessRecordDeletion, deleteBusinessRecordsExplicit,
-  hydrateBusinessRecord, isBusinessRecordKey,
+  hydrateBusinessRecord, isBusinessRecordKey, upsertBusinessRecords,
 } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
 import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
@@ -9101,10 +9101,10 @@ const ModuleChildPage: React.FC = () => {
               safeSetItem('purchaser_pushed_orders_ts', String(Date.now()));
             } catch { /* ignore */ }
             // 自动写入采购商账单（幂等：同一订单已有账单时不再重复写入）
-            // 防擦除不变量：采购商私有键在本供应商浏览器通常不存在，禁止 read-local→push→saveDataset（基为空会整键擦除对方全部账单），
-            // 改走 appendRowsToRemoteKey：先取服务端现有账单做并集再仅追加本单
+            // 防擦除不变量：采购商私有键在本供应商浏览器通常不存在，禁止 read-local→push→saveDataset（基为空会整键擦除对方全部账单）。
+            // 采购账单已迁 /api/bizdata/purchases 记录级真表：只上报本单一行，不再先把对方整桶读回本机再整键回推；
+            // rec_key 按订单号固定，重复点击/网络重试均在服务端命中已有行并跳过。
             try {
-              const billKey = `purchaser_bills_${purchaserUsername}`;
               let rawItems: any[] = [];
               try { rawItems = JSON.parse(order.orderItems || '[]'); } catch { /* ignore */ }
               const billNo = `MC-PUSH-${dayjs().format('YYYYMMDD')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
@@ -9125,12 +9125,14 @@ const ModuleChildPage: React.FC = () => {
                 };
               });
               const newBill = {
-                key: `pb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                key: `pb-ord-${order.id || orderKey}`,
                 no: billNo,
                 outboundNo: actualOutboundNo || billNo,
                 date: now,
                 supplierName: order.purchaserUsername ? (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === owner); return u?.companyName || owner; } catch { return owner; } })() : '',
                 supplier: (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === owner); return u?.companyName || owner; } catch { return owner; } })(),
+                // 跨租户写入凭证：服务端只接受 supplierUsername 指向本租户的行，缺它会被逐行门禁拒收
+                supplierUsername: owner,
                 purchaserName: (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === purchaserUsername); return u?.companyName || purchaserUsername; } catch { return purchaserUsername; } })(),
                 totalAmount: Number(order.totalAmount) || 0,
                 totalQty: billDetail.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0),
@@ -9143,7 +9145,7 @@ const ModuleChildPage: React.FC = () => {
                 diffNote: '订单推送',
                 createTime: now,
               };
-              void appendRowsToRemoteKey(billKey, [newBill], (b: any) => (b && b.orderId ? 'ord:' + String(b.orderId) : String(b?.key || b?.outboundNo || '')));
+              void upsertBusinessRecords('purchases', purchaserUsername, [newBill], { insertOnly: true });
             } catch { /* ignore */ }
           }
         });

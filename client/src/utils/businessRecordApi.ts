@@ -14,7 +14,7 @@ import { getOriginalSetItem } from './storageQuota';
 import { isKeyInPathScope } from './syncScope';
 import { pruneTombstoneIds } from './shrinkRegistry';
 
-export type BusinessRecordKind = 'products' | 'orders' | 'bills';
+export type BusinessRecordKind = 'products' | 'orders' | 'bills' | 'purchases';
 
 export interface BusinessRecordSnapshot {
   list: any[];
@@ -28,6 +28,7 @@ const LEGACY_PREFIX: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
   orders: 'pageData_sales-order-manage_',
   bills: 'pageData_customer_bill-detail_',
+  purchases: 'purchaser_bills_',
 };
 
 const DIRTY_PREFIX = 'bizdata_dirty_v1_';
@@ -159,14 +160,21 @@ function orderSignature(kind: BusinessRecordKind, list: any[]): string {
   return list.map(record => recordKeyOf(kind, record)).filter(Boolean).join('\u0000');
 }
 
-function orderRecordOwnedByActor(record: any): boolean {
+/**
+ * 跨租户写入时判定“这一行是不是我有权动的”。
+ * 订单靠 pushRef 尾段或采购商凭证，采购账单靠供应商凭证（写入方是供应商）。
+ * 服务端有同一口径的凭证门禁（recordReferencesRoot），本端先过一道避开无谓的 rejected。
+ */
+function recordOwnedByActor(kind: BusinessRecordKind, record: any): boolean {
   if (!record || typeof record !== 'object') return false;
   const identities = [getSessionOwner(), getSessionUsername()].filter(Boolean);
   const pushRef = String(record.pushRef || '');
   const at = pushRef.lastIndexOf('@');
   if (at > 0 && identities.includes(pushRef.slice(at + 1))) return true;
-  return ['purchaserUsername', 'buyerUsername', 'customerUsername', 'createdByUsername']
-    .some(field => identities.includes(String(record[field] || '')));
+  const fields = kind === 'purchases'
+    ? ['supplierUsername', 'createdByUsername']
+    : ['purchaserUsername', 'buyerUsername', 'customerUsername', 'createdByUsername'];
+  return fields.some(field => identities.includes(String(record[field] || '')));
 }
 
 function writeMirror(key: string, list: any[], updatedAt: number): boolean {
@@ -336,9 +344,11 @@ function chunkUpserts(list: any[]): any[][] {
 }
 
 interface BatchOutcome {
+  written: number;
   rejected: any[];
   resurrectBlocked: string[];
   deleteMisses: string[];
+  existedKeys: string[];
 }
 
 async function postBatch(
@@ -351,11 +361,14 @@ async function postBatch(
   updatedAt: number,
   allowBulkDelete = false,
   reviveKeys: string[] = [],
+  insertOnly = false,
 ): Promise<BatchOutcome> {
   const payload: Record<string, any> = { owner, upserts, deletes, positions, order, updatedAt, allowBulkDelete };
   // 只有回收站恢复这类明确要求“把已删除的行写回来”的请求才带 reviveKeys；
   // 普通整表回推一律被服务端墓碑守卫拦下，防止陈旧副本撤销别人的删除。
   if (reviveKeys.length > 0) payload.reviveKeys = reviveKeys;
+  // 只新增：服务端已存在的行直接跳过，用于“往对方桶里追加一单”而不必先读对方整桶。
+  if (insertOnly) payload.insertOnly = true;
   const request = (path: 'sync' | 'batch') => fetchWithTimeout(`${API_BASE}/bizdata/${kind}/${path}`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -375,6 +388,7 @@ async function postBatch(
   const body = await res.json().catch(() => null);
   if (body?.code !== 200) throw new Error(`bizdata ${kind} batch invalid response`);
   const rejected = Array.isArray(body?.data?.rejected) ? body.data.rejected : [];
+  const written = Number(body?.data?.written) || 0;
   if (rejected.length > 0) {
     try {
       console.warn('[bizdata] 部分记录被服务端拒绝:', rejected);
@@ -387,7 +401,10 @@ async function postBatch(
   const deleteMisses = Array.isArray(body?.data?.deleteMisses)
     ? body.data.deleteMisses.map((key: any) => String(key || '')).filter(Boolean)
     : [];
-  return { rejected, resurrectBlocked, deleteMisses };
+  const existedKeys = Array.isArray(body?.data?.existedKeys)
+    ? body.data.existedKeys.map((key: any) => String(key || '')).filter(Boolean)
+    : [];
+  return { written, rejected, resurrectBlocked, deleteMisses, existedKeys };
 }
 
 async function fetchRecordSnapshotFromServer(
@@ -406,7 +423,11 @@ async function fetchRecordSnapshotFromServer(
       { headers: authHeaders() },
       30000,
     );
-    if (!res.ok) throw new Error(`bizdata ${kind} snapshot ${res.status}`);
+    if (!res.ok) {
+      const err: any = new Error(`bizdata ${kind} snapshot ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     const body = await res.json();
     if (body?.code !== 200 || !body?.data) throw new Error(`bizdata ${kind} snapshot invalid response`);
     const page = normalizeList(kind, body.data.list);
@@ -512,18 +533,25 @@ async function pushValue(key: string, value: string): Promise<boolean> {
         const server = await fetchRecordSnapshotFromServer(kind, owner);
         setRecent(key, kind, server.list, server.sortOrders, server.updatedAt);
         base = recent.get(key);
-      } catch {
+      } catch (err: any) {
         // 跨租户推单允许没有对方订单桶的读取权；以空基线提交，
         // 服务端会逐行只接受 pushRef/采购商凭证指向当前租户的记录。
         if (kind === 'orders' && owner !== getSessionOwner()) {
           setRecent(key, kind, []);
           base = recent.get(key);
+        } else if (owner !== getSessionOwner() && [400, 401, 403, 404].includes(Number(err?.status))) {
+          // 跨租户键确定没有读取权（合作关系已解除/从未建立）：这份本地副本既无法做行级
+          // 比对也无处可推，留着脏标记只会每 30 秒重跑一次注定失败的快照下载。
+          const queued = pending.get(key);
+          if (queued) pending.delete(key);
+          clearDirty(key);
+          console.warn('[bizdata] 跨租户记录无读取权限，已放弃本次补传', key);
         }
         // 其他场景离线时保留本地镜像，后续重试。
       }
     }
     if (!base) {
-      if (owner === getSessionOwner() || kind === 'orders') {
+      if (owner === getSessionOwner() || kind === 'orders' || kind === 'purchases') {
         pending.set(key, { value, timer: setTimeout(() => { void flushPending(key); }, 3000), retrying: true });
       }
       return false;
@@ -533,13 +561,17 @@ async function pushValue(key: string, value: string): Promise<boolean> {
     const nextByKey = rowsByKey(kind, list);
     const crossTarget = owner !== getSessionOwner();
     const upserts = list.filter((record) => {
-      if (kind === 'orders' && crossTarget && !orderRecordOwnedByActor(record)) return false;
+      // 跨租户只能动带本人凭证的行：别家供应商推给同一采购商的账单不得被本端覆写。
+      if (crossTarget && (kind === 'orders' || kind === 'purchases') && !recordOwnedByActor(kind, record)) return false;
       const recKey = recordKeyOf(kind, record);
       return !!recKey && JSON.stringify(base!.byKey.get(recKey)) !== JSON.stringify(record);
     });
     const deletes = Array.from(base.byKey.keys()).filter((recKey) => {
       if (nextByKey.has(recKey)) return false;
-      if (kind === 'orders' && crossTarget) return orderRecordOwnedByActor(base!.byKey.get(recKey));
+      // 采购账单没有删除入口（作废只打 voided 标记、退货靠负数行），把旧数据集
+      // 「采购账单桶永不缩水」的不变量原样搬到记录级：本端与跨端一律不申报墓碑。
+      if (kind === 'purchases') return false;
+      if (kind === 'orders' && crossTarget) return recordOwnedByActor(kind, base!.byKey.get(recKey));
       return true;
     });
     const authorizedIds = authorizedDeletionIds(key);
@@ -645,6 +677,8 @@ export async function deleteBusinessRecordsExplicit(
   const key = legacyBusinessRecordKey(kind, owner);
   if (!owner || !isBusinessRecordKey(key)) return false;
   if (kind === 'products' && owner !== getSessionOwner()) return false;
+  // 采购账单无删除入口：作废/退货均是改行而不是删行，不允许任何调用方给它写墓碑。
+  if (kind === 'purchases') return false;
   const deletes = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
   if (deletes.length === 0) return false;
 
@@ -709,12 +743,16 @@ export async function deleteBusinessRecordsExplicit(
  * 回收站恢复只涉及少量商品，不能为此先读取完整商品表、再整表写回镜像。
  * 若当前会话已有商品快照，则同步更新该快照；否则服务端记录表仍是唯一真源，
  * 商品页面下次按记录级快照水合即可。
+ *
+ * insertOnly 用于跨租户追加（如供应商发货后往采购商的采购账单里加一单）：
+ * 服务端按 rec_key 跳过已存在的行，因此重复点击/网络重试不会多出一单，
+ * 也不必先把对方整桶读回本机。
  */
 export async function upsertBusinessRecords(
   kind: BusinessRecordKind,
   owner: string,
   records: any[],
-  options: { revive?: boolean } = {},
+  options: { revive?: boolean; insertOnly?: boolean } = {},
 ): Promise<boolean> {
   if (!owner || !Array.isArray(records) || records.length === 0) return false;
   if (kind === 'products' && owner !== getSessionOwner()) return false;
@@ -739,6 +777,7 @@ export async function upsertBusinessRecords(
       false,
       // 回收站恢复是唯一合法的复活入口：不带 reviveKeys 时会被服务端墓碑守卫拦下。
       options.revive ? upserts.map(record => recordKeyOf(kind, record)).filter(Boolean) : [],
+      !!options.insertOnly,
     );
     if (out.rejected.length > 0) {
       console.warn('[bizdata] 记录恢复被服务端拒绝:', out.rejected);
@@ -747,6 +786,13 @@ export async function upsertBusinessRecords(
     if (out.resurrectBlocked.length > 0) {
       console.warn('[bizdata] 记录恢复未获放行:', out.resurrectBlocked);
       return false;
+    }
+    if (options.insertOnly) {
+      // 跳过的行已在对方桶里（同一订单重发/重试），仍是幂等成功，不能扰动本机的对方镜像。
+      if (out.existedKeys.length > 0) {
+        console.log('[bizdata] 跨租户追加命中已有记录，已幂等跳过:', out.existedKeys);
+      }
+      return out.written > 0 || out.existedKeys.length > 0;
     }
 
     const current = recent.get(key);

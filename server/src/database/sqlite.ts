@@ -337,6 +337,20 @@ db.exec(`
     ON bill_records(owner, deleted, sort_order, rec_key);
   CREATE INDEX IF NOT EXISTS idx_bill_records_owner_version
     ON bill_records(owner, updated_at);
+
+  CREATE TABLE IF NOT EXISTS purchase_bill_records (
+    owner TEXT NOT NULL,
+    rec_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    sort_order REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, rec_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_purchase_bill_records_owner_list
+    ON purchase_bill_records(owner, deleted, sort_order, rec_key);
+  CREATE INDEX IF NOT EXISTS idx_purchase_bill_records_owner_version
+    ON purchase_bill_records(owner, updated_at);
 `);
 
 // 兼容旧库：企业认证表增量列（法人身份证号 / 最近刷脸 CertifyId / 最近变更认证时间）

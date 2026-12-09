@@ -149,7 +149,10 @@ const FROZEN_SYNC_WRITE_PREFIXES = [
   // 仓库导入数据源已迁移记录级真表；旧客户端整键写返回 ignored，避免覆盖新真表源数据。
   'ws_orderLabel_',
   // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表，旧整 JSON 写入永久封禁。
+  // 采购账单（采购商平台-供应商-采购账单）同样迁 /api/bizdata/purchases/*：供应商跨租户追加
+  // 改走带 supplierUsername 凭证的行级写入，不再整桶回推。
   'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
+  'purchaser_bills_',
 ];
 // 跨租户写握手门禁：这些财务协作键的合法跨租户写必伴随合作关系（供应商推账单给采购商、
 // 对账回写、开票申请/回写、付款推送收件箱），随机登录者向他人桶注入账单/明细/开票行被拦。

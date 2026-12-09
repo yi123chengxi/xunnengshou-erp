@@ -1,8 +1,8 @@
 /**
- * 商品 / 销售订单 / 账单的记录级业务层。
+ * 商品 / 销售订单 / 账单 / 采购账单的记录级业务层。
  *
- * 旧 pageData_* JSON 只用于首次迁移和旧小程序入口兼容；迁移完成后，
- * 增量读写都以三张记录表为准。
+ * 旧 pageData_* / purchaser_bills_* JSON 只用于首次迁移和旧小程序入口兼容；
+ * 迁移完成后，增量读写都以四张记录表为准。
  */
 import { store } from '../database/store';
 import {
@@ -22,6 +22,7 @@ const LEGACY_PREFIX: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
   orders: 'pageData_sales-order-manage_',
   bills: 'pageData_customer_bill-detail_',
+  purchases: 'purchaser_bills_',
 };
 
 const migrationInflight = new Map<string, Promise<void>>();

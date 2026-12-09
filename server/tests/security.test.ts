@@ -159,13 +159,20 @@ test('analytics summary requires authentication and isolates tenant data', async
   const anonymous = await GET('/api/analytics/summary?scope=supplier-pay');
   assert.equal(anonymous.status, 401);
 
-  const write = await putDataset(`purchaser_bills_${A}`, [{
-    key: 'analytics-bill-a',
-    supplier: '分析测试供应商',
-    totalAmount: 321.45,
-    date: '2026-01-01',
-  }], tokA);
+  // 采购账单已迁 /api/bizdata/purchases 记录级真表，旧整键写入被永久封禁，
+  // 因此统计口径的验证也必须走行级接口。
+  const write = await POST('/api/bizdata/purchases/batch', {
+    owner: A,
+    updatedAt: Date.now(),
+    upserts: [{
+      key: 'analytics-bill-a',
+      supplier: '分析测试供应商',
+      totalAmount: 321.45,
+      date: '2026-01-01',
+    }],
+  }, tokA);
   assert.equal(write.status, 200);
+  assert.equal(write.json?.data?.written, 1, '采购账单记录应落到 purchase_bill_records 真表');
 
   const own = await GET('/api/analytics/summary?scope=supplier-pay', tokA);
   assert.equal(own.status, 200);
@@ -668,7 +675,9 @@ test('17. XSS：打印渲染响应带 CSP script-src none + nosniff（脚本不�
 // ============ P0：合作握手 / 邀约 ============
 
 test('14. 仅 pending 合作申请不能授权跨租户写；approved 后可写', async () => {
-  const key = `purchaser_bills_${B}`;
+  // 用发票记录键：采购账单键（purchaser_bills_）已迁 /api/bizdata/purchases 记录级真表，
+  // 旧整键写入一律返回 ignored，不再能用来验证跨租户写握手门禁。
+  const key = `invoice_record_${B}`;
   // 种子：A(采购)-B(供应) 的 pending 申请
   await upsertCoopApp('appkey-ab-1', A, B, 'pending', JSON.stringify({
     type: 'cooperation', status: 'pending', purchaserUsername: A, supplierUsername: B, purchaserNo: NO_A, targetSupplierNo: NO_B,

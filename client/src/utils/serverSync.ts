@@ -129,7 +129,9 @@ const EXCLUDE_PREFIXES = ['prodImg_', 'thumb_', 'payShot_', 'mold_img_',
   // 仓库统计“导入数据源”已迁移 /api/warehouse/order-labels 记录级真表，本地仅保留镜像缓存
   'ws_orderLabel_',
   // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表；旧整键只作首次迁移来源。
+  // 采购账单同步迁 /api/bizdata/purchases/*：供应商不再整桶回推对方账单，只上传自己新增/改动的行。
   'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
+  'purchaser_bills_',
   // 新款进度四个数据键已迁服务端权威真表 /api/newstyle/*（行级存储），
   // 退出全局键同步；本地 localStorage 同名键仅作统计页同步读的镜像缓存
   'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_',

@@ -458,7 +458,7 @@ const ReconciliationManage: React.FC = () => {
             // 退货单：仅「按供方入账」完成且本端拥有该键时才补建负数退货账单（发起对账/登记/确认对账/按采方入账/不相符均不建单）
             const payload = returnPayloadFromRecord(r, 'purchaser');
             if (payload) {
-              bills.unshift(buildPurchaserReturnBill(payload, { operator: operatorName || '', supplierName: String(r.supplierName || ''), now: new Date().toLocaleString('zh-CN') }) as any);
+              bills.unshift(buildPurchaserReturnBill(payload, { operator: operatorName || '', supplierName: String(r.supplierName || ''), now: new Date().toLocaleString('zh-CN'), supplierUsername: String(r.supplierUsername || '') }) as any);
               localStorage.setItem(key, JSON.stringify(bills));
             }
           }

@@ -99,12 +99,18 @@ export const buildSupplierReturnRow = (p: ReturnRegisterPayload, opts: { custome
   items: negSupplierItems(p),
 });
 
-/** 采购商平台采购账单退货单（负数账单，参与发起对账/会计分录冲抵） */
-export const buildPurchaserReturnBill = (p: ReturnRegisterPayload, opts: { operator: string; supplierName: string; now: string }, billLog?: any) => ({
+/**
+ * 采购商平台采购账单退货单（负数账单，参与发起对账/会计分录冲抵）
+ * supplierUsername 是跨租户写入凭证：采购账单已迁 /api/bizdata/purchases 记录级真表，
+ * 服务端按行凭证判定「这一行是不是对方供应商的」，缺它则供应商侧后续的对账回写会被拒。
+ * 与手工建单（PurchaserBillPage 新增弹窗）同口径；账号为空时留待名称自愈回填。
+ */
+export const buildPurchaserReturnBill = (p: ReturnRegisterPayload, opts: { operator: string; supplierName: string; now: string; supplierUsername?: string }, billLog?: any) => ({
   key: `bill-${p.returnNo}`,
   outboundNo: p.returnNo,
   prefix: 'RT',
   supplier: opts.supplierName,
+  supplierUsername: opts.supplierUsername || '',
   date: p.date,
   items: negPurchaserItems(p),
   images: [],

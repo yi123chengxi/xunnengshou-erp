@@ -33,6 +33,7 @@ const LEGACY_KEYS: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
   orders: 'pageData_sales-order-manage_',
   bills: 'pageData_customer_bill-detail_',
+  purchases: 'purchaser_bills_',
 };
 
 function kindOf(req: Request): BusinessRecordKind | null {
@@ -112,8 +113,10 @@ router.get('/:kind/snapshot', async (req: Request, res: Response) => {
 
 /**
  * POST /api/bizdata/:kind/batch
- * body: { owner, updatedAt, upserts, deletes, order? }
+ * body: { owner, updatedAt, upserts, deletes, order?, allowBulkDelete?, reviveKeys?, insertOnly? }
  * upserts 中的记录按 key/id 幂等；deletes 写墓碑；order 为发生结构变化时的有序 key 列表。
+ * insertOnly=true 时，已存在的未删行一律跳过并计入 existedKeys（跨租户追加只需上报新增行，
+ * 不必先把对方整桶读回本地）。
  */
 router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response) => {
   try {
@@ -187,6 +190,8 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     const positions = req.body?.positions && typeof req.body.positions === 'object'
       ? req.body.positions as Record<string, unknown>
       : {};
+    const insertOnly = req.body?.insertOnly === true;
+    const existedKeys: string[] = [];
     const crossTenant = targetOwner !== actorOwner && roleOf(req) !== 'dev';
     let idx: any = null;
     const rootOf = (username: string): string => {
@@ -205,6 +210,13 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     for (const row of normalized) {
       if (tombstoned.has(row.key)) {
         resurrectBlocked.push(row.key);
+        continue;
+      }
+      // 只新增模式：行已经存在（且未被删）就跳过。用墓碑守卫那次批量查的结果判定，
+      // 不额外读库，也不依赖调用方持有对方整桶快照。
+      const known = knownStates.get(row.key);
+      if (insertOnly && known && !known.deleted) {
+        existedKeys.push(row.key);
         continue;
       }
       if (crossTenant) {
@@ -293,6 +305,7 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
         rejected,
         resurrectBlocked,
         deleteMisses,
+        existedKeys,
         updatedAt: updatedAt + written + deleted,
       },
     });

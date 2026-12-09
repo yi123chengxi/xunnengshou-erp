@@ -665,7 +665,9 @@ const MarketOrdersPage: React.FC = () => {
       const done = pushed.filter(o => o.status === '已推送' && o.purchaserUsername === username);
       if (!done.length) return;
       // 联动补偿：供应商端已发货时，同步采购商推送订单为已发货并补建采购账单（幂等：按 orderId 去重）
-      const billsKey = `purchaser_bills_${username}`;
+      // 键后缀必须用主账号：采购账单已迁记录级真表，服务端按主账号归一存储，
+      // 子账号后缀会开第二个本地镜像桶（两份部分列表互为基线会让重排与 diff 失真）。
+      const billsKey = `purchaser_bills_${dataOwner}`;
       let myBills: any[] = [];
       try { myBills = JSON.parse(localStorage.getItem(billsKey) || '[]'); if (!Array.isArray(myBills)) myBills = []; } catch { myBills = []; }
       let pushedChanged = false; let billsChanged = false;
@@ -737,7 +739,9 @@ const MarketOrdersPage: React.FC = () => {
           const rawItems = Array.isArray(po.items) ? po.items : [];
           const billNo = `MC-PUSH-${dayjs().format('YYYYMMDD')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
           myBills.unshift({
-            key: `pb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            // 供应商端发货时也会往本桶推同一单；两侧用同一个 rec_key 才能让服务端判重，
+            // 否则一个订单会在采购账单里出现两行。
+            key: `pb-ord-${po.id}`,
             no: billNo,
             outboundNo: billNo,
             date: (so.shipTime || '').slice(0, 10) || dayjs().format('YYYY-MM-DD'),

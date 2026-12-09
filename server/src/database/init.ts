@@ -658,6 +658,18 @@ CREATE TABLE IF NOT EXISTS bill_records (
   INDEX idx_bill_records_owner_version (owner, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='客户账单明细（记录级权威表）';
 
+CREATE TABLE IF NOT EXISTS purchase_bill_records (
+  owner VARCHAR(191) NOT NULL COMMENT '租户主账号（采购商）',
+  rec_key VARCHAR(191) NOT NULL COMMENT '采购账单记录 key',
+  record_json LONGTEXT NOT NULL COMMENT '完整采购账单记录 JSON',
+  updated_at BIGINT NOT NULL DEFAULT 0 COMMENT '记录版本时间戳',
+  sort_order DOUBLE NOT NULL DEFAULT 0 COMMENT '列表顺序',
+  deleted TINYINT NOT NULL DEFAULT 0 COMMENT '删除墓碑',
+  PRIMARY KEY (owner, rec_key),
+  INDEX idx_purchase_bill_records_owner_list (owner, deleted, sort_order, rec_key),
+  INDEX idx_purchase_bill_records_owner_version (owner, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='采购账单（记录级权威表）';
+
 -- ==========================================
 -- 9. 应用系统表（SQLite 主存储迁移目标：业务 JSON 总仓/用量/设置/推送/认证/即时通讯）
 --    租户隔离：dataset_store.owner 列 + 键名 owner 后缀；聊天以会话参与方/池主为边界

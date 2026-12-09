@@ -4,6 +4,7 @@ const OWNER = 'bizowner1';
 const PRODUCT_KEY = `pageData_basic-data_product-list_${OWNER}`;
 const ORDER_KEY = `pageData_sales-order-manage_${OWNER}`;
 const BILL_KEY = `pageData_customer_bill-detail_${OWNER}`;
+const PURCHASE_KEY = `purchaser_bills_${OWNER}`;
 
 let api: Api;
 let batches: any[];
@@ -21,7 +22,7 @@ beforeEach(() => {
   localStorage.setItem('username', OWNER);
   localStorage.setItem('token', 'test-token');
   batches = [];
-  snapshotPages = { products: [[]], orders: [[]], bills: [[]] };
+  snapshotPages = { products: [[]], orders: [[]], bills: [[]], purchases: [[]] };
   batchOk = true;
   batchResponse = null;
   forbiddenKinds = new Set();
@@ -39,7 +40,7 @@ beforeEach(() => {
         json: async () => ({ code: 200, data: { written: 1, deleted: 0, rejected: [], ...(batchResponse || {}) } }),
       } as any;
     }
-    const match = text.match(/\/bizdata\/(products|orders|bills)\/snapshot/);
+    const match = text.match(/\/bizdata\/(products|orders|bills|purchases)\/snapshot/);
     const kind = match?.[1] || 'products';
     snapshotCalls.push(text);
     if (forbiddenKinds.has(kind)) {
@@ -89,11 +90,83 @@ afterEach(() => {
 });
 
 describe('businessRecordApi 记录级同步', () => {
-  it('识别三个记录键，但不把 _ts 时间戳键当成业务记录', () => {
+  it('识别四个记录键，但不把 _ts 时间戳键当成业务记录', () => {
     expect(api.isBusinessRecordKey(PRODUCT_KEY)).toBe(true);
     expect(api.isBusinessRecordKey(ORDER_KEY)).toBe(true);
     expect(api.isBusinessRecordKey(`pageData_customer_bill-detail_${OWNER}`)).toBe(true);
+    expect(api.isBusinessRecordKey(PURCHASE_KEY)).toBe(true);
     expect(api.isBusinessRecordKey(`${PRODUCT_KEY}_ts`)).toBe(false);
+    expect(api.isBusinessRecordKey('purchaser_bills')).toBe(false);
+  });
+
+  it('采购账单本地桶少一行时不申报墓碑（作废靠改行，旧「永不缩水」不变量搬到记录级）', async () => {
+    snapshotPages.purchases = [[
+      { key: 'pb-1', outboundNo: 'OB-1' },
+      { key: 'pb-2', outboundNo: 'OB-2' },
+      { key: 'pb-3', outboundNo: 'OB-3' },
+    ]];
+    await api.hydrateBusinessRecord(PURCHASE_KEY, true);
+    batches = [];
+    // 页面只留下两行并把 pb-2 标为作废；若按整表 diff，pb-3 会被当成删除上报
+    const ok = await api.flushBusinessRecordUploadAsync(PURCHASE_KEY, JSON.stringify([
+      { key: 'pb-1', outboundNo: 'OB-1' },
+      { key: 'pb-2', outboundNo: 'OB-2', voided: true },
+    ]));
+    expect(ok).toBe(true);
+    expect(batches.every(body => (body.deletes || []).length === 0)).toBe(true);
+    expect(
+      batches.some(body => (body.upserts || []).some((row: any) => row.key === 'pb-2' && row.voided === true)),
+    ).toBe(true);
+  });
+
+  it('供应商跨租户回写采购账单：只推带本方凭证的行，不把对方整桶回推', async () => {
+    const foreignKey = 'purchaser_bills_otherco';
+    snapshotPages.purchases = [[{ key: 'pb-a', supplier: '别家供应商' }]];
+    await api.hydrateBusinessRecord(foreignKey, true);
+    batches = [];
+    await api.flushBusinessRecordUploadAsync(foreignKey, JSON.stringify([
+      { key: 'pb-a', supplier: '别家供应商', supplierUsername: 'otherco', reconcileResult: '已对账' },
+      { key: 'pb-mine', supplier: '本公司', supplierUsername: OWNER, totalAmount: 10 },
+      // 本端陈旧副本里没有、但对方桶内存在别的供应商的行：只能不申报，否则会把别人推的账单抹掉
+      { key: 'pb-other', supplier: '第三家', supplierUsername: 'thirdco' },
+    ]));
+    expect(batches.length).toBeGreaterThan(0);
+    const upserted = batches.flatMap(body => body.upserts || []).map((row: any) => row.key);
+    expect(upserted).toEqual(['pb-mine']);
+    expect(batches.every(body => (body.deletes || []).length === 0)).toBe(true);
+  });
+
+  it('采购账单不接受显式删除通道', async () => {
+    snapshotPages.purchases = [[{ key: 'pb-1', outboundNo: 'OB-1' }]];
+    await api.hydrateBusinessRecord(PURCHASE_KEY, true);
+    batches = [];
+    expect(await api.deleteBusinessRecordsExplicit('purchases', OWNER, ['pb-1'])).toBe(false);
+    expect(batches.length).toBe(0);
+  });
+
+  it('跨租户追加采购账单声明 insertOnly，服务端命中已有行仍算幂等成功', async () => {
+    const ok = await api.upsertBusinessRecords(
+      'purchases',
+      'otherco',
+      [{ key: 'pb-ord-O1', supplierUsername: OWNER, totalAmount: 3 }],
+      { insertOnly: true },
+    );
+    expect(ok).toBe(true);
+    expect(batches[0].insertOnly).toBe(true);
+    expect(batches[0].owner).toBe('otherco');
+    expect(batches[0].deletes).toEqual([]);
+
+    batches = [];
+    batchResponse = { written: 0, existedKeys: ['pb-ord-O1'] };
+    const again = await api.upsertBusinessRecords(
+      'purchases',
+      'otherco',
+      [{ key: 'pb-ord-O1', supplierUsername: OWNER, totalAmount: 3 }],
+      { insertOnly: true },
+    );
+    expect(again).toBe(true);
+    // 跳过的行不得扰动本机的对方镜像（本端并不持有整桶）
+    expect(localStorage.getItem('purchaser_bills_otherco')).toBeNull();
   });
 
   it('分页拉取完整快照并写入兼容镜像', async () => {

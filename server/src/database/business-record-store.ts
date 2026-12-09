@@ -1,5 +1,5 @@
 /**
- * 商品 / 销售订单 / 账单的记录级权威存储。
+ * 商品 / 销售订单 / 账单 / 采购账单的记录级权威存储。
  *
  * 每个业务对象一行，网络重试按 owner + rec_key 幂等；删除使用墓碑行，
  * 防止旧请求在删除后把记录重新写活。sort_order 只负责列表顺序，
@@ -10,7 +10,7 @@ import sqliteDb from './sqlite';
 import pool from './init';
 import { mysqlPageClause } from './mysqlPaging';
 
-export type BusinessRecordKind = 'products' | 'orders' | 'bills';
+export type BusinessRecordKind = 'products' | 'orders' | 'bills' | 'purchases';
 
 export interface BusinessRecordRow {
   owner: string;
@@ -32,10 +32,11 @@ const TABLE: Record<BusinessRecordKind, string> = {
   products: 'product_records',
   orders: 'sales_order_records',
   bills: 'bill_records',
+  purchases: 'purchase_bill_records',
 };
 
 export function isBusinessRecordKind(value: unknown): value is BusinessRecordKind {
-  return value === 'products' || value === 'orders' || value === 'bills';
+  return value === 'products' || value === 'orders' || value === 'bills' || value === 'purchases';
 }
 
 function tableOf(kind: BusinessRecordKind): string {

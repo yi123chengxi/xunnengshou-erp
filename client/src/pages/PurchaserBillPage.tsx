@@ -24,7 +24,8 @@ import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
-import { reloadAfterPull, appendRowsToRemoteKey, flushDatasetUploadAsync, serverDatasetNewerThanLocal, pullDatasetsForKeys } from '../utils/serverSync';
+import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
+import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { compressImageFile } from '../utils/imageCompress';
 import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
@@ -989,19 +990,17 @@ const PurchaserBillPage: React.FC = () => {
     return () => { window.removeEventListener('sync-data-updated', onUpd); window.removeEventListener('storage', onStorage); };
   }, [reload, storageKey]);
 
-  // 服务端权威回源（与订单管理修复同机制，对应账单明细「写后即时水合」的即时性）：
-  // 每 15 秒 + 窗口回焦/可见性恢复时比对账单键服务端与本地版本，服务端更新则强制拉取并重载。
-  // 不依赖 WebSocket 广播目标覆盖（子账号/多机场景广播可能不达），也不受拉取宽限期阻断；
-  // 仅服务端确实更新才拉，不会用服务端旧副本覆盖本地尚未上传的写入。
+  // 服务端权威回源（与账单明细「写后即时水合」同机制）：采购账单已迁 /api/bizdata/purchases
+  // 记录级真表，旧整键拉取通道不再覆盖本键，改按记录级增量水合（携 since 游标，无变化时只是一次轻量查询）。
+  // 不依赖 WebSocket 广播目标覆盖（子账号/多机场景广播可能不达）；脏键（本机尚未推上去的编辑）
+  // 由水合内部的「本机优先」分支保住，不会被服务端副本覆盖。
   useEffect(() => {
     let cancelled = false;
     const revalidate = () => {
       void (async () => {
         try {
           if (cancelled) return;
-          if (!(await serverDatasetNewerThanLocal(storageKey))) return;
-          if (cancelled) return;
-          await pullDatasetsForKeys([storageKey], { force: true });
+          await hydrateBusinessRecord(storageKey);
           if (!cancelled) reload();
         } catch { /* 回源失败下轮重试 */ }
       })();
@@ -1260,7 +1259,7 @@ const PurchaserBillPage: React.FC = () => {
     if (all.some(b => b.outboundNo === p.returnNo || (b as any).returnNo === p.returnNo)) { message.warning(`退货单 ${p.returnNo} 已登记，请勿重复提交`); return; }
     const now = new Date().toLocaleString('zh-CN');
     const operator = getCurrentUserDisplayName();
-    const rec = buildPurchaserReturnBill(p, { operator, supplierName: p.counterpartyName, now },
+    const rec = buildPurchaserReturnBill(p, { operator, supplierName: p.counterpartyName, now, supplierUsername: p.counterpartyUsername },
       appendBillLogEntry(undefined, '退货登记', undefined, p.linkedOutboundNo ? `关联原出库单号 ${p.linkedOutboundNo}` : '')) as unknown as BillRecord;
     commitBills([rec, ...all]);
     // 不再即时镜像写供应商账单明细：退货与正常账单一致走对账管理流程，
