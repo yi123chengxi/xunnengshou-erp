@@ -48,9 +48,13 @@ export async function fetchAnalyticsSummary<T>(scope: AnalyticsScope): Promise<T
 
 export async function fetchAnalyticsSources<T extends Partial<Record<AnalyticsSourceName, any>>>(
   names: AnalyticsSourceName[],
+  options: { warehouseScoped?: boolean } = {},
 ): Promise<T> {
   const response = await request.get('/analytics/sources', {
-    params: { names: names.join(',') },
+    params: {
+      names: names.join(','),
+      ...(options.warehouseScoped ? { warehouseScoped: '1' } : {}),
+    },
     timeout: 45000,
   });
   if (response.data?.code !== 200 || !response.data?.data?.sources) {

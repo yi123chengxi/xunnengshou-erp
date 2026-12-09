@@ -29,7 +29,7 @@ import {
   BrandMaterial, publishBrandMats,
   BrandRenewReq, fetchRenewReqs, renewReqKey,
   BrandSalesRecord, fetchSalesRecords,
-  managersKey,
+  managersKey, brandDepositMeetsRequirement, brandDepositRule, parseBrandDeposit,
 } from '../utils/brandAuth';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
@@ -43,7 +43,16 @@ const { Text } = Typography;
 const A4_W = 794;
 const A4_H = 1123;
 
-export interface OwnBrand { key: string; brandName: string; trademarkNo: string; category: string; signCompany: string; isExclusive?: string; materials?: BrandMaterial[]; }
+export interface OwnBrand {
+  key: string;
+  brandName: string;
+  trademarkNo: string;
+  category: string;
+  signCompany: string;
+  deposit?: string;
+  isExclusive?: string;
+  materials?: BrandMaterial[];
+}
 
 // 预览用公司名称脱敏：隐藏中间部分（仅预览示例，不影响生成结果）
 const maskCompanySample = (s: string): string => {
@@ -585,14 +594,45 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
   // ============ 生成授权书 ============
   // 保证金门控：仅保证金状态=已确认才允许生成/续签/重新生成授权书（历史已确认但 depositState 为空的记录按状态兼容，与列"已确认"口径一致）
-  const certDepositGate = (a: BrandApplication | null): boolean => {
+  const confirmedDepositAmount = (a: BrandApplication | null): number => {
+    if (!a) return 0;
+    if (typeof a.confirmedDepositAmount === 'number' && Number.isFinite(a.confirmedDepositAmount)) {
+      return parseBrandDeposit(a.confirmedDepositAmount);
+    }
+    // 历史记录没有确认金额快照时，按关联收款确认单回查；仍无记录才回退申请表金额。
+    try {
+      const receipts = safeJson<any[]>(`payment_requests_${owner}`, []);
+      const receipt = receipts.find(r => r?.key === a.depositReceiptKey || r?.brandAppKey === a.key);
+      if (receipt && Number.isFinite(Number(receipt.amount))) return parseBrandDeposit(receipt.amount);
+    } catch { /* ignore */ }
+    return parseBrandDeposit(a.deposit);
+  };
+  const certDepositGate = (a: BrandApplication | null, brandName?: string): boolean => {
     if (!a) return false;
+    const targetBrand = String(brandName || a.brandName || '').trim();
+    const ledgerRule = brandDepositRule(targetBrand, ownBrands);
+    // 台账明确填 0 = 不需要保证金，跳过保证金确认与金额门槛。
+    if (ledgerRule.matched && ledgerRule.required === 0) return true;
     const confirmed = a.depositState === '已确认' || (a.depositState !== '已退回' && a.status !== '待确认');
     if (!confirmed) {
       message.warning(a.depositState === '已退回' ? '保证金已退回，不可生成/续签授权书' : '保证金确认到账后才可以生成/续签授权书');
       return false;
     }
+    const required = ledgerRule.required;
+    const received = confirmedDepositAmount(a);
+    if (!brandDepositMeetsRequirement(received, required)) {
+      message.warning(
+        `品牌「${targetBrand}」台账要求保证金 ¥${required.toFixed(2)}，`
+        + `当前收款确认金额 ¥${received.toFixed(2)}，未达到要求，不能生成或上传授权书`,
+      );
+      return false;
+    }
     return true;
+  };
+  const certAuthNo = (a: BrandApplication): string => {
+    if (a.authNo) return a.authNo;
+    const authFmt = safeJson<any>(authFmtKey(owner), null) || defaultAuthFmt(owner);
+    return buildAuthNo(authFmt, owner, apps);
   };
   // 有效期快速选择：以有效期起为基准计算有效期止
   const setQuickValid = (kind: '3m' | '6m' | '1y' | 'ye') => {
@@ -626,6 +666,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     // 提交时再校验保证金状态（防开窗后状态变化）：仅已确认可生成
     if (!certDepositGate(apps.find(x => x.key === certTarget.key) || certTarget)) return;
     certForm.validateFields().then(async v => {
+      if (!certDepositGate(apps.find(x => x.key === certTarget.key) || certTarget, v.brandName)) return;
       const gtpl = tplList.find(x => x.key === genTplKey) || tpl;
       const custom: Record<string, string> = {};
       (gtpl.customFields || []).forEach(cf => { custom[cf.label] = v[`cf_${cf.key}`] || ''; });
@@ -657,6 +698,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         validFrom: v.validFrom ? dayjs(v.validFrom).format('YYYY-MM-DD') : (certTarget.validFrom || ''),
         validTo: v.validTo ? dayjs(v.validTo).format('YYYY-MM-DD') : (certTarget.validTo || ''),
         certHtml: html, certAt: todayCn(), status: '已生成授权书',
+        authNo: certAuthNo(certTarget),
       };
       saveApps(apps.map(x => (x.key === updated.key ? updated : x)));
       // 写后回读校验：配额防护静默丢写时刷新会"清空"生成结果，此处检出并明确提示
@@ -671,6 +713,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   // ============ 上传授权书图片 → 递送给代理商 ============
   const certLink = (a: BrandApplication) => `${window.location.origin}/brand-cert/${a.shareCode || ''}`;
   const openUpCert = (a: BrandApplication) => {
+    if (!certDepositGate(a)) return;
     setUpCertTarget(a);
     setUpCertImage(a.certImage || '');
     setUpCertAgent(a.agentUsername || '');
@@ -689,6 +732,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   };
   const handleUpCert = () => {
     if (!upCertTarget) return;
+    if (!certDepositGate(apps.find(x => x.key === upCertTarget.key) || upCertTarget)) return;
     if (!upCertImage) { message.warning('请上传授权书图片'); return; }
     if (renewMode) {
       if (!renewValidTo) { message.warning('请选择新的有效期止'); return; }
@@ -702,6 +746,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         validFrom: upCertTarget.validFrom || todayIso(),
         validTo: renewValidTo.format('YYYY-MM-DD'),
         status: '续签成功',
+        authNo: certAuthNo(upCertTarget),
       };
       saveApps(apps.map(x => (x.key === updated.key ? updated : x)));
       publishCert(updated, readCompany(owner));
@@ -724,6 +769,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       shareCode: upCertTarget.shareCode || genShareCode(),
       agentUsername: upCertAgent.trim() || '',
       status: '授权书已发',
+      authNo: certAuthNo(upCertTarget),
     };
     saveApps(apps.map(x => (x.key === updated.key ? updated : x)));
     publishCert(updated, readCompany(owner));
@@ -2125,11 +2171,11 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 // ============ 自有品牌台账编辑器 ============
 export const OwnBrandEditor: React.FC<{ brands: OwnBrand[]; onChange: (l: OwnBrand[]) => void }> = ({ brands, onChange }) => {
   const { sized: sizedBrands } = useColResize(`brandauth_cols_ownbrands_${getDataOwner()}`);
-  const [nb, setNb] = useState<OwnBrand>({ key: '', brandName: '', trademarkNo: '', category: '', signCompany: '', isExclusive: '否' });
+  const [nb, setNb] = useState<OwnBrand>({ key: '', brandName: '', trademarkNo: '', category: '', signCompany: '', deposit: '0', isExclusive: '否' });
   const add = () => {
     if (!nb.brandName.trim()) { message.warning('请输入品牌名称'); return; }
     onChange([...brands, { ...nb, key: genKey('OB') }]);
-    setNb({ key: '', brandName: '', trademarkNo: '', category: '', signCompany: '', isExclusive: '否' });
+    setNb({ key: '', brandName: '', trademarkNo: '', category: '', signCompany: '', deposit: '0', isExclusive: '否' });
   };
   // 品牌素材上传：图片/压缩包等附件读为 base64 存于品牌条目（单文件限 5MB 防配额丢写）
   const addMat = (r: OwnBrand, f: File) => {
@@ -2150,6 +2196,7 @@ export const OwnBrandEditor: React.FC<{ brands: OwnBrand[]; onChange: (l: OwnBra
         <div>· <Text strong style={{ fontSize: 12 }}>品牌名称</Text>：公司自有品牌名，外部申请页"申请品牌"下拉与销售数据分析的品牌统计据此展示；</div>
         <div>· <Text strong style={{ fontSize: 12 }}>注册商标号</Text>：该品牌在商标局注册的注册号，随申请单与授权书一并展示，供代理商/平台核验授权真实性；</div>
         <div>· <Text strong style={{ fontSize: 12 }}>类目</Text>：商标注册类目（如 25 类），界定授权书的经营授权范围；</div>
+        <div>· <Text strong style={{ fontSize: 12 }}>保证金</Text>：该品牌要求的最低收款确认金额。填 0 表示无需保证金；大于 0 时，申请单确认到账金额必须等于或高于该金额才能生成授权书。</div>
         <div>· <Text strong style={{ fontSize: 12 }}>落款公司</Text>：授权书落款盖章的公司名称，留空时默认使用本方公司名称；</div>
         <div>· <Text strong style={{ fontSize: 12 }}>品牌素材</Text>：商标证/LOGO/包装图等品牌资料（单文件≤5MB），授权书出具后代理商可在“我的授权书”下载使用。</div>
         <div>· <Text strong style={{ fontSize: 12 }}>是否专版</Text>：标识该品牌是否为专版品牌，选择“是”或“否”。</div>
@@ -2159,6 +2206,23 @@ export const OwnBrandEditor: React.FC<{ brands: OwnBrand[]; onChange: (l: OwnBra
           { title: <span>品牌名称 <Tooltip title="公司自有品牌名：外部申请页下拉选项与销售品牌统计来源"><QuestionCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, dataIndex: 'brandName', key: 'brandName', width: 110 },
           { title: <span>注册商标号 <Tooltip title="商标注册号：随申请单/授权书展示，供核验授权真实性"><QuestionCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, dataIndex: 'trademarkNo', key: 'trademarkNo', width: 110 },
           { title: <span>类目 <Tooltip title="商标注册类目（如 25 类）：界定授权经营范围"><QuestionCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, dataIndex: 'category', key: 'category', width: 70 },
+          {
+            title: <span>保证金 <Tooltip title="该品牌要求的最低保证金；填 0 表示无需保证金。收款确认金额小于该值时不能生成授权书"><QuestionCircleOutlined style={{ color: '#999' }} /></Tooltip></span>,
+            dataIndex: 'deposit', key: 'deposit', width: 120, align: 'center',
+            render: (v, r) => (
+              <InputNumber
+                size="small"
+                min={0}
+                precision={2}
+                value={parseBrandDeposit(v)}
+                style={{ width: 100 }}
+                addonAfter="元"
+                onChange={value => onChange(brands.map(x => (
+                  x.key === r.key ? { ...x, deposit: String(value ?? 0) } : x
+                )))}
+              />
+            ),
+          },
           {
             title: <span>落款公司 <Tooltip title="授权书落款盖章公司名，留空默认用本方公司名"><QuestionCircleOutlined style={{ color: '#999' }} /></Tooltip></span>, dataIndex: 'signCompany', key: 'signCompany', width: 190,
             render: (v, r) => <Input size="small" value={v || ''} placeholder="授权书落款公司（留空用公司名）" onChange={e => onChange(brands.map(x => (x.key === r.key ? { ...x, signCompany: e.target.value } : x)))} />,
@@ -2191,6 +2255,16 @@ export const OwnBrandEditor: React.FC<{ brands: OwnBrand[]; onChange: (l: OwnBra
         <Input placeholder="品牌名称" title="公司自有品牌名" style={{ width: 140 }} value={nb.brandName} onChange={e => setNb({ ...nb, brandName: e.target.value })} />
         <Input placeholder="注册商标号" title="商标注册号" style={{ width: 140 }} value={nb.trademarkNo} onChange={e => setNb({ ...nb, trademarkNo: e.target.value })} />
         <Input placeholder="类目" title="商标注册类目，如 25 类" style={{ width: 140 }} value={nb.category} onChange={e => setNb({ ...nb, category: e.target.value })} />
+        <InputNumber
+          placeholder="保证金"
+          title="该品牌要求的最低保证金，0 表示无需保证金"
+          min={0}
+          precision={2}
+          addonAfter="元"
+          style={{ width: 130 }}
+          value={parseBrandDeposit(nb.deposit)}
+          onChange={value => setNb({ ...nb, deposit: String(value ?? 0) })}
+        />
         <Input placeholder="落款公司" title="授权书落款公司，留空用公司名" style={{ width: 180 }} value={nb.signCompany} onChange={e => setNb({ ...nb, signCompany: e.target.value })} />
         <Tooltip title="是否专版：标识该品牌是否为专版品牌，选择“是”或“否”">
           <Space size={4}>

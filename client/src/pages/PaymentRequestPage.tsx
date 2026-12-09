@@ -923,6 +923,7 @@ const PaymentRequestPage: React.FC = () => {
             authNo,
             confirmedAt: today,
             depositState: '已确认',
+            confirmedDepositAmount: Number(r.amount) || 0,
             recvBankKey: bankKey,
             recvBankSnapshot: snapshot,
           };

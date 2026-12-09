@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { verifyJWT, JWTPayload } from './auth.routes';
 import { resolveCompanyRoot } from '../services/storageUsage';
+import { store } from '../database/store';
 import {
   bossDashboard,
   loadAnalyticsSources,
@@ -23,6 +24,25 @@ async function ownerOf(req: Request): Promise<{ username: string; owner: string 
   const username = String(user.username || '');
   const owner = await resolveCompanyRoot(user.owner || username).catch(() => user.owner || username);
   return { username, owner };
+}
+
+async function warehouseAnalysisDisplayScope(owner: string, username: string): Promise<string | null> {
+  if (!owner || !username || username === owner) return null;
+  try {
+    const managers = await store.getDataset(`ws_managers_${owner}`);
+    const raw = managers ? JSON.parse(managers.dataset_json || 'null') : null;
+    const view = Array.isArray(raw) ? raw : (Array.isArray(raw?.viewManagers) ? raw.viewManagers : []);
+    const edit = Array.isArray(raw) ? raw : (Array.isArray(raw?.editManagers) ? raw.editManagers : []);
+    if (view.map(String).includes(username) || edit.map(String).includes(username)) return null;
+  } catch { /* 权限读取失败时按最小权限继续过滤 */ }
+  try {
+    const registry = await store.getDataset('registeredUsers');
+    const users = JSON.parse(registry?.dataset_json || '[]');
+    const me = Array.isArray(users) ? users.find((u: any) => String(u?.username || '') === username) : null;
+    return String(me?.displayName || me?.contactPerson || me?.name || username);
+  } catch {
+    return username;
+  }
 }
 
 router.get('/summary', async (req: Request, res: Response) => {
@@ -58,7 +78,7 @@ router.get('/summary', async (req: Request, res: Response) => {
 
 router.get('/sources', async (req: Request, res: Response) => {
   try {
-    const { owner } = await ownerOf(req);
+    const { username, owner } = await ownerOf(req);
     if (!owner) {
       res.status(401).json({ code: 401, message: '登录身份无效' });
       return;
@@ -68,11 +88,27 @@ router.get('/sources', async (req: Request, res: Response) => {
       res.status(400).json({ code: 400, message: '请提供统计数据源' });
       return;
     }
+    const loadedRaw = await loadAnalyticsSources(owner, sources);
+    // 统计源有短时缓存：按人员裁剪前复制外层对象，绝不能原地截短缓存数组，否则权限切换会被缓存污染。
+    const loaded: Record<string, any> = { ...loadedRaw };
+    if (String(req.query.warehouseScoped || '') === '1') {
+      const ownDisplayName = await warehouseAnalysisDisplayScope(owner, username);
+      if (ownDisplayName !== null) {
+        const warehouseSourceNames = new Set([
+          'warehouseStockStats', 'warehouseUrgentStats', 'warehousePickStats',
+          'warehouseNotes', 'warehouseOrderLabels',
+        ]);
+        sources.forEach(name => {
+          if (!warehouseSourceNames.has(name) || !Array.isArray(loaded[name])) return;
+          loaded[name] = loaded[name].filter((row: any) => String(row?.creator || '') === ownDisplayName);
+        });
+      }
+    }
     res.json({
       code: 200,
       data: {
         generatedAt: new Date().toISOString(),
-        sources: await loadAnalyticsSources(owner, sources),
+        sources: loaded,
       },
     });
   } catch (error: any) {

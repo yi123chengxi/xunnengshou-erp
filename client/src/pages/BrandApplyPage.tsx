@@ -1,17 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Form, Input, Button, Card, Row, Col, message, Result, Descriptions, Spin, Typography, Select, Space, Modal, AutoComplete } from 'antd';
 import { SafetyCertificateOutlined, BankOutlined, DownloadOutlined, FileProtectOutlined } from '@ant-design/icons';
 import { useParams, useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import ImageSlot from '../components/ImageSlot';
 import {
-  baKeys, genKey, genShareCode, genAppNo, todayIso, fetchPublicInfo, fetchOwnBrands, PubInfo, BrandApplication, publishAppMirror,
+  genKey, todayIso, fetchPublicInfo, fetchOwnBrands, PubInfo, BrandApplication, publishAppMirror,
+  submitPublicBrandApplication,
   fetchAgreement, fetchPublicBrandPortal, substituteTokens, printHtml, SHOP_TYPES, shopTypeStyle,
 } from '../utils/brandAuth';
-import { fetchServerDataset } from '../utils/serverSync';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
-import { safeSetItem } from '../utils/storageQuota';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import DOMPurify from 'dompurify';
 
@@ -74,6 +73,7 @@ const BrandApplyPage: React.FC = () => {
   // 协议书生成门控：表单必填填写完整并点"生成协议书"后才可下载
   const [agrReady, setAgrReady] = useState(false);
   const [agrRendered, setAgrRendered] = useState('');
+  const legacyMigrationStarted = useRef(false);
   useEffect(() => {
     const username = localStorage.getItem('username') || '';
     if (!username) { setMe(null); setMeOwner(''); setMyBankAccounts([]); return; }
@@ -127,6 +127,38 @@ const BrandApplyPage: React.FC = () => {
     return () => { cancelled = true; };
   }, [code, localOwner]);
 
+  // 兼容旧版本：当时公开页尝试匿名直写品牌方私有键，服务端会拒绝，申请只留在访客浏览器。
+  // 同一浏览器再次打开链接时经受控接口补传；服务端按原申请 key 幂等，不会重复生成。
+  useEffect(() => {
+    if (loading || !owner || legacyMigrationStarted.current) return;
+    legacyMigrationStarted.current = true;
+    const appsKey = `brandauth_apps_${owner}`;
+    let localApps: BrandApplication[] = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(appsKey) || '[]');
+      if (Array.isArray(parsed)) localApps = parsed;
+    } catch { return; }
+    const pending = localApps.filter(app => {
+      if (!app?.key) return false;
+      try { return !localStorage.getItem(`brand_apply_remote_migrated_${owner}_${app.key}`); } catch { return true; }
+    });
+    if (pending.length === 0) return;
+    void (async () => {
+      let migrated = 0;
+      for (const app of pending) {
+        try {
+          await submitPublicBrandApplication(code, app, app.key);
+          try { localStorage.setItem(`brand_apply_remote_migrated_${owner}_${app.key}`, '1'); } catch { /* ignore */ }
+          migrated++;
+        } catch { /* 保留原申请，下次打开链接继续尝试补传 */ }
+      }
+      if (migrated > 0) {
+        message.success(`已补传 ${migrated} 份此前未同步的品牌授权申请`);
+        setDone(true);
+      }
+    })();
+  }, [code, loading, owner]);
+
   // 顶部信息栏：左软件名称，右本浏览器登录的软件账号
   const topBar = (
     <div style={{ background: PRIMARY, color: '#fff', padding: '8px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -149,7 +181,10 @@ const BrandApplyPage: React.FC = () => {
       <span style={{ fontSize: 12, color: '#0958d9' }}>
         还没有软件账号？注册账号并登录后提交申请，可在“品牌管理-我的授权书”查看进度与授权书；本浏览器已登录时将自动关联
       </span>
-      <Button size="large" type="primary" style={{ color: '#fff', fontWeight: 600, fontSize: 15, padding: '0 28px', height: 40 }} onClick={() => navigate('/register')}>注册账号</Button>
+      <Space size={8}>
+        <Button size="large" type="primary" style={{ color: '#fff', fontWeight: 600, fontSize: 15, padding: '0 28px', height: 40 }} onClick={() => navigate('/register')}>注册账号</Button>
+        <Button size="large" style={{ fontWeight: 600, fontSize: 15, padding: '0 28px', height: 40 }} onClick={() => navigate('/login')}>登录账号</Button>
+      </Space>
     </div>
   ) : null;
 
@@ -162,33 +197,8 @@ const BrandApplyPage: React.FC = () => {
 
   const submit = () => {
     form.validateFields().then(async v => {
-      const appsKey = baKeys(owner).apps;
-      // 先读本地再与服务端按 key 并集合并：服务端不可用时也不丢历史申请
-      let existing: BrandApplication[] = [];
-      try {
-        const local = JSON.parse(localStorage.getItem(appsKey) || '[]');
-        if (Array.isArray(local)) existing = local;
-      } catch { /* ignore */ }
-      try {
-        const rec = await fetchServerDataset(appsKey);
-        if (rec && rec.json) {
-          const arr = JSON.parse(rec.json);
-          if (Array.isArray(arr)) arr.forEach((r: BrandApplication) => {
-            if (r && r.key && !existing.some(x => x.key === r.key)) existing.push(r);
-          });
-        }
-      } catch { /* ignore */ }
-      // 若代理商当前已登录采购商账号，自动绑定以便其后台直接查看授权书（子账号归父账号）
-      const isSub = localStorage.getItem('isSubAccount') === 'true';
-      const meAcc = isSub
-        ? (localStorage.getItem('parentAccount') || localStorage.getItem('username') || '')
-        : (localStorage.getItem('username') || '');
-      const meRole = localStorage.getItem('userRole') || '';
-      // 'both'（供应商兼采购商）同样具备采购商身份，提交后镜像至其后台
-      const agentUsername = meAcc && (meRole === 'both' || meRole.includes('purchaser')) ? meAcc : '';
       const selBrand = (pub?.brands || []).find(b => b.brandName === v.brandName);
-      const app: BrandApplication = {
-        key: genKey('BA'),
+      const application: Partial<BrandApplication> = {
         companyName: v.companyName?.trim() || '', taxpayerCode: v.taxpayerCode?.trim() || '',
         legalPerson: v.legalPerson?.trim() || '', address: [v.province, v.city, v.district, v.address?.trim()].filter(Boolean).join(''),
         province: v.province || '', city: v.city || '', district: v.district || '',
@@ -199,49 +209,19 @@ const BrandApplyPage: React.FC = () => {
         payBank: v.payBank || '', payBankNo,
         personInCharge: picName,
         recvSnapshot: pub ? [pub.recv.accountName, pub.recv.bankName, pub.recv.branchName, pub.recv.bankAccountNo].filter(Boolean).join(' / ') : '',
-        status: '待确认', appliedAt: todayIso(), appNo: genAppNo(existing), authNo: '', confirmedAt: '',
-        shareCode: genShareCode(), agentUsername,
         brandName: v.brandName || '', trademarkNo: selBrand?.trademarkNo || '', category: selBrand?.category || '', shopName: v.shopName?.trim() || '', validFrom: '', validTo: '',
-        certHtml: '', certAt: '', remark: '',
+        remark: '',
       };
+      let submitted;
       try {
-        const appJson = JSON.stringify([...existing, app]);
-        const saved1 = safeSetItem(appsKey, appJson);
-        if (!saved1) { message.warning('申请数据过大（图片过多），已尝试清理空间后重试仍失败，请减少上传图片后重试'); return; }
+        submitted = await submitPublicBrandApplication(code, application, genKey('REQ'));
+      } catch (err: any) {
+        message.error(String(err?.message || '提交失败，请重试'));
+        return;
+      }
+      const app = submitted.app;
+      try {
         publishAppMirror(app, pub?.companyName || '', owner);
-      
-        // 自动在品牌方"收/付申请"中创建收款确认单（品牌方在收款确认 Tab 确认到账）
-        try {
-          const prKey = `payment_requests_${owner}`;
-          const prList: any[] = JSON.parse(localStorage.getItem(prKey) || '[]');
-          const receiptKey = `recvreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const skPrefix = `SK${dayjs().format('YYYYMMDD')}`;
-          const skSeq = prList.filter((r: any) => r.requestNo?.startsWith(skPrefix)).length + 1;
-          const receiptRec: any = {
-            key: receiptKey,
-            requestNo: `${skPrefix}${String(skSeq).padStart(3, '0')}`,
-            amount: Number(app.deposit) || 0,
-            category: '收款',
-            description: `品牌授权保证金 — ${app.companyName}`,
-            recvType: 'bank',
-            recvAccountName: app.companyName,
-            source: 'manual',
-            status: 'pending_confirm',
-            recordType: 'receipt',
-            payerName: app.companyName,
-            brandAppKey: app.key,
-            applicant: '',
-            applicantName: app.legalPerson || app.companyName,
-            applyDate: todayIso(),
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          safeSetItem(prKey, JSON.stringify([receiptRec, ...prList]));
-          // 将收款确认单 key 回写到申请单
-          app.depositReceiptKey = receiptKey;
-          const saved2 = safeSetItem(appsKey, JSON.stringify([...existing, app]));
-          if (!saved2) { message.warning('申请已提交，但回写收款关联时空间不足，请到自有品牌页面手动编辑补充'); }
-        } catch { /* ignore receipt creation errors */ }
 
         // 付款银行账户记账联动：选了本登录账号银行列表中的账户才记（手输无匹配忽略）
         const payAmt = Number(app.deposit) || 0;
@@ -274,10 +254,12 @@ const BrandApplyPage: React.FC = () => {
             }
           }
         }
-        // 通知同浏览器内自有品牌页面刷新申请列表
-        window.dispatchEvent(new Event('sync-data-updated'));
-        setDone(true);
-      } catch { message.error('提交失败，请重试'); }
+      } catch {
+        message.warning('申请已提交，但本机付款流水或授权进度镜像未完全写入，请稍后刷新核对');
+      }
+      // 通知同浏览器内自有品牌页面刷新申请列表
+      window.dispatchEvent(new Event('sync-data-updated'));
+      setDone(true);
     }).catch((err: any) => {
       // 校验未通过：提示具体缺填字段，避免未捕获 rejection 弹出运行时报错遮罩
       const names = (err?.errorFields || [])

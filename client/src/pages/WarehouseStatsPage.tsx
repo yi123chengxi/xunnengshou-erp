@@ -28,6 +28,7 @@ import {
 } from '../utils/warehouseOrderLabelApi';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
+import { canViewAllWarehouseData, scopeWarehouseRowsToUser } from '../utils/warehousePermission';
 
 // 表格贴底样式注入
 const STICKY_BOTTOM_STYLE = `
@@ -480,11 +481,9 @@ const StockTab: React.FC = () => {
   }, [urgentTick]);
 
   // 负责人权限判定
-  const canViewAll = useMemo(() => {
-    if (isAdmin) return true;
-    if (viewManagers.length === 0 && editManagers.length === 0) return true;
-    return viewManagers.includes(curUsername) || editManagers.includes(curUsername);
-  }, [viewManagers, editManagers]);
+  const canViewAll = useMemo(() => canViewAllWarehouseData({
+    isAdmin, currentUsername: curUsername, viewManagers, editManagers,
+  }), [viewManagers, editManagers]);
   const canEditAll = useMemo(() => {
     if (isAdmin) return true;
     return editManagers.includes(curUsername);
@@ -947,7 +946,9 @@ const PickTab: React.FC = () => {
   }, []);
   const save = (l: PickRecord[]) => { setRecords(l); writeJson(sk.pick, l); };
   // 负责人权限判定
-  const canViewAll = useMemo(() => { if (isAdmin) return true; if (viewManagers.length === 0 && editManagers.length === 0) return true; return viewManagers.includes(curUsername) || editManagers.includes(curUsername); }, [viewManagers, editManagers]);
+  const canViewAll = useMemo(() => canViewAllWarehouseData({
+    isAdmin, currentUsername: curUsername, viewManagers, editManagers,
+  }), [viewManagers, editManagers]);
   const canEditAll = useMemo(() => { if (isAdmin) return true; return editManagers.includes(curUsername); }, [editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
   const filtered = useMemo(() => records.filter(r => {
@@ -1169,7 +1170,9 @@ const UrgentTab: React.FC = () => {
   }, [wageRates, records]);
   const handleQuery = () => { reloadAfterPull(reload); setAppliedSearch(search.trim()); setAppliedDateRange(dateRange); setAppliedFMonth(fMonth); setAppliedFInspector(fInspector); setAppliedFMaterial(fMaterial); };
   // 负责人权限判定
-  const canViewAll = useMemo(() => { if (isAdmin) return true; if (viewManagers.length === 0 && editManagers.length === 0) return true; return viewManagers.includes(curUsername) || editManagers.includes(curUsername); }, [viewManagers, editManagers]);
+  const canViewAll = useMemo(() => canViewAllWarehouseData({
+    isAdmin, currentUsername: curUsername, viewManagers, editManagers,
+  }), [viewManagers, editManagers]);
   const canEditAll = useMemo(() => { if (isAdmin) return true; return editManagers.includes(curUsername); }, [editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
   const filtered = useMemo(() => records.filter(r => {
@@ -1677,7 +1680,7 @@ const SalaryTab: React.FC = () => {
     void fetchAnalyticsSources<{
       warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[];
       warehousePickStats: PickRecord[]; warehouseNotes: NoteItem[];
-    }>(['warehouseStockStats', 'warehouseUrgentStats', 'warehousePickStats', 'warehouseNotes'])
+    }>(['warehouseStockStats', 'warehouseUrgentStats', 'warehousePickStats', 'warehouseNotes'], { warehouseScoped: true })
       .then(data => {
         setStockRecords(data.warehouseStockStats || []);
         setUrgentRecords(data.warehouseUrgentStats || []);
@@ -1751,7 +1754,9 @@ const SalaryTab: React.FC = () => {
   const salaryData = monthlyCache[fMonth] || { rows: [], stockQty: 0, urgentQty: 0, pickQty: 0 };
 
   // 负责人权限过滤
-  const canViewAll = useMemo(() => { if (isAdmin) return true; if (viewManagers.length === 0 && editManagers.length === 0) return true; return viewManagers.includes(curUsername) || editManagers.includes(curUsername); }, [viewManagers, editManagers]);
+  const canViewAll = useMemo(() => canViewAllWarehouseData({
+    isAdmin, currentUsername: curUsername, viewManagers, editManagers,
+  }), [viewManagers, editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
   const visibleRows = useMemo(() => canViewAll ? salaryData.rows : salaryData.rows.filter(r => r.person === myDisplayName), [salaryData.rows, canViewAll, myDisplayName]);
   const totalAll = visibleRows.reduce((s, r) => s + r.total, 0);
@@ -2150,29 +2155,43 @@ const DA_CARD: React.CSSProperties = { borderRadius: 12, border: 'none', backgro
 
 const DataAnalysisTab: React.FC = () => {
   const owner = getDataOwner();
+  const { viewManagers, editManagers } = useWarehouseCtx();
+  const canViewAll = useMemo(() => canViewAllWarehouseData({
+    isAdmin, currentUsername: curUsername, viewManagers, editManagers,
+  }), [viewManagers, editManagers]);
+  const myDisplayName = useMemo(() => getDisplayName(), []);
   const [stockRecords, setStockRecords] = useState<StockRecord[]>([]);
   const [urgentRecords, setUrgentRecords] = useState<UrgentRecord[]>([]);
   const [monthFilter, setMonthFilter] = useState<string>('');
   useEffect(() => {
     void fetchAnalyticsSources<{ warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[] }>([
       'warehouseStockStats', 'warehouseUrgentStats',
-    ]).then(data => {
+    ], { warehouseScoped: true }).then(data => {
       setStockRecords(data.warehouseStockStats || []);
       setUrgentRecords(data.warehouseUrgentStats || []);
     }).catch(() => { /* 保留上一次服务端统计结果 */ });
   }, [owner]);
 
+  const scopedStockRecords = useMemo(
+    () => scopeWarehouseRowsToUser(stockRecords, canViewAll, myDisplayName),
+    [stockRecords, canViewAll, myDisplayName],
+  );
+  const scopedUrgentRecords = useMemo(
+    () => scopeWarehouseRowsToUser(urgentRecords, canViewAll, myDisplayName),
+    [urgentRecords, canViewAll, myDisplayName],
+  );
+
   // 所有月份选项
   const allMonths = useMemo(() => {
     const s = new Set<string>();
-    stockRecords.forEach(r => { if (r.month) s.add(r.month); });
-    urgentRecords.forEach(r => { if (r.month) s.add(r.month); });
+    scopedStockRecords.forEach(r => { if (r.month) s.add(r.month); });
+    scopedUrgentRecords.forEach(r => { if (r.month) s.add(r.month); });
     return Array.from(s).sort().reverse();
-  }, [stockRecords, urgentRecords]);
+  }, [scopedStockRecords, scopedUrgentRecords]);
 
   // 按月份过滤（已作废行不参与任何分析统计）
-  const stocks = useMemo(() => (monthFilter ? stockRecords.filter(r => r.month === monthFilter) : stockRecords).filter(r => !r.voided), [stockRecords, monthFilter]);
-  const urgents = useMemo(() => (monthFilter ? urgentRecords.filter(r => r.month === monthFilter) : urgentRecords).filter(r => !r.voided), [urgentRecords, monthFilter]);
+  const stocks = useMemo(() => (monthFilter ? scopedStockRecords.filter(r => r.month === monthFilter) : scopedStockRecords).filter(r => !r.voided), [scopedStockRecords, monthFilter]);
+  const urgents = useMemo(() => (monthFilter ? scopedUrgentRecords.filter(r => r.month === monthFilter) : scopedUrgentRecords).filter(r => !r.voided), [scopedUrgentRecords, monthFilter]);
 
   // ====== 概览统计 ======
   const overview = useMemo(() => {
@@ -2190,13 +2209,13 @@ const DataAnalysisTab: React.FC = () => {
   // ====== 月度趋势 ======
   const monthlyTrend = useMemo(() => {
     const map = new Map<string, { month: string; stockQty: number; urgentQty: number; stockCount: number; urgentCount: number; qcWage: number; packWage: number; commission: number; totalWage: number }>();
-    stockRecords.forEach(r => {
+    scopedStockRecords.forEach(r => {
       if (!r.month || r.voided) return;
       const d = map.get(r.month) || { month: r.month, stockQty: 0, urgentQty: 0, stockCount: 0, urgentCount: 0, qcWage: 0, packWage: 0, commission: 0, totalWage: 0 };
       d.stockQty += r.quantity; d.stockCount += 1; d.qcWage += r.qcWage; d.packWage += r.packWage; d.commission += r.commission;
       map.set(r.month, d);
     });
-    urgentRecords.forEach(r => {
+    scopedUrgentRecords.forEach(r => {
       if (!r.month || r.voided) return;
       const d = map.get(r.month) || { month: r.month, stockQty: 0, urgentQty: 0, stockCount: 0, urgentCount: 0, qcWage: 0, packWage: 0, commission: 0, totalWage: 0 };
       d.urgentQty += r.quantity; d.urgentCount += 1;
@@ -2205,7 +2224,7 @@ const DataAnalysisTab: React.FC = () => {
     const list = Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month));
     list.forEach(d => { d.totalWage = d.qcWage + d.packWage + d.commission; });
     return list;
-  }, [stockRecords, urgentRecords]);
+  }, [scopedStockRecords, scopedUrgentRecords]);
 
   // ====== 材质分布 ======
   const materialDist = useMemo(() => {
@@ -2218,8 +2237,9 @@ const DataAnalysisTab: React.FC = () => {
   const compareResult = useMemo(() => {
     // 需要导入数据源来算比对结果
     const olRecords = readOLSync(owner);
+    const visibleOL = canViewAll ? olRecords : olRecords.filter(r => String(r.creator || '') === myDisplayName);
     const labelQtyMap: Record<string, number> = {};
-    olRecords.forEach(r => { if (r.orderNo) labelQtyMap[r.orderNo] = (labelQtyMap[r.orderNo] || 0) + r.quantity; });
+    visibleOL.forEach(r => { if (r.orderNo) labelQtyMap[r.orderNo] = (labelQtyMap[r.orderNo] || 0) + r.quantity; });
     // 备货单按单号汇总数量
     const stockQtyMap: Record<string, number> = {};
     stocks.forEach(r => { if (r.orderNo) stockQtyMap[r.orderNo] = (stockQtyMap[r.orderNo] || 0) + r.quantity; });
@@ -2233,7 +2253,7 @@ const DataAnalysisTab: React.FC = () => {
       else underCount++;
     });
     return { overCount, matchCount, underCount, noSource };
-  }, [stocks, owner]);
+  }, [stocks, owner, canViewAll, myDisplayName]);
 
   // ====== 人员工作量 ======
   const personnelRank = useMemo(() => {
@@ -2756,7 +2776,7 @@ const WarehouseStatsPage: React.FC = () => {
         {isAdmin && (
           <Space>
             <span style={{ fontSize: 12, color: '#8c8c8c' }}>负责人：{managerDisplayNames}</span>
-            <Tooltip title="设置各页面的查看和编辑权限：查看负责人可看到全部记录，编辑负责人可编辑他人创建的记录，未设置时所有人可见可编辑">
+            <Tooltip title="设置各页面的查看和编辑权限：明确勾选查看或编辑后才可看到全部记录；未勾选人员只能查看本人创建的数据">
               <Button icon={<TeamOutlined />} onClick={() => { setDraftView([...viewManagers]); setDraftEdit([...editManagers]); setManagersVisible(true); }}>负责人设置</Button>
             </Tooltip>
           </Space>
@@ -2772,9 +2792,9 @@ const WarehouseStatsPage: React.FC = () => {
         width={560}
       >
         <div style={{ marginBottom: 12, color: '#8c8c8c', fontSize: 12 }}>
-          <div>· <b>查看权限</b>：可查看全部记录（统计栏同步），但不能编辑/删除他人创建的记录</div>
-          <div>· <b>编辑权限</b>：可查看全部记录，且可编辑/删除他人创建的记录</div>
-          <div>· 管理员始终拥有全部权限。未设置时所有人可见全部记录。</div>
+          <div>· <b>查看权限</b>：可查看全部记录及全量数据分析，但不能编辑/删除他人创建的记录</div>
+          <div>· <b>编辑权限</b>：可查看全部记录及全量数据分析，且可编辑/删除他人创建的记录</div>
+          <div>· 管理员始终拥有全部权限。未勾选人员只能查看本人创建的数据。</div>
         </div>
         <div style={{ marginBottom: 12, padding: '8px 12px', background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 4 }}>
           <div style={{ fontSize: 12, color: '#389e0d', fontWeight: 600, marginBottom: 4 }}>已接入负责人权限的页面：</div>
@@ -2783,6 +2803,7 @@ const WarehouseStatsPage: React.FC = () => {
             <Tag color="green">配货统计</Tag>
             <Tag color="green">急采统计</Tag>
             <Tag color="green">工资汇总</Tag>
+            <Tag color="green">数据分析</Tag>
           </Space>
         </div>
         <div style={{ border: '1px solid #f0f0f0', borderRadius: 4 }}>

@@ -70,6 +70,7 @@ export interface BrandApplication {
   confirmedAt: string;
   certImage?: string;            // 我方上传的授权书图片（盖章件）
   depositState?: '' | '已确认' | '已退回';   // 保证金状态
+  confirmedDepositAmount?: number;         // 收款确认时实际到账金额（用于品牌台账保证金门槛校验）
   recvBankKey?: string;            // 确认到账所选收款银行账户 key
   recvBankSnapshot?: string;       // 确认到账时收款账户留痕
   refundAgentRecv?: string;        // 退回时代理商收款账户（选填）
@@ -102,6 +103,46 @@ export interface BrandTemplate {
   watermark?: WatermarkCfg;      // 背景水印配置
   updatedAt: string;
 }
+
+export interface BrandDepositLedgerEntry {
+  brandName?: string;
+  deposit?: string | number;
+}
+
+const normalizeBrandName = (value: unknown): string =>
+  String(value || '').trim().toLowerCase().replace(/\s+/g, '');
+
+export const parseBrandDeposit = (value: unknown): number => {
+  const n = Number(String(value ?? '').replace(/[,\s¥￥]/g, ''));
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+};
+
+/** 返回是否命中品牌台账，以及该品牌要求的最高保证金。 */
+export const brandDepositRule = (
+  brandName: string,
+  brands: BrandDepositLedgerEntry[],
+): { matched: boolean; required: number } => {
+  const wanted = normalizeBrandName(brandName);
+  if (!wanted) return { matched: false, required: 0 };
+  const matchedRows = (brands || []).filter(brand => normalizeBrandName(brand.brandName) === wanted);
+  return {
+    matched: matchedRows.length > 0,
+    required: matchedRows.reduce((max, brand) => Math.max(max, parseBrandDeposit(brand.deposit)), 0),
+  };
+};
+
+/** 同一品牌若存在多条台账，取最高保证金作为门槛；未配置不限制金额。 */
+export const requiredBrandDeposit = (
+  brandName: string,
+  brands: BrandDepositLedgerEntry[],
+): number => brandDepositRule(brandName, brands).required;
+
+/** required=0 表示无需保证金；大于 0 时确认金额必须等于或高于门槛。 */
+export const brandDepositMeetsRequirement = (confirmedAmount: unknown, required: unknown): boolean => {
+  const requiredAmount = parseBrandDeposit(required);
+  if (requiredAmount === 0) return true;
+  return parseBrandDeposit(confirmedAmount) >= requiredAmount;
+};
 
 /** 授权书模版默认背景图（内置证书花边框图，随包发布于 public/；租户可删除或自行上传替换） */
 export const DEFAULT_CERT_BG = '/auth-bg-default.png';
@@ -187,6 +228,35 @@ export interface PubInfo {
 export interface PublicBrandPortal extends PubInfo {
   brandOwner: string;
   agreement?: { html: string; updatedAt: string } | null;
+}
+
+export interface BrandApplicationSubmissionResult {
+  app: BrandApplication;
+  receiptKey: string;
+  duplicate: boolean;
+}
+
+/** 外部申请页通过受控公开接口提交；品牌方账号由服务端按公司编号解析。 */
+export async function submitPublicBrandApplication(
+  code: string,
+  application: Partial<BrandApplication>,
+  requestId: string,
+): Promise<BrandApplicationSubmissionResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const token = localStorage.getItem('token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch { /* ignore */ }
+  const res = await fetch(`${API_BASE}/api/brand/public/${encodeURIComponent(code)}/apply`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ application, requestId }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || body?.code !== 200 || !body?.data?.app) {
+    throw new Error(String(body?.message || '申请提交失败，请稍后重试'));
+  }
+  return body.data as BrandApplicationSubmissionResult;
 }
 
 /** 公开申请页按公司编号从服务端解析品牌方，不依赖本浏览器是否保存账号表。 */

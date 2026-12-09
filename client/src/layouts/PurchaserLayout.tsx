@@ -971,6 +971,9 @@ const PurchaserLayout: React.FC = () => {
     }
   }, [ctxMenu.visible]);
 
+  // 营业执照列表需要把内容区剩余高度完整传给页面，才能像供应商端一样让表体铺满并紧贴窗口底部。
+  const fillDirectContent = location.pathname.includes('/shop-management/business-license');
+
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       {/* 左侧菜单导航 */}
@@ -1349,9 +1352,16 @@ const PurchaserLayout: React.FC = () => {
           padding: 8,
           background: '#f0f2f5',
           height: 'calc(100vh - 102px)',
-          overflow: 'auto',
+          minHeight: 0,
+          overflow: fillDirectContent ? 'hidden' : 'auto',
         }}>
-          <div style={{ minHeight: '100%' }}>
+          <div style={{
+            minHeight: fillDirectContent ? 0 : '100%',
+            height: fillDirectContent ? '100%' : undefined,
+            display: fillDirectContent ? 'flex' : undefined,
+            flexDirection: fillDirectContent ? 'column' : undefined,
+            overflow: fillDirectContent ? 'hidden' : undefined,
+          }}>
             {(() => {
               const deniedKey = menuKeyFromPath('purchaser', location.pathname);
               if (deniedKey && !menuVisible('purchaser', deniedKey)) {

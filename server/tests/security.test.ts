@@ -187,6 +187,37 @@ test('analytics summary requires authentication and isolates tenant data', async
   );
 });
 
+test('仓库数据分析统计源按负责人设置限制为本人数据', async () => {
+  await store.forceUpsertDataset(`ws_stock_${A}`, JSON.stringify([
+    { key: 'ws-own', creator: A_SUB, month: '2026-01', quantity: 12 },
+    { key: 'ws-other', creator: A, month: '2026-01', quantity: 34 },
+  ]), A, Date.now());
+  await store.forceUpsertDataset(`ws_managers_${A}`, JSON.stringify({
+    viewManagers: [],
+    editManagers: [],
+  }), A, Date.now());
+
+  const ownOnly = await GET('/api/analytics/sources?names=warehouseStockStats&warehouseScoped=1', tokASub);
+  assert.equal(ownOnly.status, 200);
+  assert.deepEqual(
+    ownOnly.json.data.sources.warehouseStockStats.map((row: any) => row.key),
+    ['ws-own'],
+    '未勾选负责人只能拿到本人创建的数据',
+  );
+
+  await store.forceUpsertDataset(`ws_managers_${A}`, JSON.stringify({
+    viewManagers: [A_SUB],
+    editManagers: [],
+  }), A, Date.now());
+  const allAllowed = await GET('/api/analytics/sources?names=warehouseStockStats&warehouseScoped=1', tokASub);
+  assert.equal(allAllowed.status, 200);
+  assert.deepEqual(
+    allAllowed.json.data.sources.warehouseStockStats.map((row: any) => row.key),
+    ['ws-own', 'ws-other'],
+    '明确勾选查看负责人后返回全量数据分析数据',
+  );
+});
+
 test('cooperation integrity blocks one-sided mirrors and repairs unverified active relationships', async () => {
   await refreshTenantIdentities();
   const blocked = await upsertRelationshipFromSupplier(G, {
@@ -607,6 +638,49 @@ test('8g. 外部品牌申请链接按公司编号读取真实品牌方自有品�
   assert.equal(r.json.data.brandOwner, A);
   assert.equal(r.json.data.companyName, 'A公司');
   assert.deepEqual(r.json.data.brands.map((brand: any) => brand.brandName), ['品牌一', '品牌二']);
+});
+
+test('8h. 外部品牌申请通过公开受控接口落库到品牌方，并同步保证金收款单与代理商进度', async () => {
+  const requestId = 'brand-apply-security-1';
+  const payload = {
+    requestId,
+    application: {
+      companyName: '外部申请方',
+      taxpayerCode: '91330000TEST00001',
+      legalPerson: '测试法人',
+      address: '浙江省测试市测试路1号',
+      phone: '13800000000',
+      platform: '淘宝',
+      deposit: '1000',
+      brandName: '品牌一',
+      shopName: '测试店铺',
+    },
+  };
+  const submitted = await POST(`/api/brand/public/${encodeURIComponent(NO_A)}/apply`, payload, tokC);
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.json));
+  assert.equal(submitted.json.data.app.companyName, '外部申请方');
+  assert.equal(submitted.json.data.app.agentUsername, C);
+  assert.match(submitted.json.data.app.appNo, /^BA-\d{8}-\d{3}$/);
+  assert.ok(submitted.json.data.receiptKey);
+
+  const apps = JSON.parse((await store.getDataset(`brandauth_apps_${A}`))?.dataset_json || '[]');
+  const saved = apps.find((row: any) => row.key === submitted.json.data.app.key);
+  assert.ok(saved, '品牌方申请键必须由服务端落库');
+  assert.equal(saved.depositReceiptKey, submitted.json.data.receiptKey);
+
+  const receipts = JSON.parse((await store.getDataset(`payment_requests_${A}`))?.dataset_json || '[]');
+  assert.equal(receipts.filter((row: any) => row.brandAppKey === saved.key).length, 1);
+  const mirrors = JSON.parse((await store.getDataset(`brandauth_appmir_${C}`))?.dataset_json || '[]');
+  assert.equal(mirrors.filter((row: any) => row.appKey === saved.key).length, 1);
+
+  const retry = await POST(`/api/brand/public/${encodeURIComponent(NO_A)}/apply`, payload, tokC);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.json.data.app.key, saved.key, '同一请求重试必须幂等');
+  const appsAfterRetry = JSON.parse((await store.getDataset(`brandauth_apps_${A}`))?.dataset_json || '[]');
+  assert.equal(appsAfterRetry.filter((row: any) => row.key === saved.key).length, 1);
+
+  const anonymousDirectWrite = await putDataset(`brandauth_apps_${A}`, [saved]);
+  assert.ok([401, 403].includes(anonymousDirectWrite.status), '匿名访客仍不得直接写品牌方私有数据键');
 });
 
 test('9. /enterprise/verify 不能操作其他公司账号（403）', async () => {
