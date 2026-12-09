@@ -25,7 +25,8 @@ export default function useFillTableHeight<T extends HTMLElement>() {
         const available = Math.max(120, Math.floor(host.clientHeight - header.offsetHeight - paginationSpace - 2));
         setScrollY(current => current === available ? current : available);
         const body = host.querySelector('.ant-table-body') as HTMLElement | null;
-        if (body) body.style.minHeight = `${available}px`;
+        const minHeight = `${available}px`;
+        if (body && body.style.minHeight !== minHeight) body.style.minHeight = minHeight;
       });
     };
 

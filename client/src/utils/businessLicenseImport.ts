@@ -2,6 +2,7 @@ export type BusinessLicenseImportField =
   | 'companyName'
   | 'taxpayerCode'
   | 'legalPerson'
+  | 'registeredAddress'
   | 'companyType'
   | 'vatRate'
   | 'accountingCompany'
@@ -21,6 +22,10 @@ const HEADER_FIELD: Record<string, BusinessLicenseImportField> = {
   统一社会信用代码: 'taxpayerCode',
   法人代表: 'legalPerson',
   法定代表人: 'legalPerson',
+  注册地址: 'registeredAddress',
+  企业注册地址: 'registeredAddress',
+  住所: 'registeredAddress',
+  企业住所: 'registeredAddress',
   公司类型: 'companyType',
   纳税人类型: 'companyType',
   增值税税率: 'vatRate',

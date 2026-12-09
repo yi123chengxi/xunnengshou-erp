@@ -18,6 +18,7 @@ import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { applyIfChanged } from '../utils/useDatasetSyncReload';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPrintClientNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
@@ -69,6 +70,7 @@ interface BusinessLicense {
   companyName: string;
   taxpayerCode: string;
   legalPerson?: string;
+  registeredAddress?: string;
   companyType?: string;
   vatRate?: number;
   accountingCompany?: string;
@@ -99,6 +101,8 @@ const BusinessLicensePage: React.FC = () => {
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
   const [searchText, setSearchText] = useState('');
+  const [searchLegalPerson, setSearchLegalPerson] = useState('');
+  const [searchRegisteredAddress, setSearchRegisteredAddress] = useState('');
   const [invoiceRecords, setInvoiceRecords] = useState<any[]>([]);
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]); // 支持多月（季度）
   const [shops, setShops] = useState<any[]>([]);
@@ -188,11 +192,11 @@ const BusinessLicensePage: React.FC = () => {
     const seq = ++reloadSeq.current;
     try {
       const parsed = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      setRecords(Array.isArray(parsed) ? parsed : []);
-    } catch { setRecords([]); }
-    try { setInvoiceRecords(JSON.parse(localStorage.getItem(`invoice_record_${owner}`) || '[]')); } catch { setInvoiceRecords([]); }
-    try { setShops(JSON.parse(localStorage.getItem(`shop_info_${owner}`) || '[]')); } catch { setShops([]); }
-    try { setAccountingCompanies(JSON.parse(localStorage.getItem(acStorageKey) || '[]')); } catch { setAccountingCompanies([]); }
+      applyIfChanged(setRecords, Array.isArray(parsed) ? parsed : []);
+    } catch { applyIfChanged(setRecords, []); }
+    try { applyIfChanged(setInvoiceRecords, JSON.parse(localStorage.getItem(`invoice_record_${owner}`) || '[]')); } catch { applyIfChanged(setInvoiceRecords, []); }
+    try { applyIfChanged(setShops, JSON.parse(localStorage.getItem(`shop_info_${owner}`) || '[]')); } catch { applyIfChanged(setShops, []); }
+    try { applyIfChanged(setAccountingCompanies, JSON.parse(localStorage.getItem(acStorageKey) || '[]')); } catch { applyIfChanged(setAccountingCompanies, []); }
     // localStorage 只有约 5MB。营业执照/开票数据含图片时可能只落到 IndexedDB 主存，
     // 这里对页面依赖的全部清单按时间戳补读，避免次日缓存被清理后页面变空。
     const freshSalesKey = `sales_stats_${owner}`;
@@ -202,16 +206,18 @@ const BusinessLicensePage: React.FC = () => {
       const parse = (raw: string | null): any[] => {
         try { const value = JSON.parse(raw || '[]'); return Array.isArray(value) ? value : []; } catch { return []; }
       };
-      setRecords(parse(raws[0]));
-      setInvoiceRecords(parse(raws[1]));
-      setShops(parse(raws[2]));
-      setAccountingCompanies(parse(raws[3]).map((v: any) => String(v || '')).filter(Boolean));
-      setSalesRecords(parse(raws[4]));
+      applyIfChanged(setRecords, parse(raws[0]));
+      applyIfChanged(setInvoiceRecords, parse(raws[1]));
+      applyIfChanged(setShops, parse(raws[2]));
+      applyIfChanged(setAccountingCompanies, parse(raws[3]).map((v: any) => String(v || '')).filter(Boolean));
+      applyIfChanged(setSalesRecords, parse(raws[4]));
     }).catch(() => { /* 保留已显示结果 */ });
   }, [storageKey, owner, acStorageKey]);
 
   // 查询按钮触发：只有点击查询后才应用筛选条件
   const [appliedSearchText, setAppliedSearchText] = useState('');
+  const [appliedSearchLegalPerson, setAppliedSearchLegalPerson] = useState('');
+  const [appliedSearchRegisteredAddress, setAppliedSearchRegisteredAddress] = useState('');
   const [appliedSearchAcCompany, setAppliedSearchAcCompany] = useState('');
   const refreshKeys = useMemo(() => [
     storageKey,
@@ -226,13 +232,19 @@ const BusinessLicensePage: React.FC = () => {
     // 重读存储：开票记录等在「开票记录」标签页的增改不会同步到本页状态，查询时强制刷新进项票/销项票合计；再拉服务端兼顾跨端新增
     reloadAfterPull(reload, refreshKeys);
     setAppliedSearchText(searchText);
+    setAppliedSearchLegalPerson(searchLegalPerson);
+    setAppliedSearchRegisteredAddress(searchRegisteredAddress);
     setAppliedSearchAcCompany(searchAcCompany);
-  }, [searchText, searchAcCompany, reload, refreshKeys]);
+  }, [searchText, searchLegalPerson, searchRegisteredAddress, searchAcCompany, reload, refreshKeys]);
   const handleReset = useCallback(() => {
     setSearchText('');
+    setSearchLegalPerson('');
+    setSearchRegisteredAddress('');
     setSearchAcCompany('');
     setSelectedMonths([]);
     setAppliedSearchText('');
+    setAppliedSearchLegalPerson('');
+    setAppliedSearchRegisteredAddress('');
     setAppliedSearchAcCompany('');
   }, []);
   // 店铺明细弹窗
@@ -245,6 +257,7 @@ const BusinessLicensePage: React.FC = () => {
     { key: 'companyName', label: '公司名称' },
     { key: 'taxpayerCode', label: '纳税人识别码' },
     { key: 'legalPerson', label: '法人代表' },
+    { key: 'registeredAddress', label: '注册地址' },
     { key: 'companyType', label: '公司类型' },
     { key: 'vatRate', label: '增值税税率' },
     { key: 'storeCount', label: '开店数量' },
@@ -294,6 +307,7 @@ const BusinessLicensePage: React.FC = () => {
   const [formName, setFormName] = useState('');
   const [formTaxpayerCode, setFormTaxpayerCode] = useState('');
   const [formLegalPerson, setFormLegalPerson] = useState('');
+  const [formRegisteredAddress, setFormRegisteredAddress] = useState('');
   const [formCompanyType, setFormCompanyType] = useState<string>('');
   const [formVatRate, setFormVatRate] = useState<number | null>(null);
   const [formAccountingCompany, setFormAccountingCompany] = useState('');
@@ -303,17 +317,27 @@ const BusinessLicensePage: React.FC = () => {
   // ===================== 数据加载挂载与切签重读 =====================
   useEffect(() => { reload(); }, [reload]);
   // 切回营业执照列表标签页时自动重读（开票记录标签页增改后无需换页面即可刷新合计）
-  useEffect(() => { if (activeTab === 'license') reload(); }, [activeTab, reload]);
+  const previousTabRef = useRef(activeTab);
+  useEffect(() => {
+    const switchedBack = previousTabRef.current !== activeTab && activeTab === 'license';
+    previousTabRef.current = activeTab;
+    if (switchedBack) reload();
+  }, [activeTab, reload]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧快照整表回写，抹掉别端刚新增的记录
   useEffect(() => {
-    const onSync = () => reload();
-    const onVisible = () => { if (document.visibilityState === 'visible') reload(); };
-    window.addEventListener('sync-data-updated', onSync);
-    window.addEventListener('focus', onSync);
+    let timer = 0;
+    const scheduleReload = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(reload, 80);
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') scheduleReload(); };
+    window.addEventListener('sync-data-updated', scheduleReload);
+    window.addEventListener('focus', scheduleReload);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      window.removeEventListener('sync-data-updated', onSync);
-      window.removeEventListener('focus', onSync);
+      window.clearTimeout(timer);
+      window.removeEventListener('sync-data-updated', scheduleReload);
+      window.removeEventListener('focus', scheduleReload);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [reload]);
@@ -579,7 +603,7 @@ const BusinessLicensePage: React.FC = () => {
   };
 
   // 打开开票要求弹窗：回显上次记忆的设置与项目名称候选
-  const openApplyModal = (company: string, available: number) => {
+  const openApplyModal = useCallback((company: string, available: number) => {
     if (available <= 0) { message.warning('当前时间范围内无可申请开票金额'); return; }
     let st: any = {};
     try { st = JSON.parse(localStorage.getItem(applySettingsKey) || '{}'); } catch { /* ignore */ }
@@ -604,7 +628,7 @@ const BusinessLicensePage: React.FC = () => {
     setSupplierOptions(sup.filter((s: any) => s.supplierName)
       .map((s: any) => ({ value: s.supplierName, label: `${s.supplierName}${s.cooperationStatus === 'approved' ? '（合作中）' : ''}` })));
     setApplyVisible(true);
-  };
+  }, [applySettingsKey, owner, records, selectedMonths]);
 
   // 生成发票：按限额拆张（ceil），金额平均分配（末张补差），单价区间内随机→数量=金额/单价（正整数）再反算单价
   const handleGenerateInvoices = () => {
@@ -728,7 +752,7 @@ const BusinessLicensePage: React.FC = () => {
     return map;
   }, [salesRecords, selectedMonths]);
 
-  const saveRecords = (list: BusinessLicense[]) => {
+  const saveRecords = useCallback((list: BusinessLicense[]) => {
     reloadSeq.current++;
     const json = JSON.stringify(list);
     safeSetItem(storageKey, json);
@@ -736,28 +760,29 @@ const BusinessLicensePage: React.FC = () => {
     saveDataset(storageKey, json);
     setRecords(list);
     void flushDatasetUploadAsync(storageKey, json).catch(() => false);
-  };
+  }, [storageKey]);
 
   // ===================== CRUD =====================
-  const openAdd = () => {
+  const openAdd = useCallback(() => {
     setEditingRecord(null);
     setFormName(''); setFormTaxpayerCode(''); setFormCompanyType(''); setFormAccountingCompany('');
-    setFormRemark(''); setFormImage(''); setFormVatRate(null); setFormLegalPerson('');
+    setFormRemark(''); setFormImage(''); setFormVatRate(null); setFormLegalPerson(''); setFormRegisteredAddress('');
     setEditVisible(true);
-  };
+  }, []);
 
-  const openEdit = (r: BusinessLicense) => {
+  const openEdit = useCallback((r: BusinessLicense) => {
     setEditingRecord(r);
     setFormName(r.companyName);
     setFormTaxpayerCode(r.taxpayerCode || '');
     setFormLegalPerson(r.legalPerson || '');
+    setFormRegisteredAddress(r.registeredAddress || '');
     setFormCompanyType(r.companyType || '');
     setFormVatRate(typeof r.vatRate === 'number' ? r.vatRate : null);
     setFormAccountingCompany(r.accountingCompany || '');
     setFormRemark(r.remark || '');
     setFormImage(r.image || '');
     setEditVisible(true);
-  };
+  }, []);
 
   // 级联改名：公司名称修改后，同步更新同租户其他业务数据集中对公司名称的引用（companyName/company 字段），
   // 使店铺列表/销售额统计/开票记录等关联数据自动跟随新名称，避免改名后关联断开仍显示旧名称
@@ -819,6 +844,7 @@ const BusinessLicensePage: React.FC = () => {
       companyName: candidate.companyName,
       taxpayerCode: candidate.taxpayerCode,
       legalPerson: formLegalPerson.trim(),
+      registeredAddress: formRegisteredAddress.trim(),
       companyType: formCompanyType,
       vatRate: formVatRate === null ? undefined : formVatRate,
       accountingCompany: formAccountingCompany.trim(),
@@ -901,6 +927,7 @@ const BusinessLicensePage: React.FC = () => {
             companyName,
             taxpayerCode,
             legalPerson: String(values.legalPerson || '').trim(),
+            registeredAddress: String(values.registeredAddress || '').trim(),
             companyType: String(values.companyType || '').trim(),
             vatRate: Number.isFinite(vatRate as number) ? Number(vatRate) : undefined,
             accountingCompany: String(values.accountingCompany || '').trim(),
@@ -923,12 +950,12 @@ const BusinessLicensePage: React.FC = () => {
     return false;
   };
 
-  const handleDelete = (key: string) => {
+  const handleDelete = useCallback((key: string) => {
     // 营业执照使用防止整表缩水的并集保存；删除必须显式申报，服务端才会移除目标行。
     declareShrink(storageKey, [key]);
     saveRecords(records.filter(r => r.key !== key));
     message.success('记录已删除');
-  };
+  }, [records, saveRecords, storageKey]);
 
   // 图片粘贴上传
   const handleImagePaste = useCallback((e: React.ClipboardEvent) => {
@@ -955,11 +982,19 @@ const BusinessLicensePage: React.FC = () => {
         (r.taxpayerCode || '').toLowerCase().includes(q)
       );
     }
+    if (appliedSearchLegalPerson.trim()) {
+      const q = appliedSearchLegalPerson.trim().toLowerCase();
+      list = list.filter(r => (r.legalPerson || '').toLowerCase().includes(q));
+    }
+    if (appliedSearchRegisteredAddress.trim()) {
+      const q = appliedSearchRegisteredAddress.trim().toLowerCase();
+      list = list.filter(r => (r.registeredAddress || '').toLowerCase().includes(q));
+    }
     if (appliedSearchAcCompany) {
       list = list.filter(r => r.accountingCompany === appliedSearchAcCompany);
     }
     return list;
-  }, [records, appliedSearchText, appliedSearchAcCompany]);
+  }, [records, appliedSearchText, appliedSearchLegalPerson, appliedSearchRegisteredAddress, appliedSearchAcCompany]);
 
   // 列宽拖拽
   const { wrapColumns } = useResizableColumns<BusinessLicense>(`colWidths_bizLicense_${owner}`);
@@ -967,9 +1002,10 @@ const BusinessLicensePage: React.FC = () => {
 
   // ===================== 表格列 =====================
   // 列标题带数据来源提示
-  const tipTitle = (text: string, tip: string) => (
+  const tipTitle = useCallback((text: string, tip: string) => (
     <span>{text} <Tooltip title={tip}><QuestionCircleOutlined style={{ color: '#999', fontSize: 12, cursor: 'help' }} /></Tooltip></span>
-  );
+  ), []);
+  const columns: ColumnsType<BusinessLicense> = useMemo(() => {
   const columnMap: Record<string, any> = {
     companyName: { title: '公司名称', dataIndex: 'companyName', key: 'companyName', width: 180, fixed: 'left' as const, align: 'center',
       render: (v: string) => <Text strong>{v}</Text> },
@@ -977,6 +1013,8 @@ const BusinessLicensePage: React.FC = () => {
       render: (v: string) => v ? <Tag>{v}</Tag> : <Text type="secondary">—</Text> },
     legalPerson: { title: '法人代表', dataIndex: 'legalPerson', key: 'legalPerson', width: 110, align: 'center',
       render: (v: string) => v ? <Text strong>{v}</Text> : <Text type="secondary">—</Text> },
+    registeredAddress: { title: '注册地址', dataIndex: 'registeredAddress', key: 'registeredAddress', width: 240, align: 'left',
+      render: (v: string) => v ? <Text>{v}</Text> : <Text type="secondary">—</Text> },
     companyType: { title: '公司类型', dataIndex: 'companyType', key: 'companyType', width: 120, align: 'center',
       render: (v: string) => {
         if (!v) return <Text type="secondary">—</Text>;
@@ -1094,10 +1132,16 @@ const BusinessLicensePage: React.FC = () => {
     ),
   };
   // 根据字段控制和排序构建最终列
-  const columns: ColumnsType<BusinessLicense> = [
+  return [
     ...fieldOrder.filter(k => fieldVisibility[k] && columnMap[k]).map(k => columnMap[k]),
     actionColumn,
   ];
+  }, [
+    applyStats, fieldOrder, fieldVisibility, handleDelete, invoiceTotals,
+    openApplyModal, openEdit, recentSalesTotals, shopStatsByCompany,
+    storeSalesTotals, tipTitle,
+  ]);
+  const wrappedLicenseColumns = useMemo(() => wrapColumns(columns), [columns, wrapColumns]);
 
   return (
     <div style={{
@@ -1165,7 +1209,15 @@ const BusinessLicensePage: React.FC = () => {
               <Input.Search placeholder="搜索公司名称/识别码" value={searchText}
                 onChange={e => setSearchText(e.target.value)}
                 onPressEnter={handleSearch}
-                allowClear style={{ width: 220 }} />
+                allowClear style={{ width: 200 }} />
+              <Input placeholder="法人代表" value={searchLegalPerson}
+                onChange={e => setSearchLegalPerson(e.target.value)}
+                onPressEnter={handleSearch}
+                allowClear style={{ width: 130 }} />
+              <Input placeholder="注册地址" value={searchRegisteredAddress}
+                onChange={e => setSearchRegisteredAddress(e.target.value)}
+                onPressEnter={handleSearch}
+                allowClear style={{ width: 170 }} />
               <Input
                 readOnly value={searchAcCompany} placeholder="代账公司筛选"
                 suffix={<SearchOutlined style={{ color: PRIMARY, cursor: 'pointer' }} />}
@@ -1243,7 +1295,7 @@ const BusinessLicensePage: React.FC = () => {
         <div ref={licenseTableRef} className="biz-license-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         <Table<BusinessLicense>
           bordered
-          columns={wrapColumns(columns)}
+          columns={wrappedLicenseColumns}
           dataSource={filtered}
           rowKey="key"
           scroll={{ y: licenseTableScrollY }}
@@ -1269,6 +1321,10 @@ const BusinessLicensePage: React.FC = () => {
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>法人代表</Text></div>
           <Input value={formLegalPerson} onChange={e => setFormLegalPerson(e.target.value)} placeholder="请输入法人代表姓名" />
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>注册地址</Text></div>
+          <Input value={formRegisteredAddress} onChange={e => setFormRegisteredAddress(e.target.value)} placeholder="请输入营业执照登记注册地址" />
         </div>
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>公司类型</Text></div>

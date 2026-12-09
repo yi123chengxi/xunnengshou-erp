@@ -24,6 +24,8 @@ describe('businessLicenseImport 营业执照导入与去重', () => {
   it('只映射基础字段，派生字段和公式列不参与导入', () => {
     expect(businessLicenseImportField('公司名称')).toBe('companyName');
     expect(businessLicenseImportField('统一社会信用代码')).toBe('taxpayerCode');
+    expect(businessLicenseImportField('注册地址')).toBe('registeredAddress');
+    expect(businessLicenseImportField('住所')).toBe('registeredAddress');
     expect(businessLicenseImportField('店铺销售额')).toBeNull();
     expect(businessLicenseImportField('进项差额')).toBeNull();
   });
