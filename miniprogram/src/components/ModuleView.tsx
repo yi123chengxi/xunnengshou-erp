@@ -20,6 +20,10 @@ import ReconView from './ReconView'
 import MarketView from './MarketView'
 import PickingView from './PickingView'
 import InventoryCheckView from './InventoryCheckView'
+import PurchaserSuppliersView from './PurchaserSuppliersView'
+import PurchaserCooperationView from './PurchaserCooperationView'
+import PurchaseBillsView from './PurchaseBillsView'
+import PurchaserReconView from './PurchaserReconView'
 
 // 扫码入口视图：扫码后回调把关键字交给库存查询子菜单
 const ScanLauncher = ({ onScanned }: { onScanned: (code: string) => void }) => {
@@ -163,6 +167,11 @@ const ModuleView = ({
       case 'finished':
       case 'semi':
       case 'mold': return <MarketView fixedType={child as 'finished' | 'semi' | 'mold'} tick={tick} />
+      // 采购商「供应商」模块（只读，与 Web 采购商平台同源）
+      case 'sup-list': return <PurchaserSuppliersView tick={tick} />
+      case 'sup-cooperation': return <PurchaserCooperationView tick={tick} />
+      case 'sup-bill': return <PurchaseBillsView tick={tick} />
+      case 'sup-recon': return <PurchaserReconView tick={tick} />
       default: return <View className="empty">「{mod.children.find(c => c.key === child)?.title || child}」功能迁移中，请先使用网页端</View>
     }
   }
@@ -173,7 +182,7 @@ const ModuleView = ({
       <View
         style={{
           padding: '20px 24px 0', fontWeight: 600,
-          fontSize: moduleKey === 'finance' || moduleKey === 'warehouse' || moduleKey === 'order' || moduleKey === 'product' || moduleKey === 'production-mgmt' || moduleKey === 'customer' || moduleKey === 'hr' ? 16 : (moduleKey === 'ecommerce' ? 22 : 32),
+          fontSize: moduleKey === 'finance' || moduleKey === 'warehouse' || moduleKey === 'order' || moduleKey === 'product' || moduleKey === 'production-mgmt' || moduleKey === 'customer' || moduleKey === 'hr' || moduleKey === 'suppliers' ? 16 : (moduleKey === 'ecommerce' ? 22 : 32),
         }}
       >
         {mod.icon} {moduleKey === 'ecommerce' || moduleKey === 'order' || moduleKey === 'hr' || moduleKey === 'finance' || (moduleKey === 'product' && child === 'molds') ? (mod.children.find(c => c.key === child)?.title || mod.title) : (moduleKey === 'production-mgmt' && child === 'production-schedule' ? '生产排期' : (moduleKey === 'customer' ? (mod.children.find(c => c.key === child)?.title || '客户列表') : mod.title))}

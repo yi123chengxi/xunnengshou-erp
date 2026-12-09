@@ -472,3 +472,94 @@ export const getReconRecords = () => request<{ list: ReconRecordBrief[] }>('/wx/
 /** 供方确认对账（与 Web completeRecon('confirmSupplier') 同口径落库） */
 export const confirmRecon = (key: string) =>
   request<{ saved: boolean }>(`/wx/recon/${encodeURIComponent(key)}/confirm`, { method: 'POST' })
+
+// ============ 采购商「供应商」模块（只读，与 Web 采购商平台同源） ============
+
+/** 采购商供应商条目（服务端 supplier_directory 真表下发；不含 cooperationToken 等凭证字段） */
+export interface PurchaserSupplierBrief {
+  id: string
+  supplierName: string
+  shortName: string
+  contactPerson: string
+  contactPhone: string
+  email: string
+  /** pending=待确认 approved=已合作 rejected=已拒绝 terminating=终止中 terminated=已终止 */
+  cooperationStatus: string
+  addedDate: string
+  cooperationDate: string
+  terminateApplyDate: string
+  supplierInitiated: boolean
+  supplierUsername: string
+  remark: string
+}
+
+export const getPurchaserSuppliers = (q = '') =>
+  request<{ list: PurchaserSupplierBrief[]; total: number }>(`/wx/purchaser-suppliers?q=${encodeURIComponent(q)}`)
+
+/** 采购商视角的合作申请（服务端 cooperation_apps 真表下发，已排除作废申请） */
+export interface CooperationAppBrief {
+  applicationId: string
+  targetSupplierName: string
+  targetSupplierNo: string
+  purchaserCompanyName: string
+  applyDate: string
+  /** pending=待处理 approved=已通过 rejected=已拒绝 */
+  status: string
+  /** cooperation=合作申请 terminate=终止合作申请 */
+  type: string
+  supplierInitiated: boolean
+  canDirectApprove: boolean
+  remark: string
+}
+
+export const getCooperationApps = (q = '') =>
+  request<{ list: CooperationAppBrief[]; total: number }>(`/wx/cooperation-apps?q=${encodeURIComponent(q)}`)
+
+/** 采购账单明细行 */
+export interface PurchaseBillItem {
+  styleCode: string
+  productCode: string
+  color: string
+  spec: string
+  quantity: number
+  unitPrice: number
+  amount: number
+}
+
+/** 采购账单（服务端 purchaser_bills_<owner> 下发；明细每单最多 50 条） */
+export interface PurchaseBillBrief {
+  key: string
+  outboundNo: string
+  prefix: string
+  supplier: string
+  date: string
+  totalQty: number
+  totalAmount: number
+  reconcileResult: string
+  diffNote: string
+  billSource: string
+  /** outbound=出库账单 return=退货登记（负数账单） */
+  docType: string
+  returnNo: string
+  itemCount: number
+  items: PurchaseBillItem[]
+}
+
+export const getPurchaseBills = (q = '') =>
+  request<{ list: PurchaseBillBrief[]; total: number }>(`/wx/purchase-bills?q=${encodeURIComponent(q)}`)
+
+/** 采购商侧对账记录（服务端 recon_db_purchaser_<owner> 存活记录；ourAmount=采方金额、theirAmount=供方金额） */
+export interface PurchaserReconBrief {
+  key: string
+  docNo: string
+  supplierName: string
+  customerName: string
+  ourAmount: number
+  theirAmount: number
+  initiator: string
+  createdAt: string
+  reconResult: string
+  diffDesc: string
+}
+
+export const getPurchaserRecon = () => request<{ list: PurchaserReconBrief[] }>('/wx/purchaser-recon')

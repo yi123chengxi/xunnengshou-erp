@@ -85,6 +85,17 @@ export const MODULES: MenuModule[] = [
       { key: 'molds', title: '模具管理' },
     ],
   },
+  // 采购商平台的「供应商」主菜单（与 Web PurchaserLayout 的 suppliers 分组同语义）。
+  // 加工厂列表（contract_factories_<owner>）从未参与跨端同步、服务端无此数据，暂不纳入，避免为此改动同步链路。
+  {
+    key: 'suppliers', title: '供应商', icon: '🏢',
+    children: [
+      { key: 'sup-list', title: '供应商列表' },
+      { key: 'sup-cooperation', title: '合作申请' },
+      { key: 'sup-bill', title: '采购账单' },
+      { key: 'sup-recon', title: '对账管理' },
+    ],
+  },
 ]
 
 // 主菜单中属于底部固定 Tab 的：从「更多」点击时直接 reLaunch 到对应 Tab 页
@@ -111,6 +122,8 @@ export const CHILD_ICONS: Record<string, string> = {
   customers: '🤝', products: '🏷️',
   'bill-detail': '🧾', reconciliation: '⚖️',
   molds: '🧰',
+  // 采购商「供应商」模块
+  'sup-list': '🏢', 'sup-cooperation': '🤝', 'sup-bill': '🧾', 'sup-recon': '⚖️',
 }
 
 /** 收藏 id（module:child）→ 子菜单标题 */
@@ -133,6 +146,12 @@ export const CHILD_MENU_KEYS: Record<string, string[]> = {
   'purchase-requisition': ['production/purchase-requisition'],
   'workflow-templates': ['production/workflow-templates'],
   'production-schedule': ['production/production-schedule'],
+  // 采购商「供应商」模块：映射到网页版采购商平台菜单点（服务端按 resolvePerm('purchaser') 复算，
+  // 且非采购商身份一律 false），因此供应商/加工厂账号在「查看更多」与首页常用里都看不到这些入口
+  'sup-list': ['purchaser/suppliers/list'],
+  'sup-cooperation': ['purchaser/suppliers/cooperation'],
+  'sup-bill': ['purchaser/suppliers/bill'],
+  'sup-recon': ['purchaser/suppliers/reconciliation'],
 }
 
 // 菜单权限会话级缓存：首次拉取后复用，避免每个页面重复请求导致菜单栏闪烁；

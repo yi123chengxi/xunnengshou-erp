@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react'
-import { View, Text, Input, Picker, Image } from '@tarojs/components'
+import { View, Text, Input, Picker } from '@tarojs/components'
 import Taro from '@tarojs/taro'
 import { createWsRecord, getWsMaterials, getWsRecord, updateWsRecord } from '../services/api'
 import { chooseAndUploadImage } from '../services/upload'
-import { fullImageUrl } from '../utils/imageUrl'
+import SmartImage from './SmartImage'
+import ImageLightbox from './ImageLightbox'
 import ListView from './ListView'
 
 const TABS = [
@@ -16,23 +17,23 @@ const TABS = [
 
 type TabKey = (typeof TABS)[number]['key']
 
-interface Field { key: string; label: string; kind?: 'date' | 'number' | 'material'; required?: boolean }
+interface Field { key: string; label: string; kind?: 'date' | 'number' | 'material'; required?: boolean; scan?: boolean }
 
 // 各页签新增表单字段（落库派生由服务端按 Web 同口径完成）
 const FORM_FIELDS: Record<TabKey, Field[]> = {
   stock: [
-    { key: 'orderNo', label: '内部单号', required: true },
+    { key: 'orderNo', label: '内部单号', required: true, scan: true },
     { key: 'quantity', label: '数量', kind: 'number', required: true },
     { key: 'material', label: '鞋子材质', kind: 'material' },
   ],
   pick: [
-    { key: 'orderNo', label: '内部单号', required: true },
+    { key: 'orderNo', label: '内部单号', required: true, scan: true },
     { key: 'quantity', label: '数量', kind: 'number', required: true },
     { key: 'month', label: '月份 YYYY-MM（默认当月）' },
     { key: 'picker', label: '配货员（默认本人）' },
   ],
   urgent: [
-    { key: 'orderNo', label: '内部单号', required: true },
+    { key: 'orderNo', label: '内部单号', required: true, scan: true },
     { key: 'quantity', label: '数量', kind: 'number', required: true },
     { key: 'material', label: '鞋子材质', kind: 'material' },
   ],
@@ -73,11 +74,11 @@ const PICKER_ROW = {
 } as const
 
 // 详情/编辑弹窗字段（k=ro/money 只读，其余可录入；src 为落库字段名，与 Web 记录结构同名）
-interface DField { key: string; label: string; k?: 'text' | 'number' | 'date' | 'material' | 'money' | 'type' | 'image' | 'ro'; src?: string; required?: boolean }
+interface DField { key: string; label: string; k?: 'text' | 'number' | 'date' | 'material' | 'money' | 'type' | 'image' | 'ro'; src?: string; required?: boolean; scan?: boolean }
 
 const DETAIL_FIELDS: Record<TabKey, DField[]> = {
   stock: [
-    { key: 'orderNo', label: '内部单号', k: 'text', required: true },
+    { key: 'orderNo', label: '内部单号', k: 'text', required: true, scan: true },
     { key: 'quantity', label: '数量', k: 'number', required: true },
     { key: 'material', label: '鞋子材质', k: 'material' },
     { key: 'qcWage', label: '质检工资', k: 'money' },
@@ -96,7 +97,7 @@ const DETAIL_FIELDS: Record<TabKey, DField[]> = {
     { key: 'lastEditor', label: '最后修改', k: 'ro' },
   ],
   pick: [
-    { key: 'orderNo', label: '内部单号', k: 'text', required: true },
+    { key: 'orderNo', label: '内部单号', k: 'text', required: true, scan: true },
     { key: 'quantity', label: '数量', k: 'number', required: true },
     { key: 'wage', label: '计件工资', k: 'money' },
     { key: 'priceRate', label: '统一工价', k: 'money' },
@@ -106,7 +107,7 @@ const DETAIL_FIELDS: Record<TabKey, DField[]> = {
     { key: 'creator', label: '创建人', k: 'ro' },
   ],
   urgent: [
-    { key: 'orderNo', label: '内部单号', k: 'text', required: true },
+    { key: 'orderNo', label: '内部单号', k: 'text', required: true, scan: true },
     { key: 'quantity', label: '数量', k: 'number', required: true },
     { key: 'material', label: '鞋子材质', k: 'material' },
     { key: 'wage', label: '质检工资', k: 'money' },
@@ -163,8 +164,30 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
   const [editing, setEditing] = useState(false)
   const [edit, setEdit] = useState<Record<string, string>>({})
   const [editBusy, setEditBusy] = useState(false)
+  // 全屏预览：新增窗与详情窗共用一个放大层（点缩略图打开，点任意处关闭）
+  const [preview, setPreview] = useState('')
   const cur = TABS.find(t => t.key === tab) || TABS[0]
   const fields = FORM_FIELDS[tab]
+
+  /**
+   * 摄像头扫码录入（内部单号）：扫到的条码/二维码内容直接回填输入框。
+   * 用户主动取消不算错误，不弹提示；其余失败（相机权限被拒等）给明确原因。
+   */
+  const scanInto = async (apply: (v: string) => void) => {
+    try {
+      const res = await Taro.scanCode({ scanType: ['barCode', 'qrCode'] })
+      const code = String(res.result || '').trim()
+      if (!code) {
+        Taro.showToast({ title: '未识别到内容', icon: 'none' })
+        return
+      }
+      apply(code)
+    } catch (e: any) {
+      const msg = String((e && (e.errMsg || e.message)) || '')
+      if (/cancel|取消/i.test(msg)) return
+      Taro.showToast({ title: '扫码失败，请检查相机权限', icon: 'none' })
+    }
+  }
 
   // 材质下拉候选：新增窗与详情编辑窗都要拉（工价表 ∪ 已有记录去重，与 Web 同源）
   useEffect(() => {
@@ -327,6 +350,26 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
         </Picker>
       )
     }
+    if (f.scan) {
+      // 内部单号：编辑态同样支持摄像头扫码回填
+      return (
+        <View style={{ flex: 1, display: 'flex', alignItems: 'center' }}>
+          <Input
+            style={{ flex: 1, marginBottom: 0, textAlign: 'right', fontSize: '28rpx', color: '#1f2733' }}
+            type="text"
+            placeholder={f.label}
+            value={v}
+            onInput={e => setV(e.detail.value)}
+          />
+          <View
+            style={{ marginLeft: '12rpx', flexShrink: 0, height: '52rpx', lineHeight: '52rpx', padding: '0 18rpx', fontSize: '24rpx', color: '#1677ff', background: '#e6f4ff', borderRadius: '6rpx', boxSizing: 'border-box' }}
+            onClick={() => scanInto(setV)}
+          >
+            扫码
+          </View>
+        </View>
+      )
+    }
     return (
       <Input
         style={{ flex: 1, marginBottom: 0, textAlign: 'right', fontSize: '28rpx', color: '#1f2733' }}
@@ -354,7 +397,7 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
                 border: on ? '1px solid #1677ff' : '1px solid #c9d1da',
                 background: on ? '#1677ff' : '#fff', color: on ? '#fff' : '#5a6d85',
               }}
-              onClick={() => { setTab(t.key); setFormVisible(false); setForm({}); setImage(''); setDetail(null) }}
+              onClick={() => { setTab(t.key); setFormVisible(false); setForm({}); setImage(''); setDetail(null); setPreview('') }}
             >
               {t.label}
             </View>
@@ -406,29 +449,41 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
             </View>
           )}
           {(tab === 'stock' || tab === 'urgent') && (
-            /* 图片行：拍照与相册两个独立入口（weapp 下预览须经 fullImageUrl 归一才能渲染） */
-            <View style={PICKER_ROW}>
-              <Text style={{ fontSize: '26rpx', color: '#5a6d85' }}>图片</Text>
-              <View style={{ display: 'flex', alignItems: 'center' }}>
-                {image ? (
-                  <Image src={fullImageUrl(image)} mode="aspectFill" style={{ width: '88rpx', height: '88rpx', borderRadius: '8rpx', marginRight: '16rpx' }} />
-                ) : null}
-                <View
-                  style={{ height: '60rpx', lineHeight: '60rpx', padding: '0 22rpx', fontSize: '26rpx', color: '#fff', background: '#1677ff', borderRadius: '8rpx', marginRight: '12rpx', flexShrink: 0, boxSizing: 'border-box' }}
-                  onClick={() => pickImage(['camera'])}
-                >
-                  拍照
+            /* 图片行：拍照与相册两个独立入口；上传成功后在下方面板给出大图预览（点图可全屏放大） */
+            <View>
+              <View style={PICKER_ROW}>
+                <Text style={{ fontSize: '26rpx', color: '#5a6d85' }}>图片</Text>
+                <View style={{ display: 'flex', alignItems: 'center' }}>
+                  <View
+                    style={{ height: '60rpx', lineHeight: '60rpx', padding: '0 22rpx', fontSize: '26rpx', color: '#fff', background: '#1677ff', borderRadius: '8rpx', marginRight: '12rpx', flexShrink: 0, boxSizing: 'border-box' }}
+                    onClick={() => pickImage(['camera'])}
+                  >
+                    拍照
+                  </View>
+                  <View
+                    style={{ height: '60rpx', lineHeight: '60rpx', padding: '0 22rpx', fontSize: '26rpx', color: '#1677ff', background: '#e6f4ff', borderRadius: '8rpx', marginRight: '12rpx', flexShrink: 0, boxSizing: 'border-box' }}
+                    onClick={() => pickImage(['album'])}
+                  >
+                    相册
+                  </View>
+                  {image ? (
+                    <Text style={{ fontSize: '26rpx', color: '#9aa3ad' }} onClick={() => setImage('')}>清除</Text>
+                  ) : null}
                 </View>
-                <View
-                  style={{ height: '60rpx', lineHeight: '60rpx', padding: '0 22rpx', fontSize: '26rpx', color: '#1677ff', background: '#e6f4ff', borderRadius: '8rpx', marginRight: '12rpx', flexShrink: 0, boxSizing: 'border-box' }}
-                  onClick={() => pickImage(['album'])}
-                >
-                  相册
-                </View>
-                {image ? (
-                  <Text style={{ fontSize: '26rpx', color: '#9aa3ad' }} onClick={() => setImage('')}>清除</Text>
-                ) : null}
               </View>
+              {image ? (
+                <View style={{ marginBottom: '20rpx' }}>
+                  <SmartImage
+                    src={image}
+                    mode="aspectFit"
+                    style={{ width: '100%', height: '360rpx', borderRadius: '12rpx', background: '#f5f6f8', border: '1px solid #e3e7ec', boxSizing: 'border-box', display: 'block' }}
+                    onClick={() => setPreview(image)}
+                  />
+                  <Text style={{ display: 'block', marginTop: '8rpx', fontSize: '24rpx', color: '#9aa3ad', textAlign: 'center' }}>
+                    点击图片可放大查看
+                  </Text>
+                </View>
+              ) : null}
             </View>
           )}
           {fields.map(f => (
@@ -453,6 +508,24 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
                   <Text style={{ fontSize: '28rpx', color: form[f.key] ? '#1f2733' : '#1677ff' }}>{form[f.key] || '选择材质'} ▾</Text>
                 </View>
               </Picker>
+            ) : f.scan ? (
+              /* 内部单号：输入框 + 摄像头扫码录入（扫到的条码/二维码内容直接回填） */
+              <View key={f.key} style={{ display: 'flex', alignItems: 'center', marginBottom: '20rpx' }}>
+                <Input
+                  className="input"
+                  style={{ flex: 1, marginBottom: 0, border: '1px solid #c9d1da' }}
+                  type="text"
+                  placeholder={f.label}
+                  value={form[f.key] || ''}
+                  onInput={e => setField(f.key, e.detail.value)}
+                />
+                <View
+                  style={{ marginLeft: '16rpx', flexShrink: 0, height: '72rpx', lineHeight: '72rpx', padding: '0 24rpx', fontSize: '26rpx', color: '#1677ff', background: '#e6f4ff', borderRadius: '8rpx', boxSizing: 'border-box' }}
+                  onClick={() => scanInto(v => setField(f.key, v))}
+                >
+                  扫码
+                </View>
+              </View>
             ) : (
               <Input
                 key={f.key}
@@ -520,7 +593,12 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
                   {f.k === 'image' ? (
                     <View style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
                       {img ? (
-                        <Image src={fullImageUrl(img)} mode="aspectFill" style={{ width: '120rpx', height: '120rpx', borderRadius: '8rpx', marginRight: '16rpx' }} />
+                        <SmartImage
+                          src={img}
+                          mode="aspectFill"
+                          style={{ width: '140rpx', height: '140rpx', borderRadius: '8rpx', marginRight: '16rpx', flexShrink: 0, border: '1px solid #e3e7ec', boxSizing: 'border-box' }}
+                          onClick={() => setPreview(img)}
+                        />
                       ) : null}
                       {editing ? (
                         <View style={{ display: 'flex', alignItems: 'center' }}>
@@ -537,7 +615,9 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
                             相册
                           </View>
                         </View>
-                      ) : img ? null : (
+                      ) : img ? (
+                        <Text style={{ fontSize: '24rpx', color: '#1677ff', flexShrink: 0 }} onClick={() => setPreview(img)}>查看大图</Text>
+                      ) : (
                         <Text style={{ fontSize: '26rpx', color: '#9aa3ad' }}>无</Text>
                       )}
                       {editing && img ? (
@@ -582,6 +662,8 @@ const WarehouseStatsView = ({ tick = 0 }: { tick?: number }) => {
           </View>
         </View>
       )}
+      {/* 全屏大图层：层级压过详情弹层（zIndex 600 > 300），点任意处关闭 */}
+      <ImageLightbox src={preview} onClose={() => setPreview('')} />
     </View>
   )
 }

@@ -36,20 +36,92 @@ export const SUPPLIER_MENU_KEYS = [
   'production/workflow-templates', 'production/production-schedule',
   'sales/order-manage', 'finance/bank-account', 'finance/reimbursement', 'finance/payment-request',
 ];
+/**
+ * 采购商平台「供应商」分组菜单点（网页版 PERM_MENUS.purchaser 的 suppliers 分组）。
+ * 加工厂列表（purchaser/suppliers/factory-list）小程序未实现，不下发。
+ */
+export const PURCHASER_MENU_KEYS = [
+  'purchaser/suppliers/list',
+  'purchaser/suppliers/cooperation',
+  'purchaser/suppliers/bill',
+  'purchaser/suppliers/reconciliation',
+];
 const isMenuPoint = (key: string): boolean => SUPPLIER_MENU_KEYS.includes(key);
+/** 菜单点所属平台：采购商键以 purchaser/ 为前缀，其余按供应商平台处理 */
+const scopeOf = (key: string): 'supplier' | 'purchaser' => (key.startsWith('purchaser/') ? 'purchaser' : 'supplier');
 
 /**
- * 开发者白名单层的版本哨兵兼容（网页版 utils/devPerms.ts isPermAllowed）：
+ * 开发者白名单层的版本哨兵兼容（网页版 utils/devPerms.ts isPermAllowed 的服务端移植）。
  * 白名单保存于某菜单上线之前（数组里没有该哨兵标记）时，该菜单点默认放行，
- * 否则会被历史勾选快照误杀。只保留本看板涉及的菜单点所属分组。
+ * 否则会被历史勾选快照误杀。原先只移植了本看板涉及的 3 个分组，
+ * 现补全为与网页版一致的 V2~V19 全量（对既有供应商键行为不变，仅新增采购商键的兼容）。
  */
-const DEV_SENTINEL_GROUPS: { sentinel: string; keys: string[] }[] = [
-  { sentinel: '__v8', keys: ['finance/bank-account', 'finance/reimbursement', 'finance/payment-request'] },
+const PERM_V2 = '__v2';
+const SENTINEL_DEFAULT_GROUPS: { sentinel: string; keys: string[] }[] = [
+  { sentinel: '__v3', keys: ['finance/daily-bookkeeping', 'purchaser/finance/daily-bookkeeping', 'factory/finance/daily-bookkeeping'] },
+  { sentinel: '__v4', keys: ['finance/reimbursement', 'purchaser/finance/reimbursement', 'factory/finance/reimbursement'] },
+  { sentinel: '__v5', keys: ['hr-manage/attendance', 'hr-manage/salary', 'hr-manage/employee', 'hr-manage/shift', 'hr-manage/leave', 'finance/payment-request', 'purchaser/finance/payment-request'] },
+  { sentinel: '__v6', keys: ['finance/other-currency', 'finance/general-ledger', 'purchaser/finance/other-currency', 'purchaser/finance/general-ledger', 'factory/finance/other-currency', 'factory/finance/general-ledger'] },
+  { sentinel: '__v7', keys: ['finance/simple-ledger', 'purchaser/finance/simple-ledger', 'factory/finance/simple-ledger'] },
+  { sentinel: '__v8', keys: [
+    'finance/bank-account', 'finance/daily-bookkeeping', 'finance/reimbursement',
+    'finance/payment-request', 'finance/reconciliation', 'finance/shop-management',
+    'finance/other-currency', 'finance/general-ledger', 'finance/simple-ledger', 'customer/reconciliation',
+    'purchaser/finance/bank-account', 'purchaser/finance/daily-bookkeeping', 'purchaser/finance/reimbursement',
+    'purchaser/finance/payment-request', 'purchaser/finance/reconciliation', 'purchaser/finance/shop-management',
+    'purchaser/finance/other-currency', 'purchaser/finance/general-ledger', 'purchaser/finance/simple-ledger', 'purchaser/suppliers/reconciliation',
+    'factory/finance/bank-account', 'factory/finance/daily-bookkeeping', 'factory/finance/reimbursement',
+    'factory/finance/other-currency', 'factory/finance/general-ledger', 'factory/finance/simple-ledger',
+  ] },
+  { sentinel: '__v9', keys: ['newstyle/progress', 'purchaser/newstyle/progress'] },
+  { sentinel: '__v10', keys: ['brandauth/manage', 'brandauth/authorized', 'brandauth/own', 'purchaser/brandauth/manage', 'purchaser/brandauth/mycerts'] },
+  { sentinel: '__v11', keys: ['ecommerce/warehouse-stats'] },
+  { sentinel: '__v12', keys: ['purchaser/ecommerce/warehouse-stats'] },
+  { sentinel: '__v13', keys: [
+    'production/processing-order', 'production/purchase-requisition', 'production/workflow-templates',
+    'settings/expense-fee', 'basic-data/mold',
+    'jst/api-order', 'jst/api-inventory', 'jst/api-product', 'jst/api-logistics',
+    'jst/api-outbound', 'jst/api-shop', 'jst/api-logistics-company',
+    'jst/data-shop-product', 'jst/data-order', 'jst/data-inventory', 'jst/data-outbound',
+  ] },
+  { sentinel: '__v14', keys: [
+    'ecommerce/progress', 'ecommerce/shop-management', 'ecommerce/opportunity',
+    'ecommerce/warehouse-stats', 'ecommerce/manage',
+    'purchaser/ecommerce/progress', 'purchaser/ecommerce/shop-management',
+    'purchaser/ecommerce/warehouse-stats', 'purchaser/ecommerce/manage',
+  ] },
+  { sentinel: '__v15', keys: ['finance/invoice-apply'] },
+  { sentinel: '__v16', keys: ['hr-manage/resigned'] },
+  { sentinel: '__v17', keys: ['finance/boss-dashboard', 'purchaser/finance/boss-dashboard'] },
   { sentinel: '__v18', keys: ['basic-data/image-space'] },
   { sentinel: '__v19', keys: ['production/production-pending-stats'] },
 ];
-const legacyMenuAllowed = (list: string[], key: string): boolean =>
-  DEV_SENTINEL_GROUPS.some(g => g.keys.includes(key) && !list.includes(g.sentinel));
+/** 电商常用/对账菜单键迁移（旧键 → 新键）：白名单含旧键时新键也放行 */
+const KEY_MIGRATION: Record<string, string> = {
+  'newstyle/progress': 'ecommerce/progress',
+  'brandauth/manage': 'ecommerce/manage',
+  'finance/shop-management': 'ecommerce/shop-management',
+  'purchaser/newstyle/progress': 'purchaser/ecommerce/progress',
+  'purchaser/brandauth/manage': 'purchaser/ecommerce/manage',
+  'purchaser/finance/shop-management': 'purchaser/ecommerce/shop-management',
+  'finance/reconciliation': 'customer/reconciliation',
+  'purchaser/finance/reconciliation': 'purchaser/suppliers/reconciliation',
+};
+const REVERSE_MIGRATION: Record<string, string> = {};
+Object.entries(KEY_MIGRATION).forEach(([oldK, newK]) => { REVERSE_MIGRATION[newK] = oldK; });
+
+/** 开发者白名单是否放行该菜单点（wl 为已剔除 PERM_V* 标记的清单） */
+const devWhitelistAllowed = (wl: string[], key: string): boolean => {
+  // 商机市场为平台级撮合入口，不受客户菜单权限白名单限制（与网页版一致）
+  if (key.startsWith('market/') || key.includes('/market/') || key === 'ecommerce/opportunity') return true;
+  if (wl.includes(key)) return true;
+  // 旧版数据（无 __v2 标记）中缺失的采购商/加工厂键视为默认放行
+  if (!wl.includes(PERM_V2) && (key.startsWith('purchaser/') || key.startsWith('factory/'))) return true;
+  if (SENTINEL_DEFAULT_GROUPS.some(g => g.keys.includes(key) && !wl.includes(g.sentinel))) return true;
+  const old = REVERSE_MIGRATION[key];
+  if (old && wl.includes(old)) return true;
+  return false;
+};
 
 /**
  * 角色层兜底默认放行清单（网页版 perm.ts 第 3.2 步之后直接判 PERM_V18_DEFAULT_KEYS ∪ PERM_V19_DEFAULT_KEYS，
@@ -104,7 +176,8 @@ export async function loadPermSubject(username: string): Promise<PermSubject> {
   };
 }
 
-/** 菜单点可见性判定（与网页版 resolvePerm(scope='supplier') 等价） */
+/** 菜单点可见性判定（按 key 前缀自动区分平台，与网页版 resolvePerm(scope) 等价：
+ *  purchaser/* 走 scope='purchaser'，其余走 scope='supplier'） */
 export async function canViewMenu(subject: PermSubject, key: string): Promise<boolean> {
   const { username, base, isSub } = subject;
   // 1) 账号个人三态覆写（独立小键权威，回退注册表镜像字段）
@@ -122,7 +195,7 @@ export async function canViewMenu(subject: PermSubject, key: string): Promise<bo
   const devWlRaw = await readJson(`dev_customer_perms_${username}`);
   if (Array.isArray(devWlRaw)) {
     const wl = devWlRaw.filter(k => typeof k === 'string' && !k.startsWith('PERM_V'));
-    if (!wl.includes(key) && !legacyMenuAllowed(wl, key)) return false;
+    if (!devWhitelistAllowed(wl, key)) return false;
   }
 
   // 3) 主账号不受角色层限制
@@ -161,7 +234,11 @@ export async function canViewMenu(subject: PermSubject, key: string): Promise<bo
     if (st === 'allow') roleAllow = true;
   }
   if (roleAllow) return true;
-  // 3.2) legacy 白名单：角色 permissions ∪ 独立分配权限；菜单点未列入即不可见
+  // 3.2) legacy 白名单：角色 permissions ∪ 独立分配权限；菜单点未列入即不可见。
+  //      网页版 resolvePerm 只对「供应商菜单点 + supplier 作用域」套用此层，
+  //      采购商菜单点（scope='purchaser'）在角色三态之后直接默认放行——此处必须同口径，
+  //      否则采购商子账号会被供应商角色白名单误杀。
+  if (scopeOf(key) === 'purchaser') return true;
   const merged: string[] = [];
   subject.roles.forEach(n => merged.push(...permsOf(n)));
   merged.push(...subject.customPermissions);

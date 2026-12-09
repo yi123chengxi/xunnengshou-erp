@@ -9,12 +9,14 @@ import type { CheckProduct, CheckStyle } from '../services/api'
 // 弹窗两步：① 选商品（按款式编码 / 按商品编码）→ ② 改数量（改动标红）→ 确认盘点生效。
 
 const MASK = { position: 'fixed', left: 0, right: 0, top: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000 } as const
+// PANEL 必须给确定高度（height）而非 maxHeight：flex:1 的 ScrollView 需要父容器有确定高度才能收缩滚动，
+// 否则列表按内容撑高、把底部操作栏顶出屏幕并被 overflow:hidden 裁掉（按钮既看不到也点不到）。
 const PANEL = {
   position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 1001, background: '#f7f9fb',
-  borderTopLeftRadius: 16, borderTopRightRadius: 16, paddingBottom: 'calc(16px + env(safe-area-inset-bottom))',
-  maxHeight: '86vh', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', overflow: 'hidden',
+  borderTopLeftRadius: 16, borderTopRightRadius: 16,
+  height: '82vh', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', overflow: 'hidden',
 } as const
-const HEAD = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px 10px' } as const
+const HEAD = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px 10px', flexShrink: 0 } as const
 const BTN_PRIMARY = {
   height: 40, lineHeight: '40px', borderRadius: 8, background: '#1677ff', color: '#fff',
   fontSize: 15, fontWeight: 600, textAlign: 'center',
@@ -22,6 +24,11 @@ const BTN_PRIMARY = {
 const BTN_GHOST = {
   height: 34, lineHeight: '34px', borderRadius: 6, background: '#fff', color: '#5a6d85',
   fontSize: 13, textAlign: 'center', border: '1px solid #d9e1ec',
+} as const
+// 底部固定操作栏：flexShrink:0 保证它永远留在弹窗底部，不随列表滚动
+const FOOTER = {
+  flexShrink: 0, background: '#fff', borderTop: '1px solid #ebedf0',
+  padding: '8px 16px calc(8px + env(safe-area-inset-bottom))',
 } as const
 const CARD = { background: '#fff', borderRadius: 10, padding: '10px 12px', margin: '0 16px 8px' } as const
 const ROW = { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } as const
@@ -34,7 +41,8 @@ interface CheckItem {
   unit: string
   spec: string
   systemStock: number
-  checkQty: number
+  /** 盘点数量输入原值（字符串）。空串 = 不盘点该行，提交时剔除；填了数字才按实际数量盘点 */
+  qtyInput: string
 }
 
 const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
@@ -51,6 +59,8 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
   const [remark, setRemark] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [expanded, setExpanded] = useState('')
+  /** 选品步骤底部「已选 N 个商品」是否展开为可移除的已选清单 */
+  const [pickedOpen, setPickedOpen] = useState(false)
 
   const loadChecks = () => {
     setLoading(true)
@@ -70,6 +80,7 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
     setPicked([])
     setRemark('')
     setExpanded('')
+    setPickedOpen(false)
     setLoading(true)
     getCheckProducts('')
       .then(d => { setProducts(Array.isArray(d?.list) ? d.list : []); setStyles(Array.isArray(d?.styles) ? d.styles : []) })
@@ -95,7 +106,8 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
     unit: p.unit,
     spec: p.spec,
     systemStock: Number(p.stock) || 0,
-    checkQty: Number(p.stock) || 0, // 默认自动填充当前库存数量
+    // 默认留空：不填代表不改变库存、不新增盘点，避免预填系统库存后用户必须逐个清零
+    qtyInput: '',
   })
 
   // 加入明细（按商品编码去重）
@@ -120,26 +132,54 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
   const pickProduct = (p: CheckProduct) => addItems([p])
 
   const removeItem = (code: string) => setPicked(prev => prev.filter(i => i.productCode !== code))
-  // 数量改动：存数字，空串视为 0（用户可继续输入）
+  // 数量录入：保留原始输入（含空串），空串 = 该行不盘点
   const changeQty = (code: string, v: string) => {
-    const n = Number(v)
-    setPicked(prev => prev.map(i => i.productCode === code ? { ...i, checkQty: Number.isFinite(n) ? n : 0 } : i))
+    setPicked(prev => prev.map(i => i.productCode === code ? { ...i, qtyInput: v } : i))
   }
+  /** 已填数量的行（空串/纯空白不算）；数字非法（NaN/负数）的行由 confirm 拦截提示 */
+  const filledItems = useMemo(
+    () => picked.filter(i => i.qtyInput.trim() !== ''),
+    [picked],
+  )
+  /** 真正会生效的行：填了数字且与系统库存不同 */
   const changedItems = useMemo(
-    () => picked.filter(i => i.checkQty !== i.systemStock),
+    () => filledItems.filter(i => {
+      const n = Number(i.qtyInput)
+      return Number.isFinite(n) && n >= 0 && n !== i.systemStock
+    }),
+    [filledItems],
+  )
+
+  /** 已选商品覆盖的规格种类数（规格为空的不计入），供底部栏左侧展示 */
+  const specCount = useMemo(
+    () => new Set(picked.map(i => (i.spec || '').trim()).filter(Boolean)).size,
     [picked],
   )
 
   const confirm = async () => {
+    if (!filledItems.length) {
+      Taro.showToast({ title: '未填写任何盘点数量（留空表示不盘点）', icon: 'none' })
+      return
+    }
+    // 填了非法数字的行直接拦下，避免被服务端静默丢弃后用户以为已生效
+    const bad = filledItems.find(i => {
+      const n = Number(i.qtyInput)
+      return !Number.isFinite(n) || n < 0
+    })
+    if (bad) {
+      Taro.showToast({ title: `${bad.productCode} 数量需为不小于 0 的数字`, icon: 'none' })
+      return
+    }
     if (!changedItems.length) {
-      Taro.showToast({ title: '没有修改任何数量，无需盘点', icon: 'none' })
+      Taro.showToast({ title: '填写的数量与系统库存一致，无需盘点', icon: 'none' })
       return
     }
     setSubmitting(true)
     try {
       const r = await submitInventoryCheck({
         items: changedItems.map(i => ({
-          productCode: i.productCode, productName: i.productName, unit: i.unit, spec: i.spec, checkQty: i.checkQty,
+          productCode: i.productCode, productName: i.productName, unit: i.unit, spec: i.spec,
+          checkQty: Number(i.qtyInput),
         })),
         remark,
       })
@@ -229,7 +269,7 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
             {step === 'pick' ? (
               <View style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
                 {/* 选择模式切换 */}
-                <View style={{ display: 'flex', padding: '0 16px 8px' }}>
+                <View style={{ display: 'flex', padding: '0 16px 8px', flexShrink: 0 }}>
                   <View
                     style={{ flex: 1, ...BTN_GHOST, background: mode === 'style' ? '#1677ff' : '#fff', color: mode === 'style' ? '#fff' : '#5a6d85', borderColor: mode === 'style' ? '#1677ff' : '#d9e1ec', marginRight: 6 }}
                     onClick={() => { setMode('style'); setKw('') }}
@@ -244,7 +284,7 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                   </View>
                 </View>
                 {/* 搜索框 */}
-                <View style={{ padding: '0 16px 8px' }}>
+                <View style={{ padding: '0 16px 8px', flexShrink: 0 }}>
                   <Input
                     style={{ height: 32, background: '#fff', border: '1px solid #c9d4e3', borderRadius: 6, padding: '0 10px', fontSize: 13, boxSizing: 'border-box' }}
                     placeholder={mode === 'style' ? '搜索款式编码 / 款式名称' : '搜索商品编码 / 简称'}
@@ -253,8 +293,8 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                     onInput={e => setKw(e.detail.value)}
                   />
                 </View>
-                {/* 候选列表 */}
-                <ScrollView scrollY style={{ flex: 1, minHeight: 120, padding: '0 0 4px' }}>
+                {/* 候选列表（纵向滚动 + 显示滚动条；enhanced 下 showScrollbar 才生效） */}
+                <ScrollView scrollY enhanced showScrollbar style={{ flex: 1, minHeight: 0, padding: '0 0 4px' }}>
                   {loading ? <View style={{ ...MUTED, textAlign: 'center', padding: '20px 0' }}>商品加载中…</View> : null}
                   {!loading && mode === 'style' && filteredStyles.length === 0 ? (
                     <View style={{ ...MUTED, textAlign: 'center', padding: '20px 0' }}>无匹配款式</View>
@@ -283,12 +323,50 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                     </View>
                   ))}
                 </ScrollView>
-                {/* 已选数量 + 下一步 */}
-                <View style={{ padding: '8px 16px 4px', borderTop: '1px solid #ebedf0', background: '#fff' }}>
+                {/* 底部固定栏：左侧已选统计（可点击展开已选清单并逐个移除），右侧「下一步」 */}
+                <View style={FOOTER}>
+                  {pickedOpen ? (
+                    /* 已选清单：纵向滚动，每行可移除；高度上限避免把候选列表挤没 */
+                    <ScrollView scrollY enhanced showScrollbar style={{ maxHeight: 180, marginBottom: 8, border: '1px solid #e3e8ef', borderRadius: 8, background: '#fafbfc' }}>
+                      {picked.length === 0 ? (
+                        <View style={{ ...MUTED, textAlign: 'center', padding: '12px 0' }}>尚未选择商品</View>
+                      ) : null}
+                      {picked.map(it => (
+                        <View
+                          key={it.productCode}
+                          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '7px 10px', borderBottom: '1px solid #eef1f5' }}
+                        >
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#1f2733' }}>
+                              {it.productCode} {it.productName}
+                            </Text>
+                            <Text style={{ display: 'block', fontSize: 11, color: '#8a94a6', marginTop: 1 }}>
+                              款号 {it.styleCode || '—'}
+                              {it.spec ? ` · 规格 ${it.spec}` : ''} · 库存 {it.systemStock}{it.unit ? ` ${it.unit}` : ''}
+                            </Text>
+                          </View>
+                          <Text
+                            style={{ flexShrink: 0, marginLeft: 10, fontSize: 12, color: '#f5222d', padding: '2px 6px' }}
+                            onClick={() => removeItem(it.productCode)}
+                          >
+                            移除
+                          </Text>
+                        </View>
+                      ))}
+                    </ScrollView>
+                  ) : null}
                   <View style={ROW}>
-                    <Text style={{ fontSize: 13, color: '#5a6d85' }}>已选 {picked.length} 个商品</Text>
                     <View
-                      style={{ ...BTN_PRIMARY, padding: '0 24px', height: 36, lineHeight: '36px', opacity: picked.length ? 1 : 0.5 }}
+                      style={{ flex: 1, minWidth: 0 }}
+                      onClick={() => setPickedOpen(v => !v)}
+                    >
+                      <Text style={{ display: 'block', fontSize: 13, color: '#1677ff' }}>
+                        已选 {picked.length} 个商品 {pickedOpen ? '▴' : '▾'}
+                      </Text>
+                      <Text style={{ display: 'block', fontSize: 11, color: '#8a94a6', marginTop: 1 }}>规格 {specCount} 种</Text>
+                    </View>
+                    <View
+                      style={{ ...BTN_PRIMARY, padding: '0 24px', height: 36, lineHeight: '36px', opacity: picked.length ? 1 : 0.5, flexShrink: 0 }}
                       onClick={() => picked.length ? setStep('edit') : Taro.showToast({ title: '请先选择商品', icon: 'none' })}
                     >
                       下一步 · 填数量
@@ -298,12 +376,15 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
               </View>
             ) : (
               <View style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
-                <View style={{ ...MUTED, padding: '0 16px 8px' }}>
-                  共 {picked.length} 项，其中 <Text style={{ color: '#f5222d', fontWeight: 600 }}>{changedItems.length}</Text> 项已修改（红色为改动数量）。未修改的不提交。
+                <View style={{ ...MUTED, padding: '0 16px 8px', flexShrink: 0 }}>
+                  共 {picked.length} 项，已填 {filledItems.length} 项，其中{' '}
+                  <Text style={{ color: '#f5222d', fontWeight: 600 }}>{changedItems.length}</Text> 项生效（红色为改动数量）。留空的不盘点、不提交。
                 </View>
-                <ScrollView scrollY style={{ flex: 1, minHeight: 120 }}>
+                <ScrollView scrollY enhanced showScrollbar style={{ flex: 1, minHeight: 0 }}>
                   {picked.map(it => {
-                    const changed = it.checkQty !== it.systemStock
+                    const filled = it.qtyInput.trim() !== ''
+                    const n = Number(it.qtyInput)
+                    const changed = filled && Number.isFinite(n) && n >= 0 && n !== it.systemStock
                     return (
                       <View key={it.productCode} style={CARD}>
                         <View style={ROW}>
@@ -320,12 +401,14 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                           <Input
                             type="number"
                             style={{
-                              width: 100, height: 30, lineHeight: '30px', textAlign: 'right',
+                              width: 110, height: 30, lineHeight: '30px', textAlign: 'right',
                               border: '1px solid #c9d4e3', borderRadius: 6, padding: '0 8px', boxSizing: 'border-box',
                               fontSize: 14, fontWeight: 600, color: changed ? '#f5222d' : '#1e4a7e',
                               background: changed ? '#fff5f5' : '#fff',
                             }}
-                            value={String(it.checkQty)}
+                            placeholder="留空=不盘点"
+                            placeholderStyle="color:#b0bcca;font-size:11px;font-weight:400"
+                            value={it.qtyInput}
                             onInput={e => changeQty(it.productCode, e.detail.value)}
                           />
                         </View>
@@ -333,8 +416,8 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                     )
                   })}
                 </ScrollView>
-                {/* 备注 + 确认盘点 */}
-                <View style={{ padding: '6px 16px 4px', borderTop: '1px solid #ebedf0', background: '#fff' }}>
+                {/* 底部固定栏：备注 + 保存并生效（原先按钮被列表顶出弹窗外，既不可见也点不到） */}
+                <View style={FOOTER}>
                   <Input
                     style={{ height: 32, background: '#fff', border: '1px solid #c9d4e3', borderRadius: 6, padding: '0 10px', fontSize: 13, boxSizing: 'border-box' }}
                     placeholder="盘点备注（选填）"
@@ -346,7 +429,7 @@ const InventoryCheckView = ({ tick = 0 }: { tick?: number }) => {
                     style={{ ...BTN_PRIMARY, marginTop: 8, background: changedItems.length ? '#52c41a' : '#c9d4e3', opacity: submitting ? 0.6 : 1 }}
                     onClick={() => !submitting && confirm()}
                   >
-                    {submitting ? '提交中…' : `确认盘点（${changedItems.length} 项）`}
+                    {submitting ? '保存中…' : `保存并生效（${changedItems.length} 项）`}
                   </View>
                 </View>
               </View>

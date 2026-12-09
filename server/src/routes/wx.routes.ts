@@ -7,8 +7,15 @@ import {
   readBusinessRecordsForLegacyKey,
   replaceBusinessRecordsFromLegacyRows,
 } from '../services/business-records';
+import {
+  isGenericRecordKey,
+  readGenericRecordsAsLegacy,
+  replaceGenericRecordsFromLegacy,
+} from '../services/generic-sync';
+import { touchMetaCache } from './sync.routes';
+import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { listMolds } from '../database/mold-store';
-import { listBoundPurchasers } from '../database/cooperation-store';
+import { listBoundPurchasers, listSupplierDirectory, listCoopAppsFor } from '../database/cooperation-store';
 import { verifyJWT, verifyCredentials, issueToken, isCredentialAccountDisabled, JWTPayload } from './auth.routes';
 import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
@@ -19,7 +26,7 @@ import { businessDateDash, businessDateTime, businessDateTimeSec, businessDateCo
 import { makeConvId, getHistory as chatHistory, saveMessage as chatSaveMessage, markConvRead as chatMarkRead, getConversations as chatConvs, getUnreadCount as chatUnread } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
-import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS } from '../services/wxPerms';
+import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS, PURCHASER_MENU_KEYS as WX_PURCHASER_MENU_KEYS } from '../services/wxPerms';
 import { loadPendingStats, loadSalesMetrics, loadBankMetrics } from '../services/wxDashboard';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
 
@@ -47,10 +54,25 @@ const BIND_KEY = 'wx_openid_bindings';
 const router = Router();
 
 // ============ 工具 ============
+/**
+ * 读数组型数据集。三条通道按优先级判定，必须与网页端读取口径一致，否则小程序写进去的数据网页端看不到：
+ *  1) 记录级业务表（products/orders/bills/purchases）—— 网页端走 /api/bizdata
+ *  2) 通用记录表（inventory_check_ / stock_change_log_ 等）—— 网页端走 /api/records
+ *  3) 旧 dataset_store 整表 JSON —— 网页端走 /api/sync/dataset
+ * 历史缺陷：原先只判 1) 与 3)，导致 inventory_check_ / stock_change_log_ 落进 3)，
+ * 而网页端是从 2) 读的，于是「小程序盘点成功、网页端既看不到盘点单也看不到库存变化」。
+ */
 async function readRows(key: string): Promise<any[]> {
   try {
     const recordRows = await readBusinessRecordsForLegacyKey(key);
     if (recordRows !== null) return recordRows;
+    if (isGenericRecordKey(key)) {
+      const generic = await readGenericRecordsAsLegacy(key);
+      if (generic) {
+        const parsedGeneric = JSON.parse(generic.json || '[]');
+        return Array.isArray(parsedGeneric) ? parsedGeneric : [];
+      }
+    }
     const row = await store.getDataset(key);
     if (!row) return [];
     const parsed = JSON.parse(row.dataset_json || '[]');
@@ -73,9 +95,31 @@ async function readMap(key: string): Promise<Record<string, any>> {
   }
 }
 
+/**
+ * 写数组型数据集，通道判定与 readRows 严格对称。
+ * 通用记录键必须走 replaceGenericRecordsFromLegacy（只写差异行 + 显式删除），
+ * 直接 forceUpsertDataset 会写进网页端不再读取的旧 JSON 镜像，等于写丢。
+ * removedIds 传空数组：小程序是「读-改-写」整表，绝不能把本地少行解释成删除。
+ */
 async function writeRows(key: string, rows: any[], owner: string): Promise<void> {
   if (await replaceBusinessRecordsFromLegacyRows(key, rows)) return;
+  if (isGenericRecordKey(key)) {
+    await replaceGenericRecordsFromLegacy(key, rows, [], Date.now());
+    return;
+  }
   await store.forceUpsertDataset(key, JSON.stringify(rows), owner, Date.now());
+}
+
+/**
+ * 小程序写入后通知同租户在线网页端立即拉取。
+ * 网页端靠 /sync/meta 版本与 WebSocket dataset_updated 决定是否重拉；
+ * 小程序侧此前两者都没做，网页端要等 60 秒轮询甚至一直看不到。
+ */
+function notifyWebReload(keys: string[], owner: string, ts = Date.now()): void {
+  keys.forEach(key => {
+    try { touchMetaCache(key, ts); } catch { /* 缓存未预热时忽略 */ }
+    try { notifyDatasetUpdated([owner], key); } catch { /* 通知失败有轮询兜底 */ }
+  });
 }
 
 /** 展示名口径与网页 getDisplayName 同源：registeredUsers 的 contactPerson/companyName/displayName 回退 */
@@ -112,6 +156,39 @@ async function ownerOf(username: string): Promise<string> {
   } catch {
     return username;
   }
+}
+
+/** 账号是否具备采购商身份（role 取值：supplier / purchaser / factory / both / 逗号串） */
+function hasPurchaserRole(role: string): boolean {
+  return String(role || '').split(',').map(t => t.trim().toLowerCase())
+    .some(t => t === 'purchaser' || t === 'both');
+}
+
+/**
+ * 采购商菜单点门禁（fail-closed）：
+ * 1) 非采购商身份（供应商/加工厂）一律 false —— 平台菜单隔离，不能因「菜单点默认放行」而越界；
+ * 2) 采购商身份按网页版 resolvePerm(scope='purchaser') 复算（账号覆写 / 开发者层 / 分组三态 / 角色三态）。
+ * 身份以 roleOf 实时重解析为准，不信任 JWT 里的快照角色（令牌可能早于角色变更签发）。
+ */
+async function purchaserMenuPerms(username: string): Promise<Record<string, boolean>> {
+  const role = await roleOf(username);
+  if (!hasPurchaserRole(role)) {
+    const denied: Record<string, boolean> = {};
+    WX_PURCHASER_MENU_KEYS.forEach(k => { denied[k] = false; });
+    return denied;
+  }
+  return canViewMenus(username, WX_PURCHASER_MENU_KEYS);
+}
+
+/** 采购商数据接口统一门禁：身份 + 菜单点双校验，任一不通过回 403 并返回 false（调用方须 return） */
+async function requirePurchaserMenu(req: Request, res: Response, menuKey: string): Promise<boolean> {
+  const user = (req as any).user as JWTPayload;
+  const perms = await purchaserMenuPerms(user.username);
+  if (!perms[menuKey]) {
+    res.status(403).json({ code: 403, message: '无该菜单权限（与网页版菜单权限一致）' });
+    return false;
+  }
+  return true;
 }
 
 async function readBindings(): Promise<Record<string, string>> {
@@ -363,11 +440,10 @@ async function wsManagersOf(owner: string): Promise<{ view: string[]; edit: stri
   return { view: [], edit: [] };
 }
 
-/** 仓库统计查看权限（与 Web canViewAll 同源）：管理员 / 两名单均空 / 命中查看或编辑负责人 */
+/** 仓库统计查看权限（与 Web canViewAll 同源）：管理员或明确勾选查看/编辑；未设置人员仅见本人数据 */
 async function wsCanViewAll(owner: string, username: string): Promise<boolean> {
   if (username === owner) return true;
   const { view, edit } = await wsManagersOf(owner);
-  if (!view.length && !edit.length) return true;
   return view.includes(username) || edit.includes(username);
 }
 
@@ -1278,6 +1354,9 @@ router.post('/inventory-check', verifyJWT, async (req: Request, res: Response) =
       writeRows(logKey, [...newLogs, ...logs], owner),
       writeRows(checkKey, [rec, ...checks], owner),
     ]);
+    // 盘点单/库存日志走通用记录表、商品走业务记录表：两条通道都要通知网页端重拉，
+    // 否则网页端要等 60 秒轮询（此前是完全收不到）
+    notifyWebReload([prodKey, logKey, checkKey], owner);
     res.json({ code: 200, data: { saved: true, docNo, count: recItems.length } });
   } catch (err: any) {
     console.error('[wx] inventory-check error:', err.message);
@@ -2279,6 +2358,154 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
   }
 });
 
+// ============ 采购商「供应商」模块（小程序只读，与 Web 采购商平台同源） ============
+// 四个子菜单各自的数据源：
+// - 供应商列表：服务端权威真表 supplier_directory（已替代 purchaser_suppliers_<owner>，见 cooperation-store）
+// - 合作申请：服务端权威真表 cooperation_apps（已替代全局键 cooperation_applications）
+// - 采购账单：服务端权威真表 purchase_bill_records（已替代 purchaser_bills_<owner> 整 JSON 数据集）
+// - 对账管理：分平台对账库 recon_db_purchaser_<owner>（本方=采购商，故 ourAmount 为采方金额）
+// 全部按 ownerOf(user.username) 做租户隔离；均为只读，不引入任何写路径，避免小程序误写权威真表。
+
+/** GET /api/wx/purchaser-suppliers?q= —— 采购商供应商列表（supplier_directory 真表） */
+router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/list'))) return;
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const rows = await listSupplierDirectory(owner);
+    const parsed = rows.map(r => { try { return JSON.parse(r.record_json || '{}'); } catch { return null; } }).filter((x: any) => x && typeof x === 'object');
+    const hit = (s: any): boolean => !q || [s.supplierName, s.shortName, s.contactPerson, s.contactPhone, s.supplierUsername]
+      .some(v => String(v || '').toLowerCase().includes(q));
+    // 不下发 cooperationToken：那是跨租户身份凭证，小程序只读列表用不到，避免经接口外泄
+    const list = parsed.filter(hit).map((s: any) => ({
+      id: String(s.id || ''),
+      supplierName: String(s.supplierName || ''),
+      shortName: String(s.shortName || ''),
+      contactPerson: String(s.contactPerson || ''),
+      contactPhone: String(s.contactPhone || ''),
+      email: String(s.email || ''),
+      cooperationStatus: String(s.cooperationStatus || ''),
+      addedDate: String(s.addedDate || ''),
+      cooperationDate: String(s.cooperationDate || ''),
+      terminateApplyDate: String(s.terminateApplyDate || ''),
+      supplierInitiated: !!s.supplierInitiated,
+      supplierUsername: String(s.supplierUsername || ''),
+      remark: String(s.remark || ''),
+    }));
+    res.json({ code: 200, data: { list, total: list.length } });
+  } catch (err: any) {
+    console.error('[wx] purchaser-suppliers error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/cooperation-apps?q= —— 采购商视角的合作申请（cooperation_apps 真表）
+ *  过滤口径与 Web PurchaserCooperationManage 一致：只看 purchaserUsername 为本租户的申请，且排除已作废（superseded）。 */
+router.get('/cooperation-apps', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/cooperation'))) return;
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const rows = await listCoopAppsFor(owner);
+    const parsed = rows.map(r => { try { return JSON.parse(r.record_json || '{}'); } catch { return null; } }).filter((x: any) => x && typeof x === 'object');
+    const mine = parsed.filter((a: any) => {
+      if (a.superseded) return false;
+      // 采购商视角：申请人须是本租户（主账号或当前登录的子账号）
+      return String(a.purchaserUsername || '') === owner || String(a.purchaserUsername || '') === user.username;
+    });
+    const hit = (a: any): boolean => !q || [a.targetSupplierName, a.purchaserCompanyName, a.remark, a.applicationId]
+      .some(v => String(v || '').toLowerCase().includes(q));
+    const list = mine.filter(hit).map((a: any) => ({
+      applicationId: String(a.applicationId || ''),
+      targetSupplierName: String(a.targetSupplierName || ''),
+      targetSupplierNo: String(a.targetSupplierNo || ''),
+      purchaserCompanyName: String(a.purchaserCompanyName || ''),
+      applyDate: String(a.applyDate || ''),
+      status: String(a.status || ''),
+      type: String(a.type || 'cooperation'),
+      supplierInitiated: !!a.supplierInitiated,
+      canDirectApprove: !!a.canDirectApprove,
+      remark: String(a.remark || ''),
+    }));
+    res.json({ code: 200, data: { list, total: list.length } });
+  } catch (err: any) {
+    console.error('[wx] cooperation-apps error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/purchase-bills?q= —— 采购账单（purchase_bill_records 记录级真表，readRows 自动换轨）
+ *  明细行按每单最多 50 条截断，避免大账单把小程序响应撑爆；totalQty/totalAmount 用账单自带汇总而非明细求和。 */
+router.get('/purchase-bills', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/bill'))) return;
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const rows = await readRows(`purchaser_bills_${owner}`);
+    const hit = (b: any): boolean => !q || [b.outboundNo, b.supplier, b.prefix, b.auxDocNo, b.returnNo]
+      .some(v => String(v || '').toLowerCase().includes(q));
+    const list = rows.filter((b: any) => b && hit(b)).map((b: any) => {
+      const items = Array.isArray(b.items) ? b.items : [];
+      return {
+        key: String(b.key || ''),
+        outboundNo: String(b.outboundNo || ''),
+        prefix: String(b.prefix || ''),
+        supplier: String(b.supplier || ''),
+        date: String(b.date || ''),
+        totalQty: Number(b.totalQty) || 0,
+        totalAmount: Number(b.totalAmount) || 0,
+        reconcileResult: String(b.reconcileResult || ''),
+        diffNote: String(b.diffNote || ''),
+        billSource: String(b.billSource || ''),
+        docType: String(b.docType || 'outbound'),
+        returnNo: String(b.returnNo || ''),
+        itemCount: items.length,
+        items: items.slice(0, 50).map((it: any) => ({
+          styleCode: String(it.styleCode || ''),
+          productCode: String(it.productCode || ''),
+          color: String(it.color || ''),
+          spec: String(it.spec || ''),
+          quantity: Number(it.quantity) || 0,
+          unitPrice: Number(it.unitPrice) || 0,
+          amount: Number(it.amount) || 0,
+        })),
+      };
+    });
+    res.json({ code: 200, data: { list, total: list.length } });
+  } catch (err: any) {
+    console.error('[wx] purchase-bills error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/purchaser-recon —— 采购商侧对账记录（recon_db_purchaser_<owner> 存活记录，墓碑不入列）
+ *  本方为采购商，故 ourAmount=采方金额、theirAmount=供方金额（与 Web ReconciliationManage 同库同语义）。 */
+router.get('/purchaser-recon', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/reconciliation'))) return;
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const rows = await readRows(`recon_db_purchaser_${owner}`);
+    const list = rows.filter((r: any) => r && !r.delisted).map((r: any) => ({
+      key: String(r.key || ''), docNo: String(r.docNo || ''),
+      // 采购商视角的「对方」恒为供应商
+      supplierName: String(r.supplierName || r.counterparty || ''),
+      customerName: String(r.customerName || ''),
+      ourAmount: Number(r.ourAmount) || 0, theirAmount: Number(r.theirAmount) || 0,
+      initiator: String(r.initiator || ''), createdAt: String(r.createdAt || r.initiatedAt || ''),
+      reconResult: String(r.reconResult || ''),
+      diffDesc: String(r.diffDesc || ''),
+    }));
+    res.json({ code: 200, data: { list } });
+  } catch (err: any) {
+    console.error('[wx] purchaser-recon error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
 /** POST /api/wx/recon/:key/confirm —— 小程序供方确认对账：与 Web completeRecon('confirmSupplier') 同口径——
  *  供方账单明细回写「对账完成」+ 采方账单回写「已对账」+ 双方对账库落完成墓碑（防复活、对方端经同步收敛） */
 router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response) => {
@@ -2645,12 +2872,16 @@ const LIST_MENU_KEYS: Record<string, string> = {
   'production-schedule': 'production/production-schedule',
 };
 
-/** GET /api/wx/menus —— 菜单点可见性（Web PERM_V2 菜单点链路服务端复算，供小程序菜单栏过滤） */
+/** GET /api/wx/menus —— 菜单点可见性（Web PERM_V2 菜单点链路服务端复算，供小程序菜单栏过滤）
+ *  供应商平台键与采购商平台键一并下发；采购商键对非采购商身份恒为 false（见 purchaserMenuPerms）。 */
 router.get('/menus', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
-    const perms = await canViewMenus(user.username, WX_MENU_KEYS);
-    res.json({ code: 200, data: { perms } });
+    const [supplierPerms, purchaserPerms] = await Promise.all([
+      canViewMenus(user.username, WX_MENU_KEYS),
+      purchaserMenuPerms(user.username),
+    ]);
+    res.json({ code: 200, data: { perms: { ...supplierPerms, ...purchaserPerms } } });
   } catch (err: any) {
     console.error('[wx] menus error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });

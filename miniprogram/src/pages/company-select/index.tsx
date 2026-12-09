@@ -33,8 +33,10 @@ const CompanySelect = () => {
 
   return (
     <View style={{ padding: '40px 32px' }}>
-      <Text style={{ fontSize: 40, fontWeight: 700, color: '#1f2733', display: 'block', marginBottom: 8 }}>选择公司</Text>
-      <Text className="muted" style={{ display: 'block', marginBottom: 32, fontSize: 26 }}>该微信绑定了多个公司账号，请选择要进入的公司</Text>
+      {/* 表头与说明字号减半：40 → 20、26 → 13。
+          注意：顶部蓝色系统导航栏的「选择公司」是原生 navigationBarTitleText，字号由微信控制，页面代码改不了 */}
+      <Text style={{ fontSize: 20, fontWeight: 700, color: '#1f2733', display: 'block', marginBottom: 4 }}>选择公司</Text>
+      <Text className="muted" style={{ display: 'block', marginBottom: 16, fontSize: 13 }}>该微信绑定了多个公司账号，请选择要进入的公司</Text>
       {(ctx?.list || []).map(it => (
         <View
           key={it.username}
@@ -43,17 +45,27 @@ const CompanySelect = () => {
         >
           <View style={{ display: 'flex', alignItems: 'center' }}>
             <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ display: 'block', fontSize: 32, fontWeight: 600, color: '#1f2733' }}>{it.company || it.username}</Text>
-              <Text className="muted" style={{ display: 'block', fontSize: 24, marginTop: 4 }}>账号 {it.username}{it.name ? ` · ${it.name}` : ''}</Text>
+              {/* 公司名字号 32 → 16（减半）：原先 32 在 weapp 按真实 px 渲染（约等于 64rpx），
+                  长公司名会折成三行、把卡片撑高、账号行被挤到溢出；减半后单行即可容纳，
+                  最后一行（账号行）得以完整显示 */}
+              <Text style={{ display: 'block', fontSize: 16, fontWeight: 600, color: '#1f2733', lineHeight: 1.4 }}>{it.company || it.username}</Text>
+              {/* 账号行与「选择」字号减半：24 → 12、26 → 13 */}
+              <Text className="muted" style={{ display: 'block', fontSize: 12, marginTop: 2 }}>账号 {it.username}{it.name ? ` · ${it.name}` : ''}</Text>
             </View>
-            <Text style={{ flexShrink: 0, marginLeft: 16, fontSize: 26, color: busy === it.username ? '#9ec9ff' : '#1677ff' }}>
+            <Text style={{ flexShrink: 0, marginLeft: 16, fontSize: 13, color: busy === it.username ? '#9ec9ff' : '#1677ff' }}>
               {busy === it.username ? '进入中…' : '选择 ›'}
             </Text>
           </View>
         </View>
       ))}
       <View style={{ marginTop: 24, textAlign: 'center' }}>
-        <Text style={{ fontSize: 26, color: '#1677ff', padding: '12px 16px' }} onClick={() => Taro.navigateBack().catch(() => Taro.redirectTo({ url: '/pages/login/index' }))}>返回登录</Text>
+        {/* 返回登录改为蓝底白字实心按键，视觉上与卡片内的文字链「选择」区分开 */}
+        <Text
+          style={{ display: 'inline-block', fontSize: 13, color: '#fff', background: '#1677ff', padding: '8px 20px', borderRadius: 4 }}
+          onClick={() => Taro.navigateBack().catch(() => Taro.redirectTo({ url: '/pages/login/index' }))}
+        >
+          返回登录
+        </Text>
       </View>
     </View>
   )

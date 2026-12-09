@@ -1,0 +1,122 @@
+import { useState, useEffect } from 'react'
+import { View, Text, Input } from '@tarojs/components'
+import { getPurchaserSuppliers, PurchaserSupplierBrief } from '../services/api'
+
+/** 合作状态 → 文案与配色（与 Web PurchaserSupplierList 的状态语义一致） */
+const STATUS: Record<string, { text: string; color: string; bg: string; border: string }> = {
+  approved: { text: '已合作', color: '#52c41a', bg: '#f6ffed', border: '#b7eb8f' },
+  pending: { text: '待确认', color: '#fa8c16', bg: '#fff7e6', border: '#ffd591' },
+  rejected: { text: '已拒绝', color: '#ff4d4f', bg: '#fff1f0', border: '#ffa39e' },
+  terminating: { text: '终止中', color: '#d48806', bg: '#fffbe6', border: '#ffe58f' },
+  terminated: { text: '已终止', color: '#8c8c8c', bg: '#fafafa', border: '#d9d9d9' },
+}
+const statusOf = (s: string) => STATUS[s] || { text: s || '—', color: '#8c8c8c', bg: '#fafafa', border: '#d9d9d9' }
+
+/**
+ * 采购商「供应商列表」：数据源为服务端权威真表 supplier_directory（已替代 purchaser_suppliers_<owner>），
+ * 与 Web PurchaserSupplierList 同源；只读，不含 cooperationToken 等凭证字段。
+ */
+const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
+  const [input, setInput] = useState('')
+  const [applied, setApplied] = useState('')
+  const [list, setList] = useState<PurchaserSupplierBrief[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [detailItem, setDetailItem] = useState<PurchaserSupplierBrief | null>(null)
+
+  useEffect(() => {
+    setLoaded(false)
+    getPurchaserSuppliers(applied)
+      .then(d => { setList(d.list || []); setFailed(false) })
+      .catch(() => setFailed(true))
+      .finally(() => setLoaded(true))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick, applied])
+
+  const detailFields = (s: PurchaserSupplierBrief): [string, string][] => [
+    ['供应商名称', s.supplierName || '—'],
+    ['简称', s.shortName || '—'],
+    ['合作状态', statusOf(s.cooperationStatus).text],
+    ['联系人', s.contactPerson || '—'],
+    ['联系电话', s.contactPhone || '—'],
+    ['邮箱', s.email || '—'],
+    ['添加日期', s.addedDate || '—'],
+    ['合作日期', s.cooperationDate || '—'],
+    ['终止申请日', s.terminateApplyDate || '—'],
+    ['供应商账号', s.supplierUsername || '—'],
+    ['备注', s.remark || '—'],
+  ]
+
+  return (
+    <View>
+      <View style={{ display: 'flex', padding: '16px 24px 0', alignItems: 'center' }}>
+        <Input
+          style={{ flex: 1, marginBottom: 0, height: 36, lineHeight: '36px', fontSize: 17, padding: '0 11px', background: '#fff', border: '1px solid #c9d1da', borderRadius: 0, boxSizing: 'border-box' }}
+          placeholderStyle="color:#9aa3ad;font-size:17px"
+          placeholder="搜索供应商/联系人/电话"
+          value={input}
+          onInput={e => setInput(e.detail.value)}
+          onConfirm={() => setApplied(input.trim())}
+        />
+        <View
+          style={{ marginLeft: 8, height: 36, lineHeight: '36px', padding: '0 16px', fontSize: 15, color: '#fff', background: '#1677ff', borderRadius: 0, flexShrink: 0, boxSizing: 'border-box' }}
+          onClick={() => setApplied(input.trim())}
+        >
+          查询
+        </View>
+      </View>
+      {loaded && !failed && (
+        <View style={{ padding: '8px 24px 0' }}>
+          <Text className="muted" style={{ fontSize: 15 }}>共 {list.length} 家供应商</Text>
+        </View>
+      )}
+      {loaded && failed && <View className="empty">供应商数据暂不可用（服务端部署后即可用）</View>}
+      {loaded && !failed && list.length === 0 && <View className="empty">暂无供应商</View>}
+      <View style={{ padding: '0 24px' }}>
+        {list.map(s => {
+          const st = statusOf(s.cooperationStatus)
+          return (
+            <View
+              key={s.id}
+              style={{ background: '#fff', borderRadius: 0, padding: '10px 14px', marginTop: 8 }}
+              onClick={() => setDetailItem(s)}
+            >
+              <View style={{ display: 'flex', alignItems: 'center' }}>
+                <Text style={{ flex: 1, minWidth: 0, fontSize: 17, fontWeight: 600, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
+                  {s.supplierName || s.shortName || '—'}
+                </Text>
+                <Text style={{ flexShrink: 0, marginLeft: 8, fontSize: 12, color: st.color, background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: '1px 8px' }}>
+                  {st.text}
+                </Text>
+              </View>
+              <Text style={{ display: 'block', fontSize: 13, color: '#1f2733', marginTop: 4 }}>
+                {s.contactPerson || '—'}　{s.contactPhone || ''}
+              </Text>
+              {s.addedDate ? <Text style={{ display: 'block', fontSize: 12, color: '#5a6d85', marginTop: 2 }}>添加于 {s.addedDate}</Text> : null}
+            </View>
+          )
+        })}
+      </View>
+      {/* 详情弹层 */}
+      {detailItem && (
+        <View>
+          <View style={{ position: 'fixed', left: 0, top: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000 }} onClick={() => setDetailItem(null)} />
+          <View style={{ position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', padding: '16px 20px 28px', zIndex: 1001, maxHeight: '70%', boxSizing: 'border-box', overflowY: 'scroll' }}>
+            <View style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 16, fontWeight: 600 }}>{detailItem.supplierName || '供应商详情'}</Text>
+              <Text style={{ fontSize: 18, color: '#86909c' }} onClick={() => setDetailItem(null)}>×</Text>
+            </View>
+            {detailFields(detailItem).map(([label, value]) => (
+              <View key={label} style={{ display: 'flex', alignItems: 'flex-start', padding: '6px 0', borderBottom: '1px solid #f2f4f7' }}>
+                <Text style={{ flexShrink: 0, width: 80, fontSize: 13, color: '#86909c' }}>{label}</Text>
+                <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#1f2733', wordBreak: 'break-all' }}>{value}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      )}
+    </View>
+  )
+}
+
+export default PurchaserSuppliersView
