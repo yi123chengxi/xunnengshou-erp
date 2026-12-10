@@ -1085,6 +1085,7 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
       if (!approved) rec.rejectReason = comment;
     }
     await writeRows(dsKey, rows, owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] audit error:', err.message);
@@ -1092,9 +1093,64 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
   }
 });
 
-// ============ 报销申请（手机填单） ============
+// ============ 报销收款账户（与网页 receiving_accounts_<登录账号> 同口径） ============
 
-/** POST /api/wx/reimbursements {title, category, amount, description?, receipts?} */
+/** GET /api/wx/receiving-accounts 当前登录账号的收款账户库（支付宝/银行账户/收款码） */
+router.get('/receiving-accounts', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const rows = await readRows(`receiving_accounts_${user.username}`);
+    const list = rows.filter((r: any) => r && r.key).map((r: any) => ({
+      key: String(r.key || ''),
+      type: String(r.type || '支付宝'),
+      name: String(r.name || ''),
+      account: String(r.account || ''),
+      bankName: String(r.bankName || ''),
+      image: String(r.image || ''),
+    }));
+    res.json({ code: 200, data: { list } });
+  } catch (err: any) {
+    console.error('[wx] receiving-accounts list error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** POST /api/wx/receiving-accounts 新增收款账户（写入当前账号独立账户库，并通知网页端立即同步） */
+router.post('/receiving-accounts', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const type = String(req.body.type || '支付宝').trim();
+    const name = String(req.body.name || '').trim();
+    const account = String(req.body.account || '').trim();
+    const bankName = String(req.body.bankName || '').trim();
+    const image = String(req.body.image || '').trim();
+    if (!['支付宝', '银行账户', '收款码'].includes(type)) {
+      res.status(400).json({ code: 400, message: '账户类型只能是支付宝/银行账户/收款码' });
+      return;
+    }
+    if (!name || !account) {
+      res.status(400).json({ code: 400, message: '账户名称和账号为必填' });
+      return;
+    }
+    const key = `receiving_accounts_${user.username}`;
+    const rows = await readRows(key);
+    const rec: any = {
+      key: `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type, name, account,
+      ...(type === '银行账户' ? { bankName } : {}),
+      ...(type === '收款码' && image ? { image } : {}),
+    };
+    await writeRows(key, [rec, ...rows], owner);
+    notifyWebReload([key], owner);
+    res.json({ code: 200, data: { saved: true, record: rec } });
+  } catch (err: any) {
+    console.error('[wx] receiving-accounts create error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** POST /api/wx/reimbursements {title, category, amount, description?, receipts?, receivingAccount?} */
 router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
@@ -1102,6 +1158,14 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
     const title = String(req.body.title || '').trim();
     const category = String(req.body.category || '').trim();
     const amount = Number(req.body.amount);
+    // 收款账户：key 用于网页端按账户库解析；快照字段保证跨浏览器/账户库被删时仍能展示（与 Web handleApplySave 同口径）
+    const receivingAccount = String(req.body.receivingAccount || '').trim();
+    const receivingAccountSnapshot = {
+      receivingAccountName: String(req.body.receivingAccountName || '').trim(),
+      receivingAccountNo: String(req.body.receivingAccountNo || '').trim(),
+      receivingAccountType: String(req.body.receivingAccountType || '').trim(),
+      receivingAccountBank: String(req.body.receivingAccountBank || '').trim(),
+    };
     if (!title || !category || !(amount > 0)) {
       res.status(400).json({ code: 400, message: '标题/费用分类/金额(>0)为必填' });
       return;
@@ -1119,9 +1183,14 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
       receipts: Array.isArray(req.body.receipts) ? req.body.receipts.slice(0, 9) : [],
       applicant: user.username, applicantName: name,
       applyDate: localYmd(), status: 'pending_review',
+      ...(receivingAccount ? {
+        receivingAccount,
+        ...Object.fromEntries(Object.entries(receivingAccountSnapshot).filter(([, v]) => !!v)),
+      } : {}),
       createTime: new Date().toISOString(), source: 'wechat',
     };
     await writeRows(dsKey, [rec, ...rows], owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] reimburse create error:', err.message);
@@ -1145,6 +1214,8 @@ router.post('/bookkeeping', verifyJWT, async (req: Request, res: Response) => {
     const subCategory = String(req.body.subCategory || '').trim();
     const amountRaw = Number(req.body.amount);
     const account = String(req.body.account || '').trim();
+    // 银行账户唯一键：与网页端 recvAccountKey/payAccountKey 同口径，供网页端账户筛选精确命中
+    const accountKey = String(req.body.accountKey || '').trim();
     const remark = String(req.body.remark || '').trim();
     if (!bookType || !/^\d{4}-\d{2}-\d{2}$/.test(bookDate) || !mainCategory || !(amountRaw > 0)) {
       res.status(400).json({ code: 400, message: '记账日期/收支类型/主分类/金额(>0)为必填' });
@@ -1167,6 +1238,18 @@ router.post('/bookkeeping', verifyJWT, async (req: Request, res: Response) => {
     const seq = rows.filter((r: any) => String(r.voucherNo || '').startsWith(prefix)).length + 1;
     // 收入侧子分类含「退货」记负数金额 + isReturn（与 Web 退货模式落库同口径）
     const isReturn = bookType === '收入' && subCategory.includes('退货');
+    // 账户开户银行：按 accountKey 回查银行账户表补齐（网页端落库带 recvBank/payBank，缺了网页端账户筛选会漏命中）
+    let bankName = '';
+    let accountName = account;
+    if (accountKey) {
+      const bankRows = await readRows(`pageData_finance_bank-account_${owner}`);
+      const hit = bankRows.find((b: any) => String(b?.key || b?.id || '') === accountKey);
+      if (hit) {
+        bankName = String(hit.bankName || '').trim();
+        // 账户名以银行账户表为准，避免小程序传来的名称与账户表不一致导致网页端筛不到
+        accountName = String(hit.name || hit.shortName || account).trim();
+      }
+    }
     const rec: any = {
       key: `bk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       voucherNo: `${prefix}-${String(seq).padStart(3, '0')}`,
@@ -1175,15 +1258,19 @@ router.post('/bookkeeping', verifyJWT, async (req: Request, res: Response) => {
       amount: isReturn ? -Math.abs(amountRaw) : amountRaw,
       ...(isReturn ? { isReturn: true } : {}),
       person: await displayNameOf(user.username),
-      payAccount: bookType === '支出' ? account : '',
-      recvAccount: bookType === '收入' ? account : '',
-      payBank: '', recvBank: '',
+      payAccount: bookType === '支出' ? accountName : '',
+      recvAccount: bookType === '收入' ? accountName : '',
+      payAccountKey: bookType === '支出' ? accountKey : '',
+      recvAccountKey: bookType === '收入' ? accountKey : '',
+      payBank: bookType === '支出' ? bankName : '',
+      recvBank: bookType === '收入' ? bankName : '',
       department: '',
       remark,
       createdAt: new Date().toISOString(),
       source: 'wechat',
     };
     await writeRows(dsKey, [rec, ...rows], owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] bookkeeping create error:', err.message);
@@ -1839,6 +1926,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
       const rows = await readRows(dsKey);
       const rec: any = { key: `NT-${suffix}`, note, person, amount, date, month: date.slice(0, 7), type };
       await writeRows(dsKey, [rec, ...rows], owner);
+      notifyWebReload([dsKey], owner);
       res.json({ code: 200, data: { saved: true, record: rec } });
       return;
     }
@@ -1863,6 +1951,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
         month,
       };
       await writeRows(dsKey, [rec, ...rows], owner);
+      notifyWebReload([dsKey], owner);
       res.json({ code: 200, data: { saved: true, record: rec } });
       return;
     }
@@ -1917,6 +2006,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
         rec.isDuplicate = false;
       }
       await writeRows(dsKey, [rec, ...rows], owner);
+      notifyWebReload([dsKey], owner);
       res.json({ code: 200, data: { saved: true, record: rec } });
       return;
     }
@@ -2064,6 +2154,7 @@ router.put('/ws/:kind/:key', verifyJWT, async (req: Request, res: Response) => {
     const next = [...rows];
     next[idx] = rec;
     await writeRows(dsKey, next, owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] ws update error:', err.message);
@@ -2105,6 +2196,7 @@ router.post('/newstyle', verifyJWT, async (req: Request, res: Response) => {
       creator: name,
     };
     await writeRows(dsKey, [rec, ...rows], owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] newstyle create error:', err.message);
@@ -2296,6 +2388,7 @@ router.post('/schedule', verifyJWT, async (req: Request, res: Response) => {
       person: order.person || '', status: 'pending', createTime: new Date().toLocaleString('zh-CN'),
     };
     await writeRows(scKey, [rec, ...scRows], owner);
+    notifyWebReload([scKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] schedule create error:', err.message);
@@ -2330,6 +2423,7 @@ router.put('/schedule/:key', verifyJWT, async (req: Request, res: Response) => {
     rec.startDate = date; rec.endDate = date; rec.line = line; rec.shift = shift; rec.planQty = qty;
     const next = rows.map((r: any, i: number) => (i === idx ? rec : r));
     await writeRows(scKey, next, owner);
+    notifyWebReload([scKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] schedule update error:', err.message);
@@ -2549,6 +2643,7 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
         billLog: appendLog(billRows[bIdx].billLog, supDiff),
       };
       await writeRows(billKey, billRows, owner);
+      notifyWebReload([billKey], owner);
     }
     // 2) 采方账单回写（matchedBillKey 优先、单号唯一回退）
     const regUsers = await readRows('registeredUsers');
@@ -2596,6 +2691,8 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
         if (!['按供方入账', '不相符'].includes(cur)) update.reconcileResult = '已对账';
         bills[pIdx] = { ...bills[pIdx], ...update };
         await writeRows(pbKey, bills, purOwner);
+        // 采购账单属对方租户，通知须发给 purOwner 而非当前操作者
+        notifyWebReload([pbKey], purOwner);
       }
     }
     // 3) 完成墓碑落双方对账库（delisted+supResult+confirmedAt，对方端经同步/自愈收敛）
@@ -2608,12 +2705,14 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
     };
     rows[idx] = tomb;
     await writeRows(dbKey, rows, owner);
+    notifyWebReload([dbKey], owner);
     if (purOwner) {
       const pDb = `recon_db_purchaser_${purOwner}`;
       const pRows = await readRows(pDb);
       const pi = pRows.findIndex((x: any) => String(x.key || '') === String(tomb.key || ''));
       if (pi >= 0) pRows[pi] = { ...pRows[pi], ...tomb }; else pRows.unshift(tomb);
       await writeRows(pDb, pRows, purOwner);
+      notifyWebReload([pDb], purOwner);
     }
     res.json({ code: 200, data: { saved: true } });
   } catch (err: any) {
@@ -2743,6 +2842,7 @@ router.post('/attendance', verifyJWT, async (req: Request, res: Response) => {
     rec.status = attendanceStatusOf(rec.clockIn, rec.clockOut, shift);
     rec.source = 'wechat';
     await writeRows(dsKey, rows, owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: toMiniAttendance(rec) } });
   } catch (err: any) {
     console.error('[wx] attendance post error:', err.message);
@@ -2797,6 +2897,7 @@ router.post('/leaves', verifyJWT, async (req: Request, res: Response) => {
       createdAt: new Date().toISOString(),
     };
     await writeRows(dsKey, [rec, ...rows], owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] leave create error:', err.message);
@@ -2826,6 +2927,7 @@ router.post('/leaves/:key/audit', verifyJWT, async (req: Request, res: Response)
     // 与 Web LeavePage 同一字段名 rejectReason：拒绝写原因，通过则清空旧值避免脏数据
     rec.rejectReason = approved ? '' : rejectReason;
     await writeRows(dsKey, rows, owner);
+    notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
     console.error('[wx] leave audit error:', err.message);
@@ -3202,6 +3304,8 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
       if (nextPushed !== pushedOrders) await writeRows('purchaser_pushed_orders', nextPushed, owner);
       if (nextTrades !== tradeOrders) await writeRows('market_trade_orders', nextTrades, owner);
     }
+    // 全局镜像键（无 owner 后缀）也要通知：网页端靠 meta 版本判断是否重拉，漏了会等 60 秒轮询
+    notifyWebReload([omKey, soKey, prodKey, stockLogKey, 'purchaser_pushed_orders', 'market_trade_orders'], owner);
     res.json({ code: 200, data: { shipped: true, docNo, splitChildId: childId || '', needSplit } });
   } catch (err: any) {
     console.error('[wx] picking ship error:', err.message);

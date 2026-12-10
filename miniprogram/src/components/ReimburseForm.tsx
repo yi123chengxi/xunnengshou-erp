@@ -1,7 +1,9 @@
-import { useState } from 'react'
-import { View, Text, Input, Textarea, Button, Image } from '@tarojs/components'
+import { useEffect, useState } from 'react'
+import { View, Text, Input, Textarea, Button, Image, Picker } from '@tarojs/components'
 import Taro from '@tarojs/taro'
-import { createReimbursement } from '../services/api'
+import {
+  createReimbursement, getReceivingAccounts, createReceivingAccount, ReceivingAccount,
+} from '../services/api'
 
 // —— 行内样式常量（weapp 中类选择器会压过行内样式；.input/.textarea 类灰底无边框且字号大，全部去类改纯行内）——
 const FORM_ROW = { display: 'flex', alignItems: 'center', marginTop: 12 } as const
@@ -9,6 +11,11 @@ const FORM_ROW_TOP = { display: 'flex', alignItems: 'flex-start', marginTop: 12 
 const FORM_LBL = { flexShrink: 0, width: 84, fontSize: 15, color: '#1f2733', lineHeight: '40px' } as const
 const FIELD_INPUT = { flex: 1, minWidth: 0, height: 40, background: '#ffffff', border: '1px solid #c9d4e3', borderRadius: 0, padding: '0 12px', fontSize: 15, boxSizing: 'border-box' } as const
 const FIELD_TEXTAREA = { flex: 1, minWidth: 0, height: 88, background: '#ffffff', border: '1px solid #c9d4e3', borderRadius: 0, padding: '10px 12px', fontSize: 15, boxSizing: 'border-box' } as const
+const ACCOUNT_TYPES = ['支付宝', '银行账户', '收款码'] as const
+
+/** 与网页端 receivingAccountOptions 同一展示口径（不用 emoji，避免小程序字体差异） */
+const accountLabel = (a: ReceivingAccount) =>
+  `[${a.type}] ${a.name} ${a.account}${a.bankName ? ` (${a.bankName})` : ''}`
 
 // 报销申请表单（内嵌/独立页共用）：手机填单 + 微信相册/拍照传票据；字段名在左、描边输入框在右
 const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
@@ -18,6 +25,52 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
   const [description, setDescription] = useState('')
   const [receipts, setReceipts] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
+
+  // 收款账户：与网页端共用 receiving_accounts_<登录账号> 账户库
+  const [accounts, setAccounts] = useState<ReceivingAccount[]>([])
+  const [recvKey, setRecvKey] = useState('')
+  const [addOpen, setAddOpen] = useState(false)
+  const [addTypeIdx, setAddTypeIdx] = useState(0)
+  const [addName, setAddName] = useState('')
+  const [addAccount, setAddAccount] = useState('')
+  const [addBank, setAddBank] = useState('')
+  const [savingAccount, setSavingAccount] = useState(false)
+
+  const selected = accounts.find(a => a.key === recvKey)
+  const pickerRange = [...accounts.map(accountLabel), '＋ 新增收款账户']
+
+  useEffect(() => {
+    getReceivingAccounts()
+      .then(r => setAccounts(Array.isArray(r?.list) ? r.list : []))
+      .catch(() => { /* 账户库暂不可用，填写时仍可选新增 */ })
+  }, [])
+
+  const saveAccount = async () => {
+    if (!addName.trim() || !addAccount.trim()) {
+      Taro.showToast({ title: '请填写账户名称和账号', icon: 'none' })
+      return
+    }
+    if (savingAccount) return
+    setSavingAccount(true)
+    try {
+      const type = ACCOUNT_TYPES[addTypeIdx]
+      const res = await createReceivingAccount({
+        type,
+        name: addName.trim(),
+        account: addAccount.trim(),
+        bankName: type === '银行账户' ? addBank.trim() : undefined,
+      })
+      setAccounts(prev => [...prev, res.record])
+      setRecvKey(res.record.key)
+      setAddOpen(false)
+      setAddName(''); setAddAccount(''); setAddBank(''); setAddTypeIdx(0)
+      Taro.showToast({ title: '已新增并选中', icon: 'success' })
+    } catch (e: any) {
+      Taro.showToast({ title: e.message || '账户保存失败', icon: 'none' })
+    } finally {
+      setSavingAccount(false)
+    }
+  }
 
   const pickImages = async () => {
     try {
@@ -47,7 +100,18 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
     if (busy) return
     setBusy(true)
     try {
-      await createReimbursement({ title: title.trim(), category: category.trim(), amount: amt, description: description.trim(), receipts })
+      // 收款账户 key + 快照，与网页端 ReimbursementRecord 落库口径一致
+      await createReimbursement({
+        title: title.trim(), category: category.trim(), amount: amt,
+        description: description.trim(), receipts,
+        ...(selected ? {
+          receivingAccount: selected.key,
+          receivingAccountName: selected.name,
+          receivingAccountNo: selected.account,
+          receivingAccountType: selected.type,
+          receivingAccountBank: selected.bankName || '',
+        } : {}),
+      })
       Taro.showToast({ title: '已提交，等待审核', icon: 'success' })
       if (embedded) reset()
       else setTimeout(() => Taro.navigateBack(), 600)
@@ -72,6 +136,58 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
         <Text style={{ ...FORM_LBL }}>金额（元）</Text>
         <Input style={{ ...FIELD_INPUT }} type="digit" placeholder="请输入金额" placeholderStyle="color:#b0bcca" value={amount} onInput={e => setAmount(e.detail.value)} />
       </View>
+      <View style={{ ...FORM_ROW }}>
+        <Text style={{ ...FORM_LBL }}>收款账户</Text>
+        <Picker
+          mode="selector"
+          range={pickerRange}
+          onChange={e => {
+            const idx = Number(e.detail.value)
+            if (idx >= accounts.length) { setAddOpen(true); return }
+            setRecvKey(accounts[idx]?.key || '')
+          }}
+        >
+          <View style={{ ...FIELD_INPUT, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <Text style={{ color: selected ? '#1f2733' : '#b0bcca', fontSize: 15, overflow: 'hidden' }}>
+              {selected ? accountLabel(selected) : '请选择申请人收款账户'}
+            </Text>
+            <Text style={{ color: '#1677ff', fontSize: 15 }}>▾</Text>
+          </View>
+        </Picker>
+      </View>
+      {(!selected || addOpen) && (
+        <View style={{ marginTop: 8, padding: 12, border: '1px solid #d9e2ef', background: '#f7f9fc' }}>
+          <View style={{ ...FORM_ROW, marginTop: 0 }}>
+            <Text style={{ ...FORM_LBL }}>账户类型</Text>
+            <Picker mode="selector" range={ACCOUNT_TYPES.slice()} value={addTypeIdx} onChange={e => setAddTypeIdx(Number(e.detail.value))}>
+              <View style={{ ...FIELD_INPUT, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={{ fontSize: 15 }}>{ACCOUNT_TYPES[addTypeIdx]}</Text>
+                <Text style={{ color: '#1677ff', fontSize: 15 }}>▾</Text>
+              </View>
+            </Picker>
+          </View>
+          <View style={{ ...FORM_ROW }}>
+            <Text style={{ ...FORM_LBL }}>账户名称</Text>
+            <Input style={{ ...FIELD_INPUT }} placeholder="如：张三" placeholderStyle="color:#b0bcca" value={addName} onInput={e => setAddName(e.detail.value)} />
+          </View>
+          <View style={{ ...FORM_ROW }}>
+            <Text style={{ ...FORM_LBL }}>{addTypeIdx === 1 ? '银行账号' : '账号'}</Text>
+            <Input style={{ ...FIELD_INPUT }} placeholder={addTypeIdx === 2 ? '收款码编号/账号' : '请输入账号'} placeholderStyle="color:#b0bcca" value={addAccount} onInput={e => setAddAccount(e.detail.value)} />
+          </View>
+          {addTypeIdx === 1 && (
+            <View style={{ ...FORM_ROW }}>
+              <Text style={{ ...FORM_LBL }}>开户行</Text>
+              <Input style={{ ...FIELD_INPUT }} placeholder="选填" placeholderStyle="color:#b0bcca" value={addBank} onInput={e => setAddBank(e.detail.value)} />
+            </View>
+          )}
+          <View style={{ display: 'flex', marginTop: 12 }}>
+            <Button size="mini" loading={savingAccount} onClick={saveAccount}>保存并选择</Button>
+            {accounts.length > 0 && (
+              <Button size="mini" style={{ marginLeft: 12 }} onClick={() => setAddOpen(false)}>取消</Button>
+            )}
+          </View>
+        </View>
+      )}
       <View style={{ ...FORM_ROW_TOP }}>
         <Text style={{ ...FORM_LBL }}>费用说明</Text>
         <Textarea style={{ ...FIELD_TEXTAREA }} placeholder="选填" placeholderStyle="color:#b0bcca" value={description} onInput={e => setDescription(e.detail.value)} />

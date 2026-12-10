@@ -110,7 +110,35 @@ export const getApprovalDetail = (type: string, key: string) =>
 export const auditApproval = (type: string, key: string, body: { approved: boolean; comment?: string; mainCategory?: string }) =>
   request<{ saved: boolean; record: any }>(`/wx/approvals/${type}/${encodeURIComponent(key)}/audit`, { method: 'POST', data: body })
 
-export const createReimbursement = (body: { title: string; category: string; amount: number; description?: string; receipts?: string[] }) =>
+/** 收款账户（与网页 receiving_accounts_<登录账号> 同库，供报销申请选择） */
+export interface ReceivingAccount {
+  key: string
+  type: '支付宝' | '银行账户' | '收款码'
+  name: string
+  account: string
+  bankName?: string
+  image?: string
+}
+
+/** 报销单收款账户快照字段（与网页 ReimbursementRecord 同口径） */
+export interface ReimbursementAccountFields {
+  receivingAccount?: string
+  receivingAccountName?: string
+  receivingAccountNo?: string
+  receivingAccountType?: string
+  receivingAccountBank?: string
+}
+
+export const getReceivingAccounts = () =>
+  request<{ list: ReceivingAccount[] }>('/wx/receiving-accounts')
+
+export const createReceivingAccount = (body: {
+  type: ReceivingAccount['type']; name: string; account: string; bankName?: string; image?: string
+}) => request<{ saved: boolean; record: ReceivingAccount }>('/wx/receiving-accounts', { method: 'POST', data: body })
+
+export const createReimbursement = (body: {
+  title: string; category: string; amount: number; description?: string; receipts?: string[]
+} & ReimbursementAccountFields) =>
   request<{ saved: boolean; record: any }>('/wx/reimbursements', { method: 'POST', data: body })
 
 export const getInventory = (q: string) =>
@@ -383,7 +411,7 @@ export const shipPicking = (id: string, quantities: number[], images: string[] =
 
 export const createBookkeeping = (body: {
   bookDate: string; bookType: '收入' | '支出'; mainCategory: string;
-  subCategory?: string; amount: number; account?: string; remark?: string;
+  subCategory?: string; amount: number; account?: string; accountKey?: string; remark?: string;
 }) => request<{ saved: boolean; record: any }>('/wx/bookkeeping', { method: 'POST', data: body })
 
 /** 仓库统计手机录入：备货/配货/急采/奖惩（服务端按 Web 同口径派生工资） */
