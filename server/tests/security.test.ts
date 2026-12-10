@@ -218,6 +218,48 @@ test('仓库数据分析统计源按负责人设置限制为本人数据', async
   );
 });
 
+test('简易账簿轻量接口从记录级真表读取，列表不返回历史 Base64 图片', async () => {
+  const key = `daily_bookkeeping_${A}`;
+  const recordKey = 'daily-light-test-1';
+  const write = await POST('/api/records/sync', {
+    key,
+    operationId: 'daily-light-op-1',
+    upserts: [{
+      key: recordKey,
+      voucherNo: 'PZ-20261210-001',
+      bookDate: '2026-12-10',
+      bookType: '支出',
+      category: '管理费用-办公费用',
+      amount: 88,
+      counterparty: '轻量接口测试',
+      remark: 'test',
+      person: A,
+      image: PNG_1x1,
+      createdAt: '2026-12-10T10:00:00.000Z',
+    }],
+    deletes: [],
+  }, tokA);
+  assert.equal(write.status, 200, JSON.stringify(write.json));
+
+  const list = await GET('/api/records/daily-bookkeeping/list', tokA);
+  assert.equal(list.status, 200);
+  const row = list.json.data.list.find((item: any) => item.key === recordKey);
+  assert.ok(row, '轻量列表应包含记录级真表中的凭证');
+  assert.equal(row.image, '', '列表不得传输历史 Base64 图片');
+  assert.equal(row.hasImage, true);
+  assert.equal(row.imagePendingMigration, true);
+
+  const detail = await GET(
+    `/api/records/daily-bookkeeping/record?key=${encodeURIComponent(recordKey)}`,
+    tokA,
+  );
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.data.record.image, PNG_1x1, '单条详情才返回完整图片');
+
+  const anonymous = await GET('/api/records/daily-bookkeeping/list');
+  assert.equal(anonymous.status, 401);
+});
+
 test('cooperation integrity blocks one-sided mirrors and repairs unverified active relationships', async () => {
   await refreshTenantIdentities();
   const blocked = await upsertRelationshipFromSupplier(G, {

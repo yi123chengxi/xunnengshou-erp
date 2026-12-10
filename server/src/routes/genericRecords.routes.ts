@@ -18,6 +18,7 @@ import {
 } from '../services/generic-sync';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { touchMetaCache } from './sync.routes';
+import { getGenericRecord, listGenericRecords } from '../database/generic-record-store';
 
 const router = Router();
 router.use(verifyJWT);
@@ -135,6 +136,103 @@ router.post('/sync', async (req: Request, res: Response) => {
       code: status,
       message: status === 500 ? '记录写入失败' : err.message,
     });
+  }
+});
+
+const dailyBookkeepingKey = (owner: string) => `daily_bookkeeping_${owner}`;
+
+function parseDailyRows(rows: Array<{ record_json: string; updated_at: number }>): any[] {
+  const out: any[] = [];
+  rows.forEach(row => {
+    try {
+      const record = JSON.parse(row.record_json || 'null');
+      if (!record || typeof record !== 'object' || Array.isArray(record)) return;
+      out.push({ ...record, _rowVersion: Number(row.updated_at) || 0 });
+    } catch { /* 跳过损坏行 */ }
+  });
+  return out;
+}
+
+function dailyLightRecord(record: any, includeImage: boolean): any {
+  const image = String(record?.image || '');
+  const hasImage = !!image;
+  const imagePendingMigration = /^data:image\//i.test(image);
+  return {
+    ...record,
+    image: includeImage ? image : (imagePendingMigration ? '' : image),
+    hasImage,
+    imagePendingMigration,
+  };
+}
+
+/** 日常记账轻量列表：从记录级真表读取，默认不传输历史 Base64 图片。 */
+router.get('/daily-bookkeeping/list', async (req: Request, res: Response) => {
+  try {
+    const user = userOf(req);
+    const callerRoot = await resolveCompanyRoot(user.username).catch(() => user.owner || user.username);
+    const tokenRoot = await resolveCompanyRoot(user.owner || user.username).catch(() => user.owner || user.username);
+    const owner = tokenRoot || callerRoot;
+    const key = dailyBookkeepingKey(owner);
+    // 触发一次旧 JSON 兼容迁移；迁移完成后只读取记录级真表。
+    await genericRecordSnapshot(key, { limit: 1, offset: 0 });
+    const rows = await listGenericRecords(key, owner, { limit: 20000, offset: 0 });
+    const list = parseDailyRows(rows).map(record => dailyLightRecord(record, false));
+    res.json({
+      code: 200,
+      data: {
+        list,
+        total: list.length,
+        updatedAt: rows.reduce((max, row) => Math.max(max, Number(row.updated_at) || 0), 0),
+      },
+    });
+  } catch (err: any) {
+    console.error('[records] daily-bookkeeping/list error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '日常记账读取失败' });
+  }
+});
+
+/** 单条完整凭证：仅编辑、查看凭证或按需查看图片时调用。 */
+router.get('/daily-bookkeeping/record', async (req: Request, res: Response) => {
+  try {
+    const user = userOf(req);
+    const owner = await resolveCompanyRoot(user.owner || user.username).catch(() => user.owner || user.username);
+    const recordKey = String(req.query.key || '').trim();
+    if (!owner || !recordKey) {
+      res.status(400).json({ code: 400, message: '缺少凭证编号' });
+      return;
+    }
+    const row = await getGenericRecord(dailyBookkeepingKey(owner), owner, recordKey);
+    if (!row || row.deleted) {
+      res.status(404).json({ code: 404, message: '凭证不存在' });
+      return;
+    }
+    let record: any = null;
+    try { record = JSON.parse(row.record_json); } catch { record = null; }
+    if (!record || typeof record !== 'object') {
+      res.status(500).json({ code: 500, message: '凭证数据损坏' });
+      return;
+    }
+    res.json({ code: 200, data: { record: { ...record, _rowVersion: Number(row.updated_at) || 0 } } });
+  } catch (err: any) {
+    console.error('[records] daily-bookkeeping/record error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '凭证读取失败' });
+  }
+});
+
+/** 后台图片迁移专用批次：最多返回指定数量的历史 Base64 凭证。 */
+router.get('/daily-bookkeeping/pending-images', async (req: Request, res: Response) => {
+  try {
+    const user = userOf(req);
+    const owner = await resolveCompanyRoot(user.owner || user.username).catch(() => user.owner || user.username);
+    const limit = Math.max(1, Math.min(20, Number(req.query.limit) || 5));
+    const rows = await listGenericRecords(dailyBookkeepingKey(owner), owner, { limit: 20000, offset: 0 });
+    const pending = parseDailyRows(rows)
+      .filter(record => /^data:image\//i.test(String(record?.image || '')))
+      .slice(0, limit);
+    res.json({ code: 200, data: { list: pending } });
+  } catch (err: any) {
+    console.error('[records] daily-bookkeeping/pending-images error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '待迁移图片读取失败' });
   }
 });
 

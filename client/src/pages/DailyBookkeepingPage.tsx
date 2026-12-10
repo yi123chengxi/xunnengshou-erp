@@ -4,7 +4,7 @@ import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, DatePicker,
   Row, Col, Select, Tag, Empty, Image, Popconfirm,
 } from 'antd';
-import { reloadAfterPull, declareShrink } from '../utils/serverSync';
+import { declareShrink } from '../utils/serverSync';
 import {
   PlusOutlined, DeleteOutlined, EditOutlined, DownloadOutlined, SearchOutlined,
   AccountBookOutlined, ArrowUpOutlined, ArrowDownOutlined, WalletOutlined,
@@ -24,6 +24,13 @@ import {
 } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
+import { syncGenericRecordChanges } from '../utils/genericRecordApi';
+import { attachImageToRecord } from '../utils/imageSpace';
+import {
+  fetchDailyBookkeepingLight, fetchDailyBookkeepingRecord,
+  migrateLegacyDailyBookkeepingImages, readDailyBookkeepingViewCache,
+  writeDailyBookkeepingViewCache, mergeDailyBookkeepingMirror,
+} from '../utils/dailyBookkeepingApi';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -97,7 +104,10 @@ interface BookRecord {
   recvAccountKey?: string; // 收款银行账户唯一键
   recvBank?: string;     // 收款银行（开户银行）
   payBank?: string;      // 付款银行（开户银行）
-  image?: string;        // 图片（base64）
+  image?: string;        // 图片 URL（历史记录可能仍为 base64）
+  hasImage?: boolean;
+  imagePendingMigration?: boolean;
+  _rowVersion?: number;
   isPersonalAdvance?: boolean;  // 本人垫付
   isReturn?: boolean;           // 收入退货（金额记负数）
   advanceRecvAccount?: string;  // 垫付收款账户
@@ -147,7 +157,14 @@ const getDisplayName = (): string => {
 const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const [records, setRecords] = useState<BookRecord[]>([]);
+  const dataOwner = getDataOwner();
+  const storageKey = `daily_bookkeeping_${dataOwner}`;
+  const [records, setRecords] = useState<BookRecord[]>(
+    () => readDailyBookkeepingViewCache(dataOwner) as BookRecord[],
+  );
+  const [recordsLoading, setRecordsLoading] = useState(() =>
+    readDailyBookkeepingViewCache(dataOwner).length === 0);
+  const imageMigrationStartedRef = useRef(false);
   const [bookPageSize, setBookPageSize] = useState(15);  // 每页显示条数（受控，showSizeChanger 切换生效）
   const [dkBodyHeight, setDkBodyHeight] = useState<number | undefined>(undefined);
   // 表体高度 = 表体顶边到窗口底边剩余空间（预留分页行），min=max 使横向滚动条始终固定在窗口最下方
@@ -270,10 +287,25 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     input.click();
   }, []);
 
-  const storageKey = `daily_bookkeeping_${getDataOwner()}`;
-
-  const load = useCallback(() => {
-    try { setRecords(JSON.parse(localStorage.getItem(`daily_bookkeeping_${getDataOwner()}`) || '[]')); } catch { setRecords([]); }
+  const load = useCallback(async () => {
+    try {
+      const remote = await fetchDailyBookkeepingLight(dataOwner);
+      setRecords(remote.list as BookRecord[]);
+      writeDailyBookkeepingViewCache(dataOwner, remote.list);
+    } catch {
+      // 服务端不可用时才回退本地旧 JSON；历史 Base64 图片在列表中不参与传输和渲染。
+      try {
+        const local = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        const fallback = (Array.isArray(local) ? local : []).map((record: any) => {
+          const rawImage = String(record?.image || '');
+          const pending = /^data:image\//i.test(rawImage);
+          return { ...record, image: pending ? '' : rawImage, hasImage: !!rawImage, imagePendingMigration: pending };
+        });
+        setRecords(fallback);
+      } catch { setRecords([]); }
+    } finally {
+      setRecordsLoading(false);
+    }
     try {
       const rawCats = JSON.parse(localStorage.getItem(`daily_book_categories_${getDataOwner()}`) || '[]');
       // 清理历史遗留的单独“退货”子分类（已被“销售退货”预设取代）
@@ -292,8 +324,22 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       const names = Array.isArray(groupsData) ? groupsData.map((g: any) => typeof g === 'string' ? g : g.name).filter(Boolean) : [];
       setDepartmentOptions(names);
     } catch { setDepartmentOptions([]); }
-  }, []);
+  }, [dataOwner, storageKey]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (imageMigrationStartedRef.current || recordsLoading || !records.some(r => r.imagePendingMigration)) return;
+    imageMigrationStartedRef.current = true;
+    const timer = setTimeout(() => {
+      void migrateLegacyDailyBookkeepingImages(dataOwner, 8).then(result => {
+        if (result.migrated > 0) {
+          message.info(`已将 ${result.migrated} 张历史账簿附件迁移到图片空间`);
+          imageMigrationStartedRef.current = false;
+          void load();
+        }
+      }).catch(() => { /* 下次打开页面继续迁移 */ });
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [dataOwner, records, recordsLoading, load]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧流水整表回写，抹掉别端刚新增的记账
   useEffect(() => {
     const onSync = () => load();
@@ -308,10 +354,41 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     };
   }, [load]);
 
-  const save = useCallback((list: BookRecord[]) => {
+  const save = useCallback(async (list: BookRecord[]): Promise<boolean> => {
+    const cleanRecord = (record: BookRecord) => {
+      const { hasImage, imagePendingMigration, _rowVersion, ...data } = record as any;
+      return data as BookRecord;
+    };
+    const previousByKey = new Map(records.map(record => [record.key, record]));
+    const nextKeys = new Set(list.map(record => record.key));
+    const upserts = list
+      .filter(record => {
+        const previous = previousByKey.get(record.key);
+        return !previous || JSON.stringify(cleanRecord(previous)) !== JSON.stringify(cleanRecord(record));
+      })
+      .map(cleanRecord);
+    const deletes = records.filter(record => !nextKeys.has(record.key)).map(record => record.key);
+    const rowVersions = Object.fromEntries(
+      upserts
+        .map(record => [record.key, Number(previousByKey.get(record.key)?._rowVersion) || 0])
+        .filter(([key]) => !!key),
+    ) as Record<string, number>;
+
     setRecords(list);
-    safeSetItem(`daily_bookkeeping_${getDataOwner()}`, JSON.stringify(list));
-  }, []);
+    writeDailyBookkeepingViewCache(dataOwner, list);
+    if (upserts.length === 0 && deletes.length === 0) return true;
+
+    const result = await syncGenericRecordChanges(storageKey, { upserts, deletes, rowVersions });
+    if (!result.ok) {
+      const reason = result.rejected?.[0]?.reason || '服务器未确认本次修改';
+      message.error(`记账保存失败：${reason}，已重新读取服务器最新数据`);
+      await load();
+      return false;
+    }
+    mergeDailyBookkeepingMirror(dataOwner, upserts, deletes);
+    await load();
+    return true;
+  }, [records, storageKey, dataOwner, load]);
 
   // 解析分类存储值：兼容“主分类-子分类”和旧版扁平名称
   const parseCategory = (stored: string): { main: string; sub: string } => {
@@ -731,13 +808,22 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
 
   // 作废记录：同步作废银行账户中对应明细
   const handleVoid = async (r: BookRecord) => {
-    const bankResult = await voidBookBankTransactions(r);
+    let fullRecord = r;
+    if (r.hasImage && !r.image) {
+      try {
+        fullRecord = await fetchDailyBookkeepingRecord(r.key) as BookRecord;
+      } catch {
+        message.error('凭证附件加载失败，作废操作已取消，请刷新后重试');
+        return;
+      }
+    }
+    const bankResult = await voidBookBankTransactions(fullRecord);
     if (!bankResult.ok) {
       message.error(`作废失败：银行明细尚未确认撤销${bankResult.reason ? `（${bankResult.reason}）` : ''}`);
       return;
     }
-    const updated = records.map(rec => rec.key === r.key ? { ...rec, isVoided: true } : rec);
-    save(updated);
+    const updated = records.map(rec => rec.key === r.key ? { ...fullRecord, isVoided: true } : rec);
+    if (!(await save(updated))) return;
     if (bankResult.missed > 0) {
       message.warning(`凭证 ${r.voucherNo || r.key} 已作废，但未在银行账户中找到对应明细，请核对该账户流水`);
     } else {
@@ -811,7 +897,13 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     loadBankAccounts();
     setModalVisible(true);
   };
-  const openEdit = (r: BookRecord) => {
+  const openEdit = async (r: BookRecord) => {
+    try {
+      r = await fetchDailyBookkeepingRecord(r.key) as BookRecord;
+    } catch {
+      message.error('凭证详情加载失败，请刷新后重试');
+      return;
+    }
     setEditRecord(r);
     setFormCreatedAt(r.createdAt || '');
     setFormDate(r.bookDate ? dayjs(r.bookDate) : dayjs());
@@ -963,9 +1055,30 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     const reversalPayKey = isReversal && reversalOriginal?.bookType === '收入'
       ? resolveBankFormKey(reversalOriginal.recvAccountKey, reversalOriginal.recvAccount, reversalOriginal.recvBank)
       : '';
+    const recordKey = editRecord?.key || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const voucherNo = editRecord?.voucherNo || generateVoucherNo(records, formDate.format('YYYY-MM-DD'));
+    let savedImage = formImage || '';
+    if (/^data:image\//i.test(savedImage)) {
+      try {
+        const attached = await attachImageToRecord(savedImage, {
+          module: 'finance',
+          moduleLabel: '日常记账',
+          childKey: 'daily-bookkeeping',
+          childLabel: '日常记账',
+          recordKey,
+          recordName: voucherNo,
+          field: 'image',
+          public: false,
+        });
+        savedImage = attached.url;
+      } catch {
+        message.error('附件上传图片空间失败，请重试');
+        return;
+      }
+    }
     const rec: BookRecord = {
-      key: editRecord?.key || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      voucherNo: editRecord?.voucherNo || generateVoucherNo(records, formDate.format('YYYY-MM-DD')),
+      key: recordKey,
+      voucherNo,
       bookDate: formDate.format('YYYY-MM-DD'),
       bookType: (isTransfer ? '支出' : isReversal ? (reversalOriginal?.bookType === '支出' ? '收入' : '支出') : formType) as '收入' | '支出',
       category: formCategory,
@@ -979,7 +1092,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       recvAccountKey: actualNeedRecv ? formRecvAccount : reversalRecvKey,
       recvBank: actualNeedRecv ? (selectedRecvBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '支出' ? (reversalOriginal.payBank || '') : ''),
       payBank: actualNeedPay ? (selectedPayBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '收入' ? (reversalOriginal.recvBank || '') : ''),
-      image: formImage || '',
+      image: savedImage,
+      hasImage: !!savedImage,
       isPersonalAdvance: formIsAdvance,
       isReturn: isIncomeReturn,
       advanceRecvAccount: formIsAdvance ? formAdvanceRecv : '',
@@ -1068,7 +1182,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         return;
       }
     }
-    save(editRecord ? records.map(r => r.key === rec.key ? rec : r) : [rec, ...records]);
+    const saved = await save(editRecord ? records.map(r => r.key === rec.key ? rec : r) : [rec, ...records]);
+    if (!saved) return;
     setModalVisible(false);
     if (formIsAdvance && !editRecord) {
       message.success('已新增记账，并自动生成报销申请单');
@@ -1097,6 +1212,16 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     a.click();
     URL.revokeObjectURL(a.href);
     message.success('已导出');
+  };
+
+  const openVoucherDetail = async (record: BookRecord) => {
+    try {
+      const full = await fetchDailyBookkeepingRecord(record.key) as BookRecord;
+      setVoucherDetailRecord(full);
+      setVoucherDetailVisible(true);
+    } catch {
+      message.error('凭证详情加载失败，请刷新后重试');
+    }
   };
 
   const { wrapColumns } = useResizableColumns('colWidths_dailyBookkeeping');
@@ -1157,8 +1282,12 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     { title: '收款银行', dataIndex: 'recvBank', key: 'recvBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.recvAccountKey || '', r.recvAccount || '', v) },
     { title: '付款银行', dataIndex: 'payBank', key: 'payBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.payAccountKey || '', r.payAccount || '', v) },
     { title: '记账说明', dataIndex: 'remark', key: 'remark', width: 220, render: (v: string) => v || '—' },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (
-      v ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} /> : <span style={{ color: '#ccc' }}>—</span>
+    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string, r: BookRecord) => (
+      v
+        ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
+        : r.hasImage
+          ? <Button size="small" type="link" onClick={() => { void openVoucherDetail(r); }}>查看</Button>
+          : <span style={{ color: '#ccc' }}>—</span>
     ) },
     { title: '记账人', dataIndex: 'person', key: 'person', width: 90, align: 'center', render: (v: string) => v || '—' },
     { title: '操作', key: 'action', width: 180, align: 'center', render: (_v: any, r: BookRecord) => {
@@ -1170,7 +1299,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       return (
         <Space size={2} wrap>
           {r.voucherNo && (
-            <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => { setVoucherDetailRecord(r); setVoucherDetailVisible(true); }}>查看凭证</Button>
+            <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => { void openVoucherDetail(r); }}>查看凭证</Button>
           )}
           {!reimb && !monthClosed && (
             <Popconfirm title="确定作废该凭证？作废后不可恢复" onConfirm={() => handleVoid(r)}>
@@ -1257,7 +1386,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <Input placeholder="记账说明" allowClear style={{ width: 130 }} value={sRemark}
             onChange={e => setSRemark(e.target.value)} />
           <Button type="primary" icon={<SearchOutlined />} onClick={() => {
-            reloadAfterPull(load); // 查询时先本地重载再拉服务端，跨端新增记账立即可见
+            void load(); // 查询直接从记录级真表重新加载
             setSearchApplied(searchInput);
             setTypeApplied(typeInput);
             setRangeApplied(rangeInput && rangeInput[0] && rangeInput[1] ? [rangeInput[0].format('YYYY-MM-DD'), rangeInput[1].format('YYYY-MM-DD')] : null);
@@ -1290,6 +1419,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           rowKey="key"
           dataSource={filtered}
           columns={columns}
+          loading={recordsLoading}
           scroll={{ x: 1910, y: dkBodyHeight || 'calc(100vh - 360px)' }}
           rowClassName={(r: BookRecord) => r.isVoided ? 'voided-row' : ''}
           pagination={{ pageSize: bookPageSize, showSizeChanger: true, onShowSizeChange: (_c, size) => setBookPageSize(size), showTotal: t => `共 ${t} 条` }}
