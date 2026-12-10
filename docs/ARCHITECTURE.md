@@ -22,7 +22,7 @@
 商品清单、销售订单和客户账单现使用三张记录级权威表：
 
 - `product_records`：替代 `pageData_basic-data_product-list_<owner>`；
-- `sales_order_records`：替代 `pageData_sales-order-manage_<owner>`；
+- `sales_order_records`：替代 `pageData_sales_order-manage_<owner>`（与订单管理页 `dataStorageKey` 逐字一致；曾误写为 `pageData_sales-order-manage_`，使整键写入未被冻结、推送订单落进无人读取的旁桶）；
 - `bill_records`：替代 `pageData_customer_bill-detail_<owner>`。
 
 读写统一走 `/api/bizdata/{products|orders|bills}/snapshot|batch`。快照支持分页和 `since` 增量游标：首次进入页面拉全量并水合本机，游标保存在本机；之后刷新或重新打开也只拉新增、修改和删除。批量写入按 `owner + rec_key` 幂等，删除使用墓碑行，旧请求不能复活已删除记录。页面暂时继续读取本地兼容镜像，`Storage.setItem` 钩子把整表保存转换为“只上传变化行”，因此无需重写 `ModuleChildPage.tsx` 即可上线。旧三键已从全局同步白名单移除，并由服务端冻结整键写入；旧读接口只返回记录表的最新聚合结果，供尚未刷新的旧客户端过渡。

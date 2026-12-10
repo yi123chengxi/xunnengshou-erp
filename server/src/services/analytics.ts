@@ -3,9 +3,12 @@ import { listCustomerPaySummary, listCustomerProfiles } from '../database/custom
 import { readBusinessRecordsForLegacyKey } from './business-records';
 import { isGenericRecordKey, readGenericRecordsAsLegacy } from './generic-sync';
 
+// 这里的键只是记录级真表的别名（readLegacyRows 按前缀反查 kind 后读权威记录表），
+// 必须与 business-records 的 LEGACY_PREFIX 逐字一致；订单一度写成 sales-order-manage_，
+// 纠正后不同步会令供应商仪表盘的订单统计回到空值。
 export const ANALYTICS_SOURCE_PREFIXES = {
   products: 'pageData_basic-data_product-list_',
-  orders: 'pageData_sales-order-manage_',
+  orders: 'pageData_sales_order-manage_',
   customerBills: 'pageData_customer_bill-detail_',
   supplierPayments: 'supplier_payments_',
   receipts: 'customerReceipts_',

@@ -130,7 +130,9 @@ const EXCLUDE_PREFIXES = ['prodImg_', 'thumb_', 'payShot_', 'mold_img_',
   'ws_orderLabel_',
   // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表；旧整键只作首次迁移来源。
   // 采购账单同步迁 /api/bizdata/purchases/*：供应商不再整桶回推对方账单，只上传自己新增/改动的行。
-  'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
+  // 订单键是页面真实键 pageData_sales_order-manage_（不是 sales-order-manage_），否则页面写入
+  // 不会走行级差分而会整桶上传，而读取又已被服务端记录表接管，表现为两端数据对不上。
+  'pageData_basic-data_product-list_', 'pageData_sales_order-manage_', 'pageData_customer_bill-detail_',
   'purchaser_bills_',
   // 新款进度四个数据键已迁服务端权威真表 /api/newstyle/*（行级存储），
   // 退出全局键同步；本地 localStorage 同名键仅作统计页同步读的镜像缓存

@@ -2,7 +2,7 @@ type Api = typeof import('../businessRecordApi');
 
 const OWNER = 'bizowner1';
 const PRODUCT_KEY = `pageData_basic-data_product-list_${OWNER}`;
-const ORDER_KEY = `pageData_sales-order-manage_${OWNER}`;
+const ORDER_KEY = `pageData_sales_order-manage_${OWNER}`;
 const BILL_KEY = `pageData_customer_bill-detail_${OWNER}`;
 const PURCHASE_KEY = `purchaser_bills_${OWNER}`;
 
@@ -450,7 +450,7 @@ describe('businessRecordApi 记录级同步', () => {
 
   it('跨租户推单没有对方读权限时，以空基线提交且只发送带本人凭证的订单', async () => {
     const otherOwner = 'othersupplier';
-    const key = `pageData_sales-order-manage_${otherOwner}`;
+    const key = `pageData_sales_order-manage_${otherOwner}`;
     forbiddenKinds.add('orders');
     const rows = [
       { key: 'mine', purchaserUsername: OWNER, pushRef: `mine@${OWNER}`, orderNo: 'SO-MINE' },

@@ -18,9 +18,11 @@ import {
 } from '../database/business-record-store';
 import { filterLedgerRows } from './deleteLedger';
 
+// 前缀即页面侧的兼容镜键，必须与 ModuleChildPage 的 dataStorageKey 完全一致：
+// 订单是 pageData_sales_order-manage_（sales 后是下划线），不是 pageData_sales-order-manage_。
 const LEGACY_PREFIX: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
-  orders: 'pageData_sales-order-manage_',
+  orders: 'pageData_sales_order-manage_',
   bills: 'pageData_customer_bill-detail_',
   purchases: 'purchaser_bills_',
 };
@@ -90,7 +92,9 @@ export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Ar
 }
 
 async function runMigration(kind: BusinessRecordKind, owner: string): Promise<void> {
-  const marker = `sys_biz_records_migrated_v1_${kind}_${owner}`;
+  // 订单旧键拼写纠正后必须重跑一次迁移：旧键时代写入时已经打过 v1 标记（当时读的是空旁桶），
+  // 沿用 v1 会让迁移继续被跳过，页面切到记录表后存量订单会全部“消失”。
+  const marker = `sys_biz_records_migrated_${kind === 'orders' ? 'v2' : 'v1'}_${kind}_${owner}`;
   try {
     if (await store.getDataset(marker)) return;
     const legacyKey = `${LEGACY_PREFIX[kind]}${owner}`;

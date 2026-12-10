@@ -152,7 +152,9 @@ const FROZEN_SYNC_WRITE_PREFIXES = [
   // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表，旧整 JSON 写入永久封禁。
   // 采购账单（采购商平台-供应商-采购账单）同样迁 /api/bizdata/purchases/*：供应商跨租户追加
   // 改走带 supplierUsername 凭证的行级写入，不再整桶回推。
-  'pageData_basic-data_product-list_', 'pageData_sales-order-manage_', 'pageData_customer_bill-detail_',
+  // 订单前缀必须是页面真实键 pageData_sales_order-manage_（曾误写为 sales-order-manage_，
+  // 导致整桶写未被冻结、记录级通道又写进没人读的旁桶）。
+  'pageData_basic-data_product-list_', 'pageData_sales_order-manage_', 'pageData_customer_bill-detail_',
   'purchaser_bills_',
 ];
 // 跨租户写握手门禁：这些财务协作键的合法跨租户写必伴随合作关系（供应商推账单给采购商、

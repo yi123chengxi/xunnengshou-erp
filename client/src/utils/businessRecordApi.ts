@@ -24,9 +24,12 @@ export interface BusinessRecordSnapshot {
   sortOrders: Record<string, number>;
 }
 
+// 这里的前缀必须等于页面真正的 dataStorageKey（ModuleChildPage 按 `pageData_${moduleKey}_${childKey}_${owner}`
+// 拼键，销售管理-订单管理即 pageData_sales_order-manage_）。曾误写成 pageData_sales-order-manage_，
+// 记录级真表因此落进一个没人读的旁桶：推送方显示成功、供应商页面永远看不到这张单。
 const LEGACY_PREFIX: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
-  orders: 'pageData_sales-order-manage_',
+  orders: 'pageData_sales_order-manage_',
   bills: 'pageData_customer_bill-detail_',
   purchases: 'purchaser_bills_',
 };

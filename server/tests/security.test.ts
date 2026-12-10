@@ -1084,7 +1084,9 @@ test('21a. MySQL 记录级分页不使用 LIMIT/OFFSET 占位符', () => {
 });
 
 test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', async () => {
-  const orderKey = `pageData_sales-order-manage_${B}`;
+  // 必须用页面真实键 pageData_sales_order-manage_（订单管理页的 dataStorageKey）：
+  // 曾经这里写成 pageData_sales-order-manage_，记录级通道落进旁桶，推送方提示成功而供应商页面永远看不到。
+  const orderKey = `pageData_sales_order-manage_${B}`;
   const order = {
     key: 'order-from-a',
     id: 'order-from-a',
@@ -1162,7 +1164,20 @@ test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', asy
   assert.equal(billPush.status, 200, '已合作方应能写带自身凭证的账单记录');
 
   const oldOrderKeyRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokB);
-  assert.ok(oldOrderKeyRead.status === 404 || oldOrderKeyRead.status === 200, '旧读接口保留用于迁移/回滚');
+  assert.equal(oldOrderKeyRead.status, 200, '供应商应能按页面真实键读到自己的订单桶');
+  assert.ok(
+    String(oldOrderKeyRead.json?.json || '').includes('order-from-a'),
+    '采购商推送的订单必须落在订单管理页读取的那个键上（记录级真表与页面键同名）',
+  );
+  // 整桶写已冻结：旧客户端的全量副本不得覆盖记录级真表
+  const wholeBucketWrite = await putDataset(orderKey, [{ key: 'intruder-order', id: 'intruder-order' }], tokB);
+  assert.equal(wholeBucketWrite.status, 200);
+  assert.equal(
+    wholeBucketWrite.json?.ignored, 'migrated-to-authoritative-api',
+    '订单旧整桶写入必须被冻结',
+  );
+  const afterWholeWrite = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokB);
+  assert.ok(!String(afterWholeWrite.json?.json || '').includes('intruder-order'), '被冻结的整桶写不得落库');
   const unrelatedRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(orderKey)}`, tokC);
   assert.equal(unrelatedRead.status, 403, '旧读接口也必须阻止无合作关系的跨租户订单读取');
 });

@@ -31,7 +31,7 @@ const actorOf = (req: Request): string => String((req as any).user?.username || 
 const roleOf = (req: Request): string => String((req as any).user?.role || '');
 const LEGACY_KEYS: Record<BusinessRecordKind, string> = {
   products: 'pageData_basic-data_product-list_',
-  orders: 'pageData_sales-order-manage_',
+  orders: 'pageData_sales_order-manage_',
   bills: 'pageData_customer_bill-detail_',
   purchases: 'purchaser_bills_',
 };
