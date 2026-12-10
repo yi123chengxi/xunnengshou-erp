@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Card, Table, Tag, Typography, Empty, Input, Button, Modal, Descriptions, Image, InputNumber, Select, Space, message, Radio, Upload, Tooltip } from 'antd';
+import { Card, Table, Tag, Typography, Empty, Input, Button, Modal, Descriptions, Image, InputNumber, Select, Space, message, Radio, Upload, Tooltip, Row, Col, Spin } from 'antd';
 import { SearchOutlined, ReloadOutlined, EyeOutlined, PlusOutlined, SendOutlined, DeleteOutlined, UploadOutlined, FileTextOutlined, SettingOutlined, RollbackOutlined, EditOutlined, DollarOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { isInstallmentOrder, depositAmountOf, sumPayRecords, mergePayRecords, payProgressText, postInstallmentEffects, postShipCostEntry, installmentStatusOf } from '../utils/receiptWrite';
 import type { PayRecord } from '../utils/receiptWrite';
-import { saveDataset } from '../utils/dataStore';
+import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull } from '../utils/serverSync';
 import { fetchCustomerShared, peekCustomerShared } from '../utils/customerApi';
-import { loadSupplierProducts, loadSupplierFinishedProducts } from '../utils/supplierProducts';
+import { loadSupplierProducts, loadSupplierFinishedProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
+import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo } from '../utils/cooperationCred';
 import { QtyTemplateManagerModal, QtyFillConfirmModal, loadQtyTemplates, saveQtyTemplates, QtyTemplate } from '../components/QtyTemplateModals';
 import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModal';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
@@ -22,6 +23,20 @@ const loadJson = (k: string, d: any = []) => {
   try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? d : v; } catch { return d; }
 };
 const safeSetItem = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+
+// 商品列表行稳定键：勾选状态必须绑定到商品本身（编码/主键），
+// 不能用数组下标——切换数据源、翻页、筛选后下标会变，勾选会串到别的商品上
+const withRowKey = (list: any[]) => (Array.isArray(list) ? list : []).map((p: any, i: number) =>
+  ({ ...p, __key: String(p?.key || p?.productCode || `row-${i}`) }));
+
+// 商品状态标签配色（与采购账单添加商品弹窗同一套显示口径）
+const PRODUCT_STATUS_TAG: Record<string, { color: string; text: string }> = {
+  '在售': { color: 'success', text: '在售' },
+  '开发': { color: 'cyan', text: '开发' },
+  '预售': { color: 'processing', text: '预售' },
+  '停产': { color: 'error', text: '停产' },
+  '下架': { color: 'default', text: '下架' },
+};
 
 interface OrderItem {
   productCode: string;
@@ -155,10 +170,16 @@ const MarketOrdersPage: React.FC = () => {
   const [addSupplierPayBankInfo, setAddSupplierPayBankInfo] = useState('');
   const [addSupplierPayQrImage, setAddSupplierPayQrImage] = useState('');
   const [addPayChannel, setAddPayChannel] = useState<'bank' | 'qr'>('bank');
-  // 添加商品弹窗（选择供应商货品）
+  // 添加商品弹窗（本方商品 / 供应商货品 双数据源）
   const [pickProductVisible, setPickProductVisible] = useState(false);
-  const [pickSearchKw, setPickSearchKw] = useState('');
-  const [pickSelected, setPickSelected] = useState<React.Key[]>([]);
+  const [pickSource, setPickSource] = useState<'own' | 'supplier'>('own');
+  const [pickChecked, setPickChecked] = useState<Set<string>>(new Set());
+  const [pickQtyMap, setPickQtyMap] = useState<Record<string, number>>({});
+  // 分字段搜索（输入不触发，点查询/回车才生效）
+  const [pkInput, setPkInput] = useState({ code: '', style: '', name: '', brand: '', priceMin: '', priceMax: '', status: '' });
+  const [pkApplied, setPkApplied] = useState({ code: '', style: '', name: '', brand: '', priceMin: '', priceMax: '', status: '' });
+  const [pkPage, setPkPage] = useState(1);
+  const [pkPageSize, setPkPageSize] = useState(20);
   // 数量模版
   const [qtyTemplates, setQtyTemplates] = useState<QtyTemplate[]>([]);
   const [qtyTemplateVisible, setQtyTemplateVisible] = useState(false);
@@ -294,26 +315,48 @@ const MarketOrdersPage: React.FC = () => {
     } catch { return { contactPerson: '', phone: '', province: '', city: '', district: '', addressDetail: '' }; }
   }, [username]);
 
-  // 供应商列表（仅显示已合作的供应商）
+  // 供应商下拉：改从「供应商 - 供应商列表」同一权威键（purchaser_suppliers_ 条目）派生。
+  // 旧写法从注册账号表按 companyName 匹配并拿 companyName 当 label，
+  // 两个账号同名一家公司时就渲染出两条一模一样的选项，而列表里真正那家（条目名不同）选不到。
+  // 现在：名称只取条目 supplierName，去重按身份键（账号 > 公司编号 > 名称），同名不同账号时补编号区分
+  const supplierStorageKey = `purchaser_suppliers_${dataOwner}`;
   const supplierOptions = useMemo(() => {
-    try {
-      const owner = localStorage.getItem('isSubAccount') === 'true'
-        ? (localStorage.getItem('parentAccount') || username)
-        : username;
-      // 从采购商供应商列表获取已合作的供应商名称
-      const supplierList: any[] = JSON.parse(localStorage.getItem(`purchaser_suppliers_${owner}`) || '[]');
-      const approvedNames = new Set(
-        supplierList.filter(s => s.cooperationStatus === 'approved').map(s => s.supplierName)
-      );
-      const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-      return users
-        .filter(u => u.role === 'supplier' && u.username !== username && approvedNames.has(u.companyName))
-        .map(u => ({
-          value: u.username,
-          label: u.companyName || u.username,
-        }));
-    } catch { return []; }
-  }, [username]);
+    const out: { value: string; label: string; supNo: string }[] = [];
+    const seen = new Set<string>();
+    let list: any[] = [];
+    let apps: any[] = [];
+    try { list = JSON.parse(localStorage.getItem(supplierStorageKey) || '[]'); } catch { /* ignore */ }
+    try { apps = JSON.parse(localStorage.getItem('cooperation_applications') || '[]'); } catch { /* ignore */ }
+    const myPurchaserNo = myCompanyNo();
+    const isCooperated = (s: any) => {
+      const raw = String(s?.cooperationStatus || '').trim();
+      // 仅已合作可下单（终止中/已终止/待合作不进入候选）
+      if (raw === 'approved') return true;
+      if (raw !== 'pending') return false;
+      // 审批自愈：卡片仍是 pending，但已有通过且未作废的合作申请 → 视为已合作（与供应商列表页判定一致）
+      return (Array.isArray(apps) ? apps : []).some((a: any) => a
+        && (a.type || 'cooperation') === 'cooperation' && a.status === 'approved' && !a.superseded
+        && ((String(a.purchaserUsername || '') === dataOwner || String(a.purchaserUsername || '') === username)
+          || (!!myPurchaserNo && purchaserNoOf(a) === myPurchaserNo))
+        && appMatchesSupplierEntry(a, s));
+    };
+    (Array.isArray(list) ? list : []).forEach((s: any) => {
+      if (!s || !isCooperated(s)) return;
+      const name = String(s.supplierName || '').trim();
+      if (!name) return;
+      // 账号解析：自带凭证 > 公司编号 > 名称唯一命中，绝不 find-first
+      const account = String(s.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(s);
+      // 解析不到账号就无法读货品/推送订单，不进入候选（避免选上后空列表）
+      if (!account || account === username || account === dataOwner) return;
+      if (seen.has(account)) return;
+      seen.add(account);
+      out.push({ value: account, label: name, supNo: String(s.supplierNo || '').trim() });
+    });
+    // 两条卡片名称完全相同时（同一个公司的两个条目/重名两家公司）用编号或账号后缀区分
+    const nameCount = new Map<string, number>();
+    out.forEach(o => nameCount.set(o.label, (nameCount.get(o.label) || 0) + 1));
+    return out.map(o => ((nameCount.get(o.label) || 0) > 1 ? { ...o, label: `${o.label}（${o.supNo || o.value}）` } : o));
+  }, [supplierStorageKey, dataOwner, username, addVisible]);
 
   // 供应商选择变化时加载其收款信息（银行账户 + 收款码）
   useEffect(() => {
@@ -335,22 +378,66 @@ const MarketOrdersPage: React.FC = () => {
 
   // 当前供应商的商品列表（本地优先，缺失时服务端数据集兜底拉取，保证跨浏览器可见）
   const [supplierProducts, setSupplierProducts] = useState<any[]>([]);
+  const [spLoading, setSpLoading] = useState(false);
   useEffect(() => {
     let cancelled = false;
     if (!addSupplier) { setSupplierProducts([]); return; }
+    setSpLoading(true);
     loadSupplierFinishedProducts(addSupplier)
-      .then(list => { if (!cancelled) setSupplierProducts(list); })
-      .catch(() => { if (!cancelled) setSupplierProducts([]); });
+      .then(list => { if (!cancelled) setSupplierProducts(withRowKey(list)); })
+      .catch(() => { if (!cancelled) setSupplierProducts([]); })
+      .finally(() => { if (!cancelled) setSpLoading(false); });
     return () => { cancelled = true; };
   }, [addSupplier]);
 
+  // 本方成品列表（弹窗默认数据源）：本地同步直读首帧即显，本地为空时服务端兜底拉取
+  const [ownFinishedProducts, setOwnFinishedProducts] = useState<any[]>([]);
+  const [ownLoading, setOwnLoading] = useState(false);
+  useEffect(() => {
+    if (!pickProductVisible) return;
+    let cancelled = false;
+    const onlyFinished = (list: any[]) => (Array.isArray(list) ? list : []).filter((p: any) => p && p.productType === '成品');
+    const local = onlyFinished(readProductListSync(dataOwner));
+    if (local.length > 0) { setOwnFinishedProducts(withRowKey(local)); return; }
+    // 大表可能不在 localStorage（配额预算只写 IndexedDB 主存）：按时间戳取新者，仍空才走服务端
+    setOwnLoading(true);
+    (async () => {
+      let list = await loadProductListLatest(dataOwner);
+      if (!list || list.length === 0) list = await loadSupplierProducts(dataOwner);
+      if (!cancelled) setOwnFinishedProducts(withRowKey(onlyFinished(list || [])));
+    })().catch(() => { /* ignore */ })
+      .finally(() => { if (!cancelled) setOwnLoading(false); });
+    return () => { cancelled = true; };
+  }, [pickProductVisible, dataOwner]);
+
+  // 当前页签生效的数据源与单价取法（与采购账单添加商品弹窗一致：供应商取基础售价，本方取成本价）
+  const pickList = pickSource === 'supplier' ? supplierProducts : ownFinishedProducts;
+  const pickPriceOf = useCallback((p: any) => pickSource === 'supplier'
+    ? (Number(p?.suggestedPrice) || Number(p?.basePrice) || 0)
+    : (Number(p?.costPrice) || Number(p?.basePrice) || 0), [pickSource]);
+
+  const handlePkSearch = useCallback(() => {
+    setPkApplied({ ...pkInput });
+    setPkPage(1);
+  }, [pkInput]);
+
+  const handlePkReset = useCallback(() => {
+    const empty = { code: '', style: '', name: '', brand: '', priceMin: '', priceMax: '', status: '' };
+    setPkInput(empty); setPkApplied(empty); setPkPage(1);
+  }, []);
+
   const filteredProducts = useMemo(() => {
-    if (!pickSearchKw.trim()) return supplierProducts;
-    const kw = pickSearchKw.trim().toLowerCase();
-    return supplierProducts.filter(p =>
-      `${p.productCode || ''} ${p.shortName || ''} ${p.name || ''} ${p.styleCode || ''} ${p.color || ''} ${p.spec || ''}`.toLowerCase().includes(kw)
-    );
-  }, [supplierProducts, pickSearchKw]);
+    let result = pickList;
+    const a = pkApplied;
+    if (a.code) { const kw = a.code.toLowerCase(); result = result.filter((r: any) => String(r.productCode || '').toLowerCase().includes(kw)); }
+    if (a.style) { const kw = a.style.toLowerCase(); result = result.filter((r: any) => String(r.styleCode || '').toLowerCase().includes(kw)); }
+    if (a.name) { const kw = a.name.toLowerCase(); result = result.filter((r: any) => `${r.shortName || ''} ${r.name || ''}`.toLowerCase().includes(kw)); }
+    if (a.brand) { const kw = a.brand.toLowerCase(); result = result.filter((r: any) => String(r.brand || '').toLowerCase().includes(kw)); }
+    if (a.priceMin) { const min = Number(a.priceMin); if (!isNaN(min)) result = result.filter((r: any) => pickPriceOf(r) >= min); }
+    if (a.priceMax) { const max = Number(a.priceMax); if (!isNaN(max)) result = result.filter((r: any) => pickPriceOf(r) <= max); }
+    if (a.status) { result = result.filter((r: any) => r.productStatus === a.status); }
+    return result;
+  }, [pickList, pkApplied, pickPriceOf]);
 
   const filtered = useMemo(() => {
     let list = orders;
@@ -1016,32 +1103,55 @@ const MarketOrdersPage: React.FC = () => {
     setAddPayChannel('bank');
   };
 
-  // 打开选择商品弹窗
+  // 打开选择商品弹窗（默认本方商品，点「供应商货品」按钮切到选中供应商的货品）
   const openPickProduct = () => {
     if (!addSupplier) { message.warning('请先选择供应商'); return; }
-    setPickSearchKw('');
-    setPickSelected([]);
+    setPickSource('own');
+    setPickChecked(new Set());
+    setPickQtyMap({});
+    handlePkReset();
     setPickProductVisible(true);
   };
 
+  // 切换数据源：勾选不能跳数据源生效（两份列表的编码可能重叠），因此切页签时清空勾选与数量
+  const switchPickSource = (src: 'own' | 'supplier') => {
+    if (src === pickSource) return;
+    if (src === 'supplier' && !addSupplier) { message.warning('请先选择供应商'); return; }
+    setPickSource(src);
+    setPickChecked(new Set());
+    setPickQtyMap({});
+    setPkPage(1);
+  };
+
+  // 行内点击即切换勾选（与采购账单添加商品弹窗一致）
+  const togglePickRow = useCallback((key: string) => {
+    setPickChecked(prev => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next; });
+  }, []);
+
   // 确认选择商品
   const confirmPickProducts = () => {
-    const selected = filteredProducts.filter((_: any, i: number) => pickSelected.includes(String(i)));
-    const newItems: OrderItem[] = selected.map((p: any) => ({
-      productCode: p.productCode || '',
-      shortName: p.shortName || p.name || '',
-      styleCode: p.styleCode || '',
-      color: p.color || '',
-      spec: p.spec || '',
-      quantity: 1,
-      unitPrice: Number(p.suggestedPrice) || 0,
-      amount: Number(p.suggestedPrice) || 0,
-      image: p.image || p.imageKey || '',
-      uid: genItemUid(),
-    }));
+    const selected = pickList.filter((p: any) => pickChecked.has(p.__key));
+    if (selected.length === 0) { message.warning('请勾选要添加的商品'); return; }
+    const newItems: OrderItem[] = selected.map((p: any) => {
+      const price = pickPriceOf(p);
+      const qty = Number(pickQtyMap[p.__key]) || 1;
+      return {
+        productCode: p.productCode || '',
+        shortName: p.shortName || p.name || '',
+        styleCode: p.styleCode || '',
+        color: p.color || '',
+        spec: p.spec || '',
+        quantity: qty,
+        unitPrice: price,
+        amount: Math.round(qty * price * 100) / 100,
+        image: p.image || p.imageKey || '',
+        uid: genItemUid(),
+      };
+    });
     setAddItems(prev => [...prev, ...newItems]);
     setPickProductVisible(false);
-    setPickSelected([]);
+    setPickChecked(new Set());
+    setPickQtyMap({});
     message.success(`已添加 ${newItems.length} 个商品`);
   };
 
@@ -1563,29 +1673,125 @@ const MarketOrdersPage: React.FC = () => {
         </div>
       </Modal>
 
-      {/* 选择供应商商品弹窗 */}
+      {/* 添加商品弹窗：本方商品 / 供应商货品（列与搜索口径对齐采购账单添加商品弹窗） */}
       <Modal title={`选择商品 - ${supplierOptions.find(s => s.value === addSupplier)?.label || ''}`}
         open={pickProductVisible} onCancel={() => setPickProductVisible(false)} onOk={confirmPickProducts}
-        okText={`添加选中 (${pickSelected.length})`} cancelText="取消" width={900}>
-        <div style={{ marginBottom: 8 }}>
-          <Input placeholder="搜索商品编码/名称/款式/颜色" allowClear style={{ width: 300 }}
-            value={pickSearchKw} onChange={e => setPickSearchKw(e.target.value)} />
+        okText={`添加选中 (${pickChecked.size})`} cancelText="取消" width={1100} style={{ top: 30 }}>
+        {/* 数据源切换：默认本方商品，点「供应商货品」看该供应商的货品列表 */}
+        <div style={{ marginBottom: 10 }}>
+          <Space wrap>
+            <Text strong style={{ fontSize: 13 }}>数据来源：</Text>
+            <Button size="small" type={pickSource === 'own' ? 'primary' : 'default'}
+              onClick={() => switchPickSource('own')}>本方商品</Button>
+            <Button size="small" type={pickSource === 'supplier' ? 'primary' : 'default'}
+              disabled={!addSupplier} onClick={() => switchPickSource('supplier')}>供应商货品</Button>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {pickSource === 'own' ? '自己产品列表中的成品' : `供应商「${supplierOptions.find(s => s.value === addSupplier)?.label || ''}」产品列表中的成品`}
+            </Text>
+          </Space>
         </div>
-        <Table bordered size="small" dataSource={filteredProducts}
-          rowKey={(_, i) => String(i)}
-          rowSelection={{ selectedRowKeys: pickSelected, onChange: setPickSelected }}
-          pagination={{ pageSize: 10, showTotal: t => `共 ${t} 个商品` }}
-          locale={{ emptyText: addSupplier ? '该供应商暂无成品商品' : '请先选择供应商' }}
-          columns={[
-            { title: '图片', width: 60, align: 'center', render: (_: any, r: any) => (r.image || r.imageKey) ? <Image src={r.image || r.imageKey} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—' },
-            { title: '商品编码', dataIndex: 'productCode', width: 130, align: 'center' },
-            { title: '商品名称', width: 140, render: (_: any, r: any) => r.shortName || r.name || '—' },
-            { title: '款式编码', dataIndex: 'styleCode', width: 100, align: 'center', render: (v: string) => v || '—' },
-            { title: '颜色', dataIndex: 'color', width: 70, align: 'center', render: (v: string) => v || '—' },
-            { title: '规格', dataIndex: 'spec', width: 70, align: 'center', render: (v: string) => v || '—' },
-            { title: '基础售价', dataIndex: 'suggestedPrice', width: 100, align: 'right', render: (v: any) => v ? <Text style={{ color: '#f5222d' }}>¥{Number(v).toFixed(2)}</Text> : <Text type="secondary">未设置</Text> },
-            { title: '可用库存', dataIndex: 'actualStock', width: 80, align: 'center', render: (v: any) => Number(v) || 0 },
-          ]} />
+        {/* 分字段搜索栏（输入不触发，回车/点查询才生效） */}
+        <div style={{ background: '#fafafa', border: '1px solid #f0f0f0', borderRadius: 8, padding: '10px 14px', marginBottom: 10 }}>
+          <Row gutter={[10, 8]} align="middle">
+            <Col xs={12} sm={4}>
+              <Input placeholder="商品编码" allowClear size="small" value={pkInput.code}
+                onChange={e => setPkInput(p => ({ ...p, code: e.target.value }))} onPressEnter={handlePkSearch} />
+            </Col>
+            <Col xs={12} sm={4}>
+              <Input placeholder="款式编码" allowClear size="small" value={pkInput.style}
+                onChange={e => setPkInput(p => ({ ...p, style: e.target.value }))} onPressEnter={handlePkSearch} />
+            </Col>
+            <Col xs={12} sm={4}>
+              <Input placeholder="商品名称" allowClear size="small" value={pkInput.name}
+                onChange={e => setPkInput(p => ({ ...p, name: e.target.value }))} onPressEnter={handlePkSearch} />
+            </Col>
+            <Col xs={12} sm={4}>
+              <Input placeholder="品牌" allowClear size="small" value={pkInput.brand}
+                onChange={e => setPkInput(p => ({ ...p, brand: e.target.value }))} onPressEnter={handlePkSearch} />
+            </Col>
+            <Col xs={12} sm={5}>
+              <Space size={2} style={{ flexWrap: 'nowrap' }}>
+                <span style={{ color: '#666', fontSize: 12, whiteSpace: 'nowrap' }}>{pickSource === 'supplier' ? '基础售价' : '成本价'}</span>
+                <Input placeholder="最低" allowClear size="small" style={{ width: 68 }} value={pkInput.priceMin}
+                  onChange={e => setPkInput(p => ({ ...p, priceMin: e.target.value }))} onPressEnter={handlePkSearch} />
+                <span style={{ color: '#999' }}>~</span>
+                <Input placeholder="最高" allowClear size="small" style={{ width: 68 }} value={pkInput.priceMax}
+                  onChange={e => setPkInput(p => ({ ...p, priceMax: e.target.value }))} onPressEnter={handlePkSearch} />
+              </Space>
+            </Col>
+            <Col xs={12} sm={3}>
+              <Select placeholder="商品状态" allowClear size="small" style={{ width: '100%' }} value={pkInput.status || undefined}
+                onChange={v => setPkInput(p => ({ ...p, status: v || '' }))}>
+                {Object.keys(PRODUCT_STATUS_TAG).map(s => <Select.Option key={s} value={s}>{s}</Select.Option>)}
+              </Select>
+            </Col>
+          </Row>
+          <Row gutter={[10, 8]} style={{ marginTop: 8 }}>
+            <Col>
+              <Space>
+                <Button type="primary" size="small" icon={<SearchOutlined />} onClick={handlePkSearch}>查询</Button>
+                <Button size="small" icon={<ReloadOutlined />} onClick={handlePkReset}>重置</Button>
+                <Text type="secondary" style={{ fontSize: 12 }}>点击行任意位置即可勾选商品</Text>
+              </Space>
+            </Col>
+          </Row>
+        </div>
+        {(() => {
+          const loading = pickSource === 'supplier' ? spLoading : ownLoading;
+          if (loading && filteredProducts.length === 0) return (
+            <div style={{ padding: '40px 0', textAlign: 'center' }}>
+              <Spin /><div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>加载商品数据…</div>
+            </div>
+          );
+          return (
+            <Table bordered size="small" dataSource={filteredProducts} rowKey="__key"
+              onRow={(r: any) => ({
+                style: { cursor: 'pointer' },
+                onClick: (e: any) => {
+                  // 行内点击即勾选/取消；输入框/按钮/复选框/图片预览不触发，避免一次点击做两个动作
+                  if ((e.target as HTMLElement).closest('input, button, .ant-checkbox-wrapper, .ant-image')) return;
+                  togglePickRow(r.__key);
+                },
+              })}
+              rowSelection={{
+                selectedRowKeys: Array.from(pickChecked),
+                onChange: keys => setPickChecked(new Set(keys as string[])),
+              }}
+              scroll={{ x: 'max-content' }}
+              pagination={{
+                current: pkPage, pageSize: pkPageSize, showSizeChanger: true, showQuickJumper: true,
+                pageSizeOptions: ['10', '20', '50', '100'],
+                showTotal: (total, range) => `第 ${range[0]}-${range[1]} 条，共 ${total} 个商品`,
+                onChange: (p, s) => { setPkPage(p); setPkPageSize(s); },
+              }}
+              locale={{ emptyText: pickSource === 'supplier'
+                ? (addSupplier ? '该供应商暂无成品商品' : '请先选择供应商')
+                : '本方暂无成品商品' }}
+              columns={[
+                { title: '图片', width: 60, align: 'center', render: (_: any, r: any) => (r.image || r.imageKey) ? <Image src={r.image || r.imageKey} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—' },
+                { title: '数量', key: 'qty', width: 70, render: (_: any, r: any) => (
+                  <InputNumber size="small" controls={false} min={0} style={{ width: '100%' }}
+                    disabled={!pickChecked.has(r.__key)}
+                    value={pickQtyMap[r.__key] ?? (pickChecked.has(r.__key) ? 1 : '')}
+                    onChange={v => setPickQtyMap(prev => ({ ...prev, [r.__key]: Number(v) || 0 }))} />
+                )},
+                { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110,
+                  render: (v: string) => v ? (pickSource === 'supplier' ? <Tag color="blue">{v}</Tag> : v) : '-' },
+                { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90, render: (v: string) => v || '-' },
+                { title: '商品简称', key: 'shortName', width: 110, render: (_: any, r: any) => r.shortName || r.name || '' },
+                { title: '颜色', dataIndex: 'color', key: 'color', width: 60, render: (v: string) => v || '-' },
+                { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
+                { title: '品牌', dataIndex: 'brand', key: 'brand', width: 70, render: (v: string) => v || '-' },
+                { title: pickSource === 'supplier' ? '基础售价' : '成本价', key: 'price', width: 90, align: 'right' as const,
+                  render: (_: any, r: any) => { const n = pickPriceOf(r); return n > 0 ? <Text strong style={{ color: pickSource === 'supplier' ? '#52c41a' : '#f5222d' }}>¥{n.toFixed(2)}</Text> : '-'; } },
+                { title: '商品状态', dataIndex: 'productStatus', key: 'productStatus', width: 80,
+                  render: (v: string) => { const c = PRODUCT_STATUS_TAG[v] || { color: 'default', text: v || '-' }; return <Tag color={c.color}>{c.text}</Tag>; } },
+                { title: '供应商', key: 'supplier', width: 100, render: (_: any, r: any) =>
+                  pickSource === 'supplier' ? (supplierOptions.find(s => s.value === addSupplier)?.label || '-') : (r.supplierName || '-') },
+                { title: '可用库存', dataIndex: 'actualStock', key: 'actualStock', width: 80, align: 'center', render: (v: any) => Number(v) || 0 },
+              ]} />
+          );
+        })()}
       </Modal>
 
       {/* 订单详情弹窗 */}
