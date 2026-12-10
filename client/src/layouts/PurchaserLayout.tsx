@@ -975,6 +975,7 @@ const PurchaserLayout: React.FC = () => {
   const fillDirectContent = location.pathname.includes('/shop-management')
     || location.pathname.includes('/ecommerce/manage')
     || location.pathname.includes('/brandauth/manage')
+    || location.pathname.includes('/ecommerce/warehouse-stats')
     || location.pathname.includes('/finance/bank-account');
 
   return (

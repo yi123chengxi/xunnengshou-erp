@@ -190,7 +190,7 @@ const BookkeepingView = ({ tick = 0 }: { tick?: number }) => {
               setAccountKey(String(hit.key || ''))
             }}
           >
-            <View className="row">
+            <View style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', marginTop: 12, border: '1px solid #c9d4e3', borderRadius: 0, boxSizing: 'border-box' }}>
               <Text className="muted">{typeIdx === 0 ? '收款账户' : '付款账户'}</Text>
               <Text style={{ fontSize: 18, color: selectedBank ? '#1f2733' : '#1677ff' }}>
                 {selectedBank ? bankLabel(selectedBank) : (banks.length ? '点击选择（选填）' : '暂无账户可选')} ▾
