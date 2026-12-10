@@ -1307,6 +1307,164 @@ test('23. 通用记录同步：迁移、事务写入、幂等重试、删除墓�
   );
 });
 
+test('23b. 付款申请迁移真表后，旧审核状态不能复活已支付记录', async () => {
+  const paymentOwner = F;
+  const paymentToken = await login(paymentOwner);
+  const key = `payment_requests_${paymentOwner}`;
+  const recordKey = `pay-stale-${Date.now()}`;
+  const oldUpdatedAt = new Date(Date.now() - 60_000).toISOString();
+  const paidUpdatedAt = new Date().toISOString();
+  const legacyRow = {
+    key: recordKey,
+    requestNo: `PAY-${Date.now()}`,
+    amount: 100,
+    recordType: 'payment',
+    status: 'pending_review',
+    description: '旧浏览器审核状态测试',
+    updatedAt: oldUpdatedAt,
+  };
+  const existingRow = await store.getDataset(key);
+  let existingRows: any[] = [];
+  try {
+    const parsed = JSON.parse(existingRow?.dataset_json || '[]');
+    if (Array.isArray(parsed)) existingRows = parsed;
+  } catch { /* 使用空基线 */ }
+  await store.forceUpsertDataset(
+    key,
+    JSON.stringify([...existingRows.filter((row: any) => row?.key !== recordKey), legacyRow]),
+    paymentOwner,
+    Date.now() - 1000,
+  );
+
+  const migrated = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, paymentToken);
+  assert.equal(migrated.status, 200, JSON.stringify(migrated.json));
+  const rowVersion = Number(migrated.json.data.recordVersions?.[recordKey]) || 0;
+  assert.ok(rowVersion > 0, '付款申请迁移后必须返回行版本');
+
+  const paid = await POST('/api/records/sync', {
+    key,
+    operationId: `payment-paid-${Date.now()}`,
+    upserts: [{
+      ...legacyRow,
+      status: 'paid',
+      paidAt: new Date().toLocaleString('zh-CN'),
+      updatedAt: paidUpdatedAt,
+    }],
+    rowVersions: { [recordKey]: rowVersion },
+    positions: { [recordKey]: 0 },
+  }, paymentToken);
+  assert.equal(paid.status, 200, JSON.stringify(paid.json));
+
+  const staleDirect = await POST('/api/records/sync', {
+    key,
+    operationId: `payment-stale-direct-${Date.now()}`,
+    upserts: [legacyRow],
+    positions: { [recordKey]: 0 },
+  }, paymentToken);
+  assert.equal(staleDirect.status, 409, '旧浏览器不能把 paid 覆盖回 pending_review');
+
+  const staleLegacy = await putDataset(key, [legacyRow], paymentToken);
+  assert.equal(staleLegacy.status, 409, '旧整表接口也必须识别付款申请的时间戳回退');
+
+  const finalRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, paymentToken);
+  assert.equal(finalRead.status, 200, JSON.stringify(finalRead.json));
+  const finalRows = JSON.parse(finalRead.json.json);
+  assert.equal(
+    finalRows.find((row: any) => row.key === recordKey)?.status,
+    'paid',
+    '迁移后的权威读数必须保持最新支付状态',
+  );
+});
+
+test('23c. 生产单据与仓库统计迁移真表，加工订单跨租户写入要求合作关系', async () => {
+  const productionKey = `pageData_production_production-order_${A}`;
+  await store.forceUpsertDataset(
+    productionKey,
+    JSON.stringify([
+      { key: 'po-a', id: 'PO-A', status: '待生产', updatedAt: new Date().toISOString() },
+      { key: 'po-b', id: 'PO-B', status: '生产中', updatedAt: new Date().toISOString() },
+    ]),
+    A,
+    Date.now() - 1000,
+  );
+  const productionMigrated = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(productionKey)}&limit=50`,
+    tokA,
+  );
+  assert.equal(productionMigrated.status, 200, JSON.stringify(productionMigrated.json));
+  assert.equal(productionMigrated.json.data.list.length, 2);
+
+  const productionUpdate = await POST('/api/records/sync', {
+    key: productionKey,
+    operationId: `production-order-update-${Date.now()}`,
+    upserts: [{
+      key: 'po-a', id: 'PO-A', status: '已完工', updatedAt: new Date().toISOString(),
+    }],
+    positions: { 'po-a': 0, 'po-b': 1 },
+  }, tokA);
+  assert.equal(productionUpdate.status, 200, JSON.stringify(productionUpdate.json));
+  const productionAfter = await GET(
+    `/api/sync/dataset?key=${encodeURIComponent(productionKey)}`,
+    tokA,
+  );
+  assert.equal(
+    JSON.parse(productionAfter.json.json).find((row: any) => row.key === 'po-a')?.status,
+    '已完工',
+  );
+  assert.ok(JSON.parse(productionAfter.json.json).some((row: any) => row.key === 'po-b'));
+
+  const warehouseOwner = F;
+  const warehouseToken = await login(warehouseOwner);
+  const stockKey = `ws_stock_${warehouseOwner}`;
+  await store.forceUpsertDataset(
+    stockKey,
+    JSON.stringify([
+      { key: 'stock-legacy', orderNo: 'WS-LEGACY', quantity: 10, qcWage: 5 },
+    ]),
+    warehouseOwner,
+    Date.now() - 1000,
+  );
+  const stockMigrated = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(stockKey)}&limit=50`,
+    warehouseToken,
+  );
+  assert.equal(stockMigrated.status, 200, JSON.stringify(stockMigrated.json));
+  assert.equal(stockMigrated.json.data.list[0]?.key, 'stock-legacy');
+
+  const crossProcessingKey = `pageData_production_processing-order_${B}`;
+  const crossOperation = {
+    key: crossProcessingKey,
+    operationId: `processing-cross-${Date.now()}`,
+    upserts: [{
+      key: `proc-${Date.now()}`,
+      id: `JG-${Date.now()}`,
+      status: '待加工',
+      publisherUsername: A,
+      updatedAt: new Date().toISOString(),
+    }],
+  };
+  const unrelated = await POST('/api/records/sync', crossOperation, tokC);
+  assert.equal(unrelated.status, 403, '无合作关系不得写对方加工订单');
+  const cooperative = await POST('/api/records/sync', crossOperation, tokA);
+  assert.equal(cooperative.status, 200, JSON.stringify(cooperative.json));
+  const crossRead = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(crossProcessingKey)}&limit=50`,
+    tokB,
+  );
+  assert.equal(crossRead.status, 200);
+  assert.equal(crossRead.json.data.list.some((row: any) => row.publisherUsername === A), true);
+  const cooperativeLegacyRead = await GET(
+    `/api/sync/dataset?key=${encodeURIComponent(crossProcessingKey)}`,
+    tokA,
+  );
+  assert.equal(cooperativeLegacyRead.status, 200, '合作方旧读接口也应读取加工订单真表');
+  const unrelatedLegacyRead = await GET(
+    `/api/sync/dataset?key=${encodeURIComponent(crossProcessingKey)}`,
+    tokC,
+  );
+  assert.equal(unrelatedLegacyRead.status, 403, '无合作关系不得读取对方加工订单');
+});
+
 test('24. 供应关系以采购商主体+供应商主体唯一成行，并向双方派生一致快照', async () => {
   const buyerIdentity = await getTenantIdentity(A);
   const supplierIdentity = await getTenantIdentity(B);

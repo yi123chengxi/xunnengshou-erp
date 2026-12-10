@@ -4,6 +4,10 @@ import { store } from '../database/store';
 import { applyUsageDeltaForWrite } from '../services/storageUsage';
 import { readSyncUser } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
+import {
+  readGenericRecordsAsLegacy,
+  replaceGenericRecordsFromLegacy,
+} from '../services/generic-sync';
 
 const router = Router();
 
@@ -114,15 +118,15 @@ router.post('/public/:code/apply', async (req: Request, res: Response) => {
   const receiptKey = `payment_requests_${resolved.owner}`;
   try {
     const result = await withBrandApplyLock(`brand-apply:${resolved.owner}`, async () => {
-      const [appsRow, pubRow, ownRow, receiptRow, registryRow] = await Promise.all([
+      const [appsRow, pubRow, ownRow, registryRow] = await Promise.all([
         store.getDataset(appsKey),
         store.getDataset(`brandauth_pub_${resolved.owner}`),
         store.getDataset(`brandauth_own_${resolved.owner}`),
-        store.getDataset(receiptKey),
         store.getDataset('registeredUsers'),
       ]);
       const apps = parseRows(appsRow?.dataset_json);
-      const receipts = parseRows(receiptRow?.dataset_json);
+      const receiptLedger = await readGenericRecordsAsLegacy(receiptKey);
+      const receipts = parseRows(receiptLedger?.json);
       const requestId = text(req.body?.requestId, 80).replace(/[^A-Za-z0-9_-]/g, '');
       const requestedKey = requestId
         ? (requestId.startsWith('BA-') ? requestId : `BA-${requestId}`)
@@ -221,9 +225,7 @@ router.post('/public/:code/apply', async (req: Request, res: Response) => {
             updatedAt: now.toISOString(),
           };
           const nextReceipts = [receipt, ...receipts];
-          const json = JSON.stringify(nextReceipts);
-          await store.forceUpsertDataset(receiptKey, json, resolved.owner, timestamp);
-          await applyUsageDeltaForWrite(receiptKey, receiptRow?.dataset_json || null, json);
+          await replaceGenericRecordsFromLegacy(receiptKey, nextReceipts, [], timestamp);
         }
         app.depositReceiptKey = newReceiptKey;
       }

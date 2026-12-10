@@ -13,6 +13,7 @@ import { QtyTemplateManagerModal, QtyFillConfirmModal, loadQtyTemplates, saveQty
 import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModal';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { upsertBusinessRecords } from '../utils/businessRecordApi';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -584,9 +585,10 @@ const MarketOrdersPage: React.FC = () => {
       title: '推送订单',
       content: `确定推送选中的 ${toPush.length} 条订单到对应供应商？推送后将从供应商信用额度中扣除相应金额。`,
       okText: '确定推送', cancelText: '取消',
-      onOk: () => {
+      onOk: async () => {
         const now = dayjs().format('YYYY-MM-DD HH:mm');
         const pushed: any[] = loadJson(PUSHED_KEY, []);
+        const supplierWrites = new Map<string, any[]>();
         toPush.forEach(order => {
           const supplierOwner = getSupplierOwner(order.supplierUsername);
           // 手动新增订单本体就在 PUSHED_KEY 中：原地更新状态，避免同 key 重复副本导致列表仍显待推送
@@ -597,9 +599,6 @@ const MarketOrdersPage: React.FC = () => {
           pushLogs.push({ time: new Date().toLocaleString('zh-CN'), action: '推送订单', operator: currentDisplayName, detail: `推送至供应商 ${order.supplierCompany || order.supplierUsername || ''}` });
           const pushedOrder = { ...baseOrder, status: '已推送', pushTime: now, orderLog: JSON.stringify(pushLogs) };
           if (existIdx >= 0) pushed[existIdx] = pushedOrder; else pushed.push(pushedOrder);
-          const omKey = `pageData_sales_order-manage_${supplierOwner}`;
-          let omList: any[] = [];
-          try { omList = JSON.parse(localStorage.getItem(omKey) || '[]'); } catch { /* ignore */ }
           // 银行转账：货款尚未经供应商确认到账，先置待付款；由供应商侧自动生成收款确认单，确认到账后才写银行流水/分录并转为已付款
           const isBankTransfer = !isInstallmentOrder(order) && String(order.payMethod || '') === '银行转账';
           const supplierOrder = {
@@ -645,12 +644,20 @@ const MarketOrdersPage: React.FC = () => {
             payAccount: order.payAccount || '',
             // 付款截图：取采购商上传的第一张付款截图，财务审核弹窗可见
             payScreenshot: (Array.isArray(order.payScreenshots) && order.payScreenshots.length > 0) ? order.payScreenshots[0] : '',
+            updatedAt: new Date().toISOString(),
+            updatedAtTs: Date.now(),
           };
-          // 幂等：同一采购商订单重复推送时覆盖旧副本，避免供应商端出现重复订单
-          omList = omList.filter((x: any) => x && x.id !== order.id);
-          omList.push(supplierOrder);
-          safeSetItem(omKey, JSON.stringify(omList));
+          supplierWrites.set(supplierOwner, [...(supplierWrites.get(supplierOwner) || []), supplierOrder]);
         });
+        const failedOwners: string[] = [];
+        for (const [supplierOwner, supplierOrders] of Array.from(supplierWrites.entries())) {
+          const ok = await upsertBusinessRecords('orders', supplierOwner, supplierOrders);
+          if (!ok) failedOwners.push(supplierOwner);
+        }
+        if (failedOwners.length > 0) {
+          message.error(`供应商订单写入服务器失败：${failedOwners.join('、')}，订单未标记为已推送，请重试`);
+          throw new Error('supplier order push failed');
+        }
         safeSetItem(PUSHED_KEY, JSON.stringify(pushed));
         const all: any[] = loadJson(TRADE_KEY, []);
         const updated = all.map(o => toPush.find(p => p.key === o.key) ? { ...o, status: '已推送' } : o);

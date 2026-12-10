@@ -4919,6 +4919,12 @@ const ModuleChildPage: React.FC = () => {
       let flist: any[] = [];
       try { flist = JSON.parse(localStorage.getItem(fkey) || '[]'); if (!Array.isArray(flist)) flist = []; } catch { flist = []; }
       const ref = `${rec.key}@${owner}`;
+      const removedFactoryRows = flist.filter(f => f.pushRef === ref);
+      if (removedFactoryRows.length > 0) {
+        declareShrink(fkey, Array.from(new Set(removedFactoryRows.flatMap((row: any) => [
+          String(row?.key || ''), String(row?.id || ''),
+        ]).filter(Boolean))));
+      }
       const fjson = JSON.stringify(flist.filter(f => f.pushRef !== ref));
       safeSetItem(fkey, fjson);
       saveDataset(fkey, fjson);
@@ -7532,6 +7538,17 @@ const ModuleChildPage: React.FC = () => {
   // 跨页面数据注入助手：同时更新 localStorage + IndexedDB + 时间戳，防止目标页面读取旧数据
   const pushRecordToPage = useCallback((key: string, list: any[]) => {
     try {
+      if (isNeverShrinkKey(key)) {
+        let previous: any[] = [];
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+          if (Array.isArray(parsed)) previous = parsed;
+        } catch { /* 无有效基线时不推断删除 */ }
+        const idOf = (record: any) => String(record?.key || record?.id || record?.applicationId || '').trim();
+        const nextIds = new Set(list.map(idOf).filter(Boolean));
+        const removedIds = previous.map(idOf).filter(id => !!id && !nextIds.has(id));
+        if (removedIds.length > 0) declareShrink(key, Array.from(new Set(removedIds)));
+      }
       const json = JSON.stringify(list);
       safeSetItem(key, json);
       saveDataset(key, json);
@@ -13769,10 +13786,12 @@ const handleBatchAttrsConfirm = () => {
     if (pageConfig?.title !== '订单管理' && pageConfig?.title !== '生产订单' && pageConfig?.title !== '打单拣货') {
       // 添加操作列
       const actionsCustomWidth = colWidths['actions'];
-      // 账单明细：操作列固定三个按键（查看 + 确认 + 更多），每个按键 58px + 单元格左右内边距 16px + 两侧各留 1 个中文字 14px
+      // 账单明细：查看 + 确认 + 三点菜单，紧凑控制在 154px 内
       // 商品页（全部商品/成品/半成品/原材料）：默认只留「查看」+「更多」两个按键（paddingInline 收到 4 后每个约 50px）
       // + 两键间距 8px + 单元格内边距 16px + 两侧各留 1 个英文字符约 8px
-      const actionsWidth = actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : pageConfig?.title === '账单明细' ? 3 * 58 + 16 + 28 : isProductList ? 2 * 50 + 8 + 16 + 2 * 8 : 200);
+      const actionsWidth = pageConfig?.title === '账单明细'
+        ? 154
+        : (actionsCustomWidth || (pageConfig?.title === '银行账户' ? 190 : isProductList ? 2 * 50 + 8 + 16 + 2 * 8 : 200));
       const actionsCol: any = {
       title: '操作',
       key: 'actions',
@@ -13941,7 +13960,7 @@ const handleBatchAttrsConfirm = () => {
                 },
               }}>
                 <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
-                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>更多</Button>
+                  <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, paddingInline: 4, minWidth: 24 }} />
                 </Tooltip>
               </Dropdown>
             </span>

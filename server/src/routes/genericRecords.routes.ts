@@ -12,13 +12,16 @@ import {
   canonicalGenericTarget,
   genericRecordChanges,
   genericRecordSnapshot,
+  isCrossTenantGenericRecordKey,
   isGenericRecordKey,
   rawGenericTarget,
+  readGenericRecordsAsLegacy,
   syncGenericRecords,
 } from '../services/generic-sync';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
-import { touchMetaCache } from './sync.routes';
+import { notifyNewPayRequests, touchMetaCache } from './sync.routes';
 import { getGenericRecord, listGenericRecords } from '../database/generic-record-store';
+import { companyIndex, hasCooperationRelation, rootOfAccount } from './cooperation.routes';
 
 const router = Router();
 router.use(verifyJWT);
@@ -45,7 +48,15 @@ async function authorizeGenericKey(
     const callerRoot = await resolveCompanyRoot(user.username).catch(() => user.owner || user.username);
     const tokenRoot = await resolveCompanyRoot(user.owner || user.username).catch(() => user.owner || user.username);
     if (target.owner !== callerRoot && target.owner !== tokenRoot) {
-      return { ok: false, key: target.key, owner: target.owner, status: 403 };
+      if (!isCrossTenantGenericRecordKey(target.key)) {
+        return { ok: false, key: target.key, owner: target.owner, status: 403 };
+      }
+      const idx = await companyIndex();
+      const actorRoot = rootOfAccount(idx, user.username) || callerRoot;
+      const targetRoot = rootOfAccount(idx, target.owner) || target.owner;
+      if (!(await hasCooperationRelation(actorRoot, targetRoot, idx))) {
+        return { ok: false, key: target.key, owner: target.owner, status: 403 };
+      }
     }
   }
   return { ok: true, key: target.key, owner: target.owner, status: 200 };
@@ -108,6 +119,9 @@ router.post('/sync', async (req: Request, res: Response) => {
       });
       return;
     }
+    const beforePayRequests = access.key.startsWith('payment_requests_')
+      ? await readGenericRecordsAsLegacy(access.key)
+      : null;
     const data = await syncGenericRecords({
       key: access.key,
       operationId: String(req.body?.operationId || '').trim(),
@@ -126,6 +140,14 @@ router.post('/sync', async (req: Request, res: Response) => {
       try {
         touchMetaCache(access.key, data.updatedAt);
         notifyDatasetUpdated([access.owner], access.key);
+        if (beforePayRequests) {
+          const afterPayRequests = await readGenericRecordsAsLegacy(access.key);
+          void notifyNewPayRequests(
+            access.key,
+            beforePayRequests.json || '[]',
+            afterPayRequests?.json || '[]',
+          );
+        }
       } catch { /* 实时通知失败时仍由页面刷新/增量轮询兜底 */ }
     }
     res.json({ code: 200, data });

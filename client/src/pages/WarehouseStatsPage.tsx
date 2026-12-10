@@ -20,7 +20,8 @@ import type { FieldConfigItem } from '../components/FieldConfigModal';
 import useResizableColumns from '../hooks/useResizableColumns';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { saveDataset, loadDataset } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { declareShrink, reloadAfterPull } from '../utils/serverSync';
+import { isGenericRecordKey } from '../utils/genericRecordApi';
 import {
   hydrateWarehouseOrderLabels,
   queueWarehouseOrderLabelSave,
@@ -86,7 +87,26 @@ const getDataOwner = (): string => {
 const safeJson = <T,>(k: string, d: T): T => {
   try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? d : (v as T); } catch { return d; }
 };
-const writeJson = (k: string, v: any) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } };
+const recordIdOf = (record: any): string => String(
+  record?.key || record?.id || record?.applicationId || '',
+).trim();
+const writeJson = (k: string, v: any) => {
+  try {
+    if (isGenericRecordKey(k) && Array.isArray(v)) {
+      let previous: any[] = [];
+      try {
+        const parsed = JSON.parse(localStorage.getItem(k) || '[]');
+        if (Array.isArray(parsed)) previous = parsed;
+      } catch { /* 无有效基线时不推断删除 */ }
+      const nextIds = new Set(v.map(recordIdOf).filter(Boolean));
+      const removedIds = previous
+        .map(recordIdOf)
+        .filter(id => !!id && !nextIds.has(id));
+      if (removedIds.length > 0) declareShrink(k, Array.from(new Set(removedIds)));
+    }
+    localStorage.setItem(k, JSON.stringify(v));
+  } catch { /* ignore */ }
+};
 
 // 标签统计 IndexedDB 缓存（解决 localStorage 5MB 限制）
 const _olKey = (owner: string) => `ws_orderLabel_${owner}`;

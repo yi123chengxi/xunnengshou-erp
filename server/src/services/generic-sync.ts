@@ -32,6 +32,10 @@ import { applyUsageDeltaForWrite, resolveCompanyRoot } from './storageUsage';
  */
 export const GENERIC_RECORD_PREFIXES = [
   'basic_data_product_recycle_bin_',
+  'pageData_production_production-order_',
+  'pageData_production_processing-order_',
+  'pageData_production_purchase-requisition_',
+  'pageData_production_production-schedule_',
   'pageData_finance_bank-account_',
   'business_license_',
   'shop_info_',
@@ -42,6 +46,7 @@ export const GENERIC_RECORD_PREFIXES = [
   'sales_stats_',
   'other_receivables_',
   'other_payables_',
+  'payment_requests_',
   'daily_bookkeeping_',
   'general_ledger_entries_',
   'customerReceipts_',
@@ -55,7 +60,21 @@ export const GENERIC_RECORD_PREFIXES = [
   'stock_change_log_',
   'sales_outbound_',
   'warehouses_',
+  'ws_stock_',
+  'ws_urgent_',
+  'ws_pick_',
+  'ws_note_',
+  'ws_wage_',
+  'ws_urgentWage_',
+  'ws_pickWage_',
+  'ws_group_',
 ] as const;
+
+export const CROSS_TENANT_GENERIC_PREFIXES = ['pageData_production_processing-order_'] as const;
+
+export function isCrossTenantGenericRecordKey(key: string): boolean {
+  return CROSS_TENANT_GENERIC_PREFIXES.some(prefix => key.startsWith(prefix));
+}
 
 export const PRODUCT_RECYCLE_BIN_PREFIX = 'basic_data_product_recycle_bin_';
 export const PRODUCT_RECYCLE_BIN_RETENTION_DAYS = 10;
@@ -197,8 +216,11 @@ function rowTimestampOf(row: any): number {
   const numeric = (value: any): number => {
     const n = Number(value);
     if (Number.isFinite(n) && n > 0) return n;
-    const parsed = Date.parse(String(value || '').replace(/-/g, '/'));
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    const raw = String(value || '').trim();
+    const parsedIso = Date.parse(raw);
+    if (Number.isFinite(parsedIso) && parsedIso > 0) return parsedIso;
+    const parsedLegacy = Date.parse(raw.replace(/-/g, '/'));
+    return Number.isFinite(parsedLegacy) && parsedLegacy > 0 ? parsedLegacy : 0;
   };
   return Math.max(
     numeric(row.updatedAtTs),
@@ -460,6 +482,20 @@ async function filterTombstoneResurrections(
         rejected.push({
           key: write.recKey,
           reason: '该记录已被其他电脑修改，请刷新后再编辑',
+        });
+        continue;
+      }
+    }
+    // 付款申请是财务状态机数据：旧浏览器即使没带 rowVersions，也不能用旧的
+    // pending/approved 快照覆盖服务端较新的 rejected/paid 状态。
+    if (datasetKey.startsWith('payment_requests_') && current && !current.deleted) {
+      const currentRecord = parseRow(current);
+      const currentTs = rowTimestampOf(currentRecord);
+      const incomingTs = rowTimestampOf(write.record);
+      if (currentTs > 0 && incomingTs > 0 && incomingTs < currentTs) {
+        rejected.push({
+          key: write.recKey,
+          reason: '该付款申请已被其他电脑更新，旧状态不能覆盖最新审核或支付结果',
         });
         continue;
       }

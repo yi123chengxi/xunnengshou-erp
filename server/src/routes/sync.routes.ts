@@ -30,6 +30,7 @@ import {
 } from '../services/business-records';
 import {
   canonicalGenericTarget,
+  isCrossTenantGenericRecordKey,
   isGenericRecordKey,
   readGenericRecordsAsLegacy,
   replaceGenericRecordsFromLegacy,
@@ -158,7 +159,11 @@ const FROZEN_SYNC_WRITE_PREFIXES = [
 // 对账回写、开票申请/回写、付款推送收件箱），随机登录者向他人桶注入账单/明细/开票行被拦。
 // 注：payment_requests_ 不纳入——品牌授权申请（BrandApplyPage 公开链接）会跨租户写品牌方的
 // 收款确认单且无合作握手，门禁会断该流程（其安全由品牌授权 shareCode 令牌保障）。
-const CROSS_TENANT_WRITE_GATED = ['purchaser_bills_', 'invoice_record_', 'invoice_apply_requests_', 'pageData_customer_bill-detail_', 'supplier_receipt_inbox_'];
+const CROSS_TENANT_WRITE_GATED = [
+  'purchaser_bills_', 'invoice_record_', 'invoice_apply_requests_',
+  'pageData_customer_bill-detail_', 'supplier_receipt_inbox_',
+  'pageData_production_processing-order_',
+];
 // 纯 owner-only 写：供应商只发布自己的信用额度（published_credit_<自己>），采购商仅跨租户只读，
 // 故任何跨租户写入一律拒绝（防篡改他人已发布额度）。
 // P0 任务5：user_perm_overrides_<账号> 纳入——主账号可写本租户子账号的三态权限覆写（callerRoot===targetRoot 放行），
@@ -334,7 +339,7 @@ function actionablePayRequests(list: any): any[] {
 }
 
 /** 数据集写入后比对新增待处理记录，向负责人推送系统通知 */
-async function notifyNewPayRequests(key: string, oldJson: string, newJson: string): Promise<void> {
+export async function notifyNewPayRequests(key: string, oldJson: string, newJson: string): Promise<void> {
   try {
     const oldKeys = new Set(actionablePayRequests(JSON.parse(oldJson)).map((r: any) => String(r.key)));
     const fresh = actionablePayRequests(JSON.parse(newJson)).filter((r: any) => !oldKeys.has(String(r.key)));
@@ -434,7 +439,10 @@ router.get('/dataset', async (req: Request, res: Response) => {
         const idx = await companyIndex();
         const actorRoot = rootOfAccount(idx, user.username) || user.owner || user.username;
         const targetRoot = rootOfAccount(idx, genericTarget.owner) || genericTarget.owner;
-        if (actorRoot !== targetRoot) {
+        const cooperativeProcessingOrder = actorRoot !== targetRoot
+          && isCrossTenantGenericRecordKey(genericTarget.key)
+          && await hasCooperationRelation(actorRoot, targetRoot, idx);
+        if (actorRoot !== targetRoot && !cooperativeProcessingOrder) {
           denyKey(res, user, key, '读取');
           return;
         }

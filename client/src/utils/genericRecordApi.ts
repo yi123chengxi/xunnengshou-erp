@@ -18,6 +18,10 @@ import {
 
 const GENERIC_PREFIXES = [
   'basic_data_product_recycle_bin_',
+  'pageData_production_production-order_',
+  'pageData_production_processing-order_',
+  'pageData_production_purchase-requisition_',
+  'pageData_production_production-schedule_',
   'pageData_finance_bank-account_',
   'business_license_',
   'shop_info_',
@@ -28,6 +32,7 @@ const GENERIC_PREFIXES = [
   'sales_stats_',
   'other_receivables_',
   'other_payables_',
+  'payment_requests_',
   'daily_bookkeeping_',
   'general_ledger_entries_',
   'customerReceipts_',
@@ -41,7 +46,17 @@ const GENERIC_PREFIXES = [
   'stock_change_log_',
   'sales_outbound_',
   'warehouses_',
+  'ws_stock_',
+  'ws_urgent_',
+  'ws_pick_',
+  'ws_note_',
+  'ws_wage_',
+  'ws_urgentWage_',
+  'ws_pickWage_',
+  'ws_group_',
 ];
+
+const CROSS_TENANT_GENERIC_PREFIXES = ['pageData_production_processing-order_'];
 
 const DIRTY_PREFIX = 'generic_sync_dirty_v1_';
 const VERSION_PREFIX = 'generic_sync_server_v1_';
@@ -104,7 +119,9 @@ function belongsToCurrentAccount(key: string): boolean {
   const username = getSessionUsername();
   const rawOwner = rawOwnerOf(key);
   if (!owner || !rawOwner) return false;
-  return rawOwner === owner || rawOwner === username;
+  if (rawOwner === owner || rawOwner === username) return true;
+  // 加工订单会按合作关系写入供应商/加工厂的镜像订单，服务端仍会校验合作关系和记录时间。
+  return CROSS_TENANT_GENERIC_PREFIXES.some(prefix => key.startsWith(prefix));
 }
 
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
