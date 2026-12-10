@@ -98,8 +98,10 @@ describe('customerDelTomb 客户删除墓碑', () => {
   });
 
   it('同日先删除后重新合作不被误剪：statusTs 优先，日粒度 bindDate 的已合作行让位', () => {
-    const now = Date.now();
-    const d = new Date(now);
+    // 锚定当天正午：deletedAt 取「1 小时前」若用 Date.now()，在 00:00–01:00 运行会落到前一天，破坏本用例的「同日」前提
+    const d = new Date();
+    d.setHours(12, 0, 0, 0);
+    const now = d.getTime();
     const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const tombs = [tombOf({ username: 'purA', deletedAt: now - 3_600_000 })];
     const bound = [
