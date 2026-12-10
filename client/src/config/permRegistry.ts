@@ -277,6 +277,10 @@ export const SHOP_ANALYTICS_FN: { action: string; label: string }[] = [
   { action: 'analytics-performance', label: '业绩分析-绩效考核' },
   { action: 'analytics-newstyle', label: '业绩分析-新款列表' },
 ];
+/** 店铺管理列表中的扩展行操作（页面扫描器无法表达组件内动态按钮，需显式登记）。 */
+export const SHOP_MANAGEMENT_EXTRA_FN: { action: string; label: string }[] = [
+  { action: 'complete-de-store', label: '完成退店' },
+];
 export let FN_POINTS: PermPoint[] = [];
 export let FIELD_POINTS: PermPoint[] = [];
 
@@ -330,6 +334,8 @@ FN_POINTS = (() => {
 FN_POINTS = FN_POINTS.concat([
   ...SHOP_ANALYTICS_FN.map(a => ({ key: `fn:${SHOP_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'supplier' as PermScope, def: 'allow' as const })),
   ...SHOP_ANALYTICS_FN.map(a => ({ key: `fn:${PURCHASER_SHOP_MENU_KEY}:${a.action}`, label: `${a.label}(子页面)`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'purchaser' as PermScope, def: 'allow' as const })),
+  ...SHOP_MANAGEMENT_EXTRA_FN.map(a => ({ key: `fn:${SHOP_MENU_KEY}:${a.action}`, label: `店铺列表·${a.label}`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'supplier' as PermScope, def: 'allow' as const })),
+  ...SHOP_MANAGEMENT_EXTRA_FN.map(a => ({ key: `fn:${PURCHASER_SHOP_MENU_KEY}:${a.action}`, label: `店铺列表·${a.label}`, type: 'fn' as PermPointType, group: 'ecommerce', scope: 'purchaser' as PermScope, def: 'allow' as const })),
 ]);
 
 // 字段点：商品列表（pageConfig）+ 全页面扫描产物（按子页面分组，查看/编辑双点）

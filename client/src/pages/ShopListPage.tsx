@@ -1,14 +1,15 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, Select, AutoComplete,
-  Row, Col, Popconfirm, Tag, Radio, Upload, Image, Divider, Tooltip, Checkbox,
+  Popconfirm, Tag, Radio, Upload, Image, Divider, Tooltip, Checkbox, DatePicker,
 } from 'antd';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ShopOutlined, ReloadOutlined,
   ImportOutlined, UploadOutlined, TeamOutlined, SearchOutlined, ClearOutlined,
-  BankOutlined, PictureOutlined,
+  PictureOutlined, CheckCircleOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import dayjs, { Dayjs } from 'dayjs';
 import * as XLSX from 'xlsx-js-style';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
@@ -19,12 +20,22 @@ import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../util
 import {
   loadShopManagerPerms, saveShopManagerPerms, isShopScopeAdmin, scopeShops,
   canEditShopData, canDeleteShop, resolveShopPersonUsername, resolveShopPersonDisplayName,
-  ShopManagerPerm,
+  getCurrentUsername, ShopManagerPerm,
 } from '../utils/shopScope';
 import { canField, canFn, usePermTick } from '../utils/perm';
-import { SHOP_MENU_KEY } from '../config/permRegistry';
+import { SHOP_MENU_KEY, PURCHASER_SHOP_MENU_KEY } from '../config/permRegistry';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { isBroadbandCompanyConflict, normalizeBroadbandAccount } from '../utils/broadbandAccount';
+import {
+  buildBankAccountOptions, filterBankAccountOption, findBankAccountByKey,
+  bankAccountUniqueValue,
+} from '../utils/bankAccountDisplay';
+import { bankAccountKey, loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
+import { absoluteImageUrl, attachImageToRecord } from '../utils/imageSpace';
+import {
+  canApplyDeStore, canCompleteDeStore, canDeleteShopAfterDeStore, isDeStoreApplying,
+  deStoreRefundAccountSnapshotOf, ShopDeStoreState,
+} from '../utils/deStore';
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
@@ -100,7 +111,7 @@ const PlatformBadge: React.FC<{ name: string; extraPlatforms?: { name: string; c
 };
 
 // ===================== 类型定义 =====================
-interface ShopInfo {
+interface ShopInfo extends ShopDeStoreState {
   key: string;
   shopName: string;
   accountId: string;
@@ -126,10 +137,16 @@ interface BroadbandAccountRecord {
 // ===================== 主组件 =====================
 const ShopListPage: React.FC = () => {
   const owner = useDataOwner();
+  const permScope = useMemo(
+    () => window.location.pathname.startsWith('/purchaser') ? 'purchaser' as const : 'supplier' as const,
+    [],
+  );
+  const shopMenuKey = permScope === 'purchaser' ? PURCHASER_SHOP_MENU_KEY : SHOP_MENU_KEY;
   const storageKey = `shop_info_${owner}`;
   const licenseKey = `business_license_${owner}`;
   const broadbandStorageKey = `broadband_accounts_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
+  const financeBankAccountKey = bankAccountKey(owner);
   const { ref: shopTableRef, scrollY: shopTableScrollY } = useFillTableHeight<HTMLDivElement>();
   const licenseReloadSeq = useRef(0);
   const refreshKeys = useMemo(() => [
@@ -137,9 +154,10 @@ const ShopListPage: React.FC = () => {
     licenseKey,
     broadbandStorageKey,
     platformKey,
+    financeBankAccountKey,
     `brandauth_own_${owner}`,
     `brandauth_auth_brandledger_${owner}`,
-  ], [storageKey, licenseKey, broadbandStorageKey, platformKey, owner]);
+  ], [storageKey, licenseKey, broadbandStorageKey, platformKey, financeBankAccountKey, owner]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [companyNames, setCompanyNames] = useState<string[]>([]);
@@ -221,6 +239,37 @@ const ShopListPage: React.FC = () => {
   const [formPerson, setFormPerson] = useState('');
   const [formRemark, setFormRemark] = useState('');
   const [formPassword, setFormPassword] = useState('');
+
+  // 退店申请：与店铺记录一起保存，保证多浏览器同步和后续审计。
+  const [deStoreVisible, setDeStoreVisible] = useState(false);
+  const [deStoreTarget, setDeStoreTarget] = useState<ShopInfo | null>(null);
+  const [deStoreAppliedAt, setDeStoreAppliedAt] = useState<Dayjs | null>(null);
+  const [deStoreExpectedAt, setDeStoreExpectedAt] = useState<Dayjs | null>(null);
+  const [deStoreScreenshot, setDeStoreScreenshot] = useState('');
+  const [deStoreScreenshotId, setDeStoreScreenshotId] = useState('');
+  const [deStoreRefundAccountKey, setDeStoreRefundAccountKey] = useState('');
+  const [deStoreBankAccounts, setDeStoreBankAccounts] = useState<any[]>([]);
+  const [deStoreSubmitting, setDeStoreSubmitting] = useState(false);
+  const [deStoreUploading, setDeStoreUploading] = useState(false);
+  const deStoreBankLoadSeq = useRef(0);
+
+  const refreshDeStoreBankAccounts = useCallback(() => {
+    const seq = ++deStoreBankLoadSeq.current;
+    const apply = (list: any[]) => {
+      if (seq === deStoreBankLoadSeq.current && Array.isArray(list)) setDeStoreBankAccounts(list);
+    };
+    apply(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(apply).catch(() => { /* 保留本地候选 */ });
+    void readFreshDataset(financeBankAccountKey).then(raw => {
+      if (!raw) return;
+      try { apply(JSON.parse(raw)); } catch { /* 保留本地候选 */ }
+    }).catch(() => { /* 保留本地候选 */ });
+  }, [owner, financeBankAccountKey]);
+
+  const deStoreBankOptions = useMemo(
+    () => buildBankAccountOptions(deStoreBankAccounts, bankAccountUniqueValue),
+    [deStoreBankAccounts],
+  );
 
   // 店铺管理负责人设置：名单存 { username, view, edit }；主账号始终全权；名单为空全员可见可编辑；
   // 查看=可看全部店铺（组长另可见本组组员店铺）；编辑=可编辑他人数据；仅查看者只能操作自己负责的店铺
@@ -452,6 +501,147 @@ const ShopListPage: React.FC = () => {
     return flushDatasetUploadAsync(storageKey, json).catch(() => false);
   };
 
+  const latestShopsAfterPull = async (): Promise<ShopInfo[]> => {
+    await reloadAfterPull(reload, [storageKey]).catch(() => 0);
+    try {
+      const parsed = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      if (Array.isArray(parsed)) return parsed;
+    } catch { /* 使用当前内存数据 */ }
+    return shops;
+  };
+
+  const openDeStoreApply = useCallback((shop: ShopInfo) => {
+    if (!canEditShopData(owner, shop.person)) {
+      message.warning('仅店铺负责人或具备编辑权限的账号可申请退店');
+      return;
+    }
+    if (!canApplyDeStore(shop)) {
+      message.info(shop.deStoreStatus === 'completed' ? '该店铺已完成退店' : '该店铺已在退店中');
+      return;
+    }
+    setDeStoreTarget(shop);
+    setDeStoreAppliedAt(dayjs());
+    setDeStoreExpectedAt(null);
+    setDeStoreScreenshot('');
+    setDeStoreScreenshotId('');
+    setDeStoreRefundAccountKey('');
+    refreshDeStoreBankAccounts();
+    setDeStoreVisible(true);
+  }, [owner, refreshDeStoreBankAccounts]);
+
+  const handleDeStoreScreenshot = useCallback(async (file: File): Promise<false> => {
+    if (!deStoreTarget) return false;
+    setDeStoreUploading(true);
+    try {
+      const uploaded = await attachImageToRecord(file, {
+        name: `退店截图-${deStoreTarget.shopName}`,
+        tags: ['店铺退店', '退店截图'],
+        module: 'shop-management',
+        moduleLabel: '店铺管理',
+        childKey: 'shop-list',
+        childLabel: '店铺列表',
+        recordKey: deStoreTarget.key,
+        recordName: deStoreTarget.shopName,
+        field: 'deStoreScreenshot',
+      });
+      setDeStoreScreenshot(uploaded.url);
+      setDeStoreScreenshotId(uploaded.imageId);
+      message.success('退店截图已上传');
+    } catch (err) {
+      message.error(`退店截图上传失败：${(err as Error).message || '请检查网络后重试'}`);
+    } finally {
+      setDeStoreUploading(false);
+    }
+    return false;
+  }, [deStoreTarget]);
+
+  const handleDeStoreApply = async () => {
+    if (!deStoreTarget || !deStoreAppliedAt || !deStoreExpectedAt) {
+      message.warning('请填写申请时间和预计退店完成时间');
+      return;
+    }
+    if (deStoreExpectedAt.isBefore(deStoreAppliedAt, 'minute')) {
+      message.warning('预计退店完成时间不能早于申请时间');
+      return;
+    }
+    if (!deStoreScreenshot) {
+      message.warning('请上传退店截图');
+      return;
+    }
+    const bankAccount = findBankAccountByKey(deStoreBankAccounts, deStoreRefundAccountKey)
+      || deStoreBankAccounts.find((account, index) =>
+        bankAccountUniqueValue(account, index) === deStoreRefundAccountKey);
+    if (!bankAccount) {
+      message.warning('请选择保证金退回账户');
+      return;
+    }
+
+    setDeStoreSubmitting(true);
+    try {
+      const latest = await latestShopsAfterPull();
+      const index = latest.findIndex(shop => shop.key === deStoreTarget.key);
+      if (index < 0) {
+        message.error('店铺已不存在或已被其他账号删除，请刷新列表');
+        return;
+      }
+      if (!canApplyDeStore(latest[index])) {
+        message.warning('店铺退店状态已发生变化，请刷新后重试');
+        return;
+      }
+      const updated = [...latest];
+      updated[index] = {
+        ...updated[index],
+        deStoreStatus: 'applying',
+        deStoreAppliedAt: deStoreAppliedAt.toISOString(),
+        deStoreExpectedCompleteAt: deStoreExpectedAt.toISOString(),
+        deStoreScreenshot,
+        deStoreScreenshotId,
+        deStoreRefundAccount: deStoreRefundAccountSnapshotOf(bankAccount),
+        deStoreAppliedBy: getCurrentUsername(),
+        updatedAt: Date.now(),
+      };
+      const synced = await saveShops(updated);
+      setDeStoreVisible(false);
+      setDeStoreTarget(null);
+      if (synced) message.success('退店申请已提交并同步到服务器');
+      else message.warning('退店申请已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
+    } catch (err) {
+      message.error(`退店申请保存失败：${(err as Error).message || '请稍后重试'}`);
+    } finally {
+      setDeStoreSubmitting(false);
+    }
+  };
+
+  const handleCompleteDeStore = async (shop: ShopInfo): Promise<void> => {
+    const editable = canEditShopData(owner, shop.person);
+    const allowed = canFn(permScope, shopMenuKey, 'complete-de-store');
+    if (!canCompleteDeStore(shop, allowed, editable)) {
+      message.warning('没有完成退店权限，或该店铺当前不处于退店中');
+      return;
+    }
+    const latest = await latestShopsAfterPull();
+    const index = latest.findIndex(item => item.key === shop.key);
+    if (index < 0) {
+      message.error('店铺已不存在或已被其他账号删除，请刷新列表');
+      return;
+    }
+    if (!isDeStoreApplying(latest[index])) {
+      message.warning('店铺退店状态已发生变化，请刷新后重试');
+      return;
+    }
+    const updated = [...latest];
+    updated[index] = {
+      ...updated[index],
+      deStoreStatus: 'completed',
+      deStoreCompletedAt: new Date().toISOString(),
+      deStoreCompletedBy: getCurrentUsername(),
+      updatedAt: Date.now(),
+    };
+    const synced = await saveShops(updated);
+    if (synced) message.success('退店已完成，现已允许删除该店铺');
+    else message.warning('退店完成状态已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
+  };
+
   // ===================== CRUD =====================
   const resetForm = () => {
     setFormName(''); setFormId(''); setFormPlatform(''); setFormCompany('');
@@ -522,10 +712,18 @@ const ShopListPage: React.FC = () => {
   };
 
   const handleDelete = async (key: string) => {
-    const target = shops.find(s => s.key === key);
-    if (!canDeleteShop(owner, target?.person)) { message.warning('仅店铺负责人可删除该店铺'); return; }
+    const latest = await latestShopsAfterPull();
+    const target = latest.find(s => s.key === key);
+    if (!target || !canDeleteShop(owner, target.person)) {
+      message.warning('仅店铺负责人可删除该店铺');
+      return;
+    }
+    if (!canDeleteShopAfterDeStore(target)) {
+      message.warning('仅完成退店后可删除店铺');
+      return;
+    }
     declareShrink(storageKey, [key]);
-    const synced = await saveShops(shops.filter(s => s.key !== key));
+    const synced = await saveShops(latest.filter(s => s.key !== key));
     if (synced) message.success('店铺已删除并同步到服务器');
     else message.warning('店铺已从本机删除，服务器同步暂未成功，系统会自动重试', 6);
   };
@@ -682,8 +880,30 @@ const ShopListPage: React.FC = () => {
   const columns: ColumnsType<ShopInfo> = [
     { title: '序号', key: 'seq', width: 60, align: 'center' as const, fixed: 'left' as const,
       render: (_: any, __: any, index: number) => <Text type="secondary">{(shopPage - 1) * shopPageSize + index + 1}</Text> },
-    { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 160, fixed: 'left' as const, align: 'left' as const,
-      render: (v: string) => <Text strong><ShopOutlined style={{ marginRight: 6, color: PRIMARY }} />{v}</Text> },
+    { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 210, fixed: 'left' as const, align: 'left' as const,
+      render: (v: string, r: ShopInfo) => (
+        <span className="shop-name-de-store-wrap">
+          <Text strong><ShopOutlined style={{ marginRight: 6, color: PRIMARY }} />{v}</Text>
+          {isDeStoreApplying(r) && (
+            <Tooltip title={(
+              <div style={{ lineHeight: 1.8 }}>
+                <div>申请时间：{r.deStoreAppliedAt ? dayjs(r.deStoreAppliedAt).format('YYYY-MM-DD HH:mm') : '—'}</div>
+                <div>预计完成：{r.deStoreExpectedCompleteAt ? dayjs(r.deStoreExpectedCompleteAt).format('YYYY-MM-DD HH:mm') : '—'}</div>
+              </div>
+            )}>
+              <span style={{ color: '#ff4d4f', fontWeight: 700, marginLeft: 6, whiteSpace: 'nowrap' }}>退店中</span>
+            </Tooltip>
+          )}
+          {canApplyDeStore(r) && canEditShopData(owner, r.person) && (
+            <Button
+              className="shop-de-store-apply"
+              type="link"
+              size="small"
+              onClick={() => openDeStoreApply(r)}
+            >申请退店</Button>
+          )}
+        </span>
+      ) },
     { title: 'ERP店铺ID', dataIndex: 'accountId', key: 'accountId', width: 130, align: 'left' as const,
       render: (v: string) => v ? <Tag>{v}</Tag> : <Text type="secondary">—</Text> },
     { title: '所属平台', dataIndex: 'platform', key: 'platform', width: 140,
@@ -721,17 +941,31 @@ const ShopListPage: React.FC = () => {
     { title: '店铺登入密码', dataIndex: 'shopPassword', key: 'shopPassword', width: 130,
       render: (v: string) => v ? <Tag color="orange">••••••</Tag> : <Text type="secondary">—</Text> },
     { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 160 },
-    { title: '操作', key: 'action', width: 140, fixed: 'right' as const,
+    { title: '操作', key: 'action', width: 230, fixed: 'right' as const,
       render: (_: any, r: ShopInfo) => {
         const editable = canEditShopData(owner, r.person);
         const deletable = canDeleteShop(owner, r.person);
+        const completeAllowed = canCompleteDeStore(
+          r,
+          canFn(permScope, shopMenuKey, 'complete-de-store'),
+          editable,
+        );
+        const showDelete = canDeleteShopAfterDeStore(r) && deletable;
         return (
-        <Space size="small">
+        <Space size="small" wrap>
           <Button type="link" size="small" icon={<EditOutlined />} disabled={!editable} onClick={() => openEdit(r)}>编辑</Button>
-          <Popconfirm title="确认删除此店铺？" description="删除后相关数据不会自动删除"
-            onConfirm={() => handleDelete(r.key)} okText="确认" cancelText="取消" disabled={!deletable}>
-            <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!deletable}>删除</Button>
-          </Popconfirm>
+          {completeAllowed && (
+            <Popconfirm title="确认完成退店？" description="完成后店铺名称将不再显示“退店中”，并开放删除入口。"
+              onConfirm={() => handleCompleteDeStore(r)} okText="确认完成" cancelText="取消">
+              <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#389e0d' }}>完成退店</Button>
+            </Popconfirm>
+          )}
+          {showDelete && (
+            <Popconfirm title="确认删除此店铺？" description="删除后相关数据不会自动删除"
+              onConfirm={() => handleDelete(r.key)} okText="确认" cancelText="取消">
+              <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
+            </Popconfirm>
+          )}
         </Space>
         );
       },
@@ -908,7 +1142,7 @@ const ShopListPage: React.FC = () => {
           <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
           <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
           <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
-          {canFn('supplier', SHOP_MENU_KEY, 'import') && (
+          {canFn(permScope, shopMenuKey, 'import') && (
             <Button icon={<ImportOutlined />} onClick={() => { setImportData([]); setImportFileName(''); setImportMode('add'); setMatchField('shopName'); setImportVisible(true); }}>导入</Button>
           )}
           {isAdmin && <Tooltip title={(
@@ -920,7 +1154,7 @@ const ShopListPage: React.FC = () => {
           )}>
             <Button icon={<TeamOutlined />} onClick={() => { setManagerDraft(shopManagerPerms.map(p => ({ ...p }))); setManagerModalVisible(true); }}>负责人设置</Button>
           </Tooltip>}
-          {canFn('supplier', SHOP_MENU_KEY, 'add') && (
+          {canFn(permScope, shopMenuKey, 'add') && (
             <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>新增店铺</Button>
           )}
         </Space>
@@ -954,6 +1188,27 @@ const ShopListPage: React.FC = () => {
             flex-shrink: 0;
             margin: 8px 0 0 !important;
           }
+          .shop-name-de-store-wrap {
+            display: inline-flex;
+            align-items: center;
+            min-width: 0;
+            max-width: 100%;
+          }
+          .shop-name-de-store-wrap .shop-de-store-apply {
+            flex: none;
+            height: 22px;
+            padding: 0 4px;
+            color: #389e0d;
+            font-size: 12px;
+            font-weight: 600;
+            visibility: hidden;
+            opacity: 0;
+            transition: opacity .12s ease;
+          }
+          .shop-name-de-store-wrap:hover .shop-de-store-apply {
+            visibility: visible;
+            opacity: 1;
+          }
         `}</style>
         <div ref={shopTableRef} className="shop-list-fill-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
           <Table<ShopInfo>
@@ -986,6 +1241,104 @@ const ShopListPage: React.FC = () => {
           <div style={{ color: '#888', fontSize: 12 }}>创建时间：{editingShop.createdAt}</div>
         )}
       </Modal>
+
+      {/* 申请退店 */}
+      <Modal
+        title={<span><ShopOutlined style={{ marginRight: 8, color: '#389e0d' }} />申请退店{deStoreTarget ? ` · ${deStoreTarget.shopName}` : ''}</span>}
+        open={deStoreVisible}
+        onOk={handleDeStoreApply}
+        onCancel={() => {
+          if (deStoreSubmitting || deStoreUploading) return;
+          setDeStoreVisible(false);
+          setDeStoreTarget(null);
+        }}
+        confirmLoading={deStoreSubmitting}
+        maskClosable={!deStoreSubmitting && !deStoreUploading}
+        okText="提交退店申请"
+        cancelText="取消"
+        width={560}
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>申请时间 <Text type="danger">*</Text></Text></div>
+          <DatePicker
+            value={deStoreAppliedAt}
+            onChange={value => setDeStoreAppliedAt(value)}
+            showTime
+            format="YYYY-MM-DD HH:mm"
+            style={{ width: '100%' }}
+            placeholder="请选择申请时间"
+          />
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>预计退店完成时间 <Text type="danger">*</Text></Text></div>
+          <DatePicker
+            value={deStoreExpectedAt}
+            onChange={value => setDeStoreExpectedAt(value)}
+            showTime
+            format="YYYY-MM-DD HH:mm"
+            disabledDate={current => !!deStoreAppliedAt && current.endOf('day').isBefore(deStoreAppliedAt.startOf('day'))}
+            style={{ width: '100%' }}
+            placeholder="请选择预计完成时间"
+          />
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>退店截图 <Text type="danger">*</Text></Text></div>
+          {deStoreScreenshot ? (
+            <div style={{ position: 'relative', display: 'inline-block' }}>
+              <Image
+                src={absoluteImageUrl(deStoreScreenshot)}
+                width={160}
+                height={120}
+                style={{ objectFit: 'cover', borderRadius: 8, border: '1px solid #f0f0f0' }}
+              />
+              <Button
+                size="small"
+                danger
+                type="text"
+                icon={<DeleteOutlined />}
+                onClick={() => {
+                  setDeStoreScreenshot('');
+                  setDeStoreScreenshotId('');
+                }}
+                style={{ position: 'absolute', top: -8, right: -8, background: '#fff' }}
+              />
+              <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
+                <Button size="small" style={{ marginTop: 6 }}>重新上传</Button>
+              </Upload>
+            </div>
+          ) : (
+            <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
+              <Button icon={<PictureOutlined />} loading={deStoreUploading}>上传退店截图</Button>
+            </Upload>
+          )}
+          <div style={{ color: '#999', fontSize: 12, marginTop: 6 }}>截图将保存到图片空间，不会把图片正文写入店铺列表。</div>
+        </div>
+        <div style={{ marginBottom: 4 }}>
+          <div style={{ marginBottom: 6 }}><Text>保证金退回账户 <Text type="danger">*</Text></Text></div>
+          <Select
+            value={deStoreRefundAccountKey || undefined}
+            onChange={value => setDeStoreRefundAccountKey(value || '')}
+            allowClear
+            showSearch
+            filterOption={filterBankAccountOption}
+            popupMatchSelectWidth={false}
+            placeholder="选择保证金退回的银行账户"
+            options={deStoreBankOptions}
+            style={{ width: '100%' }}
+            onDropdownVisibleChange={open => { if (open) refreshDeStoreBankAccounts(); }}
+            notFoundContent={(
+              <div style={{ padding: 8, color: '#999', fontSize: 12 }}>
+                暂无银行账户，请先在「财务管理 → 银行账户」中添加
+              </div>
+            )}
+          />
+          <div style={{ color: '#999', fontSize: 12, marginTop: 6 }}>
+            显示格式：账户名称 + 银行账号后4位 + 开户银行 + 账户类型。
+          </div>
+        </div>
+      </Modal>
+
       {/* 导入弹窗 */}
       <Modal title={<span><ImportOutlined style={{ marginRight: 8, color: PRIMARY }} />导入店铺</span>}
         open={importVisible} onCancel={() => setImportVisible(false)} onOk={handleImportConfirm}
