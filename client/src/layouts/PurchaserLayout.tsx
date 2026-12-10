@@ -972,7 +972,9 @@ const PurchaserLayout: React.FC = () => {
   }, [ctxMenu.visible]);
 
   // 营业执照、银行账户等贴底表格页需要把内容区剩余高度完整传给页面，才能像供应商端一样稳定测高。
-  const fillDirectContent = location.pathname.includes('/shop-management/business-license')
+  const fillDirectContent = location.pathname.includes('/shop-management')
+    || location.pathname.includes('/ecommerce/manage')
+    || location.pathname.includes('/brandauth/manage')
     || location.pathname.includes('/finance/bank-account');
 
   return (
