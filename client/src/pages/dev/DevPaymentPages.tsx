@@ -5,6 +5,9 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import type { AnalyticsPlatform } from '../../utils/devStore';
 import { loadNonExclusiveBrands, calcListingStats } from '../../utils/listingStats';
+import {
+  normalizeShopPersonsToUsernames, resolveShopPersonDisplayName, resolveShopPersonUsername,
+} from '../../utils/shopScope';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -85,6 +88,7 @@ const calcProfit = (r: Record<string, any>): number => {
 interface OpsStatsRow {
   key: string;
   person: string;
+  personName: string;
   shopCount: number;
   shouldList: number;
   notListed: number;
@@ -143,19 +147,29 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
     try {
       const list: ManualProfitEntry[] = JSON.parse(localStorage.getItem(manualProfitKey) || '[]');
       const map: Record<string, number> = {};
-      list.forEach(e => { if (e.month === calcMonth) map[e.person] = e.profit; });
+      list.forEach(e => {
+        if (e.month !== calcMonth) return;
+        const account = resolveShopPersonUsername(owner, e.person);
+        if (account) map[account] = e.profit;
+      });
       setManualProfits(map);
     } catch { setManualProfits({}); }
-  }, [shopKey, shipKey, profitKey, checkKey, withdrawKey, returnKey, rechargeKey, manualProfitKey, calcMonth]);
+  }, [shopKey, shipKey, profitKey, checkKey, withdrawKey, returnKey, rechargeKey, manualProfitKey, calcMonth, owner]);
 
   useEffect(() => { reload(); }, [reload]);
 
-  // 运营人员列表（店铺列表中所有负责人去重）
+  // 统计内部一律使用账号作为人员主键；历史姓名仅用于解析，不参与分组。
+  const shopsByAccount = useMemo(
+    () => normalizeShopPersonsToUsernames(owner, shops),
+    [owner, shops],
+  );
+
+  // 运营人员列表（店铺列表中所有负责人账号去重）
   const personList = useMemo(() => {
     const set = new Set<string>();
-    shops.forEach(s => { if (s.person) set.add(s.person); });
+    shopsByAccount.forEach(s => { if (s.person) set.add(s.person); });
     return Array.from(set);
-  }, [shops]);
+  }, [shopsByAccount]);
 
   // 按运营人员聚合发货数据
   const aggRows: OpsStatsRow[] = useMemo(() => {
@@ -165,7 +179,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
     const map = new Map<string, OpsStatsRow>();
     // 先为每个运营人员初始化
     personList.forEach(p => {
-      const personShops = shops.filter(s => s.person === p);
+      const personShops = shopsByAccount.filter(s => s.person === p);
       // 上架统计：调用共享函数
       const { shouldList, listedCount, notListed, listingRate } = calcListingStats(
         personShops.map((s: any) => ({ shopName: s.shopName || '', brand: s.brand || '' })),
@@ -174,6 +188,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
       map.set(p, {
         key: p,
         person: p,
+        personName: resolveShopPersonDisplayName(owner, p),
         shopCount: personShops.length,
         shouldList, notListed, listingRate,
         realOrders: 0,
@@ -187,10 +202,11 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
     });
     // 聚合发货记录
     filtered.forEach(r => {
-      const person = r.chargePerson || shops.find(s => s.key === r.shopId || s.shopName === r.shopName)?.person || '';
+      const shopPerson = shopsByAccount.find(s => s.key === r.shopId || s.shopName === r.shopName)?.person || '';
+      const person = resolveShopPersonUsername(owner, r.chargePerson || shopPerson);
       if (!person) return;
       if (!map.has(person)) {
-        const personShops = shops.filter(s => s.person === person);
+        const personShops = shopsByAccount.filter(s => s.person === person);
         const { shouldList, listedCount, notListed, listingRate } = calcListingStats(
           personShops.map((s: any) => ({ shopName: s.shopName || '', brand: s.brand || '' })),
           progressData, photosData, nonExclusiveBrands
@@ -198,6 +214,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
         map.set(person, {
           key: person,
           person,
+          personName: resolveShopPersonDisplayName(owner, person),
           shopCount: personShops.length,
           shouldList, notListed, listingRate,
           realOrders: 0,
@@ -221,7 +238,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
       row.returnRate = row.realOrders > 0 ? (row.returnOrders / row.realOrders) * 100 : 0;
     });
     return Array.from(map.values());
-  }, [shipRecords, calcMonth, personList, shops, progressData, photosData, nonExclusiveBrands]);
+  }, [shipRecords, calcMonth, personList, shopsByAccount, owner, progressData, photosData, nonExclusiveBrands]);
 
   // 利润数据：根据利润来源填充
   const rowsWithProfit: OpsStatsRow[] = useMemo(() => {
@@ -229,7 +246,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
       let profit = 0;
       if (profitSource === 'table') {
         // 与 ShopProfitPage 完全一致：为每个店铺动态组装记录并计算利润
-        const personShops = shops.filter(s => s.person === row.person);
+        const personShops = shopsByAccount.filter(s => s.person === row.person);
         const prevMonth = dayjs(calcMonth + '-01').subtract(1, 'month').format('YYYY-MM');
         personShops.forEach(shop => {
           // 查找已保存的利润记录，或创建空记录
@@ -299,7 +316,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
       }
       return { ...row, profit };
     });
-  }, [aggRows, profitSource, profitRecords, monthEndRecords, shipRecords, returnRecords, withdrawalRecords, extRechargeRecords, calcMonth, shops, manualProfits]);
+  }, [aggRows, profitSource, profitRecords, monthEndRecords, shipRecords, returnRecords, withdrawalRecords, extRechargeRecords, calcMonth, shopsByAccount, manualProfits]);
 
   // 汇总
   const summary = useMemo(() => {
@@ -319,15 +336,18 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
   }, [rowsWithProfit]);
 
   // 手动利润修改
-  const handleManualProfitChange = (person: string, value: number | null) => {
-    const newProfits = { ...manualProfits, [person]: value || 0 };
+  const handleManualProfitChange = (personAccount: string, value: number | null) => {
+    const account = resolveShopPersonUsername(owner, personAccount);
+    const newProfits = { ...manualProfits, [account]: value || 0 };
     setManualProfits(newProfits);
     // 持久化
     try {
       const existing: ManualProfitEntry[] = JSON.parse(localStorage.getItem(manualProfitKey) || '[]');
-      const filtered = existing.filter(e => !(e.person === person && e.month === calcMonth));
+      const filtered = existing.filter(e =>
+        !(resolveShopPersonUsername(owner, e.person) === account && e.month === calcMonth)
+      );
       if (value && value !== 0) {
-        filtered.push({ person, month: calcMonth, profit: value });
+        filtered.push({ person: account, month: calcMonth, profit: value });
       }
       localStorage.setItem(manualProfitKey, JSON.stringify(filtered));
     } catch { /* ignore */ }
@@ -335,9 +355,12 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
 
   // 店铺详情弹窗（包含每家店铺的利润和发货后退货率）
   const [shopDetailPerson, setShopDetailPerson] = useState<string | null>(null);
+  const shopDetailPersonName = shopDetailPerson
+    ? resolveShopPersonDisplayName(owner, shopDetailPerson)
+    : '';
   const shopDetailList = useMemo(() => {
     if (!shopDetailPerson) return [];
-    const personShops = shops.filter(s => s.person === shopDetailPerson);
+    const personShops = shopsByAccount.filter(s => s.person === shopDetailPerson);
     const prevMonth = dayjs(calcMonth + '-01').subtract(1, 'month').format('YYYY-MM');
     return personShops.map(shop => {
       // 发货记录
@@ -377,13 +400,17 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
       const profit = calcProfit(profitR);
       return { ...shop, realOrders, returnOrders, returnRate, profit };
     });
-  }, [shopDetailPerson, shops, calcMonth, shipRecords, profitRecords, monthEndRecords, returnRecords, withdrawalRecords, extRechargeRecords]);
+  }, [shopDetailPerson, shopsByAccount, calcMonth, shipRecords, profitRecords, monthEndRecords, returnRecords, withdrawalRecords, extRechargeRecords]);
 
   // 表格列
   const columns: ColumnsType<OpsStatsRow> = [
     {
-      title: '运营人员', dataIndex: 'person', key: 'person', width: 120, align: 'center', fixed: 'left',
-      render: (v: string) => <Text strong style={{ color: PRIMARY }}>{v}</Text>,
+      title: '运营人员', dataIndex: 'personName', key: 'personName', width: 140, align: 'center', fixed: 'left',
+      render: (v: string, r: OpsStatsRow) => (
+        <Tooltip title={`统计账号：${r.person}`}>
+          <Text strong style={{ color: PRIMARY }}>{v || r.person}</Text>
+        </Tooltip>
+      ),
     },
     {
       title: <span>店铺数量 <Tooltip title="点击查看负责的店铺列表"><InfoCircleOutlined style={{ color: '#999' }} /></Tooltip></span>,
@@ -534,7 +561,7 @@ export const DevStaffPaymentPage: React.FC<{ platform?: AnalyticsPlatform }> = (
 
       {/* 店铺列表弹窗 */}
       <Modal
-        title={`${shopDetailPerson || ''} 负责的店铺`}
+        title={`${shopDetailPersonName || shopDetailPerson || ''} 负责的店铺`}
         open={!!shopDetailPerson}
         onCancel={() => setShopDetailPerson(null)}
         footer={null}

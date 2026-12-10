@@ -1,5 +1,6 @@
 import {
   canEditShopData,
+  normalizeShopPersonsToUsernames,
   resolveShopPersonDisplayName,
   resolveShopPersonUsername,
   scopeShops,
@@ -42,5 +43,28 @@ describe('shop scope person identity', () => {
     expect(canEditShopData(OWNER, 'sub001')).toBe(true);
     expect(canEditShopData(OWNER, '郑翔翔')).toBe(true);
     expect(canEditShopData(OWNER, 'sub002')).toBe(false);
+  });
+
+  it('统计规范化时账号和历史姓名归为同一账号', () => {
+    const normalized = normalizeShopPersonsToUsernames(OWNER, [
+      { key: 's1', person: 'sub001' },
+      { key: 's2', person: '郑翔翔' },
+      { key: 's3', person: 'sub002' },
+    ]);
+    expect(normalized.map(s => s.person)).toEqual(['sub001', 'sub001', 'sub002']);
+  });
+
+  it('同名人员仍按不同账号保留，不合并统计', () => {
+    localStorage.setItem(`accounts_${OWNER}`, JSON.stringify([
+      { username: 'sub001', displayName: '张伟', status: 'normal', accountType: '子账号' },
+      { username: 'sub002', displayName: '张伟', status: 'normal', accountType: '子账号' },
+    ]));
+    const normalized = normalizeShopPersonsToUsernames(OWNER, [
+      { key: 's1', person: 'sub001' },
+      { key: 's2', person: 'sub002' },
+    ]);
+    expect(normalized.map(s => s.person)).toEqual(['sub001', 'sub002']);
+    expect(resolveShopPersonDisplayName(OWNER, normalized[0].person)).toBe('张伟');
+    expect(resolveShopPersonDisplayName(OWNER, normalized[1].person)).toBe('张伟');
   });
 });

@@ -59,6 +59,18 @@ export const resolveShopPersonDisplayName = (owner: string, person?: string): st
   );
 };
 
+/**
+ * 统计前把店铺负责人统一规范为账号。
+ * 只规范化内存副本，不写回原始店铺数据；历史姓名与账号混存时也能按同一账号聚合。
+ */
+export const normalizeShopPersonsToUsernames = <T extends { person?: string }>(
+  owner: string,
+  shops: T[],
+): T[] => shops.map(shop => ({
+  ...shop,
+  person: resolveShopPersonUsername(owner, shop.person),
+}));
+
 // 读取负责人权限（历史 string[] 名单兼容为 view/edit 均 true）
 export const loadShopManagerPerms = (owner: string): ShopManagerPerm[] => {
   try {
