@@ -139,6 +139,7 @@ const FINANCE_PREFIXES = [
   'installment_posted_',
   'tax_rate_templates_',
   'invoice_apply_settings_',
+  'auto_order_bill_sync_',
   'payment_requests_',
   'payment_request_managers_',
   'broadband_accounts_',
@@ -167,6 +168,7 @@ const LEDGER_PREFIXES = [
   'installment_posted_',
   'tax_rate_templates_',
   'invoice_apply_settings_',
+  'auto_order_bill_sync_',
 ];
 
 const HR_PREFIXES = [

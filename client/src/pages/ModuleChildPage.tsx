@@ -140,6 +140,9 @@ import { normBillDay } from '../utils/billDate';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
 import { loadRoleRecords, loadRoleAll, upsertRecords } from '../utils/reconStore';
 import { resolveCustomerPrice, resolveCustomerRef } from '../utils/priceStrategy';
+import {
+  autoOrderBillSyncKey, readAutoOrderBillSync, shouldAutoSyncOrderToPurchaseBill,
+} from '../utils/purchaseBillAutoSync';
 import { loadPoTemplates, poToWfOrder as corePoToWfOrder, buildPoWfPatch, poPlanQty, poElapsedDays, poEstimatedTotalDays, poIsOverdue, PO_DEFAULT_OVERDUE_DAYS } from '../utils/poWorkflow';
 import { canFn, canField, usePermTick } from '../utils/perm';
 import useResizableColumns from '../hooks/useResizableColumns';
@@ -1081,6 +1084,20 @@ const ModuleChildPage: React.FC = () => {
   const [appliedStatusFilter, setAppliedStatusFilter] = useState<string>('');
   // 账单明细：“未完成对账”统计卡联动筛选开关
   const [billUnreconOnly, setBillUnreconOnly] = useState(false);
+  // 账单明细：余额支付的采购商推送单发货后，是否自动写入采购商采购账单。
+  const autoOrderBillSyncStorageKey = autoOrderBillSyncKey(getDataOwner());
+  const [autoOrderBillSyncEnabled, setAutoOrderBillSyncEnabled] = useState<boolean>(
+    () => readAutoOrderBillSync(getDataOwner()),
+  );
+  useEffect(() => {
+    const sync = () => setAutoOrderBillSyncEnabled(readAutoOrderBillSync(getDataOwner()));
+    window.addEventListener('sync-data-updated', sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener('sync-data-updated', sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, [autoOrderBillSyncStorageKey]);
   // 账单明细：导出字段设置弹窗（两种导出模式分别配置）
   const [billExportFieldVisible, setBillExportFieldVisible] = useState(false);
   // 订单管理：款式编码/商品编码弹窗多选（草稿态 + 查询后生效态）
@@ -9117,6 +9134,12 @@ const ModuleChildPage: React.FC = () => {
               saveDataset('purchaser_pushed_orders', JSON.stringify(updated));
               safeSetItem('purchaser_pushed_orders_ts', String(Date.now()));
             } catch { /* ignore */ }
+            // 采购账单自动入账：只有开关开启、订单来自采购商推送且支付方式为余额支付时才写入。
+            if (!shouldAutoSyncOrderToPurchaseBill(
+              readAutoOrderBillSync(owner),
+              order.orderSource,
+              order.payMethod,
+            )) return;
             // 自动写入采购商账单（幂等：同一订单已有账单时不再重复写入）
             // 防擦除不变量：采购商私有键在本供应商浏览器通常不存在，禁止 read-local→push→saveDataset（基为空会整键擦除对方全部账单）。
             // 采购账单已迁 /api/bizdata/purchases 记录级真表：只上报本单一行，不再先把对方整桶读回本机再整键回推；
@@ -14905,6 +14928,23 @@ const handleBatchAttrsConfirm = () => {
             <Button icon={<DownloadOutlined />}>导出明细</Button>
           </Dropdown>
           <Button icon={<SettingOutlined />} onClick={() => setBillExportFieldVisible(true)}>导出字段</Button>
+          <Tooltip title="开启后，仅采购商推送且支付方式为“余额支付”的订单，在供应商发货后自动新增到采购商采购账单；关闭后不自动新增">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
+              <Switch
+                size="small"
+                checked={autoOrderBillSyncEnabled}
+                disabled={isViewOnly}
+                onChange={checked => {
+                  setAutoOrderBillSyncEnabled(checked);
+                  safeSetItem(autoOrderBillSyncStorageKey, checked ? '1' : '0');
+                  message.success(checked
+                    ? '已开启：余额支付推送单发货后自动同步采购账单'
+                    : '已关闭：发货后不再自动同步采购账单');
+                }}
+              />
+              <Text style={{ fontSize: 12 }}>自动同步订单入账</Text>
+            </span>
+          </Tooltip>
           <Tooltip title="自动发起对账设置（如账单创建 1 小时后自动发起，可限定指定客户）">
             <Button icon={<SettingOutlined />} onClick={handleOpenAutoRecon} />
           </Tooltip>
@@ -16813,7 +16853,7 @@ const handleBatchAttrsConfirm = () => {
       {pageConfig?.title === '账单明细' && (
         <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
           <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
-          <div>1、账单来源：<Tag color="blue" style={{ marginRight: 4 }}>订单</Tag>基于订单自动生成的账单行，仅「已发货」状态的订单生成账单并允许「确认无误」「发起对账」；<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页手工添加的账单；发货时同时自动写入采购商平台「采购账单」（编号前缀 MC-PUSH-，来源记为「订单发货」）；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>退货登记生成的负数退货账单（单号 RT- 前缀），与正常账单走相同对账流程。</div>
+          <div>1、账单来源：<Tag color="blue" style={{ marginRight: 4 }}>订单</Tag>基于订单自动生成的账单行，仅「已发货」状态的订单生成账单并允许「确认无误」「发起对账」；<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页手工添加的账单；「自动同步订单入账」开启时，只有支付方式为余额支付的采购商推送订单会在发货后自动写入采购商平台「采购账单」（编号前缀 MC-PUSH-，来源记为「订单发货」）；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>退货登记生成的负数退货账单（单号 RT- 前缀），与正常账单走相同对账流程。</div>
           <div>2、账单对账：行内点击「发起对账」将账单发送至采购商平台对账管理，按单据编号自动匹配核对；发起后对账结果显示「已发起对账」标签，完成前可撤回；对账结果状态：待对账、确认无误、已发起对账、对账完成、按采方入账、不相符。</div>
           <div>3、会计联动：会计账薄开启时，对账结果变更为 对账完成/确认无误/按采方入账 等终态后系统自动生成对应会计分录，变更回其他状态时自动删除。</div>
         </div>
