@@ -10,6 +10,7 @@ import { loadDataset, saveDataset } from '../utils/dataStore';
 import { pullDatasetsForPath } from '../utils/serverSync';
 import { copyText as copyToClipboard } from '../utils/clipboard';
 import { absoluteImageUrl } from '../utils/imageSpace';
+import { nextPurchaserOrderNo } from '../utils/purchaserOrderNo';
 
 const PRIMARY = '#1e4a7e';
 const SHARED_INVENTORY_KEY = 'market_shared_inventories';
@@ -90,11 +91,6 @@ const imgOf = (p: any): string => {
   if (p.image) return absoluteImageUrl(String(p.image));
   try { const ls = localStorage.getItem(`prodImg_${p.publisherUsername}_${p.productKey}`); if (ls) return absoluteImageUrl(ls); } catch { /* ignore */ }
   return '';
-};
-
-const genPoCode = () => {
-  const n = Math.floor(100000 + Math.random() * 900000);
-  return `PO-MKT-${n}`;
 };
 
 /** 从 buyerLabel 解析出 username 与 companyName，格式如 "杭州讯想(visitor_xxx)" */
@@ -180,7 +176,7 @@ const SharedCartPage: React.FC = () => {
   const copyAll = () => {
     if (!shareRec) return;
     const lines = shareRec.items.map((i) => `${i.shortName || ''} (款号:${i.styleCode || '-'}) × ${i.qty}${i.unit || ''} = ¥${(Number(i.price) * Number(i.qty)).toFixed(2)}`);
-    const text = `客户：${shareRec.buyerLabel || '未登录访客'}\n货盘：${inv?.name || '-'}\n订单编号：${genPoCode()}\n\n商品明细：\n${lines.join('\n')}\n\n合计：${totalQty} 件 / ¥${totalAmount.toFixed(2)}`;
+    const text = `客户：${shareRec.buyerLabel || '未登录访客'}\n货盘：${inv?.name || '-'}\n订单编号：${nextPurchaserOrderNo(parseBuyerLabel(shareRec.buyerLabel || '').username || username)}\n\n商品明细：\n${lines.join('\n')}\n\n合计：${totalQty} 件 / ¥${totalAmount.toFixed(2)}`;
     setCopyText(text);
     copyToClipboard(text).then(ok => (ok ? message.success('已复制订单文本到剪贴板') : message.error('复制失败，请手动复制')));
   };
@@ -198,11 +194,8 @@ const SharedCartPage: React.FC = () => {
         const ok = window.confirm(`该购物车原本是分享给供应商「${shareRec.supplierCompany || shareRec.supplierUsername}」的，您当前登录的是「${companyName || username}」，将以当前账号作为接收方。是否继续？`);
         if (!ok) { setCreating(false); return; }
       }
-      // 同步拉一次订单编号（取最大序号避免冲突）
-      const existing: any[] = safeJson(TRADE_ORDERS_KEY, []);
-      let seq = existing.reduce((m: number, o: any) => { const n = Number(String(o.id || '').replace(/\D/g, '')); return isNaN(n) ? m : Math.max(m, n); }, 0);
-      seq += 1;
-      const oid = `PO-MKT-${String(seq).padStart(6, '0')}`;
+      // 订单编号：日期+采购商公司编号+当日序号（编号归采购商，访客无注册资料时回退当前账号前缀）
+      const oid = nextPurchaserOrderNo(buyer.username || username);
       // 时间格式与订单管理一致（zh-CN 本地化字符串）
       const now = new Date().toLocaleString('zh-CN');
 

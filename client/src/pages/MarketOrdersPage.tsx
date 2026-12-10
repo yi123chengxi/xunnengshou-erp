@@ -14,6 +14,7 @@ import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModa
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { upsertBusinessRecords } from '../utils/businessRecordApi';
+import { nextPurchaserOrderNo } from '../utils/purchaserOrderNo';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -1032,7 +1033,8 @@ const MarketOrdersPage: React.FC = () => {
       return;
     }
     const now = dayjs().format('YYYY-MM-DD HH:mm');
-    const id = `PO-${dayjs().format('YYYYMMDDHHmm')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+    // 订单编号：日期(YYMMDD)+本公司单号前缀+当日序号（如 26121010101），与商城下单同一口径
+    const id = nextPurchaserOrderNo(dataOwner);
     const key = `push-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     // 银行转账时根据勾选的收款方式写入 payAccount
     const payAccountText = addPayMethod === '银行转账'

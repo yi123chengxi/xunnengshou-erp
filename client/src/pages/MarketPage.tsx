@@ -25,6 +25,7 @@ import { fetchMarketListings, pushMarketRecords, submitMarketQuote, writeMarketC
 import { attachImageToRecord, absoluteImageUrl, isRenderableImageValue } from '../utils/imageSpace';
 import { productImgKeyOf, productImgSync, resolveProductImage, shrinkImgForStore, probeImagesLoadable, isImageUnloadable, markImageUnloadable } from '../utils/productImage';
 import { copyText } from '../utils/clipboard';
+import { createOrderNoGenerator } from '../utils/purchaserOrderNo';
 
 const { Text, Paragraph } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -2103,13 +2104,14 @@ const addToCart = useCallback((rec: any, qty?: number) => {
     // 客户名称取客户公司名称：注册账号 companyName 优先，缺失回退本地 companyName
     const purUser = users.find((x: any) => x.username === username);
     const purCompany = purUser?.companyName || companyName;
-    let seq = orders.reduce((m: number, o: any) => { const n = Number(String(o.id || '').replace(/\D/g, '')); return isNaN(n) ? m : Math.max(m, n); }, 0);
+    // 订单编号：日期+本公司单号前缀+当日序号（本批按供应商分单，生成器保证序号连续不重）
+    const nextOrderNo = createOrderNoGenerator(username);
     let cnt = 0;
     const addr = [vals.province, vals.city, vals.district, vals.addressDetail].filter(Boolean).join(' ');
     const remark = vals.remark || '';
     bySup.forEach((items, sup) => {
-      seq += 1; cnt += 1;
-      const oid = `PO-MKT-${String(seq).padStart(6, '0')}`;
+      cnt += 1;
+      const oid = nextOrderNo();
       const lineItems = items.map((c: any) => ({
         productKey: c.sku?.productKey || c.cardKey, productCode: c.sku?.productCode || c._rec.productCode || '',
         shortName: c.sku?.shortName || c._rec.shortName || '', styleCode: c.styleCode, color: c.sku?.color || '', spec: c.sku?.spec || '',

@@ -11,6 +11,7 @@ import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils
 import { connectChatWS, setGuestIdentity, sendMessage, onNewMessage, fetchHistory, httpMarkRead } from '../utils/chatSocket';
 import { copyText } from '../utils/clipboard';
 import { absoluteImageUrl } from '../utils/imageSpace';
+import { nextPurchaserOrderNo } from '../utils/purchaserOrderNo';
 
 const PRIMARY = '#1e4a7e';
 const SHARED_INVENTORY_KEY = 'market_shared_inventories';
@@ -101,11 +102,6 @@ const genCartShareCode = () => {
   let code = 'CART-';
   for (let i = 0; i < 8; i++) code += chars.charAt(Math.floor(Math.random() * chars.length));
   return code;
-};
-
-const genPoCode = () => {
-  const n = Math.floor(100000 + Math.random() * 900000);
-  return `PO-MKT-${n}`;
 };
 
 interface CartItem {
@@ -385,7 +381,8 @@ const SharedInventoryPage: React.FC = () => {
   const submitOrder = async () => {
     const v = await checkoutForm.validateFields().catch(() => null);
     if (!v) return;
-    const poCode = genPoCode();
+    // 订单编号：日期+本公司单号前缀+当日序号，与订单管理手动新增、商城下单同一口径
+    const poCode = nextPurchaserOrderNo(username);
     const address = [v.province, v.city, v.district, v.addressDetail].filter(Boolean).join(' ');
     const order = {
       id: poCode,
