@@ -971,8 +971,9 @@ const PurchaserLayout: React.FC = () => {
     }
   }, [ctxMenu.visible]);
 
-  // 营业执照列表需要把内容区剩余高度完整传给页面，才能像供应商端一样让表体铺满并紧贴窗口底部。
-  const fillDirectContent = location.pathname.includes('/shop-management/business-license');
+  // 营业执照、银行账户等贴底表格页需要把内容区剩余高度完整传给页面，才能像供应商端一样稳定测高。
+  const fillDirectContent = location.pathname.includes('/shop-management/business-license')
+    || location.pathname.includes('/finance/bank-account');
 
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
