@@ -87,7 +87,7 @@ const NEVER_SHRINK_PREFIXES = [
   // 防止一个陈旧页面覆盖掉其他账号刚新增的营业执照。
   'business_license_', 'sales_stats_',
   // 店铺列表允许多人维护；陈旧整表上传不能抹掉其他电脑刚新增/编辑的店铺。
-  'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'shop_info_', 'broadband_accounts_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
   // 总账/简易账及其他财务页：旧空快照不能删行，合法删除必须显式申报 removedIds。
   'general_ledger_',

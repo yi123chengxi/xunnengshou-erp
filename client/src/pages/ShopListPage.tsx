@@ -24,6 +24,7 @@ import {
 import { canField, canFn, usePermTick } from '../utils/perm';
 import { SHOP_MENU_KEY } from '../config/permRegistry';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
+import { isBroadbandCompanyConflict, normalizeBroadbandAccount } from '../utils/broadbandAccount';
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
@@ -106,6 +107,8 @@ interface ShopInfo {
   platform: string;
   brand: string;
   companyName: string;
+  broadbandAccount?: string;
+  broadbandName?: string;
   shopPhone: string;
   person: string;
   remark: string;
@@ -114,26 +117,65 @@ interface ShopInfo {
   updatedAt?: number;
 }
 
+interface BroadbandAccountRecord {
+  key: string;
+  account: string;
+  name: string;
+}
+
 // ===================== 主组件 =====================
 const ShopListPage: React.FC = () => {
   const owner = useDataOwner();
   const storageKey = `shop_info_${owner}`;
   const licenseKey = `business_license_${owner}`;
+  const broadbandStorageKey = `broadband_accounts_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
   const { ref: shopTableRef, scrollY: shopTableScrollY } = useFillTableHeight<HTMLDivElement>();
   const licenseReloadSeq = useRef(0);
   const refreshKeys = useMemo(() => [
     storageKey,
     licenseKey,
+    broadbandStorageKey,
     platformKey,
     `brandauth_own_${owner}`,
     `brandauth_auth_brandledger_${owner}`,
-  ], [storageKey, licenseKey, platformKey, owner]);
+  ], [storageKey, licenseKey, broadbandStorageKey, platformKey, owner]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [companyNames, setCompanyNames] = useState<string[]>([]);
+  const [broadbandAccounts, setBroadbandAccounts] = useState<BroadbandAccountRecord[]>([]);
+  const [broadbandAddVisible, setBroadbandAddVisible] = useState(false);
+  const [newBroadbandAccount, setNewBroadbandAccount] = useState('');
+  const [newBroadbandName, setNewBroadbandName] = useState('');
   const [shopPage, setShopPage] = useState(1);
   const [shopPageSize, setShopPageSize] = useState(20);
+
+  const broadbandOptions = useMemo(() => {
+    const map = new Map<string, BroadbandAccountRecord>();
+    broadbandAccounts.forEach(item => {
+      const account = String(item.account || '').trim();
+      const key = normalizeBroadbandAccount(account);
+      if (account && key) map.set(key, { ...item, account });
+    });
+    // 兼容历史导入：店铺已有宽带但账号库尚未登记时，也纳入下拉候选。
+    shops.forEach(shop => {
+      const account = String(shop.broadbandAccount || '').trim();
+      const key = normalizeBroadbandAccount(account);
+      if (!account || !key || map.has(key)) return;
+      map.set(key, {
+        key: `legacy-${account}`,
+        account,
+        name: String(shop.broadbandName || '').trim(),
+      });
+    });
+    return Array.from(map.values()).sort((a, b) => a.account.localeCompare(b.account, 'zh-CN'));
+  }, [broadbandAccounts, shops]);
+
+  const broadbandConflictKeys = useMemo(() => new Set(
+    shops
+      .filter(shop => isBroadbandCompanyConflict(shop, shops))
+      .map(shop => shop.key),
+  ), [shops]);
 
   // 自定义平台
   const [customPlatforms, setCustomPlatforms] = useState<{ name: string; color: string; abbr: string }[]>([]);
@@ -173,6 +215,8 @@ const ShopListPage: React.FC = () => {
   const [formPlatform, setFormPlatform] = useState('');
   const [formBrand, setFormBrand] = useState('');
   const [formCompany, setFormCompany] = useState('');
+  const [formBroadbandAccount, setFormBroadbandAccount] = useState('');
+  const [formBroadbandName, setFormBroadbandName] = useState('');
   const [formPhone, setFormPhone] = useState('');
   const [formPerson, setFormPerson] = useState('');
   const [formRemark, setFormRemark] = useState('');
@@ -278,6 +322,44 @@ const ShopListPage: React.FC = () => {
     }
   }, [licenseKey, licFormName, licFormTaxpayerCode, licFormCompanyType, licFormRemark, licFormImage]);
 
+  const saveBroadbandCatalog = useCallback(async (list: BroadbandAccountRecord[]) => {
+    const json = JSON.stringify(list);
+    safeSetItem(broadbandStorageKey, json);
+    safeSetItem(`${broadbandStorageKey}_ts`, String(Date.now()));
+    saveDataset(broadbandStorageKey, json);
+    setBroadbandAccounts(list);
+    await flushDatasetUploadAsync(broadbandStorageKey, json).catch(() => false);
+  }, [broadbandStorageKey]);
+
+  const handleBroadbandAdd = useCallback(async () => {
+    const account = newBroadbandAccount.trim();
+    const name = newBroadbandName.trim();
+    if (!account) { message.warning('请输入宽带账号'); return; }
+    if (!name) { message.warning('请输入宽带名称'); return; }
+    const normalized = normalizeBroadbandAccount(account);
+    const existing = broadbandOptions.find(item =>
+      normalizeBroadbandAccount(item.account) === normalized);
+    if (existing) {
+      setFormBroadbandAccount(existing.account);
+      setFormBroadbandName(existing.name || '');
+      setBroadbandAddVisible(false);
+      message.warning('该宽带账号已存在，已自动选择');
+      return;
+    }
+    const next = [...broadbandAccounts, {
+      key: `broadband-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      account,
+      name,
+    }];
+    await saveBroadbandCatalog(next);
+    setFormBroadbandAccount(account);
+    setFormBroadbandName(name);
+    setBroadbandAddVisible(false);
+    setNewBroadbandAccount('');
+    setNewBroadbandName('');
+    message.success('宽带账号已新增并选中');
+  }, [newBroadbandAccount, newBroadbandName, broadbandOptions, broadbandAccounts, saveBroadbandCatalog]);
+
   // 导入弹窗
   const [importVisible, setImportVisible] = useState(false);
   const [importMode, setImportMode] = useState<'add' | 'update'>('add');
@@ -303,6 +385,10 @@ const ShopListPage: React.FC = () => {
   const reload = useCallback(() => {
     try { setShops(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setShops([]); }
     try {
+      const list = JSON.parse(localStorage.getItem(broadbandStorageKey) || '[]');
+      setBroadbandAccounts(Array.isArray(list) ? list.filter(item => item && item.account) : []);
+    } catch { setBroadbandAccounts([]); }
+    try {
       const licenses = JSON.parse(localStorage.getItem(licenseKey) || '[]');
       setCompanyNames(Array.isArray(licenses)
         ? Array.from(new Set<string>(licenses.map((l: any) => String(l.companyName || '').trim()).filter(Boolean)))
@@ -314,6 +400,13 @@ const ShopListPage: React.FC = () => {
       try {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) setShops(parsed);
+      } catch { /* 保留同步缓存显示 */ }
+    }).catch(() => { /* 保留同步缓存显示 */ });
+    void readFreshDataset(broadbandStorageKey).then(raw => {
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setBroadbandAccounts(parsed.filter(item => item && item.account));
       } catch { /* 保留同步缓存显示 */ }
     }).catch(() => { /* 保留同步缓存显示 */ });
     const seq = ++licenseReloadSeq.current;
@@ -337,7 +430,7 @@ const ShopListPage: React.FC = () => {
       }
       if (seq === licenseReloadSeq.current && names.length > 0) setCompanyNames(names);
     }).catch(() => { /* 保留当前公司列表 */ });
-  }, [storageKey, licenseKey]);
+  }, [storageKey, broadbandStorageKey, licenseKey]);
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => {
     const onSync = () => reload();
@@ -362,6 +455,7 @@ const ShopListPage: React.FC = () => {
   // ===================== CRUD =====================
   const resetForm = () => {
     setFormName(''); setFormId(''); setFormPlatform(''); setFormCompany('');
+    setFormBroadbandAccount(''); setFormBroadbandName('');
     setFormPhone(''); setFormPerson(''); setFormRemark(''); setFormPassword('');
   };
 
@@ -380,6 +474,8 @@ const ShopListPage: React.FC = () => {
     setFormPlatform(shop.platform || '');
     setFormBrand(shop.brand || '');
     setFormCompany(shop.companyName || '');
+    setFormBroadbandAccount(shop.broadbandAccount || '');
+    setFormBroadbandName(shop.broadbandName || '');
     setFormPhone(shop.shopPhone || '');
     setFormPerson(resolveShopPersonUsername(owner, shop.person));
     setFormRemark(shop.remark || '');
@@ -397,6 +493,8 @@ const ShopListPage: React.FC = () => {
       platform: formPlatform,
       brand: formBrand.trim(),
       companyName: formCompany,
+      broadbandAccount: formBroadbandAccount.trim(),
+      broadbandName: formBroadbandName.trim(),
       shopPhone: formPhone.trim(),
       person: resolveShopPersonUsername(owner, formPerson),
       remark: formRemark.trim(),
@@ -442,6 +540,7 @@ const ShopListPage: React.FC = () => {
   const FIELD_MAP: Record<string, keyof ShopInfo> = {
     '店铺名称': 'shopName', 'ERP店铺ID': 'accountId', '所属平台': 'platform',
     '品牌': 'brand', '公司名称': 'companyName', '店铺手机号': 'shopPhone', '负责人': 'person',
+    '宽带账号': 'broadbandAccount', '宽带名称': 'broadbandName',
     '备注': 'remark', '店铺登入密码': 'shopPassword',
   };
 
@@ -497,6 +596,8 @@ const ShopListPage: React.FC = () => {
           platform: row.platform || '',
           brand: row.brand || '',
           companyName: row.companyName || '',
+          broadbandAccount: row.broadbandAccount || '',
+          broadbandName: row.broadbandName || '',
           shopPhone: row.shopPhone || '',
           person: resolveShopPersonUsername(owner, row.person || ''),
           remark: row.remark || '',
@@ -590,7 +691,27 @@ const ShopListPage: React.FC = () => {
     { title: '品牌', dataIndex: 'brand', key: 'brand', width: 120,
       render: (v: string) => v ? <Tag color="purple">{v}</Tag> : <Text type="secondary">—</Text> },
     { title: '公司名称', dataIndex: 'companyName', key: 'companyName', width: 150,
-      render: (v: string) => v || <Text type="secondary">—</Text> },
+      onCell: (r: ShopInfo) => {
+        const conflict = broadbandConflictKeys.has(r.key);
+        return conflict ? {
+          style: { background: '#fff1f0' },
+          title: '该宽带账号同时关联了不同公司，请核对',
+        } : {};
+      },
+      render: (v: string, r: ShopInfo) => {
+        const conflict = broadbandConflictKeys.has(r.key);
+        const content = v || <Text type="secondary">—</Text>;
+        return conflict
+          ? <Tooltip title="该宽带账号同时关联了不同公司，请核对"><span style={{ fontWeight: 600 }}>{content}</span></Tooltip>
+          : content;
+      } },
+    { title: '宽带账号', dataIndex: 'broadbandAccount', key: 'broadbandAccount', width: 150,
+      render: (v: string, r: ShopInfo) => v ? (
+        <div>
+          <Text strong>{v}</Text>
+          <div><Text type="secondary" style={{ fontSize: 11 }}>{r.broadbandName || '—'}</Text></div>
+        </div>
+      ) : <Text type="secondary">—</Text> },
     { title: '店铺手机号', dataIndex: 'shopPhone', key: 'shopPhone', width: 130,
       render: (v: string) => v || <Text type="secondary">—</Text> },
     { title: '负责人', dataIndex: 'person', key: 'person', width: 100,
@@ -619,7 +740,7 @@ const ShopListPage: React.FC = () => {
 
   // 字段级权限：列查看门控（账号管理/分组权限三态编辑器配置；行级查看/编辑以负责人设置为优先）
   const permTick = usePermTick();
-  const COL_PERM: Record<string, string> = { shopName: 'shoplist.shopName', accountId: 'shoplist.accountId', platform: 'shoplist.platform', brand: 'shoplist.brand', companyName: 'shoplist.companyName', shopPhone: 'shoplist.shopPhone', person: 'shoplist.person', remark: 'shoplist.remark', shopPassword: 'shoplist.shopPassword' };
+  const COL_PERM: Record<string, string> = { shopName: 'shoplist.shopName', accountId: 'shoplist.accountId', platform: 'shoplist.platform', brand: 'shoplist.brand', companyName: 'shoplist.companyName', broadbandAccount: 'shoplist.broadbandAccount', shopPhone: 'shoplist.shopPhone', person: 'shoplist.person', remark: 'shoplist.remark', shopPassword: 'shoplist.shopPassword' };
   const visibleColumns = useMemo(() => columns.filter(c => !COL_PERM[(c as any).dataIndex as string] || canField(SHOP_MENU_KEY, COL_PERM[(c as any).dataIndex as string], 'view')), [columns, permTick]);
 
   // 弹窗表单字段
@@ -694,6 +815,42 @@ const ShopListPage: React.FC = () => {
         )}
       />
     )},
+    { label: '宽带账号', required: false, node: (
+      <Select
+        value={formBroadbandAccount || undefined}
+        onChange={v => {
+          setFormBroadbandAccount(v || '');
+          const hit = broadbandOptions.find(item => item.account === v);
+          setFormBroadbandName(hit?.name || '');
+        }}
+        placeholder="点击选择宽带账号和名称"
+        allowClear
+        showSearch
+        filterOption={(input, option) =>
+          String((option as any)?.searchText || option?.label || '').toLowerCase().includes(input.toLowerCase())
+        }
+        options={broadbandOptions.map(item => ({
+          value: item.account,
+          label: `${item.account}（${item.name || '未命名宽带'}）`,
+          searchText: `${item.account} ${item.name || ''}`,
+        }))}
+        notFoundContent={<Text type="secondary">暂无宽带账号，可在下方新增</Text>}
+        dropdownRender={(menu) => (
+          <>
+            {menu}
+            <Divider style={{ margin: '4px 0' }} />
+            <div style={{ padding: '4px 8px' }}>
+              <Button type="link" icon={<PlusOutlined />} onClick={() => {
+                setNewBroadbandAccount('');
+                setNewBroadbandName('');
+                setBroadbandAddVisible(true);
+              }}>新增宽带</Button>
+            </div>
+          </>
+        )}
+        style={{ width: '100%' }}
+      />
+    )},
     { label: '店铺手机号', required: false, node: (
       <Input value={formPhone} onChange={e => setFormPhone(e.target.value)} placeholder="请输入店铺手机号" />
     )},
@@ -711,7 +868,7 @@ const ShopListPage: React.FC = () => {
   ];
 
   // 弹窗表单字段级门控：查看禁止→隐藏；编辑禁止→控件禁用（负责人设置的行级权限优先于此处）
-  const FORM_FIELD_PERM: Record<string, string> = { '店铺名称': 'shoplist.shopName', 'ERP店铺ID': 'shoplist.accountId', '所属平台': 'shoplist.platform', '品牌': 'shoplist.brand', '公司名称': 'shoplist.companyName', '负责人': 'shoplist.person', '店铺手机号': 'shoplist.shopPhone', '备注': 'shoplist.remark', '店铺登入密码': 'shoplist.shopPassword' };
+  const FORM_FIELD_PERM: Record<string, string> = { '店铺名称': 'shoplist.shopName', 'ERP店铺ID': 'shoplist.accountId', '所属平台': 'shoplist.platform', '品牌': 'shoplist.brand', '公司名称': 'shoplist.companyName', '宽带账号': 'shoplist.broadbandAccount', '负责人': 'shoplist.person', '店铺手机号': 'shoplist.shopPhone', '备注': 'shoplist.remark', '店铺登入密码': 'shoplist.shopPassword' };
   const gatedFormFields = formFields
     .filter(f => !FORM_FIELD_PERM[f.label] || canField(SHOP_MENU_KEY, FORM_FIELD_PERM[f.label], 'view'))
     .map(f => FORM_FIELD_PERM[f.label] && !canField(SHOP_MENU_KEY, FORM_FIELD_PERM[f.label], 'edit')
@@ -879,7 +1036,7 @@ const ShopListPage: React.FC = () => {
             </div>
           )}
           <div style={{ background: '#f6f8fa', borderRadius: 6, padding: '10px 14px', marginTop: 12, fontSize: 12, color: '#666' }}>
-            <b>支持的表头字段：</b>店铺名称、ERP店铺ID、所属平台、品牌、公司名称、店铺手机号、负责人、备注、店铺登入密码
+            <b>支持的表头字段：</b>店铺名称、ERP店铺ID、所属平台、品牌、公司名称、宽带账号、宽带名称、店铺手机号、负责人、备注、店铺登入密码
           </div>
         </div>
       </Modal>
@@ -992,6 +1149,25 @@ const ShopListPage: React.FC = () => {
               </div>
             </div>
           )}
+        </div>
+      </Modal>
+
+      {/* 新增宽带弹窗 */}
+      <Modal title="新增宽带" open={broadbandAddVisible}
+        onCancel={() => setBroadbandAddVisible(false)} onOk={handleBroadbandAdd}
+        okText="添加并选择" cancelText="取消" width={460}>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>宽带账号 <Text type="danger">*</Text></Text></div>
+          <Input value={newBroadbandAccount} onChange={e => setNewBroadbandAccount(e.target.value)}
+            placeholder="请输入宽带账号" onPressEnter={handleBroadbandAdd} />
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 6 }}><Text>宽带名称 <Text type="danger">*</Text></Text></div>
+          <Input value={newBroadbandName} onChange={e => setNewBroadbandName(e.target.value)}
+            placeholder="例如：一号店宽带、仓库宽带" onPressEnter={handleBroadbandAdd} />
+        </div>
+        <div style={{ color: '#999', fontSize: 12 }}>
+          新增后会加入宽带账号库，并自动选择到当前店铺。
         </div>
       </Modal>
 

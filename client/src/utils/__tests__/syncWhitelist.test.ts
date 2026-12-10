@@ -75,6 +75,8 @@ describe('财务域同步白名单', () => {
 
   it('店铺列表启用防缩水并集，旧页面不能覆盖新增店铺', () => {
     expect(isNeverShrinkKey('shop_info_owner1')).toBe(true);
+    expect(isSyncKey('broadband_accounts_owner1')).toBe(true);
+    expect(isNeverShrinkKey('broadband_accounts_owner1')).toBe(true);
   });
 
   it('月末盘点记录防缩水，但任务状态对象不走记录级删除逻辑', () => {

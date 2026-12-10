@@ -134,7 +134,7 @@ const STRICT_PRIVATE_PREFIXES = [
   'customer_archive_',
   // 提现任务状态（键末段为主账号）：发起后需同步到同租户负责人电脑弹出提醒
   'withdrawal_task_status_',
-  'shop_info_', 'shop_profit_', 'shopmgr_',
+  'shop_info_', 'broadband_accounts_', 'shop_profit_', 'shopmgr_',
   'business_license_', 'accounting_companies_', 'sales_stats_', 'sales_task_status_',
   'platform_labor_pricing_',
   'inventory_check_', 'stock_change_log_', 'sales_outbound_',

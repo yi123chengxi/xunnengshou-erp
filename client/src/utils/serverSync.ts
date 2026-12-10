@@ -42,7 +42,7 @@ export { declareShrink } from './shrinkRegistry';
 // （customer_pay_summary_ 已迁服务端权威真表 /api/customer/*，行级 updatedAt 防陈旧，见 EXCLUDE_PREFIXES）
 const SYNC_PREFIXES = [
   // ==== 原有业务数据 ====（molds_ 已迁服务端权威真表 /api/molds/*，退出全局键同步，本地仅 IndexedDB 只读缓存）
-  'pageData_', 'custom_', 'warehouses_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'shop_info_', 'shop_profit_', 'month_end_check_', 'withdrawal_record_', 'dev_', 'hr_', 'newstyle_', 'brandauth_', 'published_credit_', 'payment_requests_', 'payment_request_managers_', 'notification_settings_', 'print_template_', 'price_strategy_', 'user_notice_', 'invoice_record_', 'invoice_apply_requests_', 'purchaser_bills_', 'recon_db_', 'roles_', 'preset_role_overrides_', 'role_permsettings_', 'preset_acct_deny_rev_', 'user_perm_overrides_', 'supplier_payments_', 'customerReceipts_', 'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_', 'sales_outbound_',
+  'pageData_', 'custom_', 'warehouses_', 'purchaser_suppliers_', 'boundPurchasers_', 'accounts_', 'shop_info_', 'broadband_accounts_', 'shop_profit_', 'month_end_check_', 'withdrawal_record_', 'dev_', 'hr_', 'newstyle_', 'brandauth_', 'published_credit_', 'payment_requests_', 'payment_request_managers_', 'notification_settings_', 'print_template_', 'price_strategy_', 'user_notice_', 'invoice_record_', 'invoice_apply_requests_', 'purchaser_bills_', 'recon_db_', 'roles_', 'preset_role_overrides_', 'role_permsettings_', 'preset_acct_deny_rev_', 'user_perm_overrides_', 'supplier_payments_', 'customerReceipts_', 'inventory_check_', 'inventory_outbound_', 'purchase_receiving_', 'stock_change_log_', 'sales_outbound_',
   'basic_data_product_recycle_bin_',
   // ==== 财务/账务（此前仅存本机，换电脑即丢）====
   'reimbursement_',            // 报销单 + 报销付款 + 报销负责人（三者同前缀）
@@ -163,7 +163,7 @@ const NEVER_SHRINK_PREFIXES = [
   // 营业执照由主账号和多个子账号共同维护；陈旧整表上传不得抹掉其他账号新增的行。
   'business_license_', 'sales_stats_',
   // 店铺列表多人维护；旧页面不得用缩水快照删除其他端新增店铺。
-  'shop_info_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'shop_info_', 'broadband_accounts_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'shop_profit_', 'withdrawal_record_', 'recharge_record_', 'invoice_record_',
   // 财务总账/简易账的关键账务数据同样只允许显式删除，不能被陈旧空快照覆盖。
   'general_ledger_',
