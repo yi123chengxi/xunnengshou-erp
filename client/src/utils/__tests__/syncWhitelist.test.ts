@@ -89,5 +89,6 @@ describe('财务域同步白名单', () => {
       'month_end_ship_owner1', 'month_end_return_owner1', 'shop_profit_owner1',
       'withdrawal_record_owner1', 'recharge_record_owner1', 'invoice_record_owner1',
     ].forEach(key => expect(isNeverShrinkKey(key)).toBe(true));
+    expect(isSyncKey('recharge_record_owner1')).toBe(true);
   });
 });

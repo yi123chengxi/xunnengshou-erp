@@ -24,6 +24,7 @@ const GENERIC_PREFIXES = [
   'shop_profit_',
   'month_end_check_',
   'withdrawal_record_',
+  'recharge_record_',
   'sales_stats_',
   'other_receivables_',
   'other_payables_',

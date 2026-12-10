@@ -260,6 +260,33 @@ test('简易账簿轻量接口从记录级真表读取，列表不返回历史 B
   assert.equal(anonymous.status, 401);
 });
 
+test('充值记录已迁移到记录级真表并按行增量写入', async () => {
+  const key = `recharge_record_${A}`;
+  await store.forceUpsertDataset(key, JSON.stringify([
+    { key: 'recharge-legacy-1', shopName: '旧店铺A', amount: 100 },
+    { key: 'recharge-legacy-2', shopName: '旧店铺B', amount: 200 },
+  ]), A, Date.now());
+
+  const migrated = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50&offset=0`, tokA);
+  assert.equal(migrated.status, 200, JSON.stringify(migrated.json));
+  assert.deepEqual(
+    migrated.json.data.list.map((row: any) => row.key),
+    ['recharge-legacy-1', 'recharge-legacy-2'],
+  );
+
+  const patched = await POST('/api/records/sync', {
+    key,
+    operationId: 'recharge-record-row-patch-1',
+    upserts: [{ key: 'recharge-legacy-1', shopName: '新店铺A', amount: 150 }],
+    deletes: ['recharge-legacy-2'],
+  }, tokA);
+  assert.equal(patched.status, 200, JSON.stringify(patched.json));
+
+  const after = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50&offset=0`, tokA);
+  assert.equal(after.status, 200);
+  assert.deepEqual(after.json.data.list, [{ key: 'recharge-legacy-1', shopName: '新店铺A', amount: 150 }]);
+});
+
 test('cooperation integrity blocks one-sided mirrors and repairs unverified active relationships', async () => {
   await refreshTenantIdentities();
   const blocked = await upsertRelationshipFromSupplier(G, {
