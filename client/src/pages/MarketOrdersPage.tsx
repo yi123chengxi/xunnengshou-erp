@@ -4,8 +4,8 @@ import { SearchOutlined, ReloadOutlined, EyeOutlined, PlusOutlined, SendOutlined
 import dayjs from 'dayjs';
 import { isInstallmentOrder, depositAmountOf, sumPayRecords, mergePayRecords, payProgressText, postInstallmentEffects, postShipCostEntry, installmentStatusOf } from '../utils/receiptWrite';
 import type { PayRecord } from '../utils/receiptWrite';
-import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
-import { reloadAfterPull } from '../utils/serverSync';
+import { saveDataset } from '../utils/dataStore';
+import { fetchServerDataset, reloadAfterPull } from '../utils/serverSync';
 import { fetchCustomerShared, peekCustomerShared } from '../utils/customerApi';
 import { loadSupplierProducts, loadSupplierFinishedProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo } from '../utils/cooperationCred';
@@ -14,6 +14,11 @@ import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModa
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { upsertBusinessRecords } from '../utils/businessRecordApi';
+import {
+  loadRoundSettings, loadStrategies, resolveCustomerPriceFromData,
+  strategyKey, strategySettingsKey,
+} from '../utils/priceStrategy';
+import type { CustomerRef, PriceRoundSettings, PriceStrategy } from '../utils/priceStrategy';
 import { nextPurchaserOrderNo } from '../utils/purchaserOrderNo';
 
 const { Text, Paragraph } = Typography;
@@ -172,9 +177,8 @@ const MarketOrdersPage: React.FC = () => {
   const [addSupplierPayBankInfo, setAddSupplierPayBankInfo] = useState('');
   const [addSupplierPayQrImage, setAddSupplierPayQrImage] = useState('');
   const [addPayChannel, setAddPayChannel] = useState<'bank' | 'qr'>('bank');
-  // 添加商品弹窗（本方商品 / 供应商货品 双数据源）
+  // 添加商品弹窗：只读取当前订单所选供应商的货品
   const [pickProductVisible, setPickProductVisible] = useState(false);
-  const [pickSource, setPickSource] = useState<'own' | 'supplier'>('own');
   const [pickChecked, setPickChecked] = useState<Set<string>>(new Set());
   const [pickQtyMap, setPickQtyMap] = useState<Record<string, number>>({});
   // 分字段搜索（输入不触发，点查询/回车才生效）
@@ -392,31 +396,96 @@ const MarketOrdersPage: React.FC = () => {
     return () => { cancelled = true; };
   }, [addSupplier]);
 
-  // 本方成品列表（弹窗默认数据源）：本地同步直读首帧即显，本地为空时服务端兜底拉取
-  const [ownFinishedProducts, setOwnFinishedProducts] = useState<any[]>([]);
-  const [ownLoading, setOwnLoading] = useState(false);
-  useEffect(() => {
-    if (!pickProductVisible) return;
-    let cancelled = false;
-    const onlyFinished = (list: any[]) => (Array.isArray(list) ? list : []).filter((p: any) => p && p.productType === '成品');
-    const local = onlyFinished(readProductListSync(dataOwner));
-    if (local.length > 0) { setOwnFinishedProducts(withRowKey(local)); return; }
-    // 大表可能不在 localStorage（配额预算只写 IndexedDB 主存）：按时间戳取新者，仍空才走服务端
-    setOwnLoading(true);
-    (async () => {
-      let list = await loadProductListLatest(dataOwner);
-      if (!list || list.length === 0) list = await loadSupplierProducts(dataOwner);
-      if (!cancelled) setOwnFinishedProducts(withRowKey(onlyFinished(list || [])));
-    })().catch(() => { /* ignore */ })
-      .finally(() => { if (!cancelled) setOwnLoading(false); });
-    return () => { cancelled = true; };
-  }, [pickProductVisible, dataOwner]);
+  const buyerCompanyName = useMemo(() => {
+    try {
+      const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+      const me = users.find(u => String(u?.username || '') === username)
+        || users.find(u => String(u?.username || '') === dataOwner);
+      return String(me?.companyName || me?.contactPerson || username || '');
+    } catch { return username || ''; }
+  }, [username, dataOwner]);
 
-  // 当前页签生效的数据源与单价取法（与采购账单添加商品弹窗一致：供应商取基础售价，本方取成本价）
-  const pickList = pickSource === 'supplier' ? supplierProducts : ownFinishedProducts;
-  const pickPriceOf = useCallback((p: any) => pickSource === 'supplier'
-    ? (Number(p?.suggestedPrice) || Number(p?.basePrice) || 0)
-    : (Number(p?.costPrice) || Number(p?.basePrice) || 0), [pickSource]);
+  const [buyerRef, setBuyerRef] = useState<CustomerRef>({ code: '', name: buyerCompanyName, grade: '' });
+  const [supplierStrategies, setSupplierStrategies] = useState<PriceStrategy[]>([]);
+  const [supplierRoundSettings, setSupplierRoundSettings] = useState<PriceRoundSettings>({ rounding: 'd2', floorCost: false });
+  const [pricingLoading, setPricingLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!addSupplier) {
+      setBuyerRef({ code: '', name: buyerCompanyName, grade: '' });
+      setSupplierStrategies([]);
+      setSupplierRoundSettings({ rounding: 'd2', floorCost: false });
+      setPricingLoading(false);
+      return;
+    }
+    setPricingLoading(true);
+    (async () => {
+      const [shared, strategyRec, settingRec] = await Promise.all([
+        fetchCustomerShared(addSupplier),
+        fetchServerDataset(strategyKey(addSupplier)).catch(() => null),
+        fetchServerDataset(strategySettingsKey(addSupplier)).catch(() => null),
+      ]);
+      if (cancelled) return;
+      const customer = (shared.customers || []).find((c: any) =>
+        String(c?.name || '').trim() === buyerCompanyName.trim()
+        || String(c?.companyName || '').trim() === buyerCompanyName.trim());
+      let boundCustomer: any = null;
+      try {
+        const bound: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${addSupplier}`) || '[]');
+        boundCustomer = (Array.isArray(bound) ? bound : []).find((b: any) =>
+          String(b?.purchaserUsername || '').trim() === username
+          || String(b?.purchaserName || b?.name || b?.companyName || '').trim() === buyerCompanyName.trim());
+      } catch { /* 使用客户档案 */ }
+      setBuyerRef({
+        code: String(customer?.id || customer?.key || boundCustomer?.customerId || boundCustomer?.id || ''),
+        name: buyerCompanyName,
+        grade: String(customer?.level || customer?.grade || boundCustomer?.level || ''),
+      });
+      let strategies: PriceStrategy[] = loadStrategies(addSupplier);
+      let settings: PriceRoundSettings = loadRoundSettings(addSupplier);
+      try {
+        const parsed = JSON.parse(strategyRec?.json || '[]');
+        if (Array.isArray(parsed)) strategies = parsed;
+      } catch { /* 使用本地策略 */ }
+      try {
+        const parsed = JSON.parse(settingRec?.json || 'null');
+        if (parsed && typeof parsed === 'object') {
+          settings = {
+            rounding: parsed.rounding || 'd2',
+            floorCost: Boolean(parsed.floorCost),
+          };
+        }
+      } catch { /* 使用本地取整设置 */ }
+      setSupplierStrategies(strategies);
+      setSupplierRoundSettings(settings);
+    })().catch(() => {
+      if (!cancelled) {
+        setBuyerRef({ code: '', name: buyerCompanyName, grade: '' });
+        setSupplierStrategies(addSupplier ? loadStrategies(addSupplier) : []);
+        setSupplierRoundSettings(addSupplier ? loadRoundSettings(addSupplier) : { rounding: 'd2', floorCost: false });
+      }
+    }).finally(() => {
+      if (!cancelled) setPricingLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [addSupplier, buyerCompanyName]);
+
+  // 当前供应商成品与策略价；命中采购价策略后，策略价直接作为弹窗中的基础售价。
+  const pickList = supplierProducts;
+  const pickPriceOf = useCallback((p: any) => {
+    const basePrice = Number(p?.suggestedPrice) || Number(p?.basePrice) || 0;
+    if (!addSupplier || !buyerRef.name) return basePrice;
+    const hit = resolveCustomerPriceFromData(
+      supplierStrategies,
+      supplierRoundSettings,
+      buyerRef,
+      String(p?.productCode || ''),
+      p,
+      'purchaser',
+    );
+    return hit ? hit.price : basePrice;
+  }, [addSupplier, buyerRef, supplierStrategies, supplierRoundSettings]);
 
   const handlePkSearch = useCallback(() => {
     setPkApplied({ ...pkInput });
@@ -484,7 +553,12 @@ const MarketOrdersPage: React.FC = () => {
     for (const item of (order.items || [])) {
       const prod = supplierProductList.find((p: any) => p.productCode === item.productCode);
       if (!prod) return `商品 ${item.productCode || item.shortName} 在供应商 ${order.supplierCompany} 商品列表中不存在，无法推送`;
-      if (!prod.suggestedPrice || Number(prod.suggestedPrice) <= 0) return `商品 ${item.productCode || item.shortName} 未设置基础售价，无法推送`;
+      const effectivePrice = supplierOwner === addSupplier
+        ? pickPriceOf(prod)
+        : (Number(prod.suggestedPrice) || Number(prod.basePrice) || 0);
+      if (effectivePrice <= 0 && (Number(item.unitPrice) || 0) <= 0) {
+        return `商品 ${item.productCode || item.shortName} 未设置基础售价或有效价格策略，无法推送`;
+      }
     }
     // 额度调整/客户档案已迁 /api/customer 权威真表：推送校验前先取最新跨租户共享快照
     await fetchCustomerShared(order.supplierUsername);
@@ -1112,24 +1186,13 @@ const MarketOrdersPage: React.FC = () => {
     setAddPayChannel('bank');
   };
 
-  // 打开选择商品弹窗（默认本方商品，点「供应商货品」按钮切到选中供应商的货品）
+  // 打开选择商品弹窗：固定只显示当前订单所选供应商的成品。
   const openPickProduct = () => {
     if (!addSupplier) { message.warning('请先选择供应商'); return; }
-    setPickSource('own');
     setPickChecked(new Set());
     setPickQtyMap({});
     handlePkReset();
     setPickProductVisible(true);
-  };
-
-  // 切换数据源：勾选不能跳数据源生效（两份列表的编码可能重叠），因此切页签时清空勾选与数量
-  const switchPickSource = (src: 'own' | 'supplier') => {
-    if (src === pickSource) return;
-    if (src === 'supplier' && !addSupplier) { message.warning('请先选择供应商'); return; }
-    setPickSource(src);
-    setPickChecked(new Set());
-    setPickQtyMap({});
-    setPkPage(1);
   };
 
   // 行内点击即切换勾选（与采购账单添加商品弹窗一致）
@@ -1139,6 +1202,7 @@ const MarketOrdersPage: React.FC = () => {
 
   // 确认选择商品
   const confirmPickProducts = () => {
+    if (pricingLoading) { message.warning('正在加载供应商价格策略，请稍候再添加'); return; }
     const selected = pickList.filter((p: any) => pickChecked.has(p.__key));
     if (selected.length === 0) { message.warning('请勾选要添加的商品'); return; }
     const newItems: OrderItem[] = selected.map((p: any) => {
@@ -1682,22 +1746,15 @@ const MarketOrdersPage: React.FC = () => {
         </div>
       </Modal>
 
-      {/* 添加商品弹窗：本方商品 / 供应商货品（列与搜索口径对齐采购账单添加商品弹窗） */}
+      {/* 添加商品弹窗：只显示当前订单所选供应商的成品，并按供应商采购价策略计算价格 */}
       <Modal title={`选择商品 - ${supplierOptions.find(s => s.value === addSupplier)?.label || ''}`}
         open={pickProductVisible} onCancel={() => setPickProductVisible(false)} onOk={confirmPickProducts}
         okText={`添加选中 (${pickChecked.size})`} cancelText="取消" width={1100} style={{ top: 30 }}>
-        {/* 数据源切换：默认本方商品，点「供应商货品」看该供应商的货品列表 */}
         <div style={{ marginBottom: 10 }}>
-          <Space wrap>
-            <Text strong style={{ fontSize: 13 }}>数据来源：</Text>
-            <Button size="small" type={pickSource === 'own' ? 'primary' : 'default'}
-              onClick={() => switchPickSource('own')}>本方商品</Button>
-            <Button size="small" type={pickSource === 'supplier' ? 'primary' : 'default'}
-              disabled={!addSupplier} onClick={() => switchPickSource('supplier')}>供应商货品</Button>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {pickSource === 'own' ? '自己产品列表中的成品' : `供应商「${supplierOptions.find(s => s.value === addSupplier)?.label || ''}」产品列表中的成品`}
-            </Text>
-          </Space>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            当前供应商：{supplierOptions.find(s => s.value === addSupplier)?.label || '未选择'}
+            ，仅显示该供应商货品；命中采购价设置时显示策略计算价。
+          </Text>
         </div>
         {/* 分字段搜索栏（输入不触发，回车/点查询才生效） */}
         <div style={{ background: '#fafafa', border: '1px solid #f0f0f0', borderRadius: 8, padding: '10px 14px', marginBottom: 10 }}>
@@ -1720,7 +1777,7 @@ const MarketOrdersPage: React.FC = () => {
             </Col>
             <Col xs={12} sm={5}>
               <Space size={2} style={{ flexWrap: 'nowrap' }}>
-                <span style={{ color: '#666', fontSize: 12, whiteSpace: 'nowrap' }}>{pickSource === 'supplier' ? '基础售价' : '成本价'}</span>
+                <span style={{ color: '#666', fontSize: 12, whiteSpace: 'nowrap' }}>基础售价</span>
                 <Input placeholder="最低" allowClear size="small" style={{ width: 68 }} value={pkInput.priceMin}
                   onChange={e => setPkInput(p => ({ ...p, priceMin: e.target.value }))} onPressEnter={handlePkSearch} />
                 <span style={{ color: '#999' }}>~</span>
@@ -1746,7 +1803,7 @@ const MarketOrdersPage: React.FC = () => {
           </Row>
         </div>
         {(() => {
-          const loading = pickSource === 'supplier' ? spLoading : ownLoading;
+          const loading = spLoading || pricingLoading;
           if (loading && filteredProducts.length === 0) return (
             <div style={{ padding: '40px 0', textAlign: 'center' }}>
               <Spin /><div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>加载商品数据…</div>
@@ -1773,9 +1830,7 @@ const MarketOrdersPage: React.FC = () => {
                 showTotal: (total, range) => `第 ${range[0]}-${range[1]} 条，共 ${total} 个商品`,
                 onChange: (p, s) => { setPkPage(p); setPkPageSize(s); },
               }}
-              locale={{ emptyText: pickSource === 'supplier'
-                ? (addSupplier ? '该供应商暂无成品商品' : '请先选择供应商')
-                : '本方暂无成品商品' }}
+              locale={{ emptyText: addSupplier ? '该供应商暂无成品商品' : '请先选择供应商' }}
               columns={[
                 { title: '图片', width: 60, align: 'center', render: (_: any, r: any) => (r.image || r.imageKey) ? <Image src={r.image || r.imageKey} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—' },
                 { title: '数量', key: 'qty', width: 70, render: (_: any, r: any) => (
@@ -1785,18 +1840,18 @@ const MarketOrdersPage: React.FC = () => {
                     onChange={v => setPickQtyMap(prev => ({ ...prev, [r.__key]: Number(v) || 0 }))} />
                 )},
                 { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110,
-                  render: (v: string) => v ? (pickSource === 'supplier' ? <Tag color="blue">{v}</Tag> : v) : '-' },
+                  render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
                 { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90, render: (v: string) => v || '-' },
                 { title: '商品简称', key: 'shortName', width: 110, render: (_: any, r: any) => r.shortName || r.name || '' },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60, render: (v: string) => v || '-' },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
                 { title: '品牌', dataIndex: 'brand', key: 'brand', width: 70, render: (v: string) => v || '-' },
-                { title: pickSource === 'supplier' ? '基础售价' : '成本价', key: 'price', width: 90, align: 'right' as const,
-                  render: (_: any, r: any) => { const n = pickPriceOf(r); return n > 0 ? <Text strong style={{ color: pickSource === 'supplier' ? '#52c41a' : '#f5222d' }}>¥{n.toFixed(2)}</Text> : '-'; } },
+                { title: '基础售价', key: 'price', width: 100, align: 'right' as const,
+                  render: (_: any, r: any) => { const n = pickPriceOf(r); return n > 0 ? <Text strong style={{ color: '#52c41a' }}>¥{n.toFixed(2)}</Text> : '-'; } },
                 { title: '商品状态', dataIndex: 'productStatus', key: 'productStatus', width: 80,
                   render: (v: string) => { const c = PRODUCT_STATUS_TAG[v] || { color: 'default', text: v || '-' }; return <Tag color={c.color}>{c.text}</Tag>; } },
-                { title: '供应商', key: 'supplier', width: 100, render: (_: any, r: any) =>
-                  pickSource === 'supplier' ? (supplierOptions.find(s => s.value === addSupplier)?.label || '-') : (r.supplierName || '-') },
+                { title: '供应商', key: 'supplier', width: 100, render: () =>
+                  supplierOptions.find(s => s.value === addSupplier)?.label || '-' },
                 { title: '可用库存', dataIndex: 'actualStock', key: 'actualStock', width: 80, align: 'center', render: (v: any) => Number(v) || 0 },
               ]} />
           );

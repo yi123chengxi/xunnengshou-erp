@@ -169,7 +169,28 @@ export function resolveCustomerPrice(
   scope: 'supplier' | 'purchaser',
   nowMs: number = Date.now(),
 ): ResolveHit | null {
-  const hits = loadStrategies(owner).filter(s =>
+  return resolveCustomerPriceFromData(
+    loadStrategies(owner),
+    loadRoundSettings(owner),
+    ref,
+    productCode,
+    product,
+    scope,
+    nowMs,
+  );
+}
+
+/** 用已加载的策略和取整设置解析价格，供跨租户页面先回源再计算，避免读取陈旧本地镜像。 */
+export function resolveCustomerPriceFromData(
+  strategies: PriceStrategy[],
+  settings: PriceRoundSettings,
+  ref: CustomerRef,
+  productCode: string,
+  product: any,
+  scope: 'supplier' | 'purchaser',
+  nowMs: number = Date.now(),
+): ResolveHit | null {
+  const hits = (Array.isArray(strategies) ? strategies : []).filter(s =>
     isStrategyActive(s, nowMs) &&
     (s.applyScope === 'all' || s.applyScope === scope) &&
     matchTarget(s, ref, productCode));
@@ -182,7 +203,6 @@ export function resolveCustomerPrice(
     String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   const s = hits[0];
   const rule = (s.items || []).find(i => i.productCode === productCode)?.rule || s.rule;
-  const settings = loadRoundSettings(owner);
   let price = roundPrice(computeRulePrice(rule, product), settings);
   if (settings.floorCost) {
     const cost = Number(product?.costPrice) || 0;
