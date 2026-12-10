@@ -6,7 +6,7 @@ import {
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ShopOutlined, ReloadOutlined,
   ImportOutlined, UploadOutlined, TeamOutlined, SearchOutlined, ClearOutlined,
-  PictureOutlined, CheckCircleOutlined,
+  PictureOutlined, CheckCircleOutlined, SnippetsOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { Dayjs } from 'dayjs';
@@ -32,6 +32,9 @@ import {
 } from '../utils/bankAccountDisplay';
 import { bankAccountKey, loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { absoluteImageUrl, attachImageToRecord } from '../utils/imageSpace';
+import {
+  clipboardImageFailureText, imageFileFromPasteEvent, readClipboardImage,
+} from '../utils/clipboard';
 import {
   canApplyDeStore, canCompleteDeStore, canDeleteShopAfterDeStore, isDeStoreApplying,
   deStoreRefundAccountSnapshotOf, ShopDeStoreState,
@@ -554,6 +557,28 @@ const ShopListPage: React.FC = () => {
     }
     return false;
   }, [deStoreTarget]);
+
+  const handleDeStorePasteClipboard = useCallback(async (): Promise<void> => {
+    if (!deStoreTarget || deStoreUploading) return;
+    const result = await readClipboardImage();
+    if (!result.ok) {
+      message.warning(clipboardImageFailureText(result.reason));
+      return;
+    }
+    const type = result.blob.type || 'image/png';
+    const ext = type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+    const file = result.blob instanceof File
+      ? result.blob
+      : new File([result.blob], `退店截图-${Date.now()}.${ext}`, { type });
+    await handleDeStoreScreenshot(file);
+  }, [deStoreTarget, deStoreUploading, handleDeStoreScreenshot]);
+
+  const handleDeStorePasteEvent = useCallback((event: React.ClipboardEvent<HTMLDivElement>) => {
+    const file = imageFileFromPasteEvent(event);
+    if (!file) return;
+    event.preventDefault();
+    void handleDeStoreScreenshot(file);
+  }, [handleDeStoreScreenshot]);
 
   const handleDeStoreApply = async () => {
     if (!deStoreTarget || !deStoreAppliedAt || !deStoreExpectedAt) {
@@ -1284,35 +1309,59 @@ const ShopListPage: React.FC = () => {
         </div>
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>退店截图 <Text type="danger">*</Text></Text></div>
-          {deStoreScreenshot ? (
-            <div style={{ position: 'relative', display: 'inline-block' }}>
-              <Image
-                src={absoluteImageUrl(deStoreScreenshot)}
-                width={160}
-                height={120}
-                style={{ objectFit: 'cover', borderRadius: 8, border: '1px solid #f0f0f0' }}
-              />
-              <Button
-                size="small"
-                danger
-                type="text"
-                icon={<DeleteOutlined />}
-                onClick={() => {
-                  setDeStoreScreenshot('');
-                  setDeStoreScreenshotId('');
-                }}
-                style={{ position: 'absolute', top: -8, right: -8, background: '#fff' }}
-              />
-              <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
-                <Button size="small" style={{ marginTop: 6 }}>重新上传</Button>
-              </Upload>
-            </div>
-          ) : (
-            <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
-              <Button icon={<PictureOutlined />} loading={deStoreUploading}>上传退店截图</Button>
-            </Upload>
-          )}
-          <div style={{ color: '#999', fontSize: 12, marginTop: 6 }}>截图将保存到图片空间，不会把图片正文写入店铺列表。</div>
+          <div
+            tabIndex={0}
+            onPaste={handleDeStorePasteEvent}
+            onClick={event => event.currentTarget.focus()}
+            style={{ padding: 8, border: '1px dashed #d9d9d9', borderRadius: 6, background: '#fafafa', outline: 'none' }}
+          >
+            {deStoreScreenshot ? (
+              <div style={{ position: 'relative', display: 'inline-block' }}>
+                <Image
+                  src={absoluteImageUrl(deStoreScreenshot)}
+                  width={160}
+                  height={120}
+                  style={{ objectFit: 'cover', borderRadius: 8, border: '1px solid #f0f0f0' }}
+                />
+                <Button
+                  size="small"
+                  danger
+                  type="text"
+                  icon={<DeleteOutlined />}
+                  onClick={() => {
+                    setDeStoreScreenshot('');
+                    setDeStoreScreenshotId('');
+                  }}
+                  style={{ position: 'absolute', top: -8, right: -8, background: '#fff' }}
+                />
+                <Space wrap style={{ display: 'flex', marginTop: 6 }}>
+                  <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
+                    <Button size="small">重新上传</Button>
+                  </Upload>
+                  <Button
+                    size="small"
+                    icon={<SnippetsOutlined />}
+                    loading={deStoreUploading}
+                    onClick={() => { void handleDeStorePasteClipboard(); }}
+                  >粘贴替换</Button>
+                </Space>
+              </div>
+            ) : (
+              <Space wrap>
+                <Upload accept="image/*" showUploadList={false} beforeUpload={handleDeStoreScreenshot}>
+                  <Button icon={<PictureOutlined />} loading={deStoreUploading}>上传退店截图</Button>
+                </Upload>
+                <Button
+                  icon={<SnippetsOutlined />}
+                  loading={deStoreUploading}
+                  onClick={() => { void handleDeStorePasteClipboard(); }}
+                >粘贴截图</Button>
+              </Space>
+            )}
+          </div>
+          <div style={{ color: '#999', fontSize: 12, marginTop: 6 }}>
+            可上传文件、点击“粘贴截图”，或点击此区域后按 Ctrl+V。截图将保存到图片空间，不会把图片正文写入店铺列表。
+          </div>
         </div>
         <div style={{ marginBottom: 4 }}>
           <div style={{ marginBottom: 6 }}><Text>保证金退回账户 <Text type="danger">*</Text></Text></div>
