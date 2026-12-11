@@ -1749,7 +1749,16 @@ const MarketOrdersPage: React.FC = () => {
       {/* 添加商品弹窗：只显示当前订单所选供应商的成品，并按供应商采购价策略计算价格 */}
       <Modal title={`选择商品 - ${supplierOptions.find(s => s.value === addSupplier)?.label || ''}`}
         open={pickProductVisible} onCancel={() => setPickProductVisible(false)} onOk={confirmPickProducts}
-        okText={`添加选中 (${pickChecked.size})`} cancelText="取消" width={1100} style={{ top: 30 }}>
+        okText={`添加选中 (${pickChecked.size})`} cancelText="取消" width={1100}
+        style={{ top: 20 }}
+        styles={{
+          body: {
+            height: 'calc(100vh - 188px)',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          },
+        }}>
         <div style={{ marginBottom: 10 }}>
           <Text type="secondary" style={{ fontSize: 12 }}>
             当前供应商：{supplierOptions.find(s => s.value === addSupplier)?.label || '未选择'}
@@ -1802,6 +1811,7 @@ const MarketOrdersPage: React.FC = () => {
             </Col>
           </Row>
         </div>
+        <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
         {(() => {
           const loading = spLoading || pricingLoading;
           if (loading && filteredProducts.length === 0) return (
@@ -1823,7 +1833,7 @@ const MarketOrdersPage: React.FC = () => {
                 selectedRowKeys: Array.from(pickChecked),
                 onChange: keys => setPickChecked(new Set(keys as string[])),
               }}
-              scroll={{ x: 'max-content' }}
+              scroll={{ x: 'max-content', y: 'calc(100vh - 480px)' }}
               pagination={{
                 current: pkPage, pageSize: pkPageSize, showSizeChanger: true, showQuickJumper: true,
                 pageSizeOptions: ['10', '20', '50', '100'],
@@ -1856,6 +1866,7 @@ const MarketOrdersPage: React.FC = () => {
               ]} />
           );
         })()}
+        </div>
       </Modal>
 
       {/* 订单详情弹窗 */}
