@@ -1099,7 +1099,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     && extraBookLines.some(line => !!line.category && !line.category.includes('退货'));
   const hasIncomeReturn = isIncomeReturn || extraIncomeReturns;
   const showAdvanceButton = formType === '支出' || (formType === '收入' && hasIncomeReturn);
-  const actualNeedRecv = needRecv && !formIsAdvance && (!isIncomeReturn || extraNormalIncome);
+  const actualNeedRecv = needRecv && !formIsAdvance && (!hasIncomeReturn || extraNormalIncome);
   // 本人垫付时不需要选择公司付款账户；收入退货需选付款账户记录退款支出
   const actualNeedPay = (needPay || hasIncomeReturn) && !formIsAdvance;
   // 付款账户必选：支出/内部转账/收入退货；普通收入可选
