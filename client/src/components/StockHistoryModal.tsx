@@ -12,6 +12,14 @@ interface Props {
   productName: string;
 }
 
+const stockLogCreatedAt = (log: StockLogEntry): number => {
+  const text = String(log.createTime || '').trim();
+  const parsed = Date.parse(text.replace(/-/g, '/'));
+  if (Number.isFinite(parsed)) return parsed;
+  const idTime = String(log.id || '').match(/^(\d{10,13})/);
+  return idTime ? Number(idTime[1]) : 0;
+};
+
 const StockHistoryModal: React.FC<Props> = ({ open, onClose, productCode, productName }) => {
   // 历史记录缺失业务类型时按关联单据号前缀兑底推导（RK=入库/PD=盘点/CK=出库）
   const logs = React.useMemo<StockLogEntry[]>(
@@ -20,6 +28,10 @@ const StockHistoryModal: React.FC<Props> = ({ open, onClose, productCode, produc
       const doc = String(l.relatedDocNo || '');
       const derived = doc.startsWith('RK') ? '入库' : doc.startsWith('CK') ? '出库' : '盘点';
       return { ...l, type: derived as StockLogEntry['type'] };
+    }).sort((a, b) => {
+      // 创建时间倒序；同一秒内按 id（创建毫秒时间戳）兜底，最新记录始终在最上面。
+      const byTime = stockLogCreatedAt(b) - stockLogCreatedAt(a);
+      return byTime !== 0 ? byTime : String(b.id || '').localeCompare(String(a.id || ''));
     }) : []),
     [open, productCode],
   );
