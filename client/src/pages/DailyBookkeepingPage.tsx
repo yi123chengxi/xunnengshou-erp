@@ -121,6 +121,26 @@ interface BookRecord {
   createdAt: string;
 }
 
+interface ExtraBookLine {
+  key: string;
+  mainCategory: string;
+  subCategory: string;
+  category: string;
+  amount?: number;
+  counterparty: string;
+  remark: string;
+}
+
+const newExtraBookLine = (): ExtraBookLine => ({
+  key: `line-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  mainCategory: '',
+  subCategory: '',
+  category: '',
+  amount: undefined,
+  counterparty: '',
+  remark: '',
+});
+
 // 收款账户类型（本人垫付）
 interface ReceivingAccount {
   key: string;
@@ -218,10 +238,14 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const [formPayAccount, setFormPayAccount] = useState('');
   const [formRecvAccount, setFormRecvAccount] = useState('');
   const [formCreatedAt, setFormCreatedAt] = useState('');  // 创建时间：新增时打开弹窗即固定，编辑时沿用原值
+  const [extraBookLines, setExtraBookLines] = useState<ExtraBookLine[]>([]);
+  const detailLineTypeRef = useRef<'' | '收入' | '支出' | '内部转账' | '冲红'>('');
   // 自定义分类（持久化 daily_book_categories_<owner>）
   const [customCategories, setCustomCategories] = useState<string[]>([]);
   const [catAddMode, setCatAddMode] = useState(false);
   const [catAddInput, setCatAddInput] = useState('');
+  const [lineSubCategoryAddKey, setLineSubCategoryAddKey] = useState<string | null>(null);
+  const [lineSubCategoryAddInput, setLineSubCategoryAddInput] = useState('');
   // 自定义主分类（持久化 daily_book_main_categories_<owner>）
   const [customMainCategories, setCustomMainCategories] = useState<CustomMainCategory[]>([]);
   const [mainCatAddMode, setMainCatAddMode] = useState(false);
@@ -630,6 +654,40 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setCatAddInput('');
     message.success(`已新增分类「${name}」`);
   };
+  // 多明细录入时，每条明细单独新增子分类，保存后直接选中当前行
+  const handleAddLineSubCategory = (line: ExtraBookLine) => {
+    if (!line.mainCategory) {
+      message.warning('请先选择主分类');
+      return;
+    }
+    const name = lineSubCategoryAddInput.trim();
+    if (!name) {
+      message.warning('请输入子分类名称');
+      return;
+    }
+    const group = currentHierarchy.find(g => g.name === line.mainCategory);
+    const existing = new Set([
+      ...(group?.subs || []),
+      ...customCategories
+        .filter(c => c.startsWith(`${line.mainCategory}-`))
+        .map(c => c.slice(line.mainCategory.length + 1)),
+    ]);
+    if (existing.has(name)) {
+      message.warning(`子分类「${name}」已存在`);
+      return;
+    }
+    const fullKey = buildCategoryValue(line.mainCategory, name);
+    const updated = Array.from(new Set([...customCategories, fullKey]));
+    setCustomCategories(updated);
+    safeSetItem(`daily_book_categories_${getDataOwner()}`, JSON.stringify(updated));
+    setExtraBookLines(lines => lines.map(item =>
+      item.key === line.key
+        ? { ...item, subCategory: name, category: fullKey }
+        : item));
+    setLineSubCategoryAddKey(null);
+    setLineSubCategoryAddInput('');
+    message.success(`已新增子分类「${name}」`);
+  };
   // 新增主分类
   const handleAddMainCategory = () => {
     const name = mainCatAddInput.trim();
@@ -847,6 +905,28 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     } catch { /* ignore */ }
   }, [records, closedMonths]);
 
+  // 历史修正：本人垫付属于员工先垫钱，保存日常记账时不应扣公司银行账户。
+  // 仅作废来源为 daily:<凭证key> 的错误流水；报销审核后的真实付款来源 reimbursement-payment:* 不受影响。
+  const advanceBankCleanupRef = useRef(false);
+  useEffect(() => {
+    if (advanceBankCleanupRef.current || !records.length) return;
+    advanceBankCleanupRef.current = true;
+    const owner = getDataOwner();
+    if (!owner) return;
+    const advances = records.filter(r => r.isPersonalAdvance === true && !r.isVoided);
+    if (!advances.length) return;
+    void (async () => {
+      let voided = 0;
+      for (const rec of advances) {
+        const result = await voidBankTransactions(owner, {
+          sourceKeys: [`daily:${rec.key}:in`, `daily:${rec.key}:out`],
+        }).catch(() => null);
+        if (result?.ok) voided += result.voided;
+      }
+      if (voided > 0) message.info(`已纠正 ${voided} 条本人垫付误写入的银行流水，实际付款将在报销审核支付时入账`);
+    })();
+  }, [records]);
+
   // 冲红自动填充
   const handleReversalFill = () => {
     const vNo = formReversalVoucherNo.trim();
@@ -885,6 +965,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormIsAdvance(false);
     setFormAdvanceRecv('');
     setFormReversalVoucherNo('');
+    setExtraBookLines([]);
+    detailLineTypeRef.current = '';
     // 自动填充当前用户部门
     try {
       const username = localStorage.getItem('username') || '';
@@ -893,6 +975,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       setFormDepartment(u?.group || '');
     } catch { setFormDepartment(''); }
     setCatAddMode(false); setCatAddInput('');
+    setLineSubCategoryAddKey(null); setLineSubCategoryAddInput('');
     setMainCatAddMode(false); setMainCatAddInput('');
     loadBankAccounts();
     setModalVisible(true);
@@ -930,8 +1013,11 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormIsReturn(!!r.isReturn);
     setFormAdvanceRecv(r.advanceRecvAccount || '');
     setFormReversalVoucherNo('');
+    setExtraBookLines([]);
+    detailLineTypeRef.current = '';
     setFormDepartment(r.department || '');
     setCatAddMode(false); setCatAddInput('');
+    setLineSubCategoryAddKey(null); setLineSubCategoryAddInput('');
     setMainCatAddMode(false); setMainCatAddInput('');
     loadBankAccounts();
     setModalVisible(true);
@@ -1007,19 +1093,186 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const needPay = formType === '支出' || isTransfer;
   // 收入退货：金额记负数、从付款账户付出，不选公司收款账户
   const isIncomeReturn = formType === '收入' && formIsReturn;
-  const actualNeedRecv = needRecv && !formIsAdvance && !isIncomeReturn;
+  const extraIncomeReturns = formType === '收入'
+    && extraBookLines.some(line => line.category.includes('退货'));
+  const extraNormalIncome = formType === '收入'
+    && extraBookLines.some(line => !!line.category && !line.category.includes('退货'));
+  const hasIncomeReturn = isIncomeReturn || extraIncomeReturns;
+  const showAdvanceButton = formType === '支出' || (formType === '收入' && hasIncomeReturn);
+  const actualNeedRecv = needRecv && !formIsAdvance && (!isIncomeReturn || extraNormalIncome);
   // 本人垫付时不需要选择公司付款账户；收入退货需选付款账户记录退款支出
-  const actualNeedPay = (needPay || isIncomeReturn) && !formIsAdvance;
+  const actualNeedPay = (needPay || hasIncomeReturn) && !formIsAdvance;
   // 付款账户必选：支出/内部转账/收入退货；普通收入可选
-  const payRequired = actualNeedPay && (formType !== '收入' || formIsReturn);
+  const payRequired = actualNeedPay && (formType !== '收入' || hasIncomeReturn);
+  const isDetailedCreate = !editRecord && (formType === '收入' || formType === '支出');
+  const canAddExtraLine = isDetailedCreate;
   // 切换为非收入类型时重置退货标记；切换为「支出」以外且非退货时重置本人垫付
   useEffect(() => {
     if (formType !== '收入') setFormIsReturn(false);
     // 「本人垫付」按钮只在 收入退货 或 支出 时显示，其他类型自动清除勾选状态
-    const showAdvance = (formType === '收入' && formIsReturn) || formType === '支出';
+    const showAdvance = (formType === '收入' && hasIncomeReturn) || formType === '支出';
     if (!showAdvance && formIsAdvance) { setFormIsAdvance(false); setFormAdvanceRecv(''); }
-  }, [formType, formIsReturn]);
+  }, [formType, formIsReturn, hasIncomeReturn]);
+  useEffect(() => {
+    if (editRecord || (formType !== '收入' && formType !== '支出')) {
+      setExtraBookLines([]);
+      setLineSubCategoryAddKey(null);
+      setLineSubCategoryAddInput('');
+      detailLineTypeRef.current = formType;
+      return;
+    }
+    if (detailLineTypeRef.current !== formType) {
+      setExtraBookLines([newExtraBookLine()]);
+      setLineSubCategoryAddKey(null);
+      setLineSubCategoryAddInput('');
+      detailLineTypeRef.current = formType;
+    }
+  }, [formType, editRecord?.key]);
+
+  const handleSaveMulti = async (): Promise<void> => {
+    if (!formDate) { message.warning('请选择记账日期'); return; }
+    if (formType !== '收入' && formType !== '支出') { message.warning('批量明细仅支持收入和支出'); return; }
+    if (extraBookLines.length === 0) { message.warning('请至少添加一条明细'); return; }
+    const lines = extraBookLines.map(line => ({
+        category: line.category,
+        amount: line.amount,
+        counterparty: line.counterparty,
+        remark: line.remark,
+        isReturn: formType === '收入' && line.category.includes('退货'),
+      }));
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (!line.category) { message.warning(`第 ${index + 1} 行请选择分类`); return; }
+      if (!line.amount || Number(line.amount) <= 0) { message.warning(`第 ${index + 1} 行请输入大于0的金额`); return; }
+    }
+    const saveMonth = formDate.format('YYYY-MM');
+    if (closedMonths.includes(saveMonth)) {
+      message.warning(`${saveMonth} 已期末结转，不能新增记账记录`);
+      return;
+    }
+    const bankByOptionValue = (value: string) => {
+      const index = bankAccounts.findIndex((b: any, i: number) => bankAccountOptionValue(b, i) === value);
+      return index >= 0 ? bankAccounts[index] : null;
+    };
+    const selectedRecvBank = actualNeedRecv ? bankByOptionValue(formRecvAccount) : null;
+    const selectedPayBank = actualNeedPay && formPayAccount ? bankByOptionValue(formPayAccount) : null;
+    if (actualNeedRecv && !selectedRecvBank) { message.error('所选收款银行账户不存在，请重新选择'); return; }
+    if (payRequired && !selectedPayBank) { message.error('所选付款银行账户不存在，请重新选择'); return; }
+
+    const voucherNo = generateVoucherNo(records, formDate.format('YYYY-MM-DD'));
+    const nowIso = new Date().toISOString();
+    const nowTime = `${formDate.format('YYYY-MM-DD')} ${new Date().toTimeString().slice(0, 8)}`;
+    const firstKey = `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-0`;
+    let savedImage = formImage || '';
+    if (/^data:image\//i.test(savedImage)) {
+      try {
+        const attached = await attachImageToRecord(savedImage, {
+          module: 'finance',
+          moduleLabel: '日常记账',
+          childKey: 'daily-bookkeeping',
+          childLabel: '日常记账',
+          recordKey: firstKey,
+          recordName: voucherNo,
+          field: 'image',
+          public: false,
+        });
+        savedImage = attached.url;
+      } catch {
+        message.error('附件上传图片空间失败，请重试');
+        return;
+      }
+    }
+
+    const newRecords: BookRecord[] = [];
+    const bankEntries: Parameters<typeof applyBankTransactions>[1] = [];
+    lines.forEach((line, index) => {
+      const lineIsReturn = formType === '收入' && (line.isReturn || line.category.includes('退货'));
+      const needsRecv = formType === '收入' && !lineIsReturn;
+      const needsPay = formType === '支出' || lineIsReturn;
+      const recKey = index === 0
+        ? firstKey
+        : `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${index}`;
+      const rec: BookRecord = {
+        key: recKey,
+        voucherNo,
+        bookDate: formDate.format('YYYY-MM-DD'),
+        bookType: formType,
+        category: line.category,
+        amount: lineIsReturn ? -Math.abs(Number(line.amount)) : Number(line.amount),
+        counterparty: String(line.counterparty || '').trim(),
+        remark: String(line.remark || '').trim(),
+        person: getDisplayName(),
+        payAccount: needsPay ? (selectedPayBank?.name || selectedPayBank?.shortName || '') : '',
+        payAccountKey: needsPay ? formPayAccount : '',
+        recvAccount: needsRecv ? (selectedRecvBank?.name || selectedRecvBank?.shortName || '') : '',
+        recvAccountKey: needsRecv ? formRecvAccount : '',
+        recvBank: needsRecv ? (selectedRecvBank?.bankName || '') : '',
+        payBank: needsPay ? (selectedPayBank?.bankName || '') : '',
+        image: savedImage,
+        hasImage: !!savedImage,
+        isPersonalAdvance: formIsAdvance,
+        isReturn: lineIsReturn,
+        advanceRecvAccount: formIsAdvance ? formAdvanceRecv : '',
+        linkedReimbursementKey: '',
+        department: formType === '支出' ? formDepartment : '',
+        createdAt: formCreatedAt || nowIso,
+      };
+      if (formIsAdvance) {
+        rec.linkedReimbursementKey = createLinkedReimbursement(rec);
+      }
+      newRecords.push(rec);
+      const txRemark = `日常记账-${rec.category}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo}）`;
+      if (!formIsAdvance && (rec.recvAccountKey || rec.recvAccount)) {
+        bankEntries.push({
+          accountName: rec.recvAccount || '',
+          accountKey: rec.recvAccountKey,
+          type: 'in' as const,
+          amount: Math.abs(Number(rec.amount) || 0),
+          remark: txRemark,
+          person: rec.person,
+          time: nowTime,
+          sourceKey: `daily:${rec.key}:in`,
+          voucherNo: rec.voucherNo || '',
+          counterparty: rec.counterparty,
+        });
+      }
+      if (!formIsAdvance && (rec.payAccountKey || rec.payAccount)) {
+        bankEntries.push({
+          accountName: rec.payAccount || '',
+          accountKey: rec.payAccountKey,
+          type: 'out' as const,
+          amount: Math.abs(Number(rec.amount) || 0),
+          remark: txRemark,
+          person: rec.person,
+          time: nowTime,
+          sourceKey: `daily:${rec.key}:out`,
+          voucherNo: rec.voucherNo || '',
+          counterparty: rec.counterparty,
+        });
+      }
+    });
+    if (bankEntries.length > 0) {
+      const bankResult = await applyBankTransactions(getDataOwner(), bankEntries);
+      if (!bankResult.ok) {
+        message.error(`保存失败：银行明细写入未确认${bankResult.reason ? `（${bankResult.reason}）` : ''}`);
+        return;
+      }
+    }
+    const saved = await save([...newRecords, ...records]);
+    if (!saved) return;
+    setModalVisible(false);
+    message.success(
+      formIsAdvance
+        ? `已新增 ${newRecords.length} 条本人垫付明细，并生成对应报销申请，凭证号 ${voucherNo}`
+        : `已新增 ${newRecords.length} 条明细，凭证号 ${voucherNo}`,
+    );
+  };
+
   const handleSave = async () => {
+    if (isDetailedCreate) {
+      await handleSaveMulti();
+      return;
+    }
     if (!formDate) { message.warning('请选择记账日期'); return; }
     if (!formType) { message.warning('请选择收支类型'); return; }
     if (!isTransfer && !isReversal && !formCategory) { message.warning('请选择分类'); return; }
@@ -1114,7 +1367,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     const nowTime = `${rec.bookDate} ${new Date().toTimeString().slice(0, 8)}`;
     const txRemark = isReversal ? `冲红-${rec.reversalOf}（凭证${rec.voucherNo}）` : `日常记账-${rec.category}${rec.counterparty ? `-${rec.counterparty}` : ''}（凭证${rec.voucherNo}）`;
     const bankEntries: Parameters<typeof applyBankTransactions>[1] = [];
-    if (rec.recvAccountKey || rec.recvAccount) {
+    if (!formIsAdvance && (rec.recvAccountKey || rec.recvAccount)) {
       bankEntries.push({
         accountName: rec.recvAccount || '',
         accountKey: rec.recvAccountKey,
@@ -1128,7 +1381,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         counterparty: rec.counterparty,
       });
     }
-    if (rec.payAccountKey || rec.payAccount) {
+    if (!formIsAdvance && (rec.payAccountKey || rec.payAccount)) {
       bankEntries.push({
         accountName: rec.payAccount || '',
         accountKey: rec.payAccountKey,
@@ -1455,7 +1708,13 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         onOk={handleSave}
         okText="保存"
         cancelText="取消"
-        width={560}
+        width={editRecord ? 560 : 980}
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 210px)',
+            overflowY: 'auto',
+          },
+        }}
         destroyOnClose
       >
         <Row gutter={12}>
@@ -1520,7 +1779,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
             <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>输入凭证编号后点击“自动填充”，将自动复制该凭证内容并将金额取反</div>
           </div>
         )}
-        {!isTransfer && !isReversal && (
+        {!isDetailedCreate && !isTransfer && !isReversal && (
         <div style={{ marginTop: 12 }}>
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>分类 <span style={{ color: '#ff4d4f' }}>*</span></div>
           {/* 一级：主分类按钮 */}
@@ -1591,6 +1850,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         </div>
         )}
         {isTransfer && <div style={{ marginTop: 12, fontSize: 12, color: '#874d00', background: '#fffbe6', border: '1px solid #ffe58f', borderRadius: 4, padding: '6px 10px' }}>内部转账：无需选择分类，付款账户与收款账户均为必选</div>}
+        {!isDetailedCreate && (
         <Row gutter={12} style={{ marginTop: 12 }}>
           <Col span={12}>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>金额 <span style={{ color: '#ff4d4f' }}>*</span></div>
@@ -1617,6 +1877,167 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           </Col>
           <Col span={12} />
         </Row>
+        )}
+        {canAddExtraLine && (
+          <div style={{ marginTop: 14, padding: 12, background: '#fafafa', border: '1px solid #f0f0f0', borderRadius: 8 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <div>
+                <Text strong>明细</Text>
+                <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                  金额统一在每条明细中填写；所有明细共用日期、收支类型、银行账户和图片
+                </Text>
+              </div>
+              <Space size={8}>
+                {showAdvanceButton && (
+                  <Button
+                    size="small"
+                    style={{
+                      borderColor: formIsAdvance ? '#52c41a' : '#d9d9d9',
+                      color: formIsAdvance ? '#52c41a' : undefined,
+                      fontWeight: formIsAdvance ? 600 : 400,
+                    }}
+                    icon={formIsAdvance ? <CheckOutlined style={{ color: '#52c41a' }} /> : undefined}
+                    onClick={() => setFormIsAdvance(v => !v)}
+                  >
+                    本人垫付
+                  </Button>
+                )}
+                <Button size="small" type="dashed" icon={<PlusOutlined />}
+                  disabled={currentHierarchy.length === 0}
+                  onClick={() => setExtraBookLines(lines => [...lines, newExtraBookLine()])}>
+                  添加一行
+                </Button>
+              </Space>
+            </div>
+            {extraBookLines.length > 0 && (
+              <>
+                <div style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(160px, 0.9fr) minmax(170px, 1fr) minmax(200px, 1.25fr) 145px 130px 34px',
+                  gap: 8,
+                  color: '#666',
+                  fontSize: 12,
+                  marginBottom: 6,
+                }}>
+                  <span>主分类</span>
+                  <span>子分类</span>
+                  <span>摘要</span>
+                  <span>收支对方</span>
+                  <span>金额</span>
+                  <span />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {extraBookLines.map((line, index) => {
+                    const group = currentHierarchy.find(g => g.name === line.mainCategory);
+                    const customSubs = customCategories
+                      .filter(c => c.startsWith(`${line.mainCategory}-`))
+                      .map(c => c.replace(`${line.mainCategory}-`, ''));
+                    const subOptions = Array.from(new Set([...(group?.subs || []), ...customSubs]));
+                    return (
+                      <div key={line.key} style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(160px, 0.9fr) minmax(170px, 1fr) minmax(200px, 1.25fr) 145px 130px 34px',
+                        gap: 8,
+                        alignItems: 'center',
+                        padding: '7px 4px',
+                        background: '#fff',
+                        borderRadius: 6,
+                        border: '1px solid #f0f0f0',
+                      }}>
+                        <Select size="small" showSearch allowClear placeholder={`第${index + 1}行主分类`}
+                          value={line.mainCategory || undefined}
+                          options={currentHierarchy.map(g => ({ value: g.name, label: g.name }))}
+                          filterOption={(input, option) =>
+                            String(option?.label || '').toLowerCase().includes(input.toLowerCase())
+                          }
+                          onChange={v => {
+                            setExtraBookLines(lines => lines.map(item =>
+                              item.key === line.key
+                                ? { ...item, mainCategory: v || '', subCategory: '', category: v || '' }
+                                : item));
+                            if (lineSubCategoryAddKey === line.key) {
+                              setLineSubCategoryAddKey(null);
+                              setLineSubCategoryAddInput('');
+                            }
+                          }} />
+                        <div>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <Select size="small" showSearch allowClear placeholder="选择子分类"
+                              style={{ flex: 1, minWidth: 0 }}
+                              disabled={!line.mainCategory}
+                              value={line.subCategory || undefined}
+                              options={subOptions.map(sub => ({
+                                value: sub,
+                                label: sub,
+                              }))}
+                              filterOption={(input, option) =>
+                                String(option?.label || '').toLowerCase().includes(input.toLowerCase())
+                              }
+                              onChange={v => {
+                                const sub = v || '';
+                                setExtraBookLines(lines => lines.map(item =>
+                                  item.key === line.key
+                                    ? {
+                                        ...item,
+                                        subCategory: sub,
+                                        category: buildCategoryValue(item.mainCategory, sub),
+                                      }
+                                    : item));
+                              }} />
+                            <Button size="small" icon={<PlusOutlined />}
+                              title="新增子分类"
+                              disabled={!line.mainCategory}
+                              onClick={() => {
+                                setLineSubCategoryAddKey(line.key);
+                                setLineSubCategoryAddInput('');
+                              }} />
+                          </div>
+                          {lineSubCategoryAddKey === line.key && (
+                            <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
+                              <Input size="small" autoFocus placeholder="新子分类名称"
+                                value={lineSubCategoryAddInput}
+                                onChange={e => setLineSubCategoryAddInput(e.target.value)}
+                                onPressEnter={() => handleAddLineSubCategory(line)} />
+                              <Button size="small" type="primary"
+                                onClick={() => handleAddLineSubCategory(line)}>确定</Button>
+                              <Button size="small"
+                                onClick={() => {
+                                  setLineSubCategoryAddKey(null);
+                                  setLineSubCategoryAddInput('');
+                                }}>取消</Button>
+                            </div>
+                          )}
+                        </div>
+                        <Input size="small" placeholder="摘要/业务说明"
+                          value={line.remark}
+                          onChange={e => setExtraBookLines(lines => lines.map(item =>
+                            item.key === line.key ? { ...item, remark: e.target.value } : item))} />
+                        <Input size="small" placeholder="收支对方"
+                          value={line.counterparty}
+                          onChange={e => setExtraBookLines(lines => lines.map(item =>
+                            item.key === line.key ? { ...item, counterparty: e.target.value } : item))} />
+                        <InputNumber size="small" style={{ width: '100%' }} min={0} precision={2}
+                          prefix="¥" placeholder="金额"
+                          value={line.amount}
+                          onChange={v => setExtraBookLines(lines => lines.map(item =>
+                            item.key === line.key ? { ...item, amount: v === null ? undefined : v } : item))} />
+                        <Button type="text" danger size="small" icon={<DeleteOutlined />}
+                          title="删除本行"
+                          onClick={() => {
+                            setExtraBookLines(lines => lines.filter(item => item.key !== line.key));
+                            if (lineSubCategoryAddKey === line.key) {
+                              setLineSubCategoryAddKey(null);
+                              setLineSubCategoryAddInput('');
+                            }
+                          }} />
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {/* 支出时显示部门选择 */}
         {formType === '支出' && (
           <div style={{ marginTop: 12 }}>
@@ -1706,10 +2127,12 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
               onChange={v => setFormPayAccount(v)} options={bankAccountOptions} />
           </div>
         )}
-        <div style={{ marginTop: 12 }}>
-          <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>记账说明</div>
-          <Input.TextArea rows={2} placeholder="备注说明" value={formRemark} onChange={e => setFormRemark(e.target.value)} />
-        </div>
+        {!isDetailedCreate && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>记账说明</div>
+            <Input.TextArea rows={2} placeholder="备注说明" value={formRemark} onChange={e => setFormRemark(e.target.value)} />
+          </div>
+        )}
         {/* 图片上传 + 粘贴剪切板：按钮读不到时可直接在本区域按 Ctrl+V */}
         <div style={{ marginTop: 12, outline: 'none' }} tabIndex={0}
           onPaste={e => pasteImageTo(e, setFormImage)}>
