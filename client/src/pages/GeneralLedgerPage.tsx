@@ -215,6 +215,14 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   const [editingEntry, setEditingEntry] = useState<LedgerEntry | null>(null);
   const [isCreatingEntry, setIsCreatingEntry] = useState(false);
   const [entryForm] = Form.useForm();
+  const entryLinesWatch = Form.useWatch<any[]>('lines', entryForm) || [];
+  const entryLineTotals = entryLinesWatch.reduce(
+    (sum, line) => ({
+      debit: sum.debit + (String(line?.debitSubjectCode || '').trim() ? Number(line?.amount) || 0 : 0),
+      credit: sum.credit + (String(line?.creditSubjectCode || '').trim() ? Number(line?.amount) || 0 : 0),
+    }),
+    { debit: 0, credit: 0 },
+  );
 
   // 冲红状态
   const [reversalMode, setReversalMode] = useState(false);
@@ -633,7 +641,11 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     resetReversalState();
     const today = dayjs();
     const newVoucherNo = generateVoucherNo(entries, today.format('YYYY-MM-DD'));
-    entryForm.setFieldsValue({ date: today, voucherNo: newVoucherNo });
+    entryForm.setFieldsValue({
+      date: today,
+      voucherNo: newVoucherNo,
+      lines: [{ description: '', debitSubjectCode: undefined, creditSubjectCode: undefined, amount: undefined }],
+    });
     setEditingEntry(null);
     setIsCreatingEntry(true);
     setEntryModalVisible(true);
@@ -668,6 +680,10 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
 
   const handleSaveEntry = async () => {
     try {
+      if (reversalMode) {
+        message.warning('冲红模式下请点击“确认冲红（生成反向分录）”');
+        return;
+      }
       const values = await entryForm.validateFields();
       const debitSub = subjects.find(s => s.code === values.debitSubjectCode);
       const creditSub = subjects.find(s => s.code === values.creditSubjectCode);
@@ -685,40 +701,65 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
 
       if (isCreatingEntry) {
         const newEntries: LedgerEntry[] = [];
-        // 借方分录
-        if (values.debitSubjectCode && amount) {
-          newEntries.push({
-            key: `LE-${Date.now()}-D`,
-            date: dateStr,
-            voucherNo,
-            description,
-            subjectCode: values.debitSubjectCode,
-            subjectName: debitSub?.name || '',
-            debitAmount: amount,
-            creditAmount: 0,
-            category: debitSub?.category || '',
-          });
-        }
-        // 贷方分录
-        if (values.creditSubjectCode && amount) {
-          newEntries.push({
-            key: `LE-${Date.now()}-C`,
-            date: dateStr,
-            voucherNo,
-            description,
-            subjectCode: values.creditSubjectCode,
-            subjectName: creditSub?.name || '',
-            debitAmount: 0,
-            creditAmount: amount,
-            category: creditSub?.category || '',
-          });
+        let totalDebit = 0;
+        let totalCredit = 0;
+        const lines = Array.isArray(values.lines) ? values.lines : [];
+        for (let index = 0; index < lines.length; index += 1) {
+          const line = lines[index] || {};
+          const lineDebitCode = String(line.debitSubjectCode || '').trim();
+          const lineCreditCode = String(line.creditSubjectCode || '').trim();
+          const lineAmount = Number(line.amount) || 0;
+          const lineDescription = String(line.description || '').trim();
+          if (!lineDebitCode && !lineCreditCode && !lineAmount) continue;
+          if (!lineAmount || (!lineDebitCode && !lineCreditCode)) {
+            message.warning(`第 ${index + 1} 行请至少填写一个会计科目和大于0的金额`);
+            return;
+          }
+          const lineDebitSub = subjects.find(s => s.code === lineDebitCode);
+          const lineCreditSub = subjects.find(s => s.code === lineCreditCode);
+          const lineKey = `LE-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`;
+          if (lineDebitCode) {
+            newEntries.push({
+              key: `${lineKey}-D`,
+              date: dateStr,
+              voucherNo,
+              description: lineDescription,
+              subjectCode: lineDebitCode,
+              subjectName: lineDebitSub?.name || '',
+              debitAmount: lineAmount,
+              creditAmount: 0,
+              category: lineDebitSub?.category || '',
+            });
+            totalDebit += lineAmount;
+          }
+          if (lineCreditCode) {
+            newEntries.push({
+              key: `${lineKey}-C`,
+              date: dateStr,
+              voucherNo,
+              description: lineDescription,
+              subjectCode: lineCreditCode,
+              subjectName: lineCreditSub?.name || '',
+              debitAmount: 0,
+              creditAmount: lineAmount,
+              category: lineCreditSub?.category || '',
+            });
+            totalCredit += lineAmount;
+          }
         }
         if (newEntries.length === 0) {
           message.warning('请至少填写借方或贷方科目及金额');
           return;
         }
+        if (Math.abs(totalDebit - totalCredit) > 0.005) {
+          message.error(`借贷不平：借方合计 ¥${totalDebit.toFixed(2)}，贷方合计 ¥${totalCredit.toFixed(2)}`);
+          return;
+        }
         saveEntries([...entries, ...newEntries]);
-        message.success(`已添加 ${newEntries.length} 条分录`);
+        message.success(`已添加 ${newEntries.length} 条分录，凭证共 ${lines.filter((line: any) =>
+          String(line?.debitSubjectCode || '').trim()
+          || String(line?.creditSubjectCode || '').trim()
+          || Number(line?.amount) > 0).length} 条明细`);
       } else if (editingEntry) {
         // 编辑模式：更新当前分录
         const sub = editingEntry.debitAmount ? debitSub : creditSub;
@@ -1630,7 +1671,13 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
         onCancel={() => { setEntryModalVisible(false); resetReversalState(); }}
         okText="保存"
         cancelText="取消"
-        width={520}
+        width={isCreatingEntry ? 1000 : 520}
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 210px)',
+            overflowY: 'auto',
+          },
+        }}
         destroyOnClose
       >
         <Form autoComplete="off" form={entryForm} layout="vertical" style={{ marginTop: 16 }}>
@@ -1691,36 +1738,120 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="description" label="摘要">
-            <Input.TextArea rows={2} placeholder="业务说明（选填）" />
-          </Form.Item>
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item name="debitSubjectCode" label="借方会计科目">
-                <Select showSearch placeholder="搜索科目" allowClear
-                  filterOption={(input, option) =>
-                    String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
-                  }
-                  options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
+          {isCreatingEntry ? (
+            <Form.List name="lines">
+              {(fields, { add, remove }) => (
+                <div>
+                  <div style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(160px, 1.2fr) minmax(190px, 1fr) minmax(190px, 1fr) 130px 34px',
+                    gap: 10,
+                    padding: '0 4px 6px',
+                    color: '#666',
+                    fontSize: 12,
+                  }}>
+                    <span>摘要</span>
+                    <span>借方会计科目</span>
+                    <span>贷方会计科目</span>
+                    <span>金额</span>
+                    <span />
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {fields.map((field) => (
+                      <div key={field.key} style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(160px, 1.2fr) minmax(190px, 1fr) minmax(190px, 1fr) 130px 34px',
+                        gap: 10,
+                        alignItems: 'center',
+                        padding: '8px 4px',
+                        border: '1px solid #f0f0f0',
+                        borderRadius: 8,
+                        background: '#fafafa',
+                      }}>
+                        <Form.Item {...field} name={[field.name, 'description']} noStyle>
+                          <Input size="small" placeholder="业务说明（选填）" />
+                        </Form.Item>
+                        <Form.Item {...field} name={[field.name, 'debitSubjectCode']} noStyle>
+                          <Select size="small" showSearch placeholder="搜索借方科目" allowClear
+                            filterOption={(input, option) =>
+                              String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
+                            }
+                            options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
+                        </Form.Item>
+                        <Form.Item {...field} name={[field.name, 'creditSubjectCode']} noStyle>
+                          <Select size="small" showSearch placeholder="搜索贷方科目" allowClear
+                            filterOption={(input, option) =>
+                              String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
+                            }
+                            options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
+                        </Form.Item>
+                        <Form.Item {...field} name={[field.name, 'amount']} noStyle>
+                          <InputNumber size="small" style={{ width: '100%' }} precision={2} prefix="¥"
+                            placeholder="0.00" min={0} />
+                        </Form.Item>
+                        <Button type="text" danger size="small" icon={<DeleteOutlined />}
+                          title="删除本行" onClick={() => remove(field.name)} />
+                      </div>
+                    ))}
+                  </div>
+                  <Button type="dashed" block icon={<PlusOutlined />} style={{ marginTop: 10 }}
+                    onClick={() => add({ description: '', debitSubjectCode: undefined, creditSubjectCode: undefined, amount: undefined })}>
+                    添加一行
+                  </Button>
+                  <div style={{
+                    marginTop: 10,
+                    padding: '8px 12px',
+                    background: '#f6f8fa',
+                    border: '1px solid #e8edf2',
+                    borderRadius: 6,
+                    display: 'flex',
+                    justifyContent: 'flex-end',
+                    gap: 24,
+                    fontSize: 13,
+                  }}>
+                    <span>借方合计：<Text strong style={{ color: '#1890ff' }}>¥{entryLineTotals.debit.toFixed(2)}</Text></span>
+                    <span>贷方合计：<Text strong style={{ color: '#fa8c16' }}>¥{entryLineTotals.credit.toFixed(2)}</Text></span>
+                    <span style={{ color: Math.abs(entryLineTotals.debit - entryLineTotals.credit) > 0.005 ? '#f5222d' : '#52c41a' }}>
+                      差额：¥{Math.abs(entryLineTotals.debit - entryLineTotals.credit).toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </Form.List>
+          ) : (
+            <>
+              <Form.Item name="description" label="摘要">
+                <Input.TextArea rows={2} placeholder="业务说明（选填）" />
               </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="creditSubjectCode" label="贷方会计科目">
-                <Select showSearch placeholder="搜索科目" allowClear
-                  filterOption={(input, option) =>
-                    String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
-                  }
-                  options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={16}>
-            <Col span={24}>
-              <Form.Item name="amount" label="金额" rules={[{ required: true, message: '请输入金额' }]}>
-                <InputNumber style={{ width: '100%' }} precision={2} prefix="¥" placeholder="0.00" min={0} />
-              </Form.Item>
-            </Col>
-          </Row>
+              <Row gutter={16}>
+                <Col span={12}>
+                  <Form.Item name="debitSubjectCode" label="借方会计科目">
+                    <Select showSearch placeholder="搜索科目" allowClear
+                      filterOption={(input, option) =>
+                        String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
+                      }
+                      options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
+                  </Form.Item>
+                </Col>
+                <Col span={12}>
+                  <Form.Item name="creditSubjectCode" label="贷方会计科目">
+                    <Select showSearch placeholder="搜索科目" allowClear
+                      filterOption={(input, option) =>
+                        String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
+                      }
+                      options={subjects.map(s => ({ value: s.code, label: `${s.code} ${s.name}` }))} />
+                  </Form.Item>
+                </Col>
+              </Row>
+              <Row gutter={16}>
+                <Col span={24}>
+                  <Form.Item name="amount" label="金额" rules={[{ required: true, message: '请输入金额' }]}>
+                    <InputNumber style={{ width: '100%' }} precision={2} prefix="¥" placeholder="0.00" min={0} />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </>
+          )}
             </>
           )}
         </Form>
