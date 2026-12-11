@@ -1,17 +1,20 @@
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Card, Row, Col, Table, Typography, Button, Space, Input, Select, Modal,
-  InputNumber, Tag, Tooltip, message, Descriptions, Statistic, Checkbox,
+  InputNumber, Tag, Tooltip, message, Descriptions, Statistic, Checkbox, Tabs,
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, EyeOutlined, ExportOutlined,
-  InboxOutlined, BarcodeOutlined, AppstoreOutlined, CheckOutlined, FileTextOutlined, EditOutlined,
+  InboxOutlined, BarcodeOutlined, AppstoreOutlined, FileTextOutlined, EditOutlined,
 } from '@ant-design/icons';
 import { updateProductStock, generateDocNo } from '../../utils/stockUtils';
 import { getCurrentUserDisplayName } from '../../utils/billLog';
 import { QtyTemplateManagerModal, QtyFillConfirmModal, loadQtyTemplates, saveQtyTemplates } from '../../components/QtyTemplateModals';
 import type { QtyTemplate } from '../../components/QtyTemplateModals';
 import { useDatasetSyncReload, applyIfChanged } from '../../utils/useDatasetSyncReload';
+import { loadProductListLatest, readProductListSync } from '../../utils/dataStore';
+import { loadSupplierProducts } from '../../utils/supplierProducts';
+import { productStoredShortName } from '../../utils/productShortName';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -46,7 +49,24 @@ interface RecvRecord {
 
 const STORAGE_KEY = () => `purchase_receiving_${getDataOwner()}`;
 
+type PickProductTab = '成品' | '半成品' | '原材料';
+
+const classifyPickProduct = (product: any): PickProductTab => {
+  const productType = String(product?.productType || '').trim();
+  const productCode = String(product?.productCode || '').trim();
+  if (productType === '半成品' || productCode.startsWith('SEMI-')) return '半成品';
+  if (productType === '原材料' || productCode.startsWith('RAW-')) return '原材料';
+  return '成品';
+};
+
+const tabForReceiptType = (type: string): PickProductTab => {
+  if (type === '半成品入库') return '半成品';
+  if (type === '原材料入库') return '原材料';
+  return '成品';
+};
+
 const PurchaseReceivingPage: React.FC = () => {
+  const owner = useMemo(() => getDataOwner(), []);
   const [dataSource, setDataSource] = useState<RecvRecord[]>(() => {
     try { return JSON.parse(localStorage.getItem(STORAGE_KEY()) || '[]'); } catch { return []; }
   });
@@ -55,7 +75,7 @@ const PurchaseReceivingPage: React.FC = () => {
   const [viewRecord, setViewRecord] = useState<RecvRecord | null>(null);
 
   // 新增弹窗状态
-  const [formType, setFormType] = useState('原材料入库');
+  const [formType, setFormType] = useState('成品入库');
   const [formSupplier, setFormSupplier] = useState('');
   const [formOperator] = useState(getCurrentUserDisplayName());
   const [formRemark, setFormRemark] = useState('');
@@ -63,10 +83,15 @@ const PurchaseReceivingPage: React.FC = () => {
   const [scanCode, setScanCode] = useState('');
   const [scanDefaultQty, setScanDefaultQty] = useState(1);
   const [pickVisible, setPickVisible] = useState(false);
+  const [pickTab, setPickTab] = useState<PickProductTab>('成品');
   const [pickSearch, setPickSearch] = useState('');
-  const [pickQty, setPickQty] = useState<Record<string, number>>({});
+  const [pickPage, setPickPage] = useState(1);
+  const [pickPageSize, setPickPageSize] = useState(8);
+  const [pickQty, setPickQty] = useState<Record<string, number | undefined>>({});
   // 添加商品弹窗复选框勾选的商品编码（批量添加用）
   const [pickChecked, setPickChecked] = useState<string[]>([]);
+  const [productList, setProductList] = useState<any[]>(() => readProductListSync(owner));
+  const [productLoading, setProductLoading] = useState(false);
   // 数量模版（与订单管理共用存储键）
   const [qtyTemplates, setQtyTemplates] = useState<QtyTemplate[]>(() => loadQtyTemplates(getDataOwner()));
   const [qtyTplVisible, setQtyTplVisible] = useState(false);
@@ -85,16 +110,43 @@ const PurchaseReceivingPage: React.FC = () => {
     applyIfChanged(setQtyTemplates, loadQtyTemplates(getDataOwner()));
   });
 
-  const productList = useMemo(() => {
-    try { return JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${getDataOwner()}`) || '[]'); } catch { return []; }
-  }, [addVisible]);
+  const reloadProductList = useCallback(async () => {
+    const cached = readProductListSync(owner);
+    if (cached.length > 0) setProductList(cached);
+    setProductLoading(true);
+    try {
+      let list = await loadProductListLatest(owner);
+      if (!Array.isArray(list) || list.length === 0) {
+        list = await loadSupplierProducts(owner);
+      }
+      if (Array.isArray(list)) setProductList(list);
+    } catch {
+      // 保留已经显示的本地缓存
+    } finally {
+      setProductLoading(false);
+    }
+  }, [owner]);
 
-  // 按入库类型过滤的商品列表：原材料入库→原材料；成品入库→成品（排除被脏数据标成成品的半成品 SEMI- 行）
+  useEffect(() => {
+    if (!addVisible) return;
+    void reloadProductList();
+  }, [addVisible, reloadProductList]);
+
+  useEffect(() => {
+    if (!pickVisible) return;
+    setPickTab(tabForReceiptType(formType));
+    setPickSearch('');
+    setPickPage(1);
+    setPickPageSize(8);
+    setPickQty({});
+    setPickChecked([]);
+  }, [pickVisible, formType]);
+
+  // 扫码取数范围与当前入库类型保持一致。
   const typeProducts = useMemo(() => {
     const list = Array.isArray(productList) ? productList : [];
-    if (formType === '成品入库') return list.filter((p: any) => p.productType === '成品' && !String(p.productCode || '').startsWith('SEMI-'));
-    if (formType === '原材料入库') return list.filter((p: any) => p.productType === '原材料');
-    return list;
+    const tab = tabForReceiptType(formType);
+    return list.filter((p: any) => classifyPickProduct(p) === tab);
   }, [productList, formType]);
 
   const saveData = useCallback((list: RecvRecord[]) => {
@@ -119,7 +171,7 @@ const PurchaseReceivingPage: React.FC = () => {
     } else {
       setFormItems([...formItems, {
         productCode: prod.productCode,
-        productName: prod.shortName || prod.name || '',
+        productName: productStoredShortName(prod),
         unit: prod.unit || '',
         spec: prod.spec || '',
         quantity: scanDefaultQty,
@@ -134,54 +186,90 @@ const PurchaseReceivingPage: React.FC = () => {
     if (e.key === 'Enter') { e.preventDefault(); if (scanCode.trim()) handleScan(scanCode.trim()); }
   }, [scanCode, handleScan]);
 
-  // 选择商品弹窗：过滤后的商品列表（先按入库类型过滤，再按关键字搜索）
-  const pickProducts = useMemo(() => {
-    const q = pickSearch.trim().toLowerCase();
-    if (!q) return typeProducts;
-    return typeProducts.filter((p: any) =>
-      (p.productCode || '').toLowerCase().includes(q) ||
-      (p.shortName || '').toLowerCase().includes(q) ||
-      (p.name || '').toLowerCase().includes(q)
-    );
-  }, [typeProducts, pickSearch]);
-
-  // 选择商品弹窗添加（已存在则累加数量）
-  const handlePickAdd = useCallback((prod: any) => {
-    const qty = pickQty[prod.productCode] ?? scanDefaultQty;
-    const existIdx = formItems.findIndex(i => i.productCode === prod.productCode);
-    if (existIdx >= 0) {
-      const ni = [...formItems];
-      ni[existIdx] = { ...ni[existIdx], quantity: (ni[existIdx].quantity || 0) + qty };
-      setFormItems(ni);
-    } else {
-      setFormItems([...formItems, {
-        productCode: prod.productCode,
-        productName: prod.shortName || prod.name || '',
-        unit: prod.unit || '',
-        spec: prod.spec || '',
-        quantity: qty,
-        price: Number(prod.costPrice) || 0,
-        remark: '',
-      }]);
+  const handleReceiptTypeChange = useCallback((nextType: string) => {
+    const nextTab = tabForReceiptType(nextType);
+    if (formItems.length > 0) {
+      const existingTabs = new Set(formItems.map((item: RecvItem) => {
+        const product = productList.find((p: any) => p.productCode === item.productCode);
+        return product ? classifyPickProduct(product) : '';
+      }).filter(Boolean));
+      if (existingTabs.size > 0 && !(existingTabs.size === 1 && existingTabs.has(nextTab))) {
+        message.warning('当前入库单已经添加了其他分类商品，请先清空明细后再切换入库类型');
+        return;
+      }
     }
-    message.success(`已添加 ${prod.productCode}，数量 ${qty}`);
-  }, [pickQty, scanDefaultQty, formItems]);
+    setFormType(nextType);
+    setPickTab(nextTab);
+  }, [formItems, productList]);
 
-  // 添加商品弹窗：复选框勾选后批量添加（每行数量取该行「添加数量」，未填取默认数量；已存在则累加）
+  const handlePickTabChange = useCallback((nextTab: PickProductTab) => {
+    // 页签只切换商品列表；真正加入明细后才按商品分类更新入库单类型。
+    setPickTab(nextTab);
+    setPickSearch('');
+    setPickPage(1);
+    setPickChecked([]);
+  }, []);
+
+  // 选择商品弹窗：先按成品/半成品/原材料分类，再按关键字搜索。
+  const pickProducts = useMemo(() => {
+    const tabbed = (Array.isArray(productList) ? productList : [])
+      .filter((p: any) => classifyPickProduct(p) === pickTab);
+    const q = pickSearch.trim().toLowerCase();
+    if (!q) return tabbed;
+    return tabbed.filter((p: any) =>
+      (p.productCode || '').toLowerCase().includes(q) ||
+      productStoredShortName(p).toLowerCase().includes(q) ||
+      (p.styleCode || '').toLowerCase().includes(q)
+    );
+  }, [productList, pickTab, pickSearch]);
+
+  const pickTabCounts = useMemo(() => {
+    const counts: Record<PickProductTab, number> = { 成品: 0, 半成品: 0, 原材料: 0 };
+    (Array.isArray(productList) ? productList : []).forEach((p: any) => {
+      counts[classifyPickProduct(p)] += 1;
+    });
+    return counts;
+  }, [productList]);
+
+  // 勾选多行后批量添加（每行必须填写添加数量；已存在则累加）
   const handleBatchPickAdd = useCallback(() => {
-    if (pickChecked.length === 0) return;
+    if (pickChecked.length === 0) { message.warning('请先勾选商品'); return; }
     const codes = new Set(pickChecked);
     const master = Array.isArray(productList) ? productList : [];
     const prods = master.filter((p: any) => codes.has(p.productCode));
     if (prods.length === 0) { message.warning('未找到勾选的商品'); return; }
+    const missingQty = prods.find((prod: any) => {
+      const qty = pickQty[String(prod.productCode || '')];
+      return qty === undefined || Number(qty) <= 0;
+    });
+    if (missingQty) {
+      message.warning(`请为商品 ${missingQty.productCode || ''} 输入添加数量`);
+      return;
+    }
+    const pickedTabs = new Set(prods.map((p: any) => classifyPickProduct(p)));
+    if (pickedTabs.size > 1) {
+      message.warning('一张入库单只能添加同一类商品，请分单添加入库');
+      return;
+    }
+    const pickedTab = Array.from(pickedTabs)[0] || pickTab;
+    if (formItems.length > 0) {
+      const existingTabs = new Set(formItems.map((item: RecvItem) => {
+        const product = master.find((p: any) => p.productCode === item.productCode);
+        return product ? classifyPickProduct(product) : '';
+      }).filter(Boolean));
+      if (existingTabs.size > 0 && !(existingTabs.size === 1 && existingTabs.has(pickedTab))) {
+        message.warning('当前入库单已经添加了其他分类商品，请分单添加');
+        return;
+      }
+    }
     const next = [...formItems];
     prods.forEach((prod: any) => {
-      const qty = pickQty[prod.productCode] ?? scanDefaultQty;
+      const qty = Number(pickQty[prod.productCode]);
       const idx = next.findIndex(i => i.productCode === prod.productCode);
       if (idx >= 0) next[idx] = { ...next[idx], quantity: (next[idx].quantity || 0) + qty };
       else next.push({
         productCode: prod.productCode,
-        productName: prod.shortName || prod.name || '',
+        productName: productStoredShortName(prod),
         unit: prod.unit || '',
         spec: prod.spec || '',
         quantity: qty,
@@ -191,8 +279,11 @@ const PurchaseReceivingPage: React.FC = () => {
     });
     setFormItems(next);
     setPickChecked([]);
-    message.success(`已批量添加 ${prods.length} 项商品`);
-  }, [pickChecked, productList, pickQty, scanDefaultQty, formItems]);
+    setFormType(`${pickedTab}入库`);
+    setPickTab(pickedTab);
+    setPickVisible(false);
+    message.success(`已添加 ${prods.length} 项商品`);
+  }, [pickChecked, productList, pickQty, formItems, pickTab]);
 
   // 批量填充数量：所有明细行数量统一填为「默认数量」（与扫码新增同口径）
   const handleBatchFillQty = useCallback(() => {
@@ -272,7 +363,7 @@ const PurchaseReceivingPage: React.FC = () => {
   }, [formItems, formType, formSupplier, formOperator, formRemark, dataSource, productList, saveData]);
 
   const resetForm = () => {
-    setFormType('原材料入库'); setFormSupplier(''); setFormItems([]); setFormRemark(''); setScanCode(''); setPickSearch(''); setPickQty({}); setPickChecked([]); setCheckedTpl({});
+    setFormType('成品入库'); setPickTab('成品'); setPickPage(1); setPickPageSize(8); setFormSupplier(''); setFormItems([]); setFormRemark(''); setScanCode(''); setPickSearch(''); setPickQty({}); setPickChecked([]); setCheckedTpl({});
   };
 
   // 导出
@@ -310,7 +401,7 @@ const PurchaseReceivingPage: React.FC = () => {
 
   const columns = [
     { title: '入库单号', dataIndex: 'docNo', key: 'docNo', width: 150, align: 'center' as const, render: (v: string) => <Text strong>{v}</Text> },
-    { title: '类型', dataIndex: 'type', key: 'type', width: 110, align: 'center' as const, render: (v: string) => <Tag color={v === '成品入库' ? 'blue' : 'cyan'}>{v}</Tag> },
+    { title: '类型', dataIndex: 'type', key: 'type', width: 110, align: 'center' as const, render: (v: string) => <Tag color={v === '成品入库' ? 'blue' : v === '半成品入库' ? 'orange' : 'cyan'}>{v}</Tag> },
     { title: '供应商', dataIndex: 'supplierName', key: 'supplierName', width: 120, align: 'center' as const, render: (v: string) => v || '—' },
     { title: '明细数', dataIndex: 'items', key: 'itemCount', width: 80, align: 'center' as const, render: (items: RecvItem[]) => items.length },
     { title: '入库时间', dataIndex: 'createTime', key: 'createTime', width: 160, align: 'center' as const },
@@ -362,7 +453,11 @@ const PurchaseReceivingPage: React.FC = () => {
         onOk={handleConfirmAdd} okText="确认入库" cancelText="取消" centered width={900} zIndex={1100}
       >
         <Row gutter={16} style={{ marginBottom: 16 }}>
-          <Col span={8}><Text type="secondary">类型</Text><Select value={formType} onChange={setFormType} style={{ width: '100%' }} options={[{ value: '原材料入库' }, { value: '成品入库' }]} /></Col>
+          <Col span={8}>
+            <Text type="secondary">类型</Text>
+            <Select value={formType} onChange={handleReceiptTypeChange} style={{ width: '100%' }}
+              options={[{ value: '成品入库' }, { value: '半成品入库' }, { value: '原材料入库' }]} />
+          </Col>
           <Col span={8}><Text type="secondary">供应商</Text><Input value={formSupplier} onChange={e => setFormSupplier(e.target.value)} placeholder="供应商名称" /></Col>
           <Col span={8}><Text type="secondary">备注</Text><Input value={formRemark} onChange={e => setFormRemark(e.target.value)} placeholder="备注" /></Col>
         </Row>
@@ -435,48 +530,99 @@ const PurchaseReceivingPage: React.FC = () => {
         {formItems.length === 0 && <div style={{ textAlign: 'center', padding: '16px 0', color: '#999' }}>请扫码或手动添加商品</div>}
       </Modal>
 
-      {/* 添加商品选择弹窗（按入库类型过滤：原材料入库→原材料列表，成品入库→成品列表；支持复选批量添加） */}
+      {/* 添加商品选择弹窗：与库存出库统一为分类页签 + 整行勾选 + 批量添加 */}
       <Modal
-        title={<span><AppstoreOutlined style={{ marginRight: 8, color: PRIMARY }} />选择商品 — {formType === '成品入库' ? '成品列表' : '原材料列表'}</span>}
-        open={pickVisible} onCancel={() => setPickVisible(false)}
+        title={<span><AppstoreOutlined style={{ marginRight: 8, color: PRIMARY }} />选择商品</span>}
+        open={pickVisible}
+        onCancel={() => { setPickVisible(false); setPickChecked([]); }}
         footer={(
-          <Space>
-            <Button onClick={() => setPickVisible(false)}>关闭</Button>
-            <Button type="primary" disabled={pickChecked.length === 0} onClick={handleBatchPickAdd}>添加选中（{pickChecked.length}）</Button>
-          </Space>
-        )} centered width={800} zIndex={1200}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <Text type="secondary">已勾选 <Text strong style={{ color: PRIMARY }}>{pickChecked.length}</Text> 个商品</Text>
+            <Space>
+              <Button disabled={pickChecked.length === 0} onClick={() => setPickChecked([])}>清空选择</Button>
+              <Button onClick={() => { setPickVisible(false); setPickChecked([]); }}>取消</Button>
+              <Button type="primary" disabled={pickChecked.length === 0} onClick={handleBatchPickAdd}>
+                添加选中（{pickChecked.length}）
+              </Button>
+            </Space>
+          </div>
+        )} centered width={900} zIndex={1200}
       >
+        <Tabs
+          activeKey={pickTab}
+          onChange={key => handlePickTabChange(key as PickProductTab)}
+          tabBarGutter={28}
+          items={([
+            ['成品', '成品'],
+            ['半成品', '半成品'],
+            ['原材料', '原材料'],
+          ] as [PickProductTab, string][]).map(([key, label]) => ({
+            key,
+            label: `${label} (${pickTabCounts[key]})`,
+          }))}
+        />
         <Input.Search
-          placeholder="搜索商品编码/简称" value={pickSearch}
-          onChange={e => setPickSearch(e.target.value)} style={{ marginBottom: 12 }} allowClear
+          placeholder={`搜索${pickTab}编码/简称/款式编码`} value={pickSearch}
+          onChange={e => {
+            setPickSearch(e.target.value);
+            setPickPage(1);
+          }}
+          style={{ marginBottom: 12 }} allowClear
         />
         <Table
-          bordered size="small" pagination={{ pageSize: 8, showTotal: t => `共 ${t} 条` }}
+          bordered size="small"
+          pagination={{
+            current: pickPage,
+            pageSize: pickPageSize,
+            showSizeChanger: true,
+            pageSizeOptions: ['8', '15', '20', '50', '100'],
+            showTotal: total => `共 ${total} 条`,
+            onChange: (page, size) => {
+              setPickPage(page);
+              setPickPageSize(size);
+            },
+          }}
+          scroll={{ y: 360 }}
           dataSource={pickProducts} rowKey="productCode"
+          loading={productLoading}
+          locale={{
+            emptyText: productLoading
+              ? '商品列表加载中…'
+              : `暂无${pickTab}商品，请切换分类或检查商品资料`,
+          }}
           rowSelection={{
+            type: 'checkbox',
+            columnWidth: 46,
+            preserveSelectedRowKeys: true,
             selectedRowKeys: pickChecked,
             onChange: keys => setPickChecked(keys.map(String)),
           }}
+          onRow={record => {
+            const selected = pickChecked.includes(String(record.productCode));
+            return {
+              style: { cursor: 'pointer', background: selected ? '#e6f4ff' : undefined },
+              onClick: event => {
+                const target = event.target as HTMLElement;
+                if (target.closest('button, input, textarea, select, a, .ant-checkbox-wrapper, .ant-input-number')) return;
+                const code = String(record.productCode);
+                setPickChecked(prev => prev.includes(code)
+                  ? prev.filter(key => key !== code)
+                  : [...prev, code]);
+              },
+            };
+          }}
           columns={[
             { title: '商品编码', dataIndex: 'productCode', width: 130, align: 'center' as const },
-            { title: '商品简称', key: 'name', width: 120, align: 'center' as const, render: (_: any, r: any) => r.shortName || r.name || '' },
-            { title: '产品类型', dataIndex: 'productType', width: 90, align: 'center' as const, render: (v: string) => v || '—' },
+            { title: '款式编码', dataIndex: 'styleCode', width: 130, align: 'center' as const },
+            { title: '商品简称', key: 'name', width: 150, align: 'center' as const, render: (_: any, r: any) => productStoredShortName(r) },
+            { title: '供应商', key: 'supplier', width: 160, align: 'center' as const, render: (_: any, r: any) => r.supplierName || r.supplier || '—' },
             { title: '单位', dataIndex: 'unit', width: 60, align: 'center' as const },
             { title: '添加数量', key: 'qty', width: 110, align: 'center' as const,
               render: (_: any, r: any) => (
                 <InputNumber controls={false} size="small" min={1} precision={0} style={{ width: 80 }}
-                  value={pickQty[r.productCode] ?? scanDefaultQty}
-                  onChange={v => setPickQty({ ...pickQty, [r.productCode]: v || 1 })} />
-              ),
-            },
-            { title: '操作', key: 'op', width: 80, align: 'center' as const,
-              render: (_: any, r: any) => formItems.some(i => i.productCode === r.productCode) ? (
-                <Tooltip title="已添加，点击可追加数量">
-                  <Button type="primary" size="small" shape="circle" icon={<CheckOutlined />}
-                    style={{ background: '#52c41a', borderColor: '#52c41a' }} onClick={() => handlePickAdd(r)} />
-                </Tooltip>
-              ) : (
-                <Button type="primary" size="small" onClick={() => handlePickAdd(r)}>添加</Button>
+                  placeholder="请输入数量"
+                  value={pickQty[r.productCode]}
+                  onChange={v => setPickQty(prev => ({ ...prev, [r.productCode]: v ?? undefined }))} />
               ),
             },
           ]}
