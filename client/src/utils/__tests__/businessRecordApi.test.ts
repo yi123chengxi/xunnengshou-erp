@@ -448,6 +448,27 @@ describe('businessRecordApi 记录级同步', () => {
     expect(localStorage.getItem(`bizdata_dirty_v1_${BILL_KEY}`)).toBeNull();
   });
 
+  it('本地镜像被存储配额整键删掉后，服务端无变更时水合也必须把镜像复位', async () => {
+    snapshotPages.purchases = [[
+      { key: 'pb-1', outboundNo: 'OB-1' },
+      { key: 'pb-2', outboundNo: 'OB-2' },
+      { key: 'pb-3', outboundNo: 'OB-3' },
+    ]];
+    await api.hydrateBusinessRecord(PURCHASE_KEY, true);
+    expect(JSON.parse(localStorage.getItem(PURCHASE_KEY) || '[]')).toHaveLength(3);
+
+    // 复刻线上现场：切到别的页面撑满配额 → 兜底清理把 >100KB 的账单镜像整键删除，
+    // 而内存基线、增量游标都还在，服务端这一轮也没有任何变化。
+    localStorage.removeItem(PURCHASE_KEY);
+    deltaData = { list: [], deletes: [], sortOrders: {}, updatedAt: 1000 };
+    deltaTotal = 3;
+
+    const snap = await api.hydrateBusinessRecord(PURCHASE_KEY, true);
+    expect(snap.list.map(row => row.key)).toEqual(['pb-1', 'pb-2', 'pb-3']);
+    // 页面是同步读镜像的，镜像不复位就会一直显示「暂无采购账单」
+    expect(JSON.parse(localStorage.getItem(PURCHASE_KEY) || '[]')).toHaveLength(3);
+  });
+
   it('跨租户推单没有对方读权限时，以空基线提交且只发送带本人凭证的订单', async () => {
     const otherOwner = 'othersupplier';
     const key = `pageData_sales_order-manage_${otherOwner}`;

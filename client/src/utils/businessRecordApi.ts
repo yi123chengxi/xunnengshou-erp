@@ -210,6 +210,17 @@ function writeMirror(key: string, list: any[], updatedAt: number): boolean {
   return changed;
 }
 
+/**
+ * 本地兼容镜像是否已经和这份清单脱节。
+ *
+ * 存储配额的兜底清理会按体积整键删除大表镜像（见 storageQuota.emergencyFreeSpace），
+ * 但内存基线仍然完整。此时若只按「服务端有没有新变化」决定是否回写镜像，页面就会
+ * 长期读到空镜像而显示空白；更糟的是刷新后仍走同一增量分支，只有清掉缓存才恢复。
+ */
+function mirrorDiverges(key: string, list: any[]): boolean {
+  try { return localStorage.getItem(key) !== JSON.stringify(list); } catch { return false; }
+}
+
 function setRecent(
   key: string,
   kind: BusinessRecordKind,
@@ -915,7 +926,7 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
             : local.list;
           await pushValue(key, JSON.stringify(localList));
           lastSeenValue.set(key, JSON.stringify(localList));
-          if (localList.length !== local.list.length) {
+          if (localList.length !== local.list.length || mirrorDiverges(key, localList)) {
             writeMirror(key, localList, changes.updatedAt);
             emitChanged();
           }
@@ -941,7 +952,10 @@ export function hydrateBusinessRecord(key: string, force = false): Promise<Busin
       setRecent(key, kind, mergedList, mergedSortOrders, changes.updatedAt);
       saveServerVersion(key, changes.updatedAt);
 
-      const changed = changes.list.length > 0 || changes.deletes.length > 0 || staleUnauthorizedEmpty;
+      // 镜像缺失/陈旧也算「有变化」：否则本机镜像被配额清理整键删掉后，服务端无变更时
+      // 这一分支永不回写，页面按镜像同步读取会永久空白（刷新也走同一分支，无法自愈）。
+      const changed = changes.list.length > 0 || changes.deletes.length > 0 || staleUnauthorizedEmpty
+        || mirrorDiverges(key, mergedList);
       if (changed) {
         writeMirror(key, mergedList, changes.updatedAt);
         emitChanged();

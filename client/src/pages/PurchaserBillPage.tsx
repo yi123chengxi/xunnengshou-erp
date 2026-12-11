@@ -23,7 +23,7 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
+import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
 import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { compressImageFile } from '../utils/imageCompress';
@@ -962,6 +962,19 @@ const PurchaserBillPage: React.FC = () => {
     });
   }, [storageKey]);
 
+  /** 本地镜像缺失时从 IndexedDB 主存补读一次。
+   * localStorage 只是「尽力缓存」，存储配额清理会把采购账单这种大键整键删掉（主存与服务端不受影响），
+   * 而本页取数是同步读镜像的，不补读就会直接显示「暂无采购账单」。 */
+  const restoreBillsFromMainStorage = useCallback(async () => {
+    try {
+      const rec = await loadDataset(storageKey);
+      if (!rec || !rec.json) return;
+      const rows = JSON.parse(rec.json);
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      setBills(rows);
+    } catch { /* 主存不可用时由服务端回灌兜底 */ }
+  }, [storageKey]);
+
   const reload = useCallback(() => {
     try {
       let list: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -1000,9 +1013,10 @@ const PurchaserBillPage: React.FC = () => {
         }
       } catch { /* ignore */ }
       setBills(list);
+      if (list.length === 0) void restoreBillsFromMainStorage();
     } catch { setBills([]); }
     try { setReconRecords(loadRoleRecords('purchaser', getDataOwner())); } catch { setReconRecords([]); }
-  }, [storageKey]);
+  }, [storageKey, restoreBillsFromMainStorage]);
   useEffect(() => { reload(); }, [reload]);
   // 开放页签实时收敛：同步完成（含自愈回写）或其他标签页写入本账单键时重载，避免显示陈旧对账结果
   useEffect(() => {
