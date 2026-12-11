@@ -8,6 +8,7 @@ import {
 } from '../../utils/devStore';
 import type { DevChampionTitle, AnalyticsPlatform } from '../../utils/devStore';
 import { loadNonExclusiveBrands, calcListingStats } from '../../utils/listingStats';
+import { fetchAnalyticsSummary } from '../../utils/analyticsApi';
 
 const fmtMoney = (v: number) => `¥${(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -78,6 +79,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
 
   const [showGroupSettings, setShowGroupSettings] = useState(false);
   const [opsMonth, setOpsMonth] = useState(dayjs().format('YYYY-MM'));
+  const [serverGroupReport, setServerGroupReport] = useState<any>(null);
 
   // 自定义分组
   const [opsGroups, setOpsGroups] = useState<OpsGroupDef[]>(() => {
@@ -113,7 +115,22 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
     setNonExclusiveBrands(loadNonExclusiveBrands(owner));
   }, [owner]);
 
-  useEffect(() => { reloadOpsData(); }, [opsMonth, reloadOpsData]);
+  const reloadServerGroups = useCallback(() => {
+    void fetchAnalyticsSummary<any>('shop-operations', { month: opsMonth, platform })
+      .then(setServerGroupReport)
+      .catch(() => { /* 保留上一份服务端结果 */ });
+  }, [opsMonth, platform]);
+
+  useEffect(() => {
+    reloadOpsData();
+    reloadServerGroups();
+    window.addEventListener('sync-data-updated', reloadServerGroups);
+    document.addEventListener('visibilitychange', reloadServerGroups);
+    return () => {
+      window.removeEventListener('sync-data-updated', reloadServerGroups);
+      document.removeEventListener('visibilitychange', reloadServerGroups);
+    };
+  }, [opsMonth, reloadOpsData, reloadServerGroups]);
 
   const refresh = useCallback(() => setTick(t => t + 1), []);
   useEffect(() => { setTitles(platform === 'dev' ? loadChampionTitles() : loadPlatformChampionTitles(platform)); }, [platform]);
@@ -183,7 +200,16 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
   }, [opsShops, opsShipRecords, opsProfitRecords, opsMonthEndRecords, opsReturnRecords, opsWithdrawalRecords, opsExtRechargeRecords, opsMonth, opsProgress, opsPhotos, nonExclusiveBrands]);
 
   // 按自定义分组聚合
-  const { groups, allMembers } = useMemo(() => {
+  const { groups, allMembers } = useMemo<{ groups: any[]; allMembers: MemberStat[] }>(() => {
+    if (serverGroupReport?.month !== opsMonth) return { groups: [], allMembers: [] };
+    if (serverGroupReport?.month === opsMonth && Array.isArray(serverGroupReport?.operations?.groups)) {
+      const groupList = serverGroupReport.operations.groups;
+      return {
+        groups: groupList,
+        allMembers: groupList.flatMap((group: any) =>
+          Array.isArray(group.members) ? group.members as MemberStat[] : [] as MemberStat[]),
+      };
+    }
     const memberStats: MemberStat[] = [];
     const groupList: any[] = [];
 
@@ -216,7 +242,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
     });
 
     return { groups: groupList, allMembers: memberStats };
-  }, [opsGroups, calcOpsStats]);
+  }, [opsGroups, calcOpsStats, serverGroupReport, opsMonth]);
 
   // 冠军榜
   const champions = useMemo(() => titles.filter(t => t.isActive && OPS_CHAMPION_METRICS.some(m => m.key === t.metricKey))
@@ -291,6 +317,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
   const saveGroups = (list: OpsGroupDef[]) => {
     setOpsGroups(list);
     localStorage.setItem(groupsKey, JSON.stringify(list));
+    window.setTimeout(reloadServerGroups, 800);
   };
   const handleSaveGroup = () => {
     if (!editingGroup) return;

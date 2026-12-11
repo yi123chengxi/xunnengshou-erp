@@ -48,10 +48,9 @@ import { loadTenantUsers } from '../utils/tenantUsers';
 import { getProvinceOptions, getCityOptions, getDistrictOptions, CHINA_REGIONS } from '../utils/regions';
 import {
   loadCustomerSummary, ensureCustomerSummaryBuilt, incrementCustomerReceived,
-  verifyCustomerSummary, verifyCustomerPurchase, repairCustomerSummaryBulk, scheduleCustomerRefresh, startIdlePatrol, makeReceiptMatcher, toYuan,
+  verifyCustomerSummary, verifyCustomerPurchase, repairCustomerSummaryBulk, scheduleCustomerRefresh, startIdlePatrol, toYuan,
 } from '../utils/paySummary';
 import type { CustomerSummaryEntry } from '../utils/paySummary';
-import { createOccupiedAmountResolver, getOrderOccupiedList, useOrderOccupiedVersion } from '../utils/orderOccupied';
 import { canFn, usePermTick } from '../utils/perm';
 import { compressImageFile } from '../utils/imageCompress';
 import { absoluteImageUrl } from '../utils/imageSpace';
@@ -68,6 +67,7 @@ import { dedupeBoundPurchasers } from '../utils/boundPurchaserDedupe';
 import { copyText } from '../utils/clipboard';
 import { loadSupplierReceiptInbox, markReceiptInboxHandled, inboxRowBelongsTo } from '../utils/supplierReceiptInbox';
 import type { SupplierReceiptInboxRow } from '../utils/supplierReceiptInbox';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 const { Text } = Typography;
 const { Option } = Select;
@@ -142,14 +142,6 @@ const saveCreditAdjustments = async (records: CreditAdjustRecord[]) => {
   } catch { /* ignore */ }
 };
 
-// 计算客户的有效信用额度：初始额度 + 调整记录净额
-const getEffectiveCredit = (customerId: string, customerName: string, baseCredit: number, adjustments: CreditAdjustRecord[]): number => {
-  const netAdjust = adjustments
-    .filter(r => r.customerId === customerId || r.customerName === customerName)
-    .reduce((sum, r) => sum + (r.type === 'increase' ? r.amount : -r.amount), 0);
-  return Math.round((baseCredit + netAdjust) * 100) / 100;
-};
-
 // 客户信息接口
 interface CustomerRecord {
   key: string;
@@ -171,7 +163,9 @@ interface CustomerRecord {
   salesman?: string; // 业务员
   totalPurchase?: number; // 采购总额(元)：账单明细商品总额合计自动统计
   receivedPayment?: number; // 已收货款(元)：仅手工登记收款合计
+  dueAmount?: number; // 应收欠款(元)：服务端按同一主体计算
   orderOccupied?: number; // 订单占用(元)：未发货的采购商推送/余额支付订单金额合计
+  remainingCredit?: number; // 剩余额度(元)：服务端统一公式计算
   purchaserUsername?: string; // 采购商账号用户名（用于查找企业信息）
   legalPerson?: string; // 法人代表
   wechatQr?: string; // 微信二维码
@@ -183,6 +177,46 @@ interface CustomerRecord {
   detailAddress?: string; // 详细地址
   purchaserNo?: string; // 采购商编号（采购商公司编号）
   remark?: string; // 备注（公司简称等）
+}
+
+interface CustomerServerStats {
+  identity: string;
+  customerId: string;
+  customerIds: string[];
+  customerUsername: string;
+  customerUsernames: string[];
+  customerNo: string;
+  customerNos: string[];
+  customerName: string;
+  customerNames: string[];
+  purchaseAmount: number;
+  receivedAmount: number;
+  dueAmount: number;
+  orderOccupied: number;
+  baseCredit: number;
+  creditAdjustment: number;
+  effectiveCredit: number;
+  remainingCredit: number;
+  receiptRecords: any[];
+  occupyingOrders: {
+    orderId: string;
+    orderStatus: string;
+    amount: number;
+    orderSource: string;
+    payMethod: string;
+    createTime: string;
+  }[];
+}
+
+interface CustomerCreditSummaryResponse {
+  generatedAt: string;
+  rows: CustomerServerStats[];
+  totals: {
+    purchaseAmount: number;
+    receivedAmount: number;
+    dueAmount: number;
+    orderOccupied: number;
+  };
 }
 
 // 绑定的采购商接口
@@ -312,8 +346,10 @@ const isArchivedCustomerRow = (c: any, archives: CustomerArchiveEntry[], ctx?: P
   archives.some(a => archiveMatchesParty(a, { purchaserUsername: c?.purchaserUsername, purchaserNo: c?.purchaserNo, purchaserName: c?.name }, ctx));
 
 /** 应收欠款金额（与表格「应收欠款(元)」列、页签统计同一口径：采购总额 - 已收货款，保留两位小数） */
-const customerReceivableDebt = (r: { totalPurchase?: number; receivedPayment?: number }): number =>
-  Math.round(((Number(r.totalPurchase) || 0) - (Number(r.receivedPayment) || 0)) * 100) / 100;
+const customerReceivableDebt = (r: { dueAmount?: number; totalPurchase?: number; receivedPayment?: number }): number =>
+  r.dueAmount !== undefined
+    ? Math.round((Number(r.dueAmount) || 0) * 100) / 100
+    : Math.round(((Number(r.totalPurchase) || 0) - (Number(r.receivedPayment) || 0)) * 100) / 100;
 
 // 从 localStorage 读取当前登录供应商的真实绑定数据（按数据归属账号隔离）
 export const loadBoundPurchasersFromStorage = (): BoundPurchaser[] => {
@@ -701,17 +737,17 @@ export const showCustomerDetail = (record: CustomerRecord) => {
           ) : '-'}
         </Descriptions.Item>
         <Descriptions.Item label="所在地区">{record.region}</Descriptions.Item>
-        <Descriptions.Item label="信用额度">{record.credit}元</Descriptions.Item>
-        <Descriptions.Item label="采购总额">{Number(record.totalPurchase) || 0}元</Descriptions.Item>
-        <Descriptions.Item label="已收货款">{Number(record.receivedPayment) || 0}元</Descriptions.Item>
+        <Descriptions.Item label="信用额度">{Number(record.credit) || 0}元</Descriptions.Item>
+        <Descriptions.Item label="采购总额">{record.totalPurchase === undefined ? '加载中' : `${Number(record.totalPurchase) || 0}元`}</Descriptions.Item>
+        <Descriptions.Item label="已收货款">{record.receivedPayment === undefined ? '加载中' : `${Number(record.receivedPayment) || 0}元`}</Descriptions.Item>
         <Descriptions.Item label="应收欠款">
-          <Text strong style={{ color: (Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0) > 0 ? '#ff4d4f' : '#52c41a' }}>
-            {Math.round(((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0)) * 100) / 100}元
+          <Text strong style={{ color: customerReceivableDebt(record) > 0 ? '#ff4d4f' : '#52c41a' }}>
+            {customerReceivableDebt(record)}元
           </Text>
         </Descriptions.Item>
         <Descriptions.Item label="剩余额度">
-          <Text strong style={{ color: (Number(record.credit) || 0) - ((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0)) < 0 ? '#ff4d4f' : '#52c41a' }}>
-            {Math.round(((Number(record.credit) || 0) - ((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0))) * 100) / 100}元
+          <Text strong style={{ color: (Number(record.remainingCredit) || 0) < 0 ? '#ff4d4f' : '#52c41a' }}>
+            {record.remainingCredit === undefined ? '加载中' : `${Number(record.remainingCredit) || 0}元`}
           </Text>
         </Descriptions.Item>
         <Descriptions.Item label="客户等级">
@@ -837,12 +873,89 @@ const CustomerInfo: React.FC = () => {
     window.addEventListener('storage', bump);
     return () => { window.removeEventListener('sync-data-updated', bump); window.removeEventListener('storage', bump); };
   }, []);
+
+  // 财务列/额度/占用/明细全部以服务端统计接口为准；本地只保留客户资料编辑缓存。
+  const [customerServerStats, setCustomerServerStats] = useState<CustomerServerStats[]>([]);
+  const customerStatsSeqRef = useRef(0);
+  const reloadCustomerServerStats = useCallback(async (): Promise<CustomerCreditSummaryResponse | null> => {
+    const seq = ++customerStatsSeqRef.current;
+    try {
+      const data = await fetchAnalyticsSummary<CustomerCreditSummaryResponse>('customer-credit');
+      if (seq === customerStatsSeqRef.current) setCustomerServerStats(Array.isArray(data.rows) ? data.rows : []);
+      return data;
+    } catch (error: any) {
+      // 网络失败保留上一份服务端结果，不能用 0 覆盖，避免页面金额闪跳。
+      console.warn('[customer-credit] 服务端统计加载失败:', error?.message || error);
+      return null;
+    }
+  }, []);
+  const customerStatsIndex = useMemo(() => {
+    const byIdentity = new Map<string, CustomerServerStats>();
+    const byId = new Map<string, CustomerServerStats>();
+    const byUsername = new Map<string, CustomerServerStats>();
+    const byNo = new Map<string, CustomerServerStats>();
+    customerServerStats.forEach((row) => {
+      if (row.identity) byIdentity.set(row.identity, row);
+      [...(row.customerIds || []), row.customerId].filter(Boolean).forEach(id => byId.set(String(id), row));
+      [...(row.customerUsernames || []), row.customerUsername].filter(Boolean).forEach(username => byUsername.set(String(username), row));
+      [...(row.customerNos || []), row.customerNo].filter(Boolean).forEach(no => byNo.set(String(no), row));
+    });
+    return { byIdentity, byId, byUsername, byNo };
+  }, [customerServerStats]);
+  const customerStatsOf = useCallback((party: { id?: any; purchaserUsername?: any; purchaserNo?: any; name?: any } | null | undefined) => {
+    if (!party) return undefined;
+    const idx = buildCredIndex();
+    const identity = idx.identity({
+      username: party.purchaserUsername,
+      no: party.purchaserNo,
+      name: party.name,
+    });
+    return (identity ? customerStatsIndex.byIdentity.get(identity) : undefined)
+      || (party.id ? customerStatsIndex.byId.get(String(party.id)) : undefined)
+      || (party.purchaserUsername ? customerStatsIndex.byUsername.get(String(party.purchaserUsername)) : undefined)
+      || (party.purchaserNo ? customerStatsIndex.byNo.get(String(party.purchaserNo)) : undefined);
+  }, [customerStatsIndex]);
+
+  useEffect(() => {
+    void reloadCustomerServerStats();
+    const timer = window.setInterval(() => { void reloadCustomerServerStats(); }, 30_000);
+    const refresh = () => { void reloadCustomerServerStats(); };
+    const onStorage = (event: StorageEvent) => {
+      const key = event.key || '';
+      if (
+        key.includes('customerReceipts_')
+        || key.includes('customer_bill-detail_')
+        || key.includes('sales_order-manage_')
+        || key.startsWith('customers_')
+        || key.startsWith('credit_adjustments_')
+      ) refresh();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('sync-data-updated', refresh);
+    window.addEventListener('customer-hydrated', refresh);
+    window.addEventListener('customer-receipts-updated', refresh);
+    window.addEventListener('order-data-updated', refresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('sync-data-updated', refresh);
+      window.removeEventListener('customer-hydrated', refresh);
+      window.removeEventListener('customer-receipts-updated', refresh);
+      window.removeEventListener('order-data-updated', refresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [reloadCustomerServerStats]);
+
   const watchCredit = Form.useWatch('credit', addForm);
   const watchTotalPurchase = Form.useWatch('totalPurchase', addForm);
   const watchReceivedPayment = Form.useWatch('receivedPayment', addForm);
   const watchName = Form.useWatch('name', addForm);
-  // 弹窗内订单占用：按主体身份键实时汇总未发货余额支付订单金额（与列表/明细弹窗同源）
-  const watchOrderOccupied = createOccupiedAmountResolver(getDataOwner()).of(watchName);
+  // 弹窗内订单占用：与列表一样读取服务端主体统计。
+  const watchOrderOccupied = customerStatsOf({ name: watchName })?.orderOccupied;
   // 省市区级联（预设中国省市区数据）
   const watchProvince = Form.useWatch('province', addForm);
   const watchCity = Form.useWatch('city', addForm);
@@ -954,9 +1067,6 @@ const CustomerInfo: React.FC = () => {
 
   // 数据刷新触发器：递增时强制 useMemo 重新计算（包括采购总额等从 localStorage 读取的字段）
   const [dataRefreshKey, setDataRefreshKey] = useState(0);
-  // 订单占用刷新信号：订单写入/同步落地/页签回前台时重新取占用值（防占用漂移）
-  const orderOccupiedVersion = useOrderOccupiedVersion();
-
   // 采购总额/已收货款：增量聚合快照（列表 O(1) 读取，不再每次渲染全量遍历订单/收款台账）
   const [custSummary, setCustSummary] = useState<Record<string, CustomerSummaryEntry>>({});
   const idNameMapRef = useRef<Record<string, string>>({});
@@ -1155,16 +1265,6 @@ const CustomerInfo: React.FC = () => {
   const allCustomers = useMemo(() => {
     // 归档全出口过滤：已归档主体两源均排除（搜索/导出/应收欠款总额自动联动）
     const actx = buildArchiveCtx();
-    // 采购总额/已收货款直接读增量快照（O(1)/行）；快照由写点增量维护 + 巡检自愈
-    const sumOf = (name: string) => custSummary[String(name || '').trim()];
-    const purchaseOf = (name: string) => toYuan(sumOf(name)?.purchaseTotal || 0);
-    const receivedOf = (name: string) => toYuan(sumOf(name)?.receivedTotal || 0);
-    // 订单占用：未发货的余额支付订单按主体身份键汇总金额（同身份多别名只计一次）；
-    // orderOccupiedVersion 由订单写入/同步落地/页签回前台推动，避免订单已落库而占用值仍停在旧快照（0）
-    const occupiedResolver = createOccupiedAmountResolver(getDataOwner());
-    // 订单快照尚未落地时不渲染 0（0 与“无占用”语义冲突，是“一会有一会没”的直接来源）
-    const occupiedUnavailable = !occupiedResolver.loaded;
-    const occupiedOf = (...names: any[]) => occupiedUnavailable ? undefined : occupiedResolver.of(...names);
 
     // 收集所有已绑定采购商关联的直接客户档案（customerId 直连/采购商编号/同名匹配）
     const associatedCustomerIds = new Set(
@@ -1174,7 +1274,19 @@ const CustomerInfo: React.FC = () => {
     // 直接客户列表：过滤掉已升级为合作采购商的条目；采购总额/已收货款按账单明细自动统计；信用额度从独立数据库计算
     const directCustomers = customers
       .filter(c => !associatedCustomerIds.has(c.id) && !isArchivedCustomerRow(c, archives, actx))
-      .map(c => ({ ...c, baseCredit: Number(c.credit) || 0, credit: getEffectiveCredit(c.id, c.name, Number(c.credit) || 0, creditAdjustments), totalPurchase: purchaseOf(c.name), receivedPayment: receivedOf(c.name), orderOccupied: occupiedOf(c.name) }));
+      .map((c) => {
+        const stats = customerStatsOf(c);
+        return {
+          ...c,
+          baseCredit: stats?.baseCredit ?? (Number(c.credit) || 0),
+          credit: stats?.effectiveCredit ?? 0,
+          totalPurchase: stats?.purchaseAmount,
+          receivedPayment: stats?.receivedAmount,
+          dueAmount: stats?.dueAmount,
+          remainingCredit: stats?.remainingCredit,
+          orderOccupied: stats?.orderOccupied,
+        };
+      });
 
     // 合作采购商列表：优先使用采购商真实信息，若关联了直接客户则补充地区/等级等字段
     const purchaserCustomers: CustomerRecord[] = boundPurchasers
@@ -1185,9 +1297,12 @@ const CustomerInfo: React.FC = () => {
       const isTerminated = bp.status === 'terminated';
       const isTerminating = bp.status === 'terminating' || hasPendingPurchaserTerminate(bp);
       const rowName = resolveLatestCompanyName(bp.purchaserName, bp.purchaserUsername);
-      // 合并行债务口径：直接客户旧名下的历史订单/收款一并计入
-      // （比对用合作镜像快照名，避免展示名已刷新后与 bp.purchaserName 重复计入）
-      const extraName = linkedDirect && linkedDirect.name !== bp.purchaserName ? linkedDirect.name : '';
+      const stats = customerStatsOf({
+        id: bp.id,
+        purchaserUsername: bp.purchaserUsername,
+        purchaserNo: bp.purchaserNo || linkedDirect?.purchaserNo,
+        name: bp.purchaserName,
+      });
       return {
         key: bp.key || bp.id || `purchaser-key-${i}`,
         id: linkedDirect?.id || bp.id,
@@ -1196,8 +1311,8 @@ const CustomerInfo: React.FC = () => {
         contact: bp.purchaserContact || linkedDirect?.contact || '',
         phone: bp.purchaserPhone || linkedDirect?.phone || '',
         region: (bp as any).region || linkedDirect?.region || '-',
-        baseCredit: (bp as any).credit !== undefined && (bp as any).credit !== null ? Number((bp as any).credit) || 0 : (Number(linkedDirect?.credit) || 0),
-        credit: getEffectiveCredit(bp.id, bp.purchaserName, (bp as any).credit !== undefined && (bp as any).credit !== null ? Number((bp as any).credit) || 0 : (Number(linkedDirect?.credit) || 0), creditAdjustments),
+        baseCredit: stats?.baseCredit ?? ((bp as any).credit !== undefined && (bp as any).credit !== null ? Number((bp as any).credit) || 0 : (Number(linkedDirect?.credit) || 0)),
+        credit: stats?.effectiveCredit ?? 0,
         status: isTerminated ? 'terminated' : isTerminating ? 'terminating' : 'completed',
         date: bp.bindDate,
         type: 'purchaser' as const,
@@ -1217,13 +1332,15 @@ const CustomerInfo: React.FC = () => {
         city: bp.city || linkedDirect?.city || '',
         district: bp.district || linkedDirect?.district || '',
         detailAddress: pAcc?.addressDetail || pAcc?.detailAddress || bp.detailAddress || linkedDirect?.detailAddress || '',
-        totalPurchase: purchaseOf(bp.purchaserName) + (extraName ? purchaseOf(extraName) : 0),
-        receivedPayment: receivedOf(bp.purchaserName) + (extraName ? receivedOf(extraName) : 0),
-        orderOccupied: occupiedOf(rowName, bp.purchaserName, extraName),
+        totalPurchase: stats?.purchaseAmount,
+        receivedPayment: stats?.receivedAmount,
+        dueAmount: stats?.dueAmount,
+        remainingCredit: stats?.remainingCredit,
+        orderOccupied: stats?.orderOccupied,
       };
     });
     return [...directCustomers, ...purchaserCustomers];
-  }, [customers, boundPurchasers, archives, custSummary, creditAdjustments, dataRefreshKey, orderOccupiedVersion]);
+  }, [customers, boundPurchasers, archives, dataRefreshKey, customerStatsIndex, customerStatsOf]);
 
   // 客户认证状态批量查询（按 purchaserUsername 查）
   const [custCertMap, setCustCertMap] = useState<Record<string, CertInfo>>({});
@@ -1309,13 +1426,16 @@ const CustomerInfo: React.FC = () => {
   // 业务员字段中已存在的业务员去重清单（供筛选弹窗选择）
   const salesmanOptions = useMemo(() => Array.from(new Set(allCustomers.map(c => c.salesman || '').filter(Boolean))), [allCustomers]);
 
-  // 应收欠款总额（当前列表口径：各客户 采购总额-已收货款 之和）
-  const totalDebt = useMemo(() => Math.round(filteredData.reduce((s, c) => s + ((Number(c.totalPurchase) || 0) - (Number(c.receivedPayment) || 0)), 0) * 100) / 100, [filteredData]);
+  // 应收欠款总额：筛选只决定显示哪些行，金额本身就是服务端返回的 dueAmount。
+  const totalDebt = useMemo(
+    () => Math.round(filteredData.reduce((sum, customer) => sum + customerReceivableDebt(customer), 0) * 100) / 100,
+    [filteredData],
+  );
 
   // 解除合作处理
   const handleTerminateCooperation = (record: CustomerRecord) => {
     // 终止条件：应收欠款（采购总额-已收货款）必须为 0 才可发起
-    const debt = Math.round(((Number(record.totalPurchase) || 0) - (Number(record.receivedPayment) || 0)) * 100) / 100;
+    const debt = customerReceivableDebt(record);
     if (Math.abs(debt) > 0.001) {
       message.error(`客户「${record.name}」应收欠款 ¥${debt.toFixed(2)} 未结清，应收欠款为 0 时才可发起终止合作`);
       return;
@@ -1327,7 +1447,7 @@ const CustomerInfo: React.FC = () => {
   const confirmTerminateCooperation = () => {
     if (!terminatingCustomer) return;
     // 终止条件二次校验：应收欠款必须为 0
-    const debt0 = Math.round(((Number(terminatingCustomer.totalPurchase) || 0) - (Number(terminatingCustomer.receivedPayment) || 0)) * 100) / 100;
+    const debt0 = customerReceivableDebt(terminatingCustomer);
     if (Math.abs(debt0) > 0.001) {
       message.error(`客户「${terminatingCustomer.name}」应收欠款 ¥${debt0.toFixed(2)} 未结清，应收欠款为 0 时才可发起终止合作`);
       return;
@@ -2103,8 +2223,8 @@ const CustomerInfo: React.FC = () => {
     const levelText = (v: string) => (v === 'vip' ? 'VIP' : v ? `${v}级` : '');
     const headers = ['客户编码', '客户名称', '备注', '采购商编号', '客户类型', '客户等级', '联系人', '联系电话', '所在地区', '客户地址', '详细地址', '信用额度(元)', '采购总额(元)', '已收货款(元)', '应收欠款(元)', '剩余额度(元)', '订单占用(元)', '业务员', '状态', '创建日期'];
     const rows = filteredData.map(c => {
-      const debt = Math.round(((Number(c.totalPurchase) || 0) - (Number(c.receivedPayment) || 0)) * 100) / 100;
-      const rem = Math.round(((Number(c.credit) || 0) + (Number(c.receivedPayment) || 0) - (Number(c.totalPurchase) || 0) - (Number(c.orderOccupied) || 0)) * 100) / 100;
+      const debt = customerReceivableDebt(c);
+      const rem = Number(c.remainingCredit) || 0;
       return [
         c.id, c.name, c.remark || '-', c.purchaserNo || '-',
         c.type === 'direct' ? '直接客户' : '已合作采购商',
@@ -2318,12 +2438,8 @@ const CustomerInfo: React.FC = () => {
       const amount = Number(values.amount) || 0;
       if (amount <= 0) { message.warning('请输入大于0的金额'); return; }
 
-      // 从独立数据库计算当前有效额度（baseCredit 保留原始基础额度，避免叠加已含调整的有效额度）
-      // 注意：表格数据源会把 credit 覆盖为「有效额度」，故 baseCredit 已定义时绝不可回退用 credit，否则调整净额被二次叠加
-      const baseCredit = creditAdjustCustomer.baseCredit !== undefined && creditAdjustCustomer.baseCredit !== null
-        ? Number(creditAdjustCustomer.baseCredit) || 0
-        : Number(creditAdjustCustomer.credit) || 0;
-      const currentCredit = getEffectiveCredit(creditAdjustCustomer.id, creditAdjustCustomer.name, baseCredit, creditAdjustments);
+      // 当前有效额度直接使用服务端统计结果；本地调整台账只负责追加本次操作记录。
+      const currentCredit = Number(creditAdjustCustomer.credit) || 0;
       const newCredit = creditAdjustType === 'increase'
         ? Math.round((currentCredit + amount) * 100) / 100
         : Math.round((currentCredit - amount) * 100) / 100;
@@ -2537,10 +2653,9 @@ const CustomerInfo: React.FC = () => {
           title: headerWithTip('信用额度(元)', '有效额度 = 基础额度 + 增加调整 - 削减调整，点击额度数字可查看调整明细'),
           dataIndex: 'credit', key: 'credit', width: 150, align: 'right',
           sorter: (a: CustomerRecord, b: CustomerRecord) =>
-            getEffectiveCredit(a.id, a.name, Number(a.baseCredit) || 0, creditAdjustments)
-            - getEffectiveCredit(b.id, b.name, Number(b.baseCredit) || 0, creditAdjustments),
+            (Number(a.credit) || 0) - (Number(b.credit) || 0),
           render: (v: number, record: CustomerRecord) => {
-            const effective = getEffectiveCredit(record.id, record.name, Number(record.baseCredit) || 0, creditAdjustments);
+            const effective = Number(v) || 0;
             return (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
               <Tooltip title="点击查看额度调整明细">
@@ -2600,13 +2715,12 @@ const CustomerInfo: React.FC = () => {
     },
     {
       title: headerWithTip('剩余额度(元)', '剩余额度 = 信用额度 + 已收货款 - 采购金额 - 订单占用；为负数（红色）时表示超出可用额度'), key: 'remainingCredit', width: 120, align: 'right',
-      sorter: (a: CustomerRecord, b: CustomerRecord) => {
-        const remaining = (record: CustomerRecord) =>
-          Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
-        return remaining(a) - remaining(b);
-      },
+      sorter: (a: CustomerRecord, b: CustomerRecord) => (Number(a.remainingCredit) || 0) - (Number(b.remainingCredit) || 0),
       render: (_: unknown, record: CustomerRecord) => {
-        const rem = Math.round(((Number(record.credit) || 0) + (Number(record.receivedPayment) || 0) - (Number(record.totalPurchase) || 0) - (Number(record.orderOccupied) || 0)) * 100) / 100;
+        if (record.remainingCredit === undefined || record.remainingCredit === null) {
+          return <Tooltip title="正在从服务器加载统计"><span style={{ color: '#bbb' }}>—</span></Tooltip>;
+        }
+        const rem = Number(record.remainingCredit) || 0;
         return <Text strong style={{ color: rem < 0 ? '#ff4d4f' : '#52c41a' }}>{rem}</Text>;
       },
     },
@@ -3293,7 +3407,7 @@ const CustomerInfo: React.FC = () => {
             </div>
             <div>
               <Text style={{ fontSize: 13 }}>有效额度：</Text>
-              <Text strong style={{ fontSize: 16, color: '#722ed1' }}>¥{creditAdjustCustomer ? getEffectiveCredit(creditAdjustCustomer.id, creditAdjustCustomer.name, Number(creditAdjustCustomer.baseCredit) || 0, creditAdjustments) : 0}</Text>
+              <Text strong style={{ fontSize: 16, color: '#722ed1' }}>¥{creditAdjustCustomer ? (Number(creditAdjustCustomer.credit) || 0) : 0}</Text>
             </div>
           </div>
         </div>
@@ -3317,8 +3431,8 @@ const CustomerInfo: React.FC = () => {
           </Form.Item>
           <div style={{ padding: '8px 12px', background: '#fafafa', borderRadius: 6, fontSize: 12, color: '#888' }}>
             {creditAdjustType === 'increase'
-              ? `调整后有效额度：¥${Math.round(((creditAdjustCustomer ? getEffectiveCredit(creditAdjustCustomer.id, creditAdjustCustomer.name, Number(creditAdjustCustomer.baseCredit) || 0, creditAdjustments) : 0) + (Number(watchAdjustAmount) || 0)) * 100) / 100}`
-              : `调整后有效额度：¥${Math.round(((creditAdjustCustomer ? getEffectiveCredit(creditAdjustCustomer.id, creditAdjustCustomer.name, Number(creditAdjustCustomer.baseCredit) || 0, creditAdjustments) : 0) - (Number(watchAdjustAmount) || 0)) * 100) / 100}`
+              ? `调整后有效额度：¥${Math.round(((creditAdjustCustomer ? (Number(creditAdjustCustomer.credit) || 0) : 0) + (Number(watchAdjustAmount) || 0)) * 100) / 100}`
+              : `调整后有效额度：¥${Math.round(((creditAdjustCustomer ? (Number(creditAdjustCustomer.credit) || 0) : 0) - (Number(watchAdjustAmount) || 0)) * 100) / 100}`
             }
           </div>
         </Form>
@@ -3335,7 +3449,7 @@ const CustomerInfo: React.FC = () => {
       >
         {creditHistoryCustomer && (() => {
           const baseCredit = Number(creditHistoryCustomer.baseCredit) || 0;
-          const effective = getEffectiveCredit(creditHistoryCustomer.id, creditHistoryCustomer.name, baseCredit, creditAdjustments);
+          const effective = Number(creditHistoryCustomer.credit) || 0;
           const records = creditAdjustments
             .filter(r => r.customerId === creditHistoryCustomer.id || r.customerName === creditHistoryCustomer.name)
             .sort((a, b) => b.date.localeCompare(a.date));
@@ -3376,7 +3490,7 @@ const CustomerInfo: React.FC = () => {
         destroyOnClose
       >
         {occupiedDetailCustomer && (() => {
-          const rows = getOrderOccupiedList(getDataOwner(), occupiedDetailCustomer.name);
+          const rows = customerStatsOf(occupiedDetailCustomer)?.occupyingOrders || [];
           const total = Math.round(rows.reduce((s, r) => s + (Number(r.amount) || 0), 0) * 100) / 100;
           return (
             <>
@@ -3416,12 +3530,16 @@ const CustomerInfo: React.FC = () => {
         {(() => {
           const cust = receiptDetailCustomer;
           if (!cust) return null;
-          const rows: any[] = [];
-          // 已收货款口径 = 仅手工登记收款（customerReceipts 台账），与列表「已收货款」列同源；
-          // 订单/账单金额不属于收款：余额支付订单的明细在「账单明细」页生成账单行，不进入收款明细
-          customerReceipts
-            .filter(makeReceiptMatcher(cust.name, (cust as any).id, asOfIdName))
-            .forEach((r: any) => rows.push({ key: r.key, no: r.receiptNo || '-', date: r.date, amount: Number(r.amount) || 0, account: r.account || '-', voucher: r.voucher || '', source: '手工登记' }));
+          // 明细与列表总金额同来自服务端统计响应，避免缓存缺失时出现“总额有、明细空”。
+          const rows: any[] = (customerStatsOf(cust)?.receiptRecords || []).map((r: any) => ({
+            key: r.key,
+            no: r.receiptNo || '-',
+            date: r.date,
+            amount: Number(r.amount) || 0,
+            account: r.account || '-',
+            voucher: r.voucher || '',
+            source: r.source || '手工登记',
+          }));
           const total = rows.reduce((s, r) => s + r.amount, 0);
           // 按日期降序排列（最新记录在前）
           rows.sort((a, b) => {

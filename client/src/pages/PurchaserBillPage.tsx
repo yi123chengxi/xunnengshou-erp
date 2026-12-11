@@ -31,6 +31,7 @@ import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwne
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
 import { resolveLatestCompanyName } from '../utils/nameSync';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo, findUserByNoOrUniqueName, noFromUsername } from '../utils/cooperationCred';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 const { Text } = Typography;
 const PRIMARY = '#1890ff';
@@ -200,6 +201,12 @@ const NumberRangeInput: React.FC<{
 };
 
 const PurchaserBillPage: React.FC = () => {
+  const [serverPurchaseTotals, setServerPurchaseTotals] = useState({
+    totalAmount: 0,
+    totalQty: 0,
+    count: 0,
+    voidedCount: 0,
+  });
   const username = localStorage.getItem('username') || '';
   const getDataOwner = () => {
     const isSub = localStorage.getItem('isSubAccount') === 'true';
@@ -208,6 +215,22 @@ const PurchaserBillPage: React.FC = () => {
   };
   const storageKey = 'purchaser_bills_' + getDataOwner();
   const supplierStorageKey = 'purchaser_suppliers_' + getDataOwner();
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAnalyticsSummary<{ totals: typeof serverPurchaseTotals }>('purchaser-bills')
+        .then(data => { if (alive && data.totals) setServerPurchaseTotals(data.totals); })
+        .catch(() => { /* 保留上一份服务端结果 */ });
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, []);
   // 退货登记弹窗开关（声明在此处：供应商候选 supplierOptions 需要以它作为重新取数的时机）
   const [returnVisible, setReturnVisible] = useState(false);
 
@@ -1807,6 +1830,12 @@ const PurchaserBillPage: React.FC = () => {
             </Button>
           )}
           {acctMode && <Text style={{ fontSize: 12, color: '#8c8c8c' }}>当前借方科目：<Text strong style={{ color: PRIMARY }}>{acctDebitSubject}</Text></Text>}
+        </div>
+        <div style={{ marginBottom: 10, fontSize: 12, color: '#5a6d85' }}>
+          服务端采购账单总额：<Text strong style={{ color: '#cf1322' }}>¥{serverPurchaseTotals.totalAmount.toFixed(2)}</Text>
+          <span style={{ marginLeft: 12 }}>有效单据 {serverPurchaseTotals.count} 张</span>
+          <span style={{ marginLeft: 12 }}>采购数量 {serverPurchaseTotals.totalQty}</span>
+          {serverPurchaseTotals.voidedCount > 0 && <span style={{ marginLeft: 12 }}>作废 {serverPurchaseTotals.voidedCount} 张（未计入）</span>}
         </div>
         {acctMode && (
           <Alert type="info" showIcon style={{ marginBottom: 12 }}

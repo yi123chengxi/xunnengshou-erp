@@ -9,6 +9,7 @@ import { getPfx } from '../../utils/devStore';
 import { loadResignations, paidDaysInMonth, isUnpaidDay } from './resignationStore';
 import { loadAddedSet } from './addedEmployeesStore';
 import { useDatasetSyncReload, applyIfChanged } from '../../utils/useDatasetSyncReload';
+import { fetchAnalyticsSummary } from '../../utils/analyticsApi';
 
 const PRIMARY = '#1e4a7e';
 
@@ -218,6 +219,12 @@ const SalaryPage: React.FC = () => {
   // 薪资数据来源配置弹窗
   const [sourcesVisible, setSourcesVisible] = useState(false);
   const [sourcesDraft, setSourcesDraft] = useState<SalarySourceCfg[]>([]);
+  const [serverStats, setServerStats] = useState({
+    grossTotal: 0,
+    deductTotal: 0,
+    netTotal: 0,
+    count: 0,
+  });
   const groupOptions = useMemo(() => loadGroupNames(), [sourcesVisible]);
 
   // 同步落地/窗口重新可见时重读：工资单在别端生成后本端不刷新，
@@ -231,17 +238,29 @@ const SalaryPage: React.FC = () => {
   const monthStr = currentMonth.format('YYYY-MM');
 
   useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAnalyticsSummary<{ totals: typeof serverStats }>('salary-report', { month: monthStr })
+        .then(data => { if (alive && data.totals) setServerStats(data.totals); })
+        .catch(() => { /* 保留上一份服务端统计 */ });
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [monthStr]);
+
+  useEffect(() => {
     localStorage.setItem(getSalaryKey(), JSON.stringify(salaryRecords));
   }, [salaryRecords]);
 
   const monthRecords = useMemo(() => salaryRecords.filter(r => r.month === monthStr), [salaryRecords, monthStr]);
 
-  const stats = useMemo(() => {
-    const grossTotal = monthRecords.reduce((s, r) => s + r.grossPay, 0);
-    const deductTotal = monthRecords.reduce((s, r) => s + r.totalDeduction, 0);
-    const netTotal = monthRecords.reduce((s, r) => s + r.netPay, 0);
-    return { grossTotal, deductTotal, netTotal, count: monthRecords.length };
-  }, [monthRecords]);
+  const stats = serverStats;
 
   // 表体内部滚动 + 右下角分页：内容区(Content)为固定高度 overflow:hidden，
   // 表体不定高就会被裁掉、分页也会被顶出可视区，故按卡片真实底边实测可用高度

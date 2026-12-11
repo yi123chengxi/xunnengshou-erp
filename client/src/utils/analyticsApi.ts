@@ -1,6 +1,17 @@
 import request from './request';
 
-export type AnalyticsScope = 'supplier-pay' | 'purchaser-dashboard' | 'supplier-dashboard' | 'boss';
+export type AnalyticsScope =
+  | 'supplier-pay'
+  | 'customer-credit'
+  | 'accounting-report'
+  | 'shop-operations'
+  | 'warehouse-report'
+  | 'order-profit'
+  | 'purchaser-bills'
+  | 'salary-report'
+  | 'purchaser-dashboard'
+  | 'supplier-dashboard'
+  | 'boss';
 
 export type AnalyticsSourceName =
   | 'products'
@@ -15,6 +26,7 @@ export type AnalyticsSourceName =
   | 'salesOutbound'
   | 'purchaserBills'
   | 'purchaserSuppliers'
+  | 'purchaserPushedOrders'
   | 'productionOrders'
   | 'processingOrders'
   | 'purchaseRequisitions'
@@ -38,8 +50,11 @@ export type AnalyticsSourceName =
   | 'productionLineCapacity'
   | 'productionTemplates';
 
-export async function fetchAnalyticsSummary<T>(scope: AnalyticsScope): Promise<T> {
-  const response = await request.get('/analytics/summary', { params: { scope }, timeout: 45000 });
+export async function fetchAnalyticsSummary<T>(
+  scope: AnalyticsScope,
+  params: Record<string, string | number | undefined> = {},
+): Promise<T> {
+  const response = await request.get('/analytics/summary', { params: { scope, ...params }, timeout: 45000 });
   if (response.data?.code !== 200 || !response.data?.data) {
     throw new Error(response.data?.message || '统计数据加载失败');
   }

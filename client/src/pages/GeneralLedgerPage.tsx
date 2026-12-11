@@ -17,6 +17,7 @@ import { readFreshDataset, readProductListSync } from '../utils/dataStore';
 import useResizableColumns from '../hooks/useResizableColumns';
 import { loadSupplierSummary, ensureSupplierSummaryBuilt, loadCustomerSummary, ensureCustomerSummaryBuilt, toYuan } from '../utils/paySummary';
 import { safeSetItem } from '../utils/storageQuota';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { copyText } from '../utils/clipboard';
 import { declareShrink } from '../utils/serverSync';
 
@@ -147,6 +148,7 @@ interface BalanceRow {
   periodDebit: number;     // 本期借方发生额
   periodCredit: number;    // 本期贷方发生额
   closingBalance: number;  // 期末余额
+  simpleOpeningBalance?: number; // 服务端返回的简易账簿上期金额
 }
 
 /** 日常记账记录分类取主分类（存储格式“主分类-子分类”或仅主分类） */
@@ -173,6 +175,25 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     dayjs().startOf('month'), dayjs().endOf('month'),
   ]);
   const [selectedPeriod, setSelectedPeriod] = useState<dayjs.Dayjs>(dayjs());
+  const [serverAccountingReport, setServerAccountingReport] = useState<any>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const loadReport = () => {
+      void fetchAnalyticsSummary<any>('accounting-report', { period: selectedPeriod.format('YYYY-MM') })
+        .then(data => { if (alive) setServerAccountingReport(data); })
+        .catch(() => { /* 保留上一份服务端结果，不用本地公式覆盖 */ });
+    };
+    loadReport();
+    const onRefresh = () => loadReport();
+    window.addEventListener('sync-data-updated', onRefresh);
+    document.addEventListener('visibilitychange', onRefresh);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', onRefresh);
+      document.removeEventListener('visibilitychange', onRefresh);
+    };
+  }, [selectedPeriod]);
 
   // 账薄模式互斥开关：简易账薄与会计账薄只能开启一个
   const [ledgerMode, setLedgerModeState] = useState<LedgerMode>(() => getLedgerMode(owner));
@@ -837,6 +858,7 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
 
   // 余额表计算：从分录中增量推导每个科目在每个期间的期初/发生/期末余额
   const balanceMap = useMemo(() => {
+    return new Map<string, Map<string, { openD: number; openC: number; pD: number; pC: number }>>();
     // 收集所有期间（YYYY-MM）
     const periodSet = new Set<string>();
     entries.forEach(e => { if (e.date) periodSet.add(e.date.substring(0, 7)); });
@@ -884,7 +906,8 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   }, [entries, subjects]);
 
   // 当前选择期间的余额表（显示所有科目）
-  const periodBalanceRows: BalanceRow[] = useMemo(() => {
+  const localPeriodBalanceRows: BalanceRow[] = useMemo(() => {
+    return [];
     const period = selectedPeriod.format('YYYY-MM');
     // 如果当前期间在 balanceMap 中没有数据，从上期结转
     const hasData = balanceMap.size > 0 && Array.from(balanceMap.values()).some(pm => pm.has(period));
@@ -951,6 +974,14 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
     }).sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
   }, [subjects, balanceMap, selectedPeriod]);
 
+  const periodBalanceRows: BalanceRow[] = useMemo(
+    () => (serverAccountingReport?.period === selectedPeriod.format('YYYY-MM')
+      && Array.isArray(serverAccountingReport?.rows)
+      ? serverAccountingReport.rows
+      : []),
+    [serverAccountingReport, selectedPeriod],
+  );
+
   // 分录汇总（会计分录标签页用）
   const summary = useMemo(() => {
     const totalDebit = filteredEntries.reduce((s, e) => s + (e.debitAmount || 0), 0);
@@ -960,13 +991,15 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
 
   // 按类别汇总（余额表期末余额）
   const categoryTotals = useMemo(() => {
+    if (serverAccountingReport?.period === selectedPeriod.format('YYYY-MM')
+      && serverAccountingReport?.categoryTotals
+      && typeof serverAccountingReport.categoryTotals === 'object') {
+      return serverAccountingReport.categoryTotals as Record<string, number>;
+    }
     const result: Record<string, number> = {};
     ACCOUNT_CATEGORIES.forEach(c => { result[c.key] = 0; });
-    periodBalanceRows.forEach(r => {
-      result[r.category] = (result[r.category] || 0) + r.closingBalance;
-    });
     return result;
-  }, [periodBalanceRows]);
+  }, [periodBalanceRows, serverAccountingReport]);
 
   // 科目名称底色：与科目表类别同色实底 + 统一白色文字
   const renderSubjectName = (v: string, category?: string) => {
@@ -1053,7 +1086,10 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   ];
 
   // 净利润 = 收入 - 费用
-  const netProfit = (categoryTotals['revenue'] || 0) - (categoryTotals['expense'] || 0);
+  const netProfit = serverAccountingReport?.period === selectedPeriod.format('YYYY-MM')
+    && typeof serverAccountingReport?.netProfit === 'number'
+    ? serverAccountingReport.netProfit
+    : 0;
 
   // 余额表列（科目汇总标签页用）；简易模式：数据源置于科目名称后、期末余额替换为环比差额
   const summaryMonthStr = selectedPeriod.format('YYYY-MM');
@@ -1215,80 +1251,21 @@ const GeneralLedgerPage: React.FC<{ simple?: boolean }> = ({ simple = false }) =
   };
   // 按数据源计算本期金额（平台资金/应付工资取当前选择月份）
   const sourceAmountMap = useMemo(() => {
-    const owner = getDataOwner();
-    const monthStr = selectedPeriod.format('YYYY-MM');
-    const calc = (src: string): number => {
-      switch (src) {
-        case 'bank': {
-          try { const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]'); return (Array.isArray(bas) ? bas : []).reduce((s, b) => s + (Number(b.balance) || 0), 0); } catch { return 0; }
-        }
-        case 'inventory': {
-          // 成品列表口径：productType === '成品' 的实际库存 × 成本价总和
-          try { return readProductListSync(owner).filter((p: any) => p.productType === '成品').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
-        }
-        case 'raw': {
-          try { return readProductListSync(owner).filter((p: any) => p.productType === '原材料').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
-        }
-        case 'semi': {
-          try { return readProductListSync(owner).filter((p: any) => p.productType === '半成品').reduce((s, p: any) => s + (Number(p.actualStock) || 0) * (Number(p.costPrice) || 0), 0); } catch { return 0; }
-        }
-        case 'receivable': {
-          // 未收余额口径：应收金额 − 已收金额
-          try { const rs: any[] = JSON.parse(localStorage.getItem(`other_receivables_${owner}`) || '[]'); return (Array.isArray(rs) ? rs : []).reduce((s, r) => s + ((Number(r.amount) || 0) - (Number(r.receivedAmount) || 0)), 0); } catch { return 0; }
-        }
-        case 'payable': {
-          // 未付余额口径：应付金额 − 已付金额
-          try { const ps: any[] = JSON.parse(localStorage.getItem(`other_payables_${owner}`) || '[]'); return (Array.isArray(ps) ? ps : []).reduce((s, r) => s + ((Number(r.amount) || 0) - (Number(r.paidAmount) || 0)), 0); } catch { return 0; }
-        }
-        case 'platform': {
-          try { const cs: any[] = JSON.parse(localStorage.getItem(`month_end_check_${owner}`) || '[]'); return (Array.isArray(cs) ? cs : []).filter(r => r.calcMonth === monthStr).reduce((s, r) => s + (Number(r.currentBalance) || 0) + (Number(r.pendingAmount) || 0) + (Number(r.adFunds) || 0) + (Number(r.deposit) || 0), 0); } catch { return 0; }
-        }
-        case 'ar': {
-          // 与客户基础信息口径一致：应收欠款取 customer_pay_summary 快照（采购−已收），记录字段为陈旧遗留
-          try { void ensureCustomerSummaryBuilt(owner, {}); const m = loadCustomerSummary(owner); return Object.values(m).reduce((s: number, e: any) => s + toYuan((e?.purchaseTotal || 0) - (e?.receivedTotal || 0)), 0); } catch { return 0; }
-        }
-        case 'ap': {
-          try { void ensureSupplierSummaryBuilt(owner); const m = loadSupplierSummary(owner); return Object.values(m).reduce((s: number, e: any) => s + toYuan((e?.purchaseTotal || 0) - (e?.paidTotal || 0)), 0); } catch { return 0; }
-        }
-        case 'salary': {
-          try { const ss: any[] = JSON.parse(localStorage.getItem(`hr_salary_${owner}`) || '[]'); return (Array.isArray(ss) ? ss : []).filter(r => r.month === monthStr).reduce((s, r) => s + (Number(r.netPay) || 0), 0); } catch { return 0; }
-        }
-        default: return 0;
-      }
-    };
-    const cache: Record<string, number> = {};
-    const map: Record<string, number> = {};
-    periodBalanceRows.forEach(r => {
-      const eff = srcDraft[r.subjectCode] ?? summarySources[r.subjectCode];
-      if (!eff || !eff.source) { map[r.subjectCode] = 0; return; }
-      if (eff.source === 'manual') { map[r.subjectCode] = Number(eff.manualMonths?.[monthStr]) || 0; return; }
-      if (eff.source === 'daily') {
-        // 日常记账数据源：仅收入/费用类别科目可选；按科目名称匹配日常记账主分类、收支类型匹配科目类别
-        const wantType = r.category === 'revenue' ? '收入' : r.category === 'expense' ? '支出' : '';
-        if (!wantType) { map[r.subjectCode] = 0; return; }
-        const ck = `daily|${wantType}|${r.subjectName}`;
-        if (cache[ck] === undefined) {
-          let sum = 0;
-          try {
-            const bs: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${owner}`) || '[]');
-            sum = (Array.isArray(bs) ? bs : []).filter(b => !b.isVoided && b.bookType === wantType && String(b.bookDate || '').slice(0, 7) === monthStr && dailyMainOf(b.category) === r.subjectName)
-              .reduce((s, b) => s + (Number(b.amount) || 0), 0);
-          } catch { sum = 0; }
-          cache[ck] = sum;
-        }
-        map[r.subjectCode] = cache[ck];
-        return;
-      }
-      if (cache[eff.source] === undefined) cache[eff.source] = calc(eff.source);
-      map[r.subjectCode] = cache[eff.source];
-    });
-    return map;
-  }, [srcDraft, summarySources, selectedPeriod, periodBalanceRows, refreshTick]);
+    if (serverAccountingReport?.period === selectedPeriod.format('YYYY-MM')
+      && serverAccountingReport?.summarySourceAmounts
+      && typeof serverAccountingReport.summarySourceAmounts === 'object') {
+      return serverAccountingReport.summarySourceAmounts as Record<string, number>;
+    }
+    return {};
+  }, [srcDraft, summarySources, selectedPeriod, periodBalanceRows, refreshTick, serverAccountingReport]);
   // 简易模式上期金额：取上月期末结转保存的本期金额快照；未结转则为 0
   const prevMonthStr = selectedPeriod.subtract(1, 'month').format('YYYY-MM');
   const simpleBalanceRows: BalanceRow[] = useMemo(() => (simple
-    ? periodBalanceRows.map(r => ({ ...r, openingBalance: periodAmountSnaps[prevMonthStr]?.[r.subjectCode] ?? 0 }))
-    : periodBalanceRows), [simple, periodBalanceRows, periodAmountSnaps, prevMonthStr]);
+    ? periodBalanceRows.map(r => ({
+      ...r,
+      openingBalance: Number(r.simpleOpeningBalance ?? r.openingBalance) || 0,
+    }))
+    : periodBalanceRows), [simple, periodBalanceRows, periodAmountSnaps, prevMonthStr, serverAccountingReport]);
   const [pageSizeEntry, setPageSizeEntry] = useState(20);
   const [pageSizeSubject, setPageSizeSubject] = useState(30);
   const [pageSizeSummary, setPageSizeSummary] = useState(15);

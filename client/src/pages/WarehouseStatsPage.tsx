@@ -28,7 +28,7 @@ import {
   WarehouseOrderLabelRecord,
 } from '../utils/warehouseOrderLabelApi';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
-import { fetchAnalyticsSources } from '../utils/analyticsApi';
+import { fetchAnalyticsSources, fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { canViewAllWarehouseData, scopeWarehouseRowsToUser } from '../utils/warehousePermission';
 
 // 表格贴底样式注入
@@ -1694,6 +1694,7 @@ const SalaryTab: React.FC = () => {
   const [pickRecords, setPickRecords] = useState<PickRecord[]>([]);
   const [noteItems, setNoteItems] = useState<NoteItem[]>([]);
   const [fMonth, setFMonth] = useState(dayjs().format('YYYY-MM'));
+  const [serverSalaryReport, setServerSalaryReport] = useState<any>(null);
   const [noteDetailPerson, setNoteDetailPerson] = useState<string | null>(null);
   const personNotes = useMemo(() => noteDetailPerson ? noteItems.filter(n => n.person === noteDetailPerson && n.month === fMonth) : [], [noteItems, noteDetailPerson, fMonth]);
   useEffect(() => {
@@ -1708,17 +1709,36 @@ const SalaryTab: React.FC = () => {
         setNoteItems(data.warehouseNotes || []);
       }).catch(() => { /* 保留上一次服务端统计结果 */ });
   }, [owner]);
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAnalyticsSummary<any>('warehouse-report', { month: fMonth })
+        .then(data => { if (alive) setServerSalaryReport(data); })
+        .catch(() => { /* 保留上一份服务端结果 */ });
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [fMonth]);
 
-  const allMonths = useMemo(() => {
+  const allMonths = useMemo<string[]>(() => {
+    if (Array.isArray(serverSalaryReport?.allMonths)) return serverSalaryReport.allMonths;
+    return [];
     const s = new Set<string>();
     stockRecords.forEach(r => r.month && s.add(r.month));
     urgentRecords.forEach(r => r.month && s.add(r.month));
     pickRecords.forEach(r => r.month && s.add(r.month));
     return Array.from(s).sort().reverse();
-  }, [stockRecords, urgentRecords, pickRecords]);
+  }, [stockRecords, urgentRecords, pickRecords, serverSalaryReport]);
 
   // 增量计算：挂载时一次性预聚合所有月份，切月时 O(1) 查找而非全量重算
   const monthlyCache = useMemo(() => {
+    return {};
     const cache: Record<string, { rows: any[]; stockQty: number; urgentQty: number; pickQty: number }> = {};
     const months = new Set<string>();
     stockRecords.forEach(r => r.month && months.add(r.month));
@@ -1771,7 +1791,14 @@ const SalaryTab: React.FC = () => {
     });
     return cache;
   }, [noteItems]);
-  const salaryData = monthlyCache[fMonth] || { rows: [], stockQty: 0, urgentQty: 0, pickQty: 0 };
+  const salaryData: { rows: any[]; stockQty: number; urgentQty: number; pickQty: number } = serverSalaryReport?.month === fMonth && serverSalaryReport?.salary
+    ? {
+      rows: serverSalaryReport.salary.rows || [],
+      stockQty: serverSalaryReport.salary.totals?.stockQty || 0,
+      urgentQty: serverSalaryReport.salary.totals?.urgentQty || 0,
+      pickQty: serverSalaryReport.salary.totals?.pickQty || 0,
+    }
+    : { rows: [], stockQty: 0, urgentQty: 0, pickQty: 0 };
 
   // 负责人权限过滤
   const canViewAll = useMemo(() => canViewAllWarehouseData({
@@ -1779,7 +1806,9 @@ const SalaryTab: React.FC = () => {
   }), [viewManagers, editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
   const visibleRows = useMemo(() => canViewAll ? salaryData.rows : salaryData.rows.filter(r => r.person === myDisplayName), [salaryData.rows, canViewAll, myDisplayName]);
-  const totalAll = visibleRows.reduce((s, r) => s + r.total, 0);
+  const totalAll = serverSalaryReport?.month === fMonth
+    ? Number(serverSalaryReport?.salary?.totals?.total) || 0
+    : visibleRows.reduce((s, r) => s + r.total, 0);
 
   const cols: ColumnsType<any> = [
     { title: '人员', dataIndex: 'person', key: 'person', render: v => <span style={{ fontWeight: 600 }}>{v}</span> },
@@ -2183,6 +2212,7 @@ const DataAnalysisTab: React.FC = () => {
   const [stockRecords, setStockRecords] = useState<StockRecord[]>([]);
   const [urgentRecords, setUrgentRecords] = useState<UrgentRecord[]>([]);
   const [monthFilter, setMonthFilter] = useState<string>('');
+  const [serverAnalysisReport, setServerAnalysisReport] = useState<any>(null);
   useEffect(() => {
     void fetchAnalyticsSources<{ warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[] }>([
       'warehouseStockStats', 'warehouseUrgentStats',
@@ -2191,6 +2221,23 @@ const DataAnalysisTab: React.FC = () => {
       setUrgentRecords(data.warehouseUrgentStats || []);
     }).catch(() => { /* 保留上一次服务端统计结果 */ });
   }, [owner]);
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAnalyticsSummary<any>('warehouse-report', { month: monthFilter })
+        .then(data => { if (alive) setServerAnalysisReport(data); })
+        .catch(() => { /* 保留上一份服务端结果 */ });
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [monthFilter]);
+  const hasServerAnalysis = serverAnalysisReport?.analysisMonth === monthFilter;
 
   const scopedStockRecords = useMemo(
     () => scopeWarehouseRowsToUser(stockRecords, canViewAll, myDisplayName),
@@ -2202,19 +2249,27 @@ const DataAnalysisTab: React.FC = () => {
   );
 
   // 所有月份选项
-  const allMonths = useMemo(() => {
+  const allMonths = useMemo<string[]>(() => {
+    if (Array.isArray(serverAnalysisReport?.allMonths)) return serverAnalysisReport.allMonths;
+    return [];
     const s = new Set<string>();
     scopedStockRecords.forEach(r => { if (r.month) s.add(r.month); });
     scopedUrgentRecords.forEach(r => { if (r.month) s.add(r.month); });
     return Array.from(s).sort().reverse();
-  }, [scopedStockRecords, scopedUrgentRecords]);
+  }, [scopedStockRecords, scopedUrgentRecords, serverAnalysisReport]);
 
   // 按月份过滤（已作废行不参与任何分析统计）
   const stocks = useMemo(() => (monthFilter ? scopedStockRecords.filter(r => r.month === monthFilter) : scopedStockRecords).filter(r => !r.voided), [scopedStockRecords, monthFilter]);
   const urgents = useMemo(() => (monthFilter ? scopedUrgentRecords.filter(r => r.month === monthFilter) : scopedUrgentRecords).filter(r => !r.voided), [scopedUrgentRecords, monthFilter]);
 
   // ====== 概览统计 ======
-  const overview = useMemo(() => {
+  const overview = useMemo<any>(() => {
+    if (hasServerAnalysis && serverAnalysisReport?.analysis?.overview) return serverAnalysisReport.analysis.overview;
+    if (!hasServerAnalysis) return {
+      stockQty: 0, urgentQty: 0, stockCount: 0, urgentCount: 0,
+      qcWage: 0, packWage: 0, commission: 0, urgentWage: 0,
+      urgentPackWage: 0, urgentCommission: 0, totalWage: 0,
+    };
     const stockQty = stocks.reduce((s, r) => s + r.quantity, 0);
     const urgentQty = urgents.reduce((s, r) => s + r.quantity, 0);
     const qcWage = stocks.reduce((s, r) => s + r.qcWage, 0);
@@ -2224,10 +2279,12 @@ const DataAnalysisTab: React.FC = () => {
     const urgentPackWage = urgents.reduce((s, r) => s + r.packWage, 0);
     const urgentCommission = urgents.reduce((s, r) => s + r.commission, 0);
     return { stockQty, urgentQty, stockCount: stocks.length, urgentCount: urgents.length, qcWage, packWage, commission, urgentWage, urgentPackWage, urgentCommission, totalWage: qcWage + packWage + commission + urgentWage + urgentPackWage + urgentCommission };
-  }, [stocks, urgents]);
+  }, [stocks, urgents, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 月度趋势 ======
-  const monthlyTrend = useMemo(() => {
+  const monthlyTrend = useMemo<any[]>(() => {
+    if (hasServerAnalysis && Array.isArray(serverAnalysisReport?.analysis?.monthlyTrend)) return serverAnalysisReport.analysis.monthlyTrend;
+    if (!hasServerAnalysis) return [];
     const map = new Map<string, { month: string; stockQty: number; urgentQty: number; stockCount: number; urgentCount: number; qcWage: number; packWage: number; commission: number; totalWage: number }>();
     scopedStockRecords.forEach(r => {
       if (!r.month || r.voided) return;
@@ -2244,17 +2301,21 @@ const DataAnalysisTab: React.FC = () => {
     const list = Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month));
     list.forEach(d => { d.totalWage = d.qcWage + d.packWage + d.commission; });
     return list;
-  }, [scopedStockRecords, scopedUrgentRecords]);
+  }, [scopedStockRecords, scopedUrgentRecords, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 材质分布 ======
-  const materialDist = useMemo(() => {
+  const materialDist = useMemo<[string, number][]>(() => {
+    if (hasServerAnalysis && Array.isArray(serverAnalysisReport?.analysis?.materialDist)) return serverAnalysisReport.analysis.materialDist;
+    if (!hasServerAnalysis) return [];
     const map = new Map<string, number>();
     stocks.forEach(r => { const m = r.material || '未设置'; map.set(m, (map.get(m) || 0) + r.quantity); });
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [stocks]);
+  }, [stocks, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 比对结果分布 ======
   const compareResult = useMemo(() => {
+    if (hasServerAnalysis && serverAnalysisReport?.analysis?.compareResult) return serverAnalysisReport.analysis.compareResult;
+    if (!hasServerAnalysis) return { overCount: 0, matchCount: 0, underCount: 0, noSource: 0 };
     // 需要导入数据源来算比对结果
     const olRecords = readOLSync(owner);
     const visibleOL = canViewAll ? olRecords : olRecords.filter(r => String(r.creator || '') === myDisplayName);
@@ -2273,10 +2334,12 @@ const DataAnalysisTab: React.FC = () => {
       else underCount++;
     });
     return { overCount, matchCount, underCount, noSource };
-  }, [stocks, owner, canViewAll, myDisplayName]);
+  }, [stocks, owner, canViewAll, myDisplayName, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 人员工作量 ======
-  const personnelRank = useMemo(() => {
+  const personnelRank = useMemo<{ inspectors: any[]; packers: any[]; teams: any[] }>(() => {
+    if (hasServerAnalysis && serverAnalysisReport?.analysis?.personnelRank) return serverAnalysisReport.analysis.personnelRank;
+    if (!hasServerAnalysis) return { inspectors: [], packers: [], teams: [] };
     const inspMap = new Map<string, { name: string; count: number; qty: number; wage: number }>();
     stocks.forEach(r => {
       if (!r.qcInspector) return;
@@ -2303,17 +2366,21 @@ const DataAnalysisTab: React.FC = () => {
       packers: Array.from(packerMap.values()).sort((a, b) => b.qty - a.qty),
       teams: Array.from(teamMap.values()).sort((a, b) => b.qty - a.qty),
     };
-  }, [stocks]);
+  }, [stocks, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 急采材质分布 ======
-  const urgentMaterialDist = useMemo(() => {
+  const urgentMaterialDist = useMemo<[string, number][]>(() => {
+    if (hasServerAnalysis && Array.isArray(serverAnalysisReport?.analysis?.urgentMaterialDist)) return serverAnalysisReport.analysis.urgentMaterialDist;
+    if (!hasServerAnalysis) return [];
     const map = new Map<string, number>();
     urgents.forEach(r => { const m = r.material || '未设置'; map.set(m, (map.get(m) || 0) + r.quantity); });
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [urgents]);
+  }, [urgents, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 货号销售排行 ======
-  const productRank = useMemo(() => {
+  const productRank = useMemo<any[]>(() => {
+    if (hasServerAnalysis && Array.isArray(serverAnalysisReport?.analysis?.productRank)) return serverAnalysisReport.analysis.productRank;
+    if (!hasServerAnalysis) return [];
     const map = new Map<string, { productCode: string; material: string; count: number; qty: number; qcWage: number; packWage: number; commission: number; totalWage: number }>();
     stocks.forEach(r => {
       if (!r.productCode) return;
@@ -2325,7 +2392,7 @@ const DataAnalysisTab: React.FC = () => {
     const list = Array.from(map.values()).sort((a, b) => b.qty - a.qty);
     list.forEach(d => { d.totalWage = d.qcWage + d.packWage + d.commission; });
     return list;
-  }, [stocks]);
+  }, [stocks, serverAnalysisReport, hasServerAnalysis]);
 
   // ====== 质检员每日统计（最近30天） ======
   const inspectorDailyChart = useMemo(() => {

@@ -3,13 +3,20 @@ import { verifyJWT, JWTPayload } from './auth.routes';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { store } from '../database/store';
 import {
+  accountingReport,
   bossDashboard,
+  customerCreditSummary,
   loadAnalyticsSources,
   normalizeAnalyticsSourceNames,
+  orderProfitReport,
   pageRows,
+  purchaserBillsReport,
   purchaserDashboard,
+  salaryReport,
+  shopOperationsReport,
   supplierDashboard,
   supplierPaySummary,
+  warehouseReport,
 } from '../services/analytics';
 
 const router = Router();
@@ -55,6 +62,44 @@ router.get('/summary', async (req: Request, res: Response) => {
     }
     if (scope === 'supplier-pay') {
       res.json({ code: 200, data: await supplierPaySummary(owner) });
+      return;
+    }
+    if (scope === 'customer-credit') {
+      res.json({ code: 200, data: await customerCreditSummary(owner) });
+      return;
+    }
+    if (scope === 'accounting-report') {
+      res.json({ code: 200, data: await accountingReport(owner, String(req.query.period || '')) });
+      return;
+    }
+    if (scope === 'shop-operations') {
+      res.json({
+        code: 200,
+        data: await shopOperationsReport(
+          owner,
+          String(req.query.month || ''),
+          String(req.query.platform || 'dev'),
+        ),
+      });
+      return;
+    }
+    if (scope === 'warehouse-report') {
+      res.json({
+        code: 200,
+        data: await warehouseReport(owner, String(req.query.month || ''), username),
+      });
+      return;
+    }
+    if (scope === 'order-profit') {
+      res.json({ code: 200, data: await orderProfitReport(owner) });
+      return;
+    }
+    if (scope === 'purchaser-bills') {
+      res.json({ code: 200, data: await purchaserBillsReport(owner) });
+      return;
+    }
+    if (scope === 'salary-report') {
+      res.json({ code: 200, data: await salaryReport(owner, String(req.query.month || '')) });
       return;
     }
     if (scope === 'purchaser-dashboard') {

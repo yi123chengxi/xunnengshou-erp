@@ -48,6 +48,7 @@ const D = 'daveowner';       // 用于「禁用后旧令牌失效」
 const E = 'eveowner1';       // 用于「改密后旧令牌失效」
 const F = 'frankcoop01';
 const G = 'gracecoop01';
+const REPORT_OWNER = 'reportowner1';
 const DISABLED_DATASET_ONLY = 'disabledjson1';
 const DISABLED_MIXED = 'disabledmix1';
 const NO_A = 'NOA0001', NO_B = 'NOB0002';
@@ -102,7 +103,7 @@ async function login(username: string, password = PW): Promise<string> {
 before(async () => {
   const hash = await bcrypt.hash(PW, 10);
   // registered_users 表：登录凭据 + status（active）
-  for (const u of [A, A_SUB, B, C, D, E, F, G, DISABLED_MIXED]) {
+  for (const u of [A, A_SUB, B, C, D, E, F, G, REPORT_OWNER, DISABLED_MIXED]) {
     await store.insertUser({
       username: u, password: hash, role: 'user', company_name: u, contact_person: u,
       phone: '', email: '', register_date: '2026-01-01', status: 'active',
@@ -118,6 +119,7 @@ before(async () => {
     { username: E, passwordHash: hash, role: 'factory', companyName: 'E公司', companyNo: 'NOE0005', status: 'active' },
     { username: F, passwordHash: hash, role: 'factory', companyName: 'F公司', companyNo: 'NOF0008', status: 'active' },
     { username: G, passwordHash: hash, role: 'supplier', companyName: 'G公司', companyNo: 'NOG0009', status: 'active' },
+    { username: REPORT_OWNER, passwordHash: hash, role: 'factory', companyName: '报表测试公司', companyNo: 'NOREPORT01', status: 'active' },
     { username: DISABLED_DATASET_ONLY, passwordHash: hash, role: 'factory', companyName: '停用公司', companyNo: 'NOD0006', accountStatus: 'disabled' },
     { username: DISABLED_MIXED, passwordHash: hash, role: 'factory', companyName: '混合停用公司', companyNo: 'NOD0007', accountStatus: 'disabled' },
   ]), '', Date.now());
@@ -185,6 +187,420 @@ test('analytics summary requires authentication and isolates tenant data', async
     (other.json?.data?.summary || []).some((row: any) => row.supplierName === '分析测试供应商'),
     false,
   );
+});
+
+test('supplier-pay 按账号区分同名供应商并返回服务端授信、占用与付款明细', async () => {
+  const sameName = '同名供应商测试';
+  const bills = await POST('/api/bizdata/purchases/batch', {
+    owner: A,
+    upserts: [
+      {
+        key: 'same-name-supplier-b',
+        supplier: sameName,
+        supplierName: sameName,
+        supplierUsername: B,
+        supplierNo: NO_B,
+        totalAmount: 100,
+        date: '2026-02-01',
+      },
+      {
+        key: 'same-name-supplier-b-voided',
+        supplier: sameName,
+        supplierName: sameName,
+        supplierUsername: B,
+        totalAmount: 999,
+        voided: true,
+        date: '2026-02-02',
+      },
+      {
+        key: 'same-name-supplier-c',
+        supplier: sameName,
+        supplierName: sameName,
+        supplierUsername: C,
+        supplierNo: 'NOC0003',
+        totalAmount: 200,
+        date: '2026-02-03',
+      },
+    ],
+  }, tokA);
+  assert.equal(bills.status, 200, JSON.stringify(bills.json));
+
+  const payment = await POST('/api/records/sync', {
+    key: `supplier_payments_${A}`,
+    operationId: 'same-name-supplier-payment',
+    upserts: [{
+      key: 'same-name-payment-b',
+      supplierName: sameName,
+      supplierUsername: B,
+      amountCents: 1000,
+      amount: 10,
+      payDate: '2026-02-04 10:00:00',
+    }],
+    deletes: [],
+  }, tokA);
+  assert.equal(payment.status, 200, JSON.stringify(payment.json));
+
+  const credit = await POST('/api/customer/push', {
+    customers: {
+      owner: B,
+      rows: [{
+        id: 'b-customer-a',
+        name: 'A公司',
+        purchaserUsername: A,
+        purchaserNo: NO_A,
+        credit: 500,
+      }],
+      removedKeys: [],
+    },
+    creditAdjustments: {
+      owner: B,
+      rows: [{
+        id: 'b-credit-adj-a',
+        customerId: 'b-customer-a',
+        customerName: 'A公司',
+        type: 'increase',
+        amount: 50,
+      }],
+      removedKeys: [],
+    },
+  }, tokB);
+  assert.equal(credit.status, 200, JSON.stringify(credit.json));
+
+  const oldPushed = await store.getDataset('purchaser_pushed_orders');
+  let pushedRows: any[] = [];
+  try { pushedRows = oldPushed ? JSON.parse(oldPushed.dataset_json || '[]') : []; } catch { pushedRows = []; }
+  pushedRows = pushedRows.filter((row: any) => !String(row?.key || '').startsWith('same-name-order-'));
+  pushedRows.push(
+    {
+      key: 'same-name-order-b',
+      id: 'PUSH-SAME-B',
+      purchaserUsername: A,
+      supplierName: sameName,
+      supplierCompany: sameName,
+      supplierUsername: B,
+      status: '已推送',
+      totalAmount: 30,
+      pushTime: '2026-02-05 10:00:00',
+    },
+    {
+      key: 'same-name-order-other-buyer',
+      id: 'PUSH-SAME-OTHER',
+      purchaserUsername: F,
+      supplierName: sameName,
+      supplierCompany: sameName,
+      supplierUsername: B,
+      status: '已推送',
+      totalAmount: 777,
+      pushTime: '2026-02-05 11:00:00',
+    },
+  );
+  await store.forceUpsertDataset('purchaser_pushed_orders', JSON.stringify(pushedRows), '', Date.now());
+
+  const summary = await GET('/api/analytics/summary?scope=supplier-pay', tokA);
+  assert.equal(summary.status, 200, JSON.stringify(summary.json));
+  const allRows = summary.json?.data?.summary || [];
+  const b = allRows.find((row: any) => row.supplierUsername === B);
+  const c = allRows.find((row: any) => row.supplierUsername === C);
+  assert.ok(b, 'B 主体应单独返回');
+  assert.ok(c, 'C 主体应单独返回，不能与 B 合并');
+  assert.equal(b.purchaseAmount, 100);
+  assert.equal(b.paidAmount, 10);
+  assert.equal(b.dueAmount, 90);
+  assert.equal(b.orderOccupied, 30, '只统计当前采购商推送的占用订单');
+  assert.equal(b.effectiveCredit, 550);
+  assert.equal(b.remainingCredit, 430);
+  assert.equal(b.paymentRecords.length, 1);
+  assert.equal(b.paymentRecords[0].amount, 10);
+  assert.equal(c.purchaseAmount, 200);
+  assert.equal(c.paidAmount, 0);
+  assert.equal(c.dueAmount, 200);
+
+  const freshPayment = await POST('/api/records/sync', {
+    key: `supplier_payments_${A}`,
+    operationId: 'same-name-supplier-payment-c',
+    upserts: [{
+      key: 'same-name-payment-c',
+      supplierName: sameName,
+      supplierUsername: C,
+      amountCents: 500,
+      amount: 5,
+      payDate: '2026-02-06 10:00:00',
+    }],
+    deletes: [],
+  }, tokA);
+  assert.equal(freshPayment.status, 200, JSON.stringify(freshPayment.json));
+  const refreshed = await GET('/api/analytics/summary?scope=supplier-pay', tokA);
+  const refreshedC = (refreshed.json?.data?.summary || []).find((row: any) => row.supplierUsername === C);
+  assert.equal(refreshedC.paidAmount, 5, '财务统计必须绕过短时源缓存，付款后立即返回新值');
+  assert.equal(refreshedC.dueAmount, 195);
+});
+
+test('customer-credit 用服务端账单、收款和余额订单计算剩余额度', async () => {
+  const credit = await POST('/api/customer/push', {
+    customers: {
+      owner: B,
+      rows: [
+        {
+          id: 'b-customer-c',
+          name: 'C公司',
+          purchaserUsername: C,
+          purchaserNo: 'NOC0003',
+          credit: 400,
+        },
+        {
+          id: 'b-customer-d-same-name',
+          name: '同名客户测试',
+          purchaserUsername: D,
+          purchaserNo: 'NOD0004',
+          credit: 60,
+        },
+      ],
+      removedKeys: [],
+    },
+    creditAdjustments: {
+      owner: B,
+      rows: [{
+        id: 'b-credit-adj-c',
+        customerId: 'b-customer-c',
+        customerName: 'C公司',
+        type: 'increase',
+        amount: 25,
+      }],
+      removedKeys: [],
+    },
+  }, tokB);
+  assert.equal(credit.status, 200, JSON.stringify(credit.json));
+
+  const bills = await POST('/api/bizdata/bills/batch', {
+    owner: B,
+    upserts: [
+      {
+        key: 'customer-credit-bill-c',
+        customerName: 'C公司',
+        customerUsername: C,
+        customerNo: 'NOC0003',
+        totalAmount: 300,
+        date: '2026-03-01',
+      },
+      {
+        key: 'customer-credit-bill-c-voided',
+        customerName: 'C公司',
+        customerUsername: C,
+        totalAmount: 888,
+        voided: true,
+        date: '2026-03-02',
+      },
+      {
+        key: 'customer-credit-bill-d',
+        customerName: '同名客户测试',
+        customerUsername: D,
+        customerNo: 'NOD0004',
+        totalAmount: 70,
+        date: '2026-03-03',
+      },
+    ],
+  }, tokB);
+  assert.equal(bills.status, 200, JSON.stringify(bills.json));
+
+  const receipts = await POST('/api/records/sync', {
+    key: `customerReceipts_${B}`,
+    operationId: 'customer-credit-receipt-c',
+    upserts: [{
+      key: 'customer-credit-receipt-c',
+      customerName: 'C公司',
+      customerUsername: C,
+      customerNo: 'NOC0003',
+      amount: 80,
+      date: '2026-03-04',
+    }],
+    deletes: [],
+  }, tokB);
+  assert.equal(receipts.status, 200, JSON.stringify(receipts.json));
+
+  const orders = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    upserts: [
+      {
+        key: 'customer-credit-order-c',
+        id: 'MC-CREDIT-C',
+        customerName: 'C公司',
+        customerUsername: C,
+        customerNo: 'NOC0003',
+        orderStatus: '已审核待发货',
+        payMethod: '余额支付',
+        productAmount: 50,
+        createTime: '2026-03-05 10:00:00',
+      },
+      {
+        key: 'customer-credit-order-c-bank',
+        id: 'MC-CREDIT-C-BANK',
+        customerName: 'C公司',
+        customerUsername: C,
+        orderStatus: '已审核待发货',
+        payMethod: '银行转账',
+        productAmount: 999,
+      },
+      {
+        key: 'customer-credit-order-c-cancel',
+        id: 'MC-CREDIT-C-CANCEL',
+        customerName: 'C公司',
+        customerUsername: C,
+        orderStatus: '已审核待发货',
+        auditStatus: '已取消',
+        payMethod: '余额支付',
+        productAmount: 88,
+      },
+    ],
+  }, tokB);
+  assert.equal(orders.status, 200, JSON.stringify(orders.json));
+
+  const summary = await GET('/api/analytics/summary?scope=customer-credit', tokB);
+  assert.equal(summary.status, 200, JSON.stringify(summary.json));
+  const c = (summary.json?.data?.rows || []).find((row: any) => row.customerUsername === C);
+  const d = (summary.json?.data?.rows || []).find((row: any) => row.customerUsername === D);
+  assert.ok(c);
+  assert.ok(d);
+  assert.equal(c.purchaseAmount, 300, '作废账单不得计入');
+  assert.equal(c.receivedAmount, 80);
+  assert.equal(c.dueAmount, 220);
+  assert.equal(c.orderOccupied, 50, '仅余额支付且未取消的占用订单计入');
+  assert.equal(c.baseCredit, 400);
+  assert.equal(c.creditAdjustment, 25);
+  assert.equal(c.effectiveCredit, 425);
+  assert.equal(c.remainingCredit, 155);
+  assert.equal(c.receiptRecords.length, 1);
+  assert.equal(c.occupyingOrders.length, 1);
+  assert.equal(d.purchaseAmount, 70);
+  assert.equal(d.effectiveCredit, 60);
+});
+
+test('管理报表统一由服务端计算账簿、店铺运营、仓库和工资统计', async () => {
+  const A = REPORT_OWNER;
+  const tokA = await login(A);
+  await Promise.all([
+    store.forceUpsertDataset(`general_ledger_subjects_${A}`, JSON.stringify([
+      { key: 'sub-bank', code: '1002', name: '银行存款', category: 'asset', direction: 'debit' },
+      { key: 'sub-income', code: '6001', name: '主营业务收入', category: 'revenue', direction: 'credit' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`general_ledger_entries_${A}`, JSON.stringify([
+      { key: 'entry-1', date: '2026-04-10', subjectCode: '1002', debitAmount: 100, creditAmount: 0 },
+      { key: 'entry-2', date: '2026-05-10', subjectCode: '1002', debitAmount: 50, creditAmount: 0 },
+      { key: 'entry-3', date: '2026-05-11', subjectCode: '6001', debitAmount: 0, creditAmount: 80 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`ledger_summary_sources_${A}`, JSON.stringify({
+      '1002': { source: 'bank' },
+    }), A, Date.now()),
+    store.forceUpsertDataset(`ledger_period_amounts_${A}`, JSON.stringify({
+      '2026-04': { '1002': 40 },
+    }), A, Date.now()),
+    store.forceUpsertDataset(`shop_info_${A}`, JSON.stringify([
+      { key: 'shop-report-1', shopName: '报表店铺', companyName: '报表公司', person: A, platform: '天猫', brand: '测试品牌' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`shop_profit_${A}`, JSON.stringify([]), A, Date.now()),
+    store.forceUpsertDataset(`month_end_check_${A}`, JSON.stringify([
+      { key: 'check-prev', shopId: 'shop-report-1', calcMonth: '2026-04', currentBalance: 900, pendingAmount: 100, adFunds: 20, deposit: 30 },
+      { key: 'check-current', shopId: 'shop-report-1', calcMonth: '2026-05', currentBalance: 1000, pendingAmount: 200, adFunds: 50, deposit: 30 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`month_end_ship_${A}`, JSON.stringify([
+      { key: 'ship-report-1', shopId: 'shop-report-1', calcMonth: '2026-05', realCost: 200, freightCost: 20, realAmount: 1500, returnCost: 10, realOrders: 10, realQty: 30, returnOrders: 1, returnQty: 2 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`month_end_return_${A}`, JSON.stringify([
+      { key: 'return-report-1', shopId: 'shop-report-1', calcMonth: '2026-05', payMonth: '2026-05', actualReceiptAmount: 30, returnFee: 5 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`withdrawal_record_${A}`, JSON.stringify([
+      { key: 'withdraw-report-1', shopId: 'shop-report-1', amount: 25, confirmed: true, withdrawalDate: '2026-05-12' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`recharge_record_${A}`, JSON.stringify([
+      { key: 'recharge-report-1', shopId: 'shop-report-1', amount: 8, status: 'paid', paidAt: '2026-05-13' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`business_license_${A}`, JSON.stringify([
+      { key: 'license-report-1', companyName: '报表公司', vatRate: 13 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`newstyle_progress_${A}`, JSON.stringify([
+      { key: 'style-progress-1', styleCode: 'ST-REPORT', brand: '测试品牌' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`newstyle_photo_${A}`, JSON.stringify([
+      { key: 'style-photo-1', styleCode: 'ST-REPORT', listingShops: ['报表店铺'] },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`report_analytics_${A}_ops_groups`, JSON.stringify([
+      { id: 'group-report-1', name: '报表组', leader: A, members: [A] },
+    ]), '', Date.now()),
+    store.forceUpsertDataset(`ws_stock_${A}`, JSON.stringify([
+      { key: 'stock-report-1', month: '2026-05', creator: A, quantity: 12, qcInspector: A, qcWage: 24, packer: A, packWage: 18, foreignTeam: A, commission: 6, material: '棉', productCode: 'P-REPORT', orderNo: 'O-REPORT' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`ws_urgent_${A}`, JSON.stringify([
+      { key: 'urgent-report-1', month: '2026-05', creator: A, quantity: 3, inspector: A, wage: 9, packer: A, packWage: 4, foreignTeam: A, commission: 2, material: '网布' },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`ws_pick_${A}`, JSON.stringify([
+      { key: 'pick-report-1', month: '2026-05', creator: A, picker: A, quantity: 5, wage: 15 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`ws_note_${A}`, JSON.stringify([
+      { key: 'note-report-1', month: '2026-05', person: A, type: 'reward', amount: 3 },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`ws_orderLabel_${A}`, JSON.stringify([
+      { key: 'label-report-1', orderNo: 'O-REPORT', quantity: 12, creator: A },
+    ]), A, Date.now()),
+    store.forceUpsertDataset(`hr_salary_${A}`, JSON.stringify([
+      { key: 'salary-report-1', month: '2026-05', grossPay: 1000, totalDeduction: 100, netPay: 900 },
+    ]), A, Date.now()),
+  ]);
+
+  const accounting = await GET('/api/analytics/summary?scope=accounting-report&period=2026-05', tokA);
+  assert.equal(accounting.status, 200, JSON.stringify(accounting.json));
+  const bankRow = accounting.json.data.rows.find((row: any) => row.subjectCode === '1002');
+  assert.equal(bankRow.openingBalance, 100);
+  assert.equal(bankRow.periodDebit, 50);
+  assert.equal(bankRow.closingBalance, 150);
+  assert.equal(bankRow.simpleOpeningBalance, 40);
+
+  const shop = await GET('/api/analytics/summary?scope=shop-operations&month=2026-05&platform=report', tokA);
+  assert.equal(shop.status, 200, JSON.stringify(shop.json));
+  assert.equal(shop.json.data.shopProfit.rows.length, 1);
+  assert.equal(shop.json.data.operations.rows[0].person, A);
+  assert.equal(shop.json.data.operations.rows[0].realOrders, 10);
+  assert.equal(shop.json.data.operations.rows[0].shouldList, 1);
+  assert.equal(shop.json.data.operations.groups.length, 1);
+  assert.equal(shop.json.data.shopProfit.totals.withdrawAmount, 25);
+  assert.equal(shop.json.data.shopProfit.totals.totalRecharge, 8);
+
+  const warehouse = await GET('/api/analytics/summary?scope=warehouse-report&month=2026-05', tokA);
+  assert.equal(warehouse.status, 200, JSON.stringify(warehouse.json));
+  assert.equal(warehouse.json.data.salary.rows[0].person, A);
+  assert.equal(warehouse.json.data.salary.rows[0].total, 81);
+  assert.equal(warehouse.json.data.analysis.overview.stockQty, 12);
+  assert.equal(warehouse.json.data.analysis.compareResult.matchCount, 1);
+
+  const salary = await GET('/api/analytics/summary?scope=salary-report&month=2026-05', tokA);
+  assert.equal(salary.status, 200, JSON.stringify(salary.json));
+  assert.equal(salary.json.data.totals.netTotal, 900);
+
+  const productWrite = await POST('/api/bizdata/products/batch', {
+    owner: A,
+    upserts: [{
+      key: 'profit-product-1',
+      productCode: 'P-PROFIT-REPORT',
+      productType: '成品',
+      costPrice: 20,
+    }],
+  }, tokA);
+  assert.equal(productWrite.status, 200, JSON.stringify(productWrite.json));
+  const orderWrite = await POST('/api/bizdata/orders/batch', {
+    owner: A,
+    upserts: [{
+      key: 'profit-order-1',
+      id: 'MC-PROFIT-REPORT',
+      customerName: '利润客户',
+      orderStatus: '已完成',
+      orderItems: [{ productCode: 'P-PROFIT-REPORT', quantity: 2, price: 35 }],
+    }],
+  }, tokA);
+  assert.equal(orderWrite.status, 200, JSON.stringify(orderWrite.json));
+  const orderProfit = await GET('/api/analytics/summary?scope=order-profit', tokA);
+  const profitRow = orderProfit.json.data.rows.find((row: any) => row.orderNo === 'MC-PROFIT-REPORT');
+  assert.equal(orderProfit.status, 200, JSON.stringify(orderProfit.json));
+  assert.equal(profitRow.salesAmount, 70);
+  assert.equal(profitRow.costAmount, 40);
+  assert.equal(profitRow.profit, 30);
 });
 
 test('仓库数据分析统计源按负责人设置限制为本人数据', async () => {
@@ -976,6 +1392,7 @@ test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写�
 
   const seeded = await GET('/api/bizdata/products/snapshot', tokA);
   assert.equal(seeded.status, 200);
+  assert.match(seeded.headers.get('cache-control') || '', /no-store/i, '记录快照必须禁止304缓存');
   assert.deepEqual(seeded.json.data.list.map((row: any) => row.key), ['prod-a', 'prod-b']);
 
   const batchBody = {
@@ -1195,6 +1612,7 @@ test('23. 通用记录同步：迁移、事务写入、幂等重试、删除墓�
 
   const migrated = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, tokA);
   assert.equal(migrated.status, 200, JSON.stringify(migrated.json));
+  assert.match(migrated.headers.get('cache-control') || '', /no-store/i, '通用记录快照必须禁止304缓存');
   assert.equal(migrated.json.data.list.length, 2, '旧 JSON 应迁移为两条记录');
   assert.equal(migrated.json.data.list.find((row: any) => row.shopName === '店铺一')?.profit, 100);
   assert.ok(

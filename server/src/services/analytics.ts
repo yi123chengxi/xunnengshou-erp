@@ -1,5 +1,10 @@
 import { store } from '../database/store';
-import { listCustomerPaySummary, listCustomerProfiles } from '../database/customer-store';
+import {
+  listCustomerCreditAdj,
+  listCustomerPaySummary,
+  listCustomerProfiles,
+} from '../database/customer-store';
+import { listBoundPurchasers, listSupplierDirectory } from '../database/cooperation-store';
 import { readBusinessRecordsForLegacyKey } from './business-records';
 import { isGenericRecordKey, readGenericRecordsAsLegacy } from './generic-sync';
 
@@ -19,6 +24,7 @@ export const ANALYTICS_SOURCE_PREFIXES = {
   salesOutbound: 'sales_outbound_',
   purchaserBills: 'purchaser_bills_',
   purchaserSuppliers: 'purchaser_suppliers_',
+  purchaserPushedOrders: 'purchaser_pushed_orders',
   productionOrders: 'pageData_production_production-order_',
   processingOrders: 'pageData_production_processing-order_',
   purchaseRequisitions: 'pageData_production_purchase-requisition_',
@@ -41,13 +47,28 @@ export const ANALYTICS_SOURCE_PREFIXES = {
   deferredProduction: 'sb_deferred_',
   productionLineCapacity: 'production_line_capacity_',
   productionTemplates: 'pageData_production_custom-order-templates_',
+  shopInfo: 'shop_info_',
+  shopProfit: 'shop_profit_',
+  monthEndCheck: 'month_end_check_',
+  monthEndShip: 'month_end_ship_',
+  monthEndReturn: 'month_end_return_',
+  withdrawals: 'withdrawal_record_',
+  rechargeRecords: 'recharge_record_',
+  businessLicenses: 'business_license_',
+  ledgerSubjects: 'general_ledger_subjects_',
+  ledgerEntries: 'general_ledger_entries_',
+  ledgerSummarySources: 'ledger_summary_sources_',
+  ledgerPeriodAmounts: 'ledger_period_amounts_',
+  otherReceivables: 'other_receivables_',
+  otherPayables: 'other_payables_',
+  opsManualProfits: 'ops_stats_manual_profit_',
 } as const;
 
 export type AnalyticsSourceName = keyof typeof ANALYTICS_SOURCE_PREFIXES;
 
 const ALL_SOURCE_NAMES = Object.keys(ANALYTICS_SOURCE_PREFIXES) as AnalyticsSourceName[];
 const OBJECT_SOURCE_NAMES = new Set<AnalyticsSourceName>([
-  'productionLineCapacity', 'productionTemplates',
+  'productionLineCapacity', 'productionTemplates', 'ledgerSummarySources', 'ledgerPeriodAmounts',
 ]);
 const SOURCE_CACHE_TTL_MS = 5_000;
 const sourceCache = new Map<string, { expiresAt: number; value: Record<string, any> }>();
@@ -82,6 +103,11 @@ async function readLegacyRows(key: string): Promise<any[]> {
 }
 
 async function readSource(owner: string, name: AnalyticsSourceName): Promise<any> {
+  if (name === 'purchaserPushedOrders') {
+    // 采购商推送订单是全局数组；读取后由统计函数按 purchaserUsername 做租户过滤。
+    const row = await store.getDataset('purchaser_pushed_orders');
+    return parseRows(row?.dataset_json);
+  }
   if (name === 'purchaserSuppliers') {
     // 采购商供应商表可能仍在同步数据集；保持只读，不触发旧写回。
     const row = await store.getDataset(`${ANALYTICS_SOURCE_PREFIXES[name]}${owner}`);
@@ -89,11 +115,13 @@ async function readSource(owner: string, name: AnalyticsSourceName): Promise<any
   }
   if (OBJECT_SOURCE_NAMES.has(name)) {
     const row = await store.getDataset(`${ANALYTICS_SOURCE_PREFIXES[name]}${owner}`);
-    if (!row?.dataset_json) return name === 'productionLineCapacity' ? {} : null;
+    if (!row?.dataset_json) {
+      return ['productionLineCapacity', 'ledgerSummarySources', 'ledgerPeriodAmounts'].includes(name) ? {} : null;
+    }
     try {
       return JSON.parse(row.dataset_json);
     } catch {
-      return name === 'productionLineCapacity' ? {} : null;
+      return ['productionLineCapacity', 'ledgerSummarySources', 'ledgerPeriodAmounts'].includes(name) ? {} : null;
     }
   }
   return readLegacyRows(`${ANALYTICS_SOURCE_PREFIXES[name]}${owner}`);
@@ -112,19 +140,203 @@ export function normalizeAnalyticsSourceNames(input: unknown): AnalyticsSourceNa
 export async function loadAnalyticsSources(
   owner: string,
   requested: unknown,
+  options: { fresh?: boolean } = {},
 ): Promise<Record<string, any>> {
   const names = normalizeAnalyticsSourceNames(requested);
   const cacheKey = `${owner}|${names.slice().sort().join(',')}`;
   const cached = sourceCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (!options.fresh && cached && cached.expiresAt > Date.now()) return cached.value;
 
   const pairs = await Promise.all(names.map(async name => [name, await readSource(owner, name)] as const));
   const value = Object.fromEntries(pairs);
-  sourceCache.set(cacheKey, { expiresAt: Date.now() + SOURCE_CACHE_TTL_MS, value });
+  if (!options.fresh) {
+    sourceCache.set(cacheKey, { expiresAt: Date.now() + SOURCE_CACHE_TTL_MS, value });
+  }
   return value;
 }
 
 const num = (value: any): number => Number(value) || 0;
+const money = (value: any): number => Math.round((Number(value) || 0) * 100) / 100;
+const textOf = (value: any): string => String(value == null ? '' : value).trim();
+
+function recordsOf(rows: Array<{ rec_key?: string; record_json: string }>): any[] {
+  const out: any[] = [];
+  for (const row of rows) {
+    try {
+      const record = JSON.parse(row.record_json || 'null');
+      if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+      if (!record.id && !record.key && row.rec_key) record.id = row.rec_key;
+      out.push(record);
+    } catch {
+      // 单条坏行不阻断整张统计。
+    }
+  }
+  return out;
+}
+
+interface PartyParts {
+  username?: any;
+  no?: any;
+  name?: any;
+}
+
+interface ServerPartyIndex {
+  identity: (party: PartyParts) => string;
+  uniqueRootForName: (name: any) => string;
+  rootOfUsername: (username: any) => string;
+  currentName: (rootOrName: any) => string;
+  noOf: (rootOrName: any) => string;
+}
+
+/**
+ * 服务端主体索引。账号/编号是硬凭证，名称只在全平台唯一时解析为主体。
+ * 同名两家公司且都没有凭证时返回名称键，绝不按名称 find-first 混账。
+ */
+async function buildServerPartyIndex(): Promise<ServerPartyIndex> {
+  let registered: any[] = [];
+  try {
+    const row = await store.getDataset('registeredUsers');
+    const parsed = row ? JSON.parse(row.dataset_json || '[]') : [];
+    registered = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    registered = [];
+  }
+  const tenantRows = await store.listTenantIdentities().catch(() => []);
+  const profiles = new Map<string, any>();
+  for (const user of registered) {
+    const username = textOf(user?.username);
+    if (username) profiles.set(username, user);
+  }
+  for (const identity of tenantRows || []) {
+    const username = textOf((identity as any)?.username);
+    if (!username || profiles.has(username)) continue;
+    profiles.set(username, {
+      username,
+      companyName: (identity as any).tenantName,
+      companyNo: (identity as any).companyNo,
+      parentAccount: (identity as any).rootUsername !== username ? (identity as any).rootUsername : '',
+      isSubAccount: (identity as any).rootUsername !== username,
+    });
+  }
+
+  const rootCache = new Map<string, string>();
+  const rootOfUsername = (raw: any): string => {
+    const original = textOf(raw);
+    if (!original) return '';
+    const cached = rootCache.get(original);
+    if (cached !== undefined) return cached;
+    if (!profiles.has(original)) {
+      rootCache.set(original, '');
+      return '';
+    }
+    let current = original;
+    const seen = new Set<string>();
+    let guard = 0;
+    while (guard++ < 16 && current && !seen.has(current)) {
+      seen.add(current);
+      const profile = profiles.get(current);
+      if (!profile || profile.isSubAccount !== true || !profile.parentAccount) break;
+      const parent = textOf(profile.parentAccount);
+      if (!profiles.has(parent)) break;
+      current = parent;
+    }
+    rootCache.set(original, current);
+    return current;
+  };
+
+  const rootsByName = new Map<string, Set<string>>();
+  const rootsByNo = new Map<string, Set<string>>();
+  const addRoot = (map: Map<string, Set<string>>, key: any, root: string) => {
+    const value = textOf(key);
+    if (!value || !root) return;
+    if (!map.has(value)) map.set(value, new Set());
+    map.get(value)!.add(root);
+  };
+  profiles.forEach((profile) => {
+    const root = rootOfUsername(profile.username) || textOf(profile.username);
+    if (!root) return;
+    [profile.companyName, profile.companyShortName].forEach(name => addRoot(rootsByName, name, root));
+    addRoot(rootsByNo, profile.companyNo || profile.companyShortName, root);
+  });
+
+  const renameChain = new Map<string, string>();
+  try {
+    const row = await store.getDataset('company_renames');
+    const rows = row ? JSON.parse(row.dataset_json || '[]') : [];
+    (Array.isArray(rows) ? rows : [])
+      .slice()
+      .sort((a, b) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0))
+      .forEach((rename: any) => {
+        const oldName = textOf(rename?.oldName);
+        const newName = textOf(rename?.newName);
+        if (!oldName || !newName || oldName === newName) return;
+        renameChain.forEach((value, key) => {
+          if (value === oldName) renameChain.set(key, newName);
+        });
+        renameChain.set(oldName, newName);
+        const root = rootOfUsername(rename?.username);
+        if (root) {
+          addRoot(rootsByName, oldName, root);
+          addRoot(rootsByName, newName, root);
+        }
+      });
+  } catch {
+    // 改名链缺失时仍按账号/编号和当前唯一名称匹配。
+  }
+
+  const foldName = (raw: any): string => {
+    let value = textOf(raw);
+    let guard = 0;
+    while (value && renameChain.has(value) && guard++ < 16) value = renameChain.get(value) || value;
+    return value;
+  };
+  const uniqueRoot = (roots?: Set<string>): string => roots && roots.size === 1 ? Array.from(roots)[0] : '';
+  const uniqueRootForName = (raw: any): string => {
+    const value = textOf(raw);
+    if (!value) return '';
+    return uniqueRoot(rootsByName.get(value))
+      || uniqueRoot(rootsByName.get(foldName(value)));
+  };
+  const uniqueRootForNo = (raw: any): string => {
+    const value = textOf(raw);
+    return value ? uniqueRoot(rootsByNo.get(value)) : '';
+  };
+  const identity = (party: PartyParts): string => {
+    const byUsername = rootOfUsername(party?.username);
+    if (byUsername) return `u:${byUsername}`;
+    const byNo = uniqueRootForNo(party?.no);
+    if (byNo) return `u:${byNo}`;
+    const name = textOf(party?.name);
+    if (!name) return '';
+    const byName = uniqueRootForName(name);
+    return byName ? `u:${byName}` : `n:${foldName(name) || name}`;
+  };
+  const currentName = (rootOrName: any): string => {
+    const root = rootOfUsername(rootOrName) || uniqueRootForName(rootOrName);
+    const profile = root ? profiles.get(root) : null;
+    return textOf(profile?.companyName) || foldName(rootOrName) || textOf(rootOrName);
+  };
+  const noOf = (rootOrName: any): string => {
+    const root = rootOfUsername(rootOrName) || uniqueRootForName(rootOrName);
+    const profile = root ? profiles.get(root) : null;
+    return textOf(profile?.companyNo || profile?.companyShortName);
+  };
+  return { identity, uniqueRootForName, rootOfUsername, currentName, noOf };
+}
+
+const paymentYuan = (row: any): number => {
+  if (row?.amountCents !== undefined && row?.amountCents !== null) return money(num(row.amountCents) / 100);
+  return money(row?.amount);
+};
+
+const isOccupyingCustomerOrder = (row: any): boolean => {
+  if (!row || textOf(row.auditStatus) === '已取消') return false;
+  const status = textOf(row.orderStatus);
+  if (!status || ['待付款', '已发货', '已完成', '已取消'].includes(status)) return false;
+  return textOf(row.payMethod) === '余额支付'
+    || textOf(row.orderTags).includes('余额支付')
+    || textOf(row.orderTag).includes('余额支付');
+};
 const monthOf = (value: any): string => {
   const text = String(value || '');
   const direct = text.match(/^(\d{4})[-/](\d{2})/);
@@ -156,46 +368,1281 @@ const currentMonth = (): string => recentMonths(1)[0];
 const lastMonth = (): string => recentMonths(2)[0];
 const currentDay = (): string => dayOf(new Date());
 
-export async function supplierPaySummary(owner: string) {
-  const sources = await loadAnalyticsSources(owner, ['purchaserBills', 'supplierPayments', 'purchaserSuppliers']);
-  const names = new Set<string>();
-  (sources.purchaserSuppliers || []).forEach((row: any) => {
-    const name = String(row?.supplierName || row?.name || '').trim();
-    if (name) names.add(name);
+export async function customerCreditSummary(owner: string) {
+  const index = await buildServerPartyIndex();
+  const [profiles, boundRows, adjustmentRows, sources] = await Promise.all([
+    listCustomerProfiles(owner).then(recordsOf),
+    listBoundPurchasers(owner).then(recordsOf),
+    listCustomerCreditAdj(owner).then(recordsOf),
+    loadAnalyticsSources(owner, ['customerBills', 'receipts', 'orders'], { fresh: true }),
+  ]);
+
+  type Party = {
+    identity: string;
+    customerIds: Set<string>;
+    customerUsernames: Set<string>;
+    customerNos: Set<string>;
+    customerNames: Set<string>;
+    profileCredit?: number;
+    boundCredit?: number;
+  };
+  const parties = new Map<string, Party>();
+  const ensureParty = (party: PartyParts & { id?: any }): Party => {
+    const identity = index.identity(party) || `id:${textOf(party.id)}`;
+    if (!parties.has(identity)) {
+      parties.set(identity, {
+        identity,
+        customerIds: new Set(),
+        customerUsernames: new Set(),
+        customerNos: new Set(),
+        customerNames: new Set(),
+      });
+    }
+    const value = parties.get(identity)!;
+    const id = textOf(party.id);
+    const username = textOf(party.username);
+    const no = textOf(party.no);
+    const name = textOf(party.name);
+    if (id) value.customerIds.add(id);
+    if (username) value.customerUsernames.add(username);
+    if (no) value.customerNos.add(no);
+    if (name) value.customerNames.add(name);
+    return value;
+  };
+
+  for (const profile of profiles) {
+    const party = ensureParty({
+      id: profile.id || profile.key,
+      username: profile.purchaserUsername,
+      no: profile.purchaserNo,
+      name: profile.name || profile.customerName,
+    });
+    if (profile.credit !== undefined && profile.credit !== null) {
+      party.profileCredit = num(profile.credit);
+    }
+  }
+  for (const bound of boundRows) {
+    const party = ensureParty({
+      id: bound.id || bound.key,
+      username: bound.purchaserUsername,
+      no: bound.purchaserNo,
+      name: bound.purchaserName,
+    });
+    if (bound.credit !== undefined && bound.credit !== null) {
+      party.boundCredit = num(bound.credit);
+    } else if (bound.customerId) {
+      const linked = profiles.find(profile => textOf(profile.id || profile.key) === textOf(bound.customerId));
+      if (linked && linked.credit !== undefined && linked.credit !== null) {
+        party.profileCredit = num(linked.credit);
+      }
+    }
+  }
+
+  const identityByCustomerId = new Map<string, string>();
+  parties.forEach((party) => {
+    party.customerIds.forEach(id => identityByCustomerId.set(id, party.identity));
   });
-  const bills = sources.purchaserBills || [];
-  const payments = sources.supplierPayments || [];
-  bills.forEach((row: any) => {
-    const name = String(row?.supplier || row?.supplierName || '').trim();
-    if (name) names.add(name);
+  const identityOfCustomerRow = (row: any): string => index.identity({
+    username: row?.customerUsername,
+    no: row?.customerNo,
+    name: row?.customerName,
+  }) || identityByCustomerId.get(textOf(row?.customerId)) || '';
+
+  const purchase = new Map<string, number>();
+  const received = new Map<string, number>();
+  const occupied = new Map<string, number>();
+  const receiptRecords = new Map<string, any[]>();
+  const occupyingOrders = new Map<string, any[]>();
+  const add = (map: Map<string, number>, identity: string, amount: number) => {
+    if (!identity || !parties.has(identity)) return;
+    map.set(identity, money((map.get(identity) || 0) + amount));
+  };
+
+  (sources.customerBills || []).forEach((bill: any) => {
+    if (bill?.voided) return;
+    add(purchase, identityOfCustomerRow(bill), num(bill?.totalAmount));
   });
-  payments.forEach((row: any) => {
-    const name = String(row?.supplierName || row?.supplier || '').trim();
-    if (name) names.add(name);
+  (sources.receipts || []).forEach((receipt: any) => {
+    const identity = identityOfCustomerRow(receipt);
+    if (!identity || !parties.has(identity)) return;
+    add(received, identity, num(receipt?.amount));
+    if (!receiptRecords.has(identity)) receiptRecords.set(identity, []);
+    receiptRecords.get(identity)!.push({
+      key: textOf(receipt?.key || receipt?.id),
+      receiptNo: textOf(receipt?.receiptNo) || '-',
+      date: textOf(receipt?.date || receipt?.createdAt),
+      amount: money(receipt?.amount),
+      account: textOf(receipt?.account) || '-',
+      voucher: textOf(receipt?.voucher),
+      source: '手工登记',
+    });
+  });
+  (sources.orders || []).forEach((order: any) => {
+    if (!isOccupyingCustomerOrder(order)) return;
+    const identity = identityOfCustomerRow(order);
+    if (!identity || !parties.has(identity)) return;
+    add(occupied, identity, num(order?.productAmount));
+    if (!occupyingOrders.has(identity)) occupyingOrders.set(identity, []);
+    occupyingOrders.get(identity)!.push({
+      orderId: textOf(order?.id || order?.key),
+      orderStatus: textOf(order?.orderStatus),
+      amount: money(order?.productAmount),
+      orderSource: textOf(order?.orderSource) || '手工新增',
+      payMethod: textOf(order?.payMethod) || '-',
+      createTime: textOf(order?.createTime),
+    });
   });
 
-  const summary = Array.from(names).map(supplierName => {
-    const purchaseAmount = bills
-      .filter((row: any) => !row?.voided && String(row?.supplier || row?.supplierName || '').trim() === supplierName)
-      .reduce((sum: number, row: any) => sum + num(row?.totalAmount), 0);
-    const paidRows = payments.filter((row: any) => String(row?.supplierName || row?.supplier || '').trim() === supplierName);
-    const paidAmount = paidRows.reduce((sum: number, row: any) => sum + num(row?.amountCents ?? row?.amount) / (row?.amountCents != null ? 100 : 1), 0);
+  const adjustmentFor = (party: Party): number => {
+    let net = 0;
+    adjustmentRows.forEach((row: any) => {
+      const rowId = textOf(row?.customerId);
+      const rowIdentity = index.identity({
+        username: row?.customerUsername,
+        no: row?.customerNo,
+        name: row?.customerName,
+      });
+      if (!(rowId && party.customerIds.has(rowId)) && rowIdentity !== party.identity) return;
+      const amount = num(row?.amount);
+      net += textOf(row?.type) === 'increase' ? amount : -amount;
+    });
+    return money(net);
+  };
+
+  const rows = Array.from(parties.values()).map((party) => {
+    const purchaseAmount = purchase.get(party.identity) || 0;
+    const receivedAmount = received.get(party.identity) || 0;
+    const orderOccupied = occupied.get(party.identity) || 0;
+    const baseCredit = party.boundCredit !== undefined
+      ? party.boundCredit
+      : (party.profileCredit !== undefined ? party.profileCredit : 0);
+    const creditAdjustment = adjustmentFor(party);
+    const effectiveCredit = money(baseCredit + creditAdjustment);
+    const dueAmount = money(purchaseAmount - receivedAmount);
+    const root = party.identity.startsWith('u:') ? party.identity.slice(2) : '';
+    const fallbackName = Array.from(party.customerNames)[0] || '';
     return {
-      supplierName,
+      identity: party.identity,
+      customerId: Array.from(party.customerIds)[0] || '',
+      customerIds: Array.from(party.customerIds),
+      customerUsername: Array.from(party.customerUsernames)[0] || '',
+      customerUsernames: Array.from(party.customerUsernames),
+      customerNo: Array.from(party.customerNos)[0] || '',
+      customerNos: Array.from(party.customerNos),
+      customerName: root ? index.currentName(root) : fallbackName,
+      customerNames: Array.from(party.customerNames),
       purchaseAmount,
-      paidAmount,
-      dueAmount: purchaseAmount - paidAmount,
-      paidCount: paidRows.length,
+      receivedAmount,
+      dueAmount,
+      orderOccupied,
+      baseCredit: money(baseCredit),
+      creditAdjustment,
+      effectiveCredit,
+      remainingCredit: money(effectiveCredit + receivedAmount - purchaseAmount - orderOccupied),
+      receiptRecords: (receiptRecords.get(party.identity) || [])
+        .slice()
+        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))),
+      occupyingOrders: (occupyingOrders.get(party.identity) || [])
+        .slice()
+        .sort((a, b) => String(b.createTime || '').localeCompare(String(a.createTime || ''))),
     };
+  }).sort((a, b) => a.customerName.localeCompare(b.customerName, 'zh-CN'));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    rows,
+    totals: {
+      purchaseAmount: money(rows.reduce((sum, row) => sum + row.purchaseAmount, 0)),
+      receivedAmount: money(rows.reduce((sum, row) => sum + row.receivedAmount, 0)),
+      dueAmount: money(rows.reduce((sum, row) => sum + row.dueAmount, 0)),
+      orderOccupied: money(rows.reduce((sum, row) => sum + row.orderOccupied, 0)),
+    },
+  };
+}
+
+export async function supplierPaySummary(owner: string) {
+  const index = await buildServerPartyIndex();
+  const [directoryRows, sources] = await Promise.all([
+    listSupplierDirectory(owner).then(recordsOf),
+    loadAnalyticsSources(
+      owner,
+      ['purchaserBills', 'supplierPayments', 'purchaserPushedOrders'],
+      { fresh: true },
+    ),
+  ]);
+
+  type Supplier = {
+    identity: string;
+    supplierIds: Set<string>;
+    supplierUsernames: Set<string>;
+    supplierNos: Set<string>;
+    supplierNames: Set<string>;
+    listed: boolean;
+  };
+  const suppliers = new Map<string, Supplier>();
+  const ensureSupplier = (party: PartyParts & { id?: any }, listed = false): Supplier => {
+    const identity = index.identity(party) || `id:${textOf(party.id)}`;
+    if (!suppliers.has(identity)) {
+      suppliers.set(identity, {
+        identity,
+        supplierIds: new Set(),
+        supplierUsernames: new Set(),
+        supplierNos: new Set(),
+        supplierNames: new Set(),
+        listed: false,
+      });
+    }
+    const supplier = suppliers.get(identity)!;
+    const id = textOf(party.id);
+    const username = textOf(party.username);
+    const no = textOf(party.no);
+    const name = textOf(party.name);
+    if (id) supplier.supplierIds.add(id);
+    if (username) supplier.supplierUsernames.add(username);
+    if (no) supplier.supplierNos.add(no);
+    if (name) supplier.supplierNames.add(name);
+    if (listed) supplier.listed = true;
+    return supplier;
+  };
+
+  directoryRows.forEach((row: any) => {
+    ensureSupplier({
+      id: row.id || row.key,
+      username: row.supplierUsername,
+      no: row.supplierNo,
+      name: row.supplierName || row.name,
+    }, ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)));
   });
+  const identityBySupplierId = new Map<string, string>();
+  suppliers.forEach((supplier) => {
+    supplier.supplierIds.forEach(id => identityBySupplierId.set(id, supplier.identity));
+  });
+  const supplierIdentityOf = (row: any): string => index.identity({
+    username: row?.supplierUsername,
+    no: row?.supplierNo,
+    name: row?.supplierName || row?.supplier || row?.supplierCompany,
+  }) || identityBySupplierId.get(textOf(row?.supplierId)) || '';
+
+  const purchase = new Map<string, number>();
+  const paid = new Map<string, { amount: number; count: number }>();
+  const occupied = new Map<string, number>();
+  const paymentRecords = new Map<string, any[]>();
+  const occupyingOrders = new Map<string, any[]>();
+  const addPurchase = (identity: string, amount: number) => {
+    if (!identity || !suppliers.has(identity)) return;
+    purchase.set(identity, money((purchase.get(identity) || 0) + amount));
+  };
+
+  (sources.purchaserBills || []).forEach((bill: any) => {
+    if (bill?.voided) return;
+    const identity = supplierIdentityOf(bill);
+    if (identity) {
+      ensureSupplier({
+        id: bill?.supplierId,
+        username: bill?.supplierUsername,
+        no: bill?.supplierNo,
+        name: bill?.supplier || bill?.supplierName,
+      });
+      addPurchase(identity, num(bill?.totalAmount));
+    }
+  });
+  (sources.supplierPayments || []).forEach((row: any) => {
+    const supplier = ensureSupplier({
+      id: row?.supplierId,
+      username: row?.supplierUsername,
+      no: row?.supplierNo,
+      name: row?.supplierName || row?.supplier,
+    });
+    const value = paid.get(supplier.identity) || { amount: 0, count: 0 };
+    value.amount = money(value.amount + paymentYuan(row));
+    value.count += 1;
+    paid.set(supplier.identity, value);
+    if (!paymentRecords.has(supplier.identity)) paymentRecords.set(supplier.identity, []);
+    paymentRecords.get(supplier.identity)!.push({
+      key: textOf(row?.key || row?.id),
+      supplierName: textOf(row?.supplierName || row?.supplier),
+      amount: paymentYuan(row),
+      bankAccount: textOf(row?.bankAccount),
+      bankAccountKey: textOf(row?.bankAccountKey),
+      bankName: textOf(row?.bankName),
+      bankAccountNo: textOf(row?.bankAccountNo),
+      screenshot: textOf(row?.screenshot),
+      payDate: textOf(row?.payDate || row?.createdAt),
+      operator: textOf(row?.operator),
+      createdAt: textOf(row?.createdAt),
+    });
+  });
+
+  (sources.purchaserPushedOrders || []).forEach((row: any) => {
+    if (textOf(row?.status) !== '已推送') return;
+    const purchaserRoot = index.rootOfUsername(row?.purchaserUsername || row?.purchaserOwner);
+    if (!purchaserRoot || purchaserRoot !== owner) return;
+    const supplier = ensureSupplier({
+      id: row?.supplierId,
+      username: row?.supplierUsername,
+      no: row?.supplierNo,
+      name: row?.supplierCompany || row?.supplierName,
+    });
+    const amount = money(row?.totalAmount ?? row?.productAmount);
+    occupied.set(supplier.identity, money((occupied.get(supplier.identity) || 0) + amount));
+    if (!occupyingOrders.has(supplier.identity)) occupyingOrders.set(supplier.identity, []);
+    let items = row?.items;
+    if (typeof items === 'string') {
+      try { items = JSON.parse(items); } catch { items = []; }
+    }
+    const detail = {
+      key: textOf(row?.key || row?.id),
+      id: textOf(row?.id || row?.key),
+      items: Array.isArray(items) ? items : [],
+      totalAmount: amount,
+      pushTime: textOf(row?.pushTime || row?.createdAt || row?.createTime),
+    };
+    const existing = occupyingOrders.get(supplier.identity)!;
+    if (!existing.some(item => item.key && item.key === detail.key)) existing.push(detail);
+  });
+
+  const supplierCredit = async (supplier: Supplier): Promise<{
+    baseCredit: number;
+    creditAdjustment: number;
+    effectiveCredit: number;
+    creditSource: string;
+  }> => {
+    const usernameRoot = Array.from(supplier.supplierUsernames)
+      .map(username => index.rootOfUsername(username))
+      .find(Boolean) || '';
+    const resolvedIdentity = usernameRoot
+      ? `u:${usernameRoot}`
+      : index.identity({
+        no: Array.from(supplier.supplierNos)[0],
+        name: Array.from(supplier.supplierNames)[0],
+      });
+    const supplierRoot = usernameRoot || (resolvedIdentity.startsWith('u:') ? resolvedIdentity.slice(2) : '');
+    if (!supplierRoot || supplierRoot === owner) {
+      return { baseCredit: 0, creditAdjustment: 0, effectiveCredit: 0, creditSource: 'unresolved' };
+    }
+    const buyerIdentity = index.identity({ username: owner, name: index.currentName(owner) });
+    const [supplierProfiles, supplierBoundRows, supplierAdjustments] = await Promise.all([
+      listCustomerProfiles(supplierRoot).then(recordsOf),
+      listBoundPurchasers(supplierRoot).then(recordsOf),
+      listCustomerCreditAdj(supplierRoot).then(recordsOf),
+    ]);
+    const bound = supplierBoundRows.find(row => index.identity({
+      username: row?.purchaserUsername,
+      no: row?.purchaserNo,
+      name: row?.purchaserName,
+    }) === buyerIdentity);
+    const profile = supplierProfiles.find(row => index.identity({
+      username: row?.purchaserUsername,
+      no: row?.purchaserNo,
+      name: row?.name || row?.customerName,
+    }) === buyerIdentity)
+      || (bound?.customerId
+        ? supplierProfiles.find(row => textOf(row?.id || row?.key) === textOf(bound.customerId))
+        : null);
+    if (!bound && !profile) {
+      return { baseCredit: 0, creditAdjustment: 0, effectiveCredit: 0, creditSource: 'unlinked' };
+    }
+    const ids = new Set<string>([
+      textOf(bound?.id),
+      textOf(bound?.key),
+      textOf(profile?.id),
+      textOf(profile?.key),
+    ].filter(Boolean));
+    let baseCredit = 0;
+    let creditSource = 'customer';
+    if (bound && bound.credit !== undefined && bound.credit !== null) {
+      baseCredit = num(bound.credit);
+      creditSource = 'bound';
+    } else if (profile && profile.credit !== undefined && profile.credit !== null) {
+      baseCredit = num(profile.credit);
+      creditSource = 'customer';
+    }
+    const creditAdjustment = money(supplierAdjustments.reduce((sum: number, row: any) => {
+      const rowId = textOf(row?.customerId);
+      const rowIdentity = index.identity({
+        username: row?.customerUsername,
+        no: row?.customerNo,
+        name: row?.customerName,
+      });
+      if (!(rowId && ids.has(rowId)) && rowIdentity !== buyerIdentity) return sum;
+      return sum + (textOf(row?.type) === 'increase' ? num(row?.amount) : -num(row?.amount));
+    }, 0));
+    return {
+      baseCredit: money(baseCredit),
+      creditAdjustment,
+      effectiveCredit: money(baseCredit + creditAdjustment),
+      creditSource,
+    };
+  };
+
+  const creditEntries = await Promise.all(
+    Array.from(suppliers.values()).map(async supplier => [supplier.identity, await supplierCredit(supplier)] as const),
+  );
+  const creditMap = new Map(creditEntries);
+  const summary = Array.from(suppliers.values()).map((supplier) => {
+    const purchaseAmount = purchase.get(supplier.identity) || 0;
+    const paidInfo = paid.get(supplier.identity) || { amount: 0, count: 0 };
+    const dueAmount = money(purchaseAmount - paidInfo.amount);
+    const orderOccupied = occupied.get(supplier.identity) || 0;
+    const credit = creditMap.get(supplier.identity)!;
+    const root = supplier.identity.startsWith('u:') ? supplier.identity.slice(2) : '';
+    const fallbackName = Array.from(supplier.supplierNames)[0] || '';
+    return {
+      identity: supplier.identity,
+      supplierId: Array.from(supplier.supplierIds)[0] || '',
+      supplierIds: Array.from(supplier.supplierIds),
+      supplierUsername: Array.from(supplier.supplierUsernames).map(username => index.rootOfUsername(username) || username)[0] || '',
+      supplierUsernames: Array.from(supplier.supplierUsernames),
+      supplierNo: Array.from(supplier.supplierNos)[0] || (root ? index.noOf(root) : ''),
+      supplierNos: Array.from(supplier.supplierNos),
+      supplierName: root ? index.currentName(root) : fallbackName,
+      supplierNames: Array.from(supplier.supplierNames),
+      listed: supplier.listed,
+      purchaseAmount,
+      paidAmount: paidInfo.amount,
+      dueAmount,
+      paidCount: paidInfo.count,
+      orderOccupied,
+      baseCredit: credit.baseCredit,
+      creditAdjustment: credit.creditAdjustment,
+      effectiveCredit: credit.effectiveCredit,
+      creditSource: credit.creditSource,
+      remainingCredit: money(credit.effectiveCredit - dueAmount - orderOccupied),
+      paymentRecords: (paymentRecords.get(supplier.identity) || [])
+        .slice()
+        .sort((a, b) => String(b.payDate || b.createdAt || '').localeCompare(String(a.payDate || a.createdAt || ''))),
+      occupyingOrders: (occupyingOrders.get(supplier.identity) || [])
+        .slice()
+        .sort((a, b) => String(b.pushTime || '').localeCompare(String(a.pushTime || ''))),
+    };
+  }).sort((a, b) => a.supplierName.localeCompare(b.supplierName, 'zh-CN'));
+  const listedRows = summary.filter(row => row.listed);
   return {
     generatedAt: new Date().toISOString(),
     summary,
-    totals: summary.reduce((acc, row) => ({
-      purchaseAmount: acc.purchaseAmount + row.purchaseAmount,
-      paidAmount: acc.paidAmount + row.paidAmount,
-      dueAmount: acc.dueAmount + row.dueAmount,
-    }), { purchaseAmount: 0, paidAmount: 0, dueAmount: 0 }),
+    totals: listedRows.reduce((acc, row) => ({
+      purchaseAmount: money(acc.purchaseAmount + row.purchaseAmount),
+      paidAmount: money(acc.paidAmount + row.paidAmount),
+      dueAmount: money(acc.dueAmount + row.dueAmount),
+      orderOccupied: money(acc.orderOccupied + row.orderOccupied),
+      remainingCredit: money(acc.remainingCredit + row.remainingCredit),
+    }), { purchaseAmount: 0, paidAmount: 0, dueAmount: 0, orderOccupied: 0, remainingCredit: 0 }),
+  };
+}
+
+const previousMonthOf = (month: string): string => {
+  const [year, value] = month.split('-').map(Number);
+  if (!year || !value) return '';
+  const date = new Date(year, value - 2, 1);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const localMonthOf = (value: any): string => {
+  const direct = String(value || '').replace(/\//g, '-').match(/^(\d{4})-(\d{2})/);
+  return direct ? `${direct[1]}-${direct[2]}` : monthOf(value);
+};
+
+export async function accountingReport(owner: string, period: string) {
+  const selectedPeriod = /^\d{4}-\d{2}$/.test(period) ? period : currentMonth();
+  const sources = await loadAnalyticsSources(owner, [
+    'ledgerSubjects', 'ledgerEntries', 'ledgerSummarySources', 'ledgerPeriodAmounts',
+    'bankAccounts', 'products', 'otherReceivables', 'otherPayables', 'monthEndCheck',
+    'dailyBookkeeping', 'salaries', 'purchaserBills', 'supplierPayments',
+  ], { fresh: true });
+  const subjects: any[] = Array.isArray(sources.ledgerSubjects) ? sources.ledgerSubjects : [];
+  const entries: any[] = Array.isArray(sources.ledgerEntries) ? sources.ledgerEntries : [];
+
+  const directions = new Map<string, string>();
+  subjects.forEach(subject => directions.set(textOf(subject.code), textOf(subject.direction) || 'debit'));
+  const periodBuckets = new Map<string, { debit: number; credit: number }>();
+  entries.forEach(entry => {
+    const entryPeriod = String(entry?.date || '').slice(0, 7);
+    const subjectCode = textOf(entry?.subjectCode);
+    if (!entryPeriod || !subjectCode) return;
+    const value = periodBuckets.get(subjectCode) || { debit: 0, credit: 0 };
+    if (entryPeriod <= selectedPeriod) value.debit += num(entry?.debitAmount);
+    if (entryPeriod <= selectedPeriod) value.credit += num(entry?.creditAmount);
+    if (entryPeriod < selectedPeriod) {
+      // 期初只统计严格早于当前期间的借贷累计。
+    }
+    periodBuckets.set(subjectCode, value);
+  });
+  const openingBuckets = new Map<string, { debit: number; credit: number }>();
+  entries.forEach(entry => {
+    const entryPeriod = String(entry?.date || '').slice(0, 7);
+    const subjectCode = textOf(entry?.subjectCode);
+    if (!entryPeriod || entryPeriod >= selectedPeriod || !subjectCode) return;
+    const value = openingBuckets.get(subjectCode) || { debit: 0, credit: 0 };
+    value.debit += num(entry?.debitAmount);
+    value.credit += num(entry?.creditAmount);
+    openingBuckets.set(subjectCode, value);
+  });
+  const currentBuckets = new Map<string, { debit: number; credit: number }>();
+  entries.forEach(entry => {
+    const entryPeriod = String(entry?.date || '').slice(0, 7);
+    const subjectCode = textOf(entry?.subjectCode);
+    if (entryPeriod !== selectedPeriod || !subjectCode) return;
+    const value = currentBuckets.get(subjectCode) || { debit: 0, credit: 0 };
+    value.debit += num(entry?.debitAmount);
+    value.credit += num(entry?.creditAmount);
+    currentBuckets.set(subjectCode, value);
+  });
+
+  const snapshotMap = sources.ledgerPeriodAmounts && typeof sources.ledgerPeriodAmounts === 'object'
+    ? sources.ledgerPeriodAmounts as Record<string, Record<string, number>>
+    : {};
+  const priorSnapshots = snapshotMap[previousMonthOf(selectedPeriod)] || {};
+  const balanceRows = subjects.map((subject) => {
+    const code = textOf(subject.code);
+    const direction = directions.get(code) || 'debit';
+    const opening = openingBuckets.get(code) || { debit: 0, credit: 0 };
+    const current = currentBuckets.get(code) || { debit: 0, credit: 0 };
+    const openingBalance = direction === 'debit'
+      ? opening.debit - opening.credit
+      : opening.credit - opening.debit;
+    const closingBalance = direction === 'debit'
+      ? openingBalance + current.debit - current.credit
+      : openingBalance + current.credit - current.debit;
+    return {
+      subjectCode: code,
+      subjectName: textOf(subject.name),
+      category: textOf(subject.category),
+      direction,
+      openingBalance: money(openingBalance),
+      periodDebit: money(current.debit),
+      periodCredit: money(current.credit),
+      closingBalance: money(closingBalance),
+      simpleOpeningBalance: money(num(priorSnapshots[code])),
+    };
+  }).sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+
+  const categoryTotals: Record<string, number> = {};
+  balanceRows.forEach(row => {
+    categoryTotals[row.category] = money((categoryTotals[row.category] || 0) + row.closingBalance);
+  });
+
+  const customerSummary = await listCustomerPaySummary(owner);
+  const ar = customerSummary.reduce((sum, row) => {
+    try {
+      const item = JSON.parse(row.record_json);
+      return sum + (num(item.purchaseTotal) - num(item.receivedTotal)) / 100;
+    } catch {
+      return sum;
+    }
+  }, 0);
+  const purchases = sources.purchaserBills || [];
+  const payments = sources.supplierPayments || [];
+  const ap = purchases.filter((row: any) => !row?.voided)
+    .reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)
+    - payments.reduce((sum: number, row: any) => sum + paymentYuan(row), 0);
+  const stockValue = (type: string) => (sources.products || [])
+    .filter((product: any) => product.productType === type)
+    .reduce((sum: number, product: any) => sum + num(product.actualStock) * num(product.costPrice), 0);
+  const sourceValues = {
+    bank: money((sources.bankAccounts || []).reduce((sum: number, bank: any) => sum + num(bank.balance), 0)),
+    inventory: money(stockValue('成品')),
+    raw: money(stockValue('原材料')),
+    semi: money(stockValue('半成品')),
+    receivable: money((sources.otherReceivables || []).reduce(
+      (sum: number, row: any) => sum + num(row.amount) - num(row.receivedAmount), 0,
+    )),
+    payable: money((sources.otherPayables || []).reduce(
+      (sum: number, row: any) => sum + num(row.amount) - num(row.paidAmount), 0,
+    )),
+    platform: money((sources.monthEndCheck || [])
+      .filter((row: any) => row.calcMonth === selectedPeriod)
+      .reduce((sum: number, row: any) => sum
+        + num(row.currentBalance) + num(row.pendingAmount) + num(row.adFunds) + num(row.deposit), 0)),
+    ar: money(ar),
+    ap: money(ap),
+    salary: money((sources.salaries || [])
+      .filter((row: any) => row.month === selectedPeriod)
+      .reduce((sum: number, row: any) => sum + num(row.netPay), 0)),
+  };
+  const sourceConfig = sources.ledgerSummarySources && typeof sources.ledgerSummarySources === 'object'
+    ? sources.ledgerSummarySources as Record<string, any>
+    : {};
+  const dailyMainOf = (category: any) => {
+    const value = textOf(category);
+    const index = value.indexOf('-');
+    return index > 0 ? value.slice(0, index) : value;
+  };
+  const dailyRows = sources.dailyBookkeeping || [];
+  const summarySourceAmounts: Record<string, number> = {};
+  balanceRows.forEach(row => {
+    const config = sourceConfig[row.subjectCode];
+    const source = textOf(config?.source);
+    if (!source) {
+      summarySourceAmounts[row.subjectCode] = 0;
+    } else if (source === 'manual') {
+      summarySourceAmounts[row.subjectCode] = money(config?.manualMonths?.[selectedPeriod]);
+    } else if (source === 'daily') {
+      const type = row.category === 'revenue' ? '收入' : row.category === 'expense' ? '支出' : '';
+      summarySourceAmounts[row.subjectCode] = money(dailyRows
+        .filter((daily: any) => !daily.isVoided
+          && daily.bookType === type
+          && String(daily.bookDate || '').slice(0, 7) === selectedPeriod
+          && dailyMainOf(daily.category) === row.subjectName)
+        .reduce((sum: number, daily: any) => sum + num(daily.amount), 0));
+    } else {
+      summarySourceAmounts[row.subjectCode] = money((sourceValues as any)[source]);
+    }
+  });
+  return {
+    generatedAt: new Date().toISOString(),
+    period: selectedPeriod,
+    rows: balanceRows,
+    sourceValues,
+    summarySourceAmounts,
+    categoryTotals,
+    netProfit: money((categoryTotals.revenue || 0) - (categoryTotals.expense || 0)),
+    totals: {
+      openingBalance: money(balanceRows.reduce((sum, row) => sum + row.openingBalance, 0)),
+      simpleOpeningBalance: money(balanceRows.reduce((sum, row) => sum + row.simpleOpeningBalance, 0)),
+      periodDebit: money(balanceRows.reduce((sum, row) => sum + row.periodDebit, 0)),
+      periodCredit: money(balanceRows.reduce((sum, row) => sum + row.periodCredit, 0)),
+      closingBalance: money(balanceRows.reduce((sum, row) => sum + row.closingBalance, 0)),
+      summarySourceAmount: money(balanceRows.reduce((sum, row) => sum + (summarySourceAmounts[row.subjectCode] || 0), 0)),
+    },
+  };
+}
+
+function serverListingStats(
+  shops: Array<{ shopName: string; brand?: string }>,
+  progress: any[],
+  photos: any[],
+  nonExclusiveBrands: Set<string>,
+) {
+  const styleCodes = Array.from(new Set(photos.map(photo => textOf(photo?.styleCode)).filter(Boolean)));
+  let shouldList = 0;
+  let listedCount = 0;
+  shops.forEach(shop => {
+    const shopBrand = textOf(shop.brand);
+    styleCodes.forEach(styleCode => {
+      const record = progress.find(item => textOf(item?.styleCode) === styleCode);
+      const recordBrand = textOf(record?.brand);
+      const matches = recordBrand === shopBrand || (!recordBrand && nonExclusiveBrands.has(shopBrand));
+      if (!matches) return;
+      shouldList += 1;
+      const photo = photos.find(item => textOf(item?.styleCode) === styleCode);
+      if (photo && Array.isArray(photo.listingShops) && photo.listingShops.includes(shop.shopName)) {
+        listedCount += 1;
+      }
+    });
+  });
+  return {
+    shouldList,
+    listedCount,
+    notListed: shouldList - listedCount,
+    listingRate: shouldList > 0 ? (listedCount / shouldList) * 100 : 0,
+  };
+}
+
+export async function shopOperationsReport(owner: string, month: string, platform = 'dev') {
+  const selectedMonth = /^\d{4}-\d{2}$/.test(month) ? month : currentMonth();
+  const previousMonth = previousMonthOf(selectedMonth);
+  const sources = await loadAnalyticsSources(owner, [
+    'shopInfo', 'shopProfit', 'monthEndCheck', 'monthEndShip', 'monthEndReturn',
+    'withdrawals', 'rechargeRecords', 'businessLicenses', 'newstyleProgress', 'newstylePhotos',
+    'opsManualProfits',
+  ], { fresh: true });
+  const [registeredRows, accountRows, authBrands, ownBrands, groupRows] = await Promise.all([
+    readLegacyRows('registeredUsers'),
+    readLegacyRows(`accounts_${owner}`),
+    readLegacyRows(`brandauth_auth_brandledger_${owner}`),
+    readLegacyRows(`brandauth_own_${owner}`),
+    readLegacyRows(platform === 'dev' ? 'dev_ops_groups' : `${platform}_analytics_${owner}_ops_groups`),
+  ]);
+  const allUsers = [...accountRows, ...registeredRows]
+    .filter((row: any) => row && row.username)
+    .filter((row: any, index, list) => list.findIndex((item: any) => textOf(item.username) === textOf(row.username)) === index);
+  const aliasesOf = (user: any): string[] => Array.from(new Set([
+    user?.username, user?.displayName, user?.contactPerson, user?.person, user?.name, user?.companyName,
+  ].map(textOf).filter(Boolean)));
+  const personUsername = (value: any): string => {
+    const wanted = textOf(value);
+    if (!wanted) return '';
+    return textOf(allUsers.find(user => aliasesOf(user).includes(wanted))?.username) || wanted;
+  };
+  const personDisplayName = (value: any): string => {
+    const wanted = textOf(value);
+    if (!wanted) return '';
+    const user = allUsers.find(item => textOf(item.username) === wanted || aliasesOf(item).includes(wanted));
+    return textOf(user?.displayName || user?.contactPerson || user?.person || user?.name || user?.companyName || user?.username || wanted);
+  };
+
+  const shops = (sources.shopInfo || []).map((shop: any) => ({
+    ...shop,
+    person: personUsername(shop.person),
+  }));
+  const profitRecords = sources.shopProfit || [];
+  const checkRecords = sources.monthEndCheck || [];
+  const shipRecords = sources.monthEndShip || [];
+  const returnRecords = sources.monthEndReturn || [];
+  const withdrawalRecords = sources.withdrawals || [];
+  const rechargeRecords = sources.rechargeRecords || [];
+  const licenses = sources.businessLicenses || [];
+  const nonExclusiveBrands = new Set<string>();
+  [...authBrands, ...ownBrands].forEach((brand: any) => {
+    if (textOf(brand?.brandName) && textOf(brand?.isExclusive) !== '是') {
+      nonExclusiveBrands.add(textOf(brand.brandName));
+    }
+  });
+
+  const shopProfitRows = shops.map((shop: any) => {
+    const record = profitRecords.find((row: any) => row.shopId === shop.key && row.calcMonth === selectedMonth);
+    const base: any = record ? { ...record } : {
+      key: `server-profit-${shop.key}-${selectedMonth}`,
+      shopId: shop.key,
+      shopName: shop.shopName,
+      calcMonth: selectedMonth,
+      currentBalance: 0,
+      pendingAmount: 0,
+      adFunds: 0,
+      deposit: 0,
+      withdrawAmount: 0,
+      shippingCost: 0,
+      realAmount: 0,
+      refundAmount: 0,
+      refundAmountByConfirm: 0,
+      returnFee: 0,
+      adRecharges: [],
+      prevBalance: 0,
+      prevPending: 0,
+      prevDeposit: 0,
+      prevAdFunds: 0,
+      manualAdjustment: 0,
+      status: 0,
+      inputBy: '',
+    };
+    const previous = profitRecords.find((row: any) => row.shopId === shop.key && row.calcMonth === previousMonth)
+      || checkRecords.find((row: any) => row.shopId === shop.key && row.calcMonth === previousMonth);
+    if (previous) {
+      base.prevBalance = num(previous.currentBalance);
+      base.prevPending = num(previous.pendingAmount);
+      base.prevDeposit = num(previous.deposit);
+      base.prevAdFunds = num(previous.adFunds);
+    }
+    const check = checkRecords.find((row: any) => row.shopId === shop.key && row.calcMonth === selectedMonth);
+    if (check) {
+      base.currentBalance = num(check.currentBalance);
+      base.pendingAmount = num(check.pendingAmount);
+      base.adFunds = num(check.adFunds);
+      base.deposit = num(check.deposit);
+    }
+    const ship = shipRecords.find((row: any) => row.shopId === shop.key && row.calcMonth === selectedMonth)
+      || shipRecords.find((row: any) => row.shopName === shop.shopName && row.calcMonth === selectedMonth);
+    if (ship) {
+      base.shippingCost = money(num(ship.realCost) + num(ship.freightCost));
+      base.realAmount = money(ship.realAmount);
+      base.refundAmount = money(ship.returnCost);
+    }
+    const matchingReturns = returnRecords.filter((row: any) =>
+      (row.shopId === shop.key || row.shopName === shop.shopName) && row.calcMonth === selectedMonth);
+    base.refundAmountByConfirm = money(matchingReturns.reduce(
+      (sum: number, row: any) => sum + num(row.actualReceiptAmount), 0,
+    ));
+    base.returnFee = money(returnRecords
+      .filter((row: any) => (row.shopId === shop.key || row.shopName === shop.shopName)
+        && (row.payMonth || row.calcMonth) === selectedMonth)
+      .reduce((sum: number, row: any) => sum + num(row.returnFee), 0));
+    base.withdrawAmount = money(withdrawalRecords
+      .filter((row: any) => row.shopId === shop.key && row.confirmed
+        && localMonthOf(row.withdrawalDate || row.createdAt) === selectedMonth)
+      .reduce((sum: number, row: any) => sum + num(row.amount), 0));
+    const externalRecharge = money(rechargeRecords
+      .filter((row: any) => row.status === 'paid' && row.paidAt
+        && (row.shopId === shop.key || row.shopName === shop.shopName)
+        && localMonthOf(row.paidAt) === selectedMonth)
+      .reduce((sum: number, row: any) => sum + num(row.amount), 0));
+    const rechargeTotal = externalRecharge > 0
+      ? externalRecharge
+      : money((Array.isArray(base.adRecharges) ? base.adRecharges : [])
+        .reduce((sum: number, row: any) => sum + num(row.amount), 0));
+    const license = licenses.find((row: any) => textOf(row.companyName) === textOf(shop.companyName));
+    base.taxPayable = typeof license?.vatRate === 'number'
+      ? money((num(base.realAmount) - num(base.refundAmountByConfirm)) * license.vatRate / 100)
+      : 0;
+    const currentNet = num(base.currentBalance) + num(base.pendingAmount) + num(base.adFunds)
+      + num(base.withdrawAmount) + num(base.deposit);
+    const previousNet = num(base.prevBalance) + num(base.prevPending)
+      + num(base.prevDeposit) + num(base.prevAdFunds);
+    base.totalRecharge = rechargeTotal;
+    base.profit = money(currentNet - previousNet - num(base.shippingCost) + num(base.refundAmount)
+      - num(base.returnFee) - num(base.taxPayable) - rechargeTotal + num(base.manualAdjustment));
+    base.inventoryDiff = money(currentNet - previousNet - num(base.realAmount)
+      + num(base.refundAmountByConfirm) - rechargeTotal + num(base.manualAdjustment));
+    base.key = record?.key || base.key;
+    base.shopId = shop.key;
+    base.shopName = shop.shopName;
+    base.calcMonth = selectedMonth;
+    base.platform = textOf(shop.platform);
+    base.person = personUsername(shop.person);
+    base.personName = personDisplayName(shop.person);
+    return base;
+  });
+
+  const manualRows = sources.opsManualProfits || [];
+  const manualProfits = new Map<string, number>();
+  manualRows.filter((row: any) => row.month === selectedMonth).forEach((row: any) => {
+    manualProfits.set(personUsername(row.person), num(row.profit));
+  });
+  const people = Array.from(new Set(shops.map((shop: any) => textOf(shop.person)).filter(Boolean)));
+  const operationsRows = people.map((person) => {
+    const personShops = shops.filter((shop: any) => shop.person === person);
+    const monthShipRows = shipRecords.filter((row: any) => row.calcMonth === selectedMonth)
+      .filter((row: any) => {
+        const shopPerson = shops.find((shop: any) => shop.key === row.shopId || shop.shopName === row.shopName)?.person;
+        return personUsername(row.chargePerson || shopPerson) === person;
+      });
+    const listing = serverListingStats(
+      personShops.map((shop: any) => ({ shopName: shop.shopName, brand: shop.brand })),
+      sources.newstyleProgress || [],
+      sources.newstylePhotos || [],
+      nonExclusiveBrands,
+    );
+    const personShopProfits = shopProfitRows.filter((row: any) => row.person === person);
+    const tableProfit = money(personShopProfits.reduce((sum: number, row: any) => sum + num(row.profit), 0));
+    return {
+      key: person,
+      person,
+      personName: personDisplayName(person),
+      shopCount: personShops.length,
+      shouldList: listing.shouldList,
+      notListed: listing.notListed,
+      listingRate: listing.listingRate,
+      realOrders: monthShipRows.reduce((sum: number, row: any) => sum + num(row.realOrders), 0),
+      realQty: monthShipRows.reduce((sum: number, row: any) => sum + num(row.realQty), 0),
+      returnOrders: monthShipRows.reduce((sum: number, row: any) => sum + num(row.returnOrders), 0),
+      returnQty: monthShipRows.reduce((sum: number, row: any) => sum + num(row.returnQty), 0),
+      returnRate: 0,
+      realAmount: money(monthShipRows.reduce((sum: number, row: any) => sum + num(row.realAmount), 0)),
+      profit: tableProfit,
+      tableProfit,
+      manualProfit: money(manualProfits.get(String(person)) || 0),
+      shops: personShopProfits.map((row: any) => ({
+        key: row.shopId,
+        shopName: row.shopName,
+        platform: row.platform,
+        profit: row.profit,
+        realOrders: monthShipRows.find((ship: any) => ship.shopId === row.shopId || ship.shopName === row.shopName)?.realOrders || 0,
+        returnOrders: monthShipRows.find((ship: any) => ship.shopId === row.shopId || ship.shopName === row.shopName)?.returnOrders || 0,
+      })),
+    };
+  }).map((row) => ({
+    ...row,
+    returnRate: row.realOrders > 0 ? row.returnOrders / row.realOrders * 100 : 0,
+    shops: row.shops.map((shop: any) => ({
+      ...shop,
+      returnRate: shop.realOrders > 0 ? shop.returnOrders / shop.realOrders * 100 : 0,
+    })),
+  }));
+  const operationsSummary = operationsRows.reduce((summary, row) => ({
+    shopCount: summary.shopCount + row.shopCount,
+    realOrders: summary.realOrders + row.realOrders,
+    realQty: summary.realQty + row.realQty,
+    returnOrders: summary.returnOrders + row.returnOrders,
+    returnQty: summary.returnQty + row.returnQty,
+    realAmount: money(summary.realAmount + row.realAmount),
+    profit: money(summary.profit + row.profit),
+  }), { shopCount: 0, realOrders: 0, realQty: 0, returnOrders: 0, returnQty: 0, realAmount: 0, profit: 0 });
+  const operationsSummaryWithRate = {
+    ...operationsSummary,
+    returnRate: operationsSummary.realOrders > 0
+      ? operationsSummary.returnOrders / operationsSummary.realOrders * 100
+      : 0,
+  };
+  const groups = (Array.isArray(groupRows) ? groupRows : []).map((group: any) => {
+    const memberNames = Array.from(new Set([group.leader, ...(Array.isArray(group.members) ? group.members : [])]
+      .map(personUsername).filter(Boolean)));
+    const members = memberNames.map(person => {
+      const row = operationsRows.find(item => item.person === person);
+      return {
+        staffName: personDisplayName(person),
+        isLeader: person === personUsername(group.leader),
+        groupName: textOf(group.name),
+        shopCount: row?.shopCount || 0,
+        shouldList: row?.shouldList || 0,
+        notListed: row?.notListed || 0,
+        listingRate: row?.listingRate || 0,
+        realOrders: row?.realOrders || 0,
+        realQty: row?.realQty || 0,
+        returnOrders: row?.returnOrders || 0,
+        returnQty: row?.returnQty || 0,
+        returnRate: row?.returnRate || 0,
+        realAmount: row?.realAmount || 0,
+        opsProfit: row?.tableProfit || 0,
+      };
+    });
+    const total = (key: keyof typeof members[number]) => members.reduce(
+      (sum: number, member: any) => sum + num(member[key]), 0,
+    );
+    const realOrders = total('realOrders');
+    return {
+      leaderId: textOf(group.id),
+      leaderName: personDisplayName(group.leader),
+      roleName: textOf(group.name),
+      memberCount: members.length,
+      shopCount: total('shopCount'),
+      shouldList: total('shouldList'),
+      notListed: total('notListed'),
+      listingRate: total('shouldList') > 0
+        ? (total('shouldList') - total('notListed')) / total('shouldList') * 100
+        : 0,
+      realOrders,
+      realQty: total('realQty'),
+      returnOrders: total('returnOrders'),
+      returnQty: total('returnQty'),
+      returnRate: realOrders > 0 ? total('returnOrders') / realOrders * 100 : 0,
+      realAmount: money(total('realAmount')),
+      opsProfit: money(total('opsProfit')),
+      members,
+    };
+  });
+  const shopProfitTotals = shopProfitRows.reduce((totals: any, row: any) => ({
+    currentBalance: money(totals.currentBalance + num(row.currentBalance)),
+    pendingAmount: money(totals.pendingAmount + num(row.pendingAmount)),
+    adFunds: money(totals.adFunds + num(row.adFunds)),
+    deposit: money(totals.deposit + num(row.deposit)),
+    withdrawAmount: money(totals.withdrawAmount + num(row.withdrawAmount)),
+    shippingCost: money(totals.shippingCost + num(row.shippingCost)),
+    realAmount: money(totals.realAmount + num(row.realAmount)),
+    refundAmount: money(totals.refundAmount + num(row.refundAmount)),
+    refundAmountByConfirm: money(totals.refundAmountByConfirm + num(row.refundAmountByConfirm)),
+    returnFee: money(totals.returnFee + num(row.returnFee)),
+    taxPayable: money(totals.taxPayable + num(row.taxPayable)),
+    totalRecharge: money(totals.totalRecharge + num(row.totalRecharge)),
+    manualAdjustment: money(totals.manualAdjustment + num(row.manualAdjustment)),
+    profit: money(totals.profit + num(row.profit)),
+    inventoryDiff: money(totals.inventoryDiff + num(row.inventoryDiff)),
+  }), {
+    currentBalance: 0, pendingAmount: 0, adFunds: 0, deposit: 0, withdrawAmount: 0,
+    shippingCost: 0, realAmount: 0, refundAmount: 0, refundAmountByConfirm: 0,
+    returnFee: 0, taxPayable: 0, totalRecharge: 0, manualAdjustment: 0, profit: 0, inventoryDiff: 0,
+  });
+  return {
+    generatedAt: new Date().toISOString(),
+    month: selectedMonth,
+    shopProfit: { rows: shopProfitRows, totals: shopProfitTotals },
+    operations: { rows: operationsRows, summary: operationsSummaryWithRate, groups },
+  };
+}
+
+export async function warehouseReport(owner: string, month: string, viewerUsername: string) {
+  const selectedMonth = /^\d{4}-\d{2}$/.test(month) ? month : '';
+  const sources = await loadAnalyticsSources(owner, [
+    'warehouseStockStats', 'warehouseUrgentStats', 'warehousePickStats',
+    'warehouseNotes', 'warehouseOrderLabels',
+  ], { fresh: true });
+  let displayScope = '';
+  if (viewerUsername && viewerUsername !== owner) {
+    const managerRow = await store.getDataset(`ws_managers_${owner}`);
+    let managers: any = null;
+    try { managers = managerRow ? JSON.parse(managerRow.dataset_json || 'null') : null; } catch { managers = null; }
+    const viewManagers = Array.isArray(managers) ? managers : managers?.viewManagers || [];
+    const editManagers = Array.isArray(managers) ? managers : managers?.editManagers || [];
+    if (!viewManagers.map(String).includes(viewerUsername) && !editManagers.map(String).includes(viewerUsername)) {
+      const users = await readLegacyRows('registeredUsers');
+      const user = users.find((row: any) => textOf(row.username) === viewerUsername);
+      displayScope = textOf(user?.displayName || user?.contactPerson || user?.name || viewerUsername);
+    }
+  }
+  const scoped = (rows: any[]) => displayScope
+    ? rows.filter((row: any) => textOf(row?.creator) === displayScope)
+    : rows;
+  const stocks = scoped(sources.warehouseStockStats || []);
+  const urgents = scoped(sources.warehouseUrgentStats || []);
+  const picks = scoped(sources.warehousePickStats || []);
+  const notes: any[] = sources.warehouseNotes || [];
+  const orderLabels = scoped(sources.warehouseOrderLabels || []);
+  const allMonths = Array.from(new Set([
+    ...stocks.map(row => textOf(row.month)),
+    ...urgents.map(row => textOf(row.month)),
+    ...picks.map(row => textOf(row.month)),
+    ...notes.map(row => textOf(row.month)),
+  ].filter(Boolean))).sort().reverse();
+
+  const monthlySalary = new Map<string, any[]>();
+  allMonths.forEach(monthValue => {
+    const qcMap = new Map<string, { stockWage: number; urgentWage: number; qty: number }>();
+    const packMap = new Map<string, { stockPack: number; urgentPack: number }>();
+    const pickMap = new Map<string, { wage: number; qty: number }>();
+    const teamMap = new Map<string, number>();
+    const noteMap = new Map<string, number>();
+    stocks.filter(row => row.month === monthValue && !row.voided).forEach(row => {
+      if (row.qcInspector) {
+        const value = qcMap.get(row.qcInspector) || { stockWage: 0, urgentWage: 0, qty: 0 };
+        value.stockWage += num(row.qcWage); value.qty += num(row.quantity); qcMap.set(row.qcInspector, value);
+      }
+      if (row.packer) {
+        const value = packMap.get(row.packer) || { stockPack: 0, urgentPack: 0 };
+        value.stockPack += num(row.packWage); packMap.set(row.packer, value);
+      }
+      if (row.foreignTeam) teamMap.set(row.foreignTeam, (teamMap.get(row.foreignTeam) || 0) + num(row.commission));
+    });
+    urgents.filter(row => row.month === monthValue && !row.voided).forEach(row => {
+      if (row.inspector) {
+        const value = qcMap.get(row.inspector) || { stockWage: 0, urgentWage: 0, qty: 0 };
+        value.urgentWage += num(row.wage); value.qty += num(row.quantity); qcMap.set(row.inspector, value);
+      }
+      if (row.packer) {
+        const value = packMap.get(row.packer) || { stockPack: 0, urgentPack: 0 };
+        value.urgentPack += num(row.packWage); packMap.set(row.packer, value);
+      }
+      if (row.foreignTeam) teamMap.set(row.foreignTeam, (teamMap.get(row.foreignTeam) || 0) + num(row.commission));
+    });
+    picks.filter(row => row.month === monthValue && !row.voided).forEach(row => {
+      const person = textOf(row.picker || row.creator);
+      if (!person) return;
+      const value = pickMap.get(person) || { wage: 0, qty: 0 };
+      value.wage += num(row.wage); value.qty += num(row.quantity); pickMap.set(person, value);
+    });
+    notes.filter(row => row.month === monthValue && row.person).forEach(row => {
+      noteMap.set(row.person, (noteMap.get(row.person) || 0)
+        + (row.type === 'punishment' ? -1 : 1) * num(row.amount));
+    });
+    const people = Array.from(new Set([
+      ...qcMap.keys(), ...packMap.keys(), ...pickMap.keys(), ...teamMap.keys(), ...noteMap.keys(),
+    ])).filter(person => !displayScope || person === displayScope);
+    monthlySalary.set(monthValue, people.map(person => {
+      const stockWage = qcMap.get(person)?.stockWage || 0;
+      const urgentWage = qcMap.get(person)?.urgentWage || 0;
+      const pickWage = pickMap.get(person)?.wage || 0;
+      const packStockWage = packMap.get(person)?.stockPack || 0;
+      const packUrgentWage = packMap.get(person)?.urgentPack || 0;
+      const teamWage = teamMap.get(person) || 0;
+      const otherPayable = noteMap.get(person) || 0;
+      return {
+        person,
+        stockWage: money(stockWage),
+        urgentWage: money(urgentWage),
+        pickWage: money(pickWage),
+        packStockWage: money(packStockWage),
+        packUrgentWage: money(packUrgentWage),
+        teamWage: money(teamWage),
+        otherPayable: money(otherPayable),
+        total: money(stockWage + urgentWage + pickWage + packStockWage + packUrgentWage + teamWage + otherPayable),
+      };
+    }));
+  });
+  const salaryMonth = selectedMonth || allMonths[0] || currentMonth();
+  const salaryRows = monthlySalary.get(salaryMonth) || [];
+  const salaryTotals = {
+    stockQty: stocks.filter(row => row.month === salaryMonth && !row.voided)
+      .reduce((sum, row) => sum + num(row.quantity), 0),
+    urgentQty: urgents.filter(row => row.month === salaryMonth && !row.voided)
+      .reduce((sum, row) => sum + num(row.quantity), 0),
+    pickQty: picks.filter(row => row.month === salaryMonth && !row.voided)
+      .reduce((sum, row) => sum + num(row.quantity), 0),
+    total: money(salaryRows.reduce((sum, row) => sum + row.total, 0)),
+  };
+
+  const scopeForAnalysis = (row: any) => !displayScope || textOf(row.creator) === displayScope;
+  const analysisStocks = stocks.filter(scopeForAnalysis);
+  const analysisUrgents = urgents.filter(scopeForAnalysis);
+  const filteredStocks = (selectedMonth ? analysisStocks.filter(row => row.month === selectedMonth) : analysisStocks)
+    .filter(row => !row.voided);
+  const filteredUrgents = (selectedMonth ? analysisUrgents.filter(row => row.month === selectedMonth) : analysisUrgents)
+    .filter(row => !row.voided);
+  const overview: any = {
+    stockQty: filteredStocks.reduce((sum, row) => sum + num(row.quantity), 0),
+    urgentQty: filteredUrgents.reduce((sum, row) => sum + num(row.quantity), 0),
+    stockCount: filteredStocks.length,
+    urgentCount: filteredUrgents.length,
+    qcWage: money(filteredStocks.reduce((sum, row) => sum + num(row.qcWage), 0)),
+    packWage: money(filteredStocks.reduce((sum, row) => sum + num(row.packWage), 0)),
+    commission: money(filteredStocks.reduce((sum, row) => sum + num(row.commission), 0)),
+    urgentWage: money(filteredUrgents.reduce((sum, row) => sum + num(row.wage), 0)),
+    urgentPackWage: money(filteredUrgents.reduce((sum, row) => sum + num(row.packWage), 0)),
+    urgentCommission: money(filteredUrgents.reduce((sum, row) => sum + num(row.commission), 0)),
+  };
+  overview['totalWage'] = money(overview.qcWage + overview.packWage + overview.commission
+    + overview.urgentWage + overview.urgentPackWage + overview.urgentCommission);
+
+  const trendMap = new Map<string, any>();
+  analysisStocks.filter(row => row.month && !row.voided).forEach(row => {
+    const value = trendMap.get(row.month) || {
+      month: row.month, stockQty: 0, urgentQty: 0, stockCount: 0, urgentCount: 0,
+      qcWage: 0, packWage: 0, commission: 0, totalWage: 0,
+    };
+    value.stockQty += num(row.quantity); value.stockCount += 1;
+    value.qcWage += num(row.qcWage); value.packWage += num(row.packWage); value.commission += num(row.commission);
+    trendMap.set(row.month, value);
+  });
+  analysisUrgents.filter(row => row.month && !row.voided).forEach(row => {
+    const value = trendMap.get(row.month) || {
+      month: row.month, stockQty: 0, urgentQty: 0, stockCount: 0, urgentCount: 0,
+      qcWage: 0, packWage: 0, commission: 0, totalWage: 0,
+    };
+    value.urgentQty += num(row.quantity); value.urgentCount += 1; trendMap.set(row.month, value);
+  });
+  const monthlyTrend = Array.from(trendMap.values()).sort((a, b) => a.month.localeCompare(b.month))
+    .map(row => ({ ...row, totalWage: money(row.qcWage + row.packWage + row.commission) }));
+  const materialDist = Array.from(filteredStocks.reduce((map: Map<string, number>, row: any) => {
+    const material = textOf(row.material) || '未设置';
+    map.set(material, (map.get(material) || 0) + num(row.quantity));
+    return map;
+  }, new Map<string, number>()).entries()).sort((a: [string, number], b: [string, number]) => b[1] - a[1]);
+  const urgentMaterialDist = Array.from(filteredUrgents.reduce((map: Map<string, number>, row: any) => {
+    const material = textOf(row.material) || '未设置';
+    map.set(material, (map.get(material) || 0) + num(row.quantity));
+    return map;
+  }, new Map<string, number>()).entries()).sort((a: [string, number], b: [string, number]) => b[1] - a[1]);
+  const personnelRank = { inspectors: [] as any[], packers: [] as any[], teams: [] as any[] };
+  const rank = (
+    field: string,
+    wageField: string,
+    target: any[],
+  ) => {
+    const map = new Map<string, any>();
+    filteredStocks.forEach(row => {
+      const name = textOf(row[field]);
+      if (!name) return;
+      const value = map.get(name) || { name, count: 0, qty: 0, wage: 0 };
+      value.count += 1; value.qty += num(row.quantity); value.wage += num(row[wageField]);
+      map.set(name, value);
+    });
+    target.push(...Array.from(map.values())
+      .map(value => ({ ...value, wage: money(value.wage) }))
+      .sort((a, b) => b.qty - a.qty));
+  };
+  rank('qcInspector', 'qcWage', personnelRank.inspectors);
+  rank('packer', 'packWage', personnelRank.packers);
+  rank('foreignTeam', 'commission', personnelRank.teams);
+  const productMap = new Map<string, any>();
+  filteredStocks.filter(row => row.productCode).forEach(row => {
+    const value = productMap.get(row.productCode) || {
+      productCode: row.productCode, material: row.material || '', count: 0, qty: 0,
+      qcWage: 0, packWage: 0, commission: 0, totalWage: 0,
+    };
+    value.count += 1; value.qty += num(row.quantity);
+    value.qcWage += num(row.qcWage); value.packWage += num(row.packWage); value.commission += num(row.commission);
+    productMap.set(row.productCode, value);
+  });
+  const productRank = Array.from(productMap.values())
+    .map(row => ({ ...row, totalWage: money(row.qcWage + row.packWage + row.commission) }))
+    .sort((a, b) => b.qty - a.qty);
+  const labelQty = new Map<string, number>();
+  orderLabels.filter(scopeForAnalysis).forEach(row => {
+    if (row.orderNo) labelQty.set(row.orderNo, (labelQty.get(row.orderNo) || 0) + num(row.quantity));
+  });
+  const stockQtyByOrder = new Map<string, number>();
+  filteredStocks.forEach(row => {
+    if (row.orderNo) stockQtyByOrder.set(row.orderNo, (stockQtyByOrder.get(row.orderNo) || 0) + num(row.quantity));
+  });
+  const compareResult = { overCount: 0, matchCount: 0, underCount: 0, noSource: 0 };
+  stockQtyByOrder.forEach((qty, orderNo) => {
+    const sourceQty = labelQty.get(orderNo);
+    if (sourceQty === undefined) compareResult.noSource += 1;
+    else if (qty > sourceQty) compareResult.overCount += 1;
+    else if (qty < sourceQty) compareResult.underCount += 1;
+    else compareResult.matchCount += 1;
+  });
+  return {
+    generatedAt: new Date().toISOString(),
+    month: salaryMonth,
+    analysisMonth: selectedMonth,
+    allMonths,
+    salary: { rows: salaryRows, totals: salaryTotals },
+    analysis: {
+      overview,
+      monthlyTrend,
+      materialDist,
+      urgentMaterialDist,
+      personnelRank,
+      productRank,
+      compareResult,
+    },
+  };
+}
+
+export async function orderProfitReport(owner: string) {
+  const sources = await loadAnalyticsSources(owner, ['orders', 'products'], { fresh: true });
+  const productCost = new Map<string, number>();
+  (sources.products || []).forEach((product: any) => {
+    const code = textOf(product.productCode || product.code);
+    const cost = num(product.cost || product.costPrice);
+    if (code && cost > 0) productCost.set(code, cost);
+  });
+  const rows: any[] = (sources.orders || [])
+    .filter((order: any) => order && (order.id || order.key)
+      && order.orderStatus !== '已取消' && order.auditStatus !== '已取消')
+    .map((order: any) => {
+      let items: any[] = [];
+      try { items = typeof order.orderItems === 'string' ? JSON.parse(order.orderItems) : (order.orderItems || []); } catch { items = []; }
+      const salesAmount = money(items.reduce((sum: number, item: any) =>
+        sum + num(item.quantity) * num(item.price || item.unitPrice), 0));
+      const costAmount = money(items.reduce((sum: number, item: any) =>
+        sum + num(item.quantity) * (productCost.get(textOf(item.productCode || item.code)) || 0), 0));
+      const profit = money(salesAmount - costAmount);
+      return {
+        key: textOf(order.id || order.key),
+        orderId: textOf(order.id),
+        orderNo: textOf(order.orderNo || order.id),
+        customerName: textOf(order.customerName),
+        salesAmount,
+        costAmount,
+        profit,
+        margin: salesAmount > 0 ? profit / salesAmount * 100 : 0,
+        orderDate: textOf(order.createTime || order.payTime),
+        person: textOf(order.person),
+        status: textOf(order.orderStatus),
+        itemCount: Array.isArray(items) ? items.length : 0,
+      };
+    })
+    .filter((row: any) => row.salesAmount > 0 || row.costAmount > 0);
+  const totals = rows.reduce((sum: any, row: any) => ({
+    total: sum.total + 1,
+    totalSales: money(sum.totalSales + row.salesAmount),
+    totalProfit: money(sum.totalProfit + row.profit),
+    marginSum: sum.marginSum + row.margin,
+    highProfit: sum.highProfit + (row.margin >= 30 ? 1 : 0),
+    lossOrder: sum.lossOrder + (row.margin < 0 ? 1 : 0),
+    warningCount: sum.warningCount + (row.margin < 10 && row.margin >= 0 ? 1 : 0),
+  }), { total: 0, totalSales: 0, totalProfit: 0, marginSum: 0, highProfit: 0, lossOrder: 0, warningCount: 0 });
+  return {
+    generatedAt: new Date().toISOString(),
+    rows,
+    totals: {
+      total: totals.total,
+      totalSales: totals.totalSales,
+      totalProfit: totals.totalProfit,
+      avgMargin: totals.total > 0 ? totals.marginSum / totals.total : 0,
+      highProfit: totals.highProfit,
+      lossOrder: totals.lossOrder,
+      warningCount: totals.warningCount,
+    },
+  };
+}
+
+export async function purchaserBillsReport(owner: string) {
+  const sources = await loadAnalyticsSources(owner, ['purchaserBills'], { fresh: true });
+  const all = sources.purchaserBills || [];
+  const active = all.filter((row: any) => !row?.voided);
+  return {
+    generatedAt: new Date().toISOString(),
+    totals: {
+      totalAmount: money(active.reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)),
+      totalQty: active.reduce((sum: number, row: any) => sum + num(row.totalQty), 0),
+      count: active.length,
+      voidedCount: all.length - active.length,
+    },
+  };
+}
+
+export async function salaryReport(owner: string, month: string) {
+  const selectedMonth = /^\d{4}-\d{2}$/.test(month) ? month : currentMonth();
+  const sources = await loadAnalyticsSources(owner, ['salaries'], { fresh: true });
+  const rows = (sources.salaries || []).filter((row: any) => row.month === selectedMonth);
+  return {
+    generatedAt: new Date().toISOString(),
+    month: selectedMonth,
+    totals: {
+      grossTotal: money(rows.reduce((sum: number, row: any) => sum + num(row.grossPay), 0)),
+      deductTotal: money(rows.reduce((sum: number, row: any) => sum + num(row.totalDeduction), 0)),
+      netTotal: money(rows.reduce((sum: number, row: any) => sum + num(row.netPay), 0)),
+      count: rows.length,
+    },
   };
 }
 

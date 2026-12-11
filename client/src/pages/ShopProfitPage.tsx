@@ -17,6 +17,7 @@ import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -203,6 +204,7 @@ const ShopProfitPage: React.FC = () => {
     return Math.round(((r.realAmount || 0) - (r.refundAmountByConfirm || 0)) * lic.vatRate) / 100;
   }, [shops, licenses]);
   const [records, setRecords] = useState<ProfitRecord[]>([]);
+  const [serverShopReport, setServerShopReport] = useState<any>(null);
   const reloadSeqRef = useRef(0);
   const [monthEndRecords, setMonthEndRecords] = useState<MonthEndRecord[]>([]);
   const [shipRecords, setShipRecords] = useState<ShipRecord[]>([]);
@@ -291,6 +293,23 @@ const ShopProfitPage: React.FC = () => {
     }).catch(() => { /* 保留同步缓存显示 */ });
   }, [shopKey, profitKey, checkKey, shipKey, withdrawKey, rechargeRecordKey, returnKey, licenseKey]);
   useEffect(() => { reload(); }, [reload]);
+  const serverReportMonth = appliedFilterMonth || dayjs().format('YYYY-MM');
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAnalyticsSummary<any>('shop-operations', { month: serverReportMonth })
+        .then(data => { if (alive) setServerShopReport(data); })
+        .catch(() => { /* 保留上一份服务端结果 */ });
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [serverReportMonth]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧店铺/利润快照整表回写，抹掉别端刚新增的记录
   useEffect(() => {
     const onSync = () => reload();
@@ -513,7 +532,8 @@ const ShopProfitPage: React.FC = () => {
   };
 
   // ===================== 自动生成所有店铺的月度记录 =====================
-  const displayRecords = useMemo(() => {
+  const localDisplayRecords = useMemo(() => {
+    return [];
     const month = appliedFilterMonth || dayjs().format('YYYY-MM');
     // 获取所有店铺，为每个店铺生成或查找记录
     const result: ProfitRecord[] = [];
@@ -591,6 +611,20 @@ const ShopProfitPage: React.FC = () => {
     return result;
   }, [shops, records, monthEndRecords, shipRecords, returnRecords, withdrawalRecords, appliedFilterShop, appliedFilterMonth, appliedSearchPerson]);
 
+  const displayRecords = useMemo(() => {
+    const serverRows: any[] = serverShopReport?.shopProfit?.rows || [];
+    if (serverShopReport?.month !== serverReportMonth) return [];
+    return serverRows.filter(row => {
+      if (appliedFilterShop && row.shopId !== appliedFilterShop) return false;
+      if (appliedSearchPerson && !String(row.personName || row.person || '').toLowerCase().includes(appliedSearchPerson.toLowerCase())) return false;
+      if (appliedSearchPlatform && !String(row.platform || '').toLowerCase().includes(appliedSearchPlatform.toLowerCase())) return false;
+      return true;
+    }) as ProfitRecord[];
+  }, [
+    serverShopReport, serverReportMonth,
+    appliedFilterShop, appliedSearchPerson, appliedSearchPlatform,
+  ]);
+
   const totalRecharge = (recharges: AdRecharge[]) => recharges.reduce((s, x) => s + (x.amount || 0), 0);
 
   // 从充值记录中获取对应店铺+对应月份的充值推广费总和（按充值日期匹配，仅已支付）
@@ -650,7 +684,7 @@ const ShopProfitPage: React.FC = () => {
         { title: <span>充值推广费{srcTip('充值推广费记录中该店铺该月份已支付的充值总额')}</span>, key: 'totalRecharge', width: 120, align: 'right',
           render: (_: any, r: ProfitRecord) => {
             const extTotal = getExtRechargeTotal(r.shopId, r.calcMonth, r.shopName);
-            const t = extTotal > 0 ? extTotal : totalRecharge(r.adRecharges);
+            const t = Number((r as any).totalRecharge ?? (extTotal > 0 ? extTotal : totalRecharge(r.adRecharges)));
             return <span style={{ color: '#ff4d4f', cursor: 'pointer' }} onClick={() => openRecharge(r.key)}>−{fmt(t)} {r.adRecharges.length > 0 && <Badge count={r.adRecharges.length} size="small" style={{ marginLeft: 2 }} />}</span>;
           },
         },
@@ -665,7 +699,7 @@ const ShopProfitPage: React.FC = () => {
             const shop = shops.find(s => s.key === r.shopId);
             const lic = licenses.find((l: any) => l.companyName && l.companyName === shop?.companyName);
             if (typeof lic?.vatRate !== 'number') return <Text type="secondary">—</Text>;
-            return <span style={{ color: '#ff4d4f' }}>−{fmt(calcTaxPayable(r))}</span>;
+            return <span style={{ color: '#ff4d4f' }}>−{fmt(Number((r as any).taxPayable ?? calcTaxPayable(r)))}</span>;
           } },
       ],
     },
@@ -673,13 +707,13 @@ const ShopProfitPage: React.FC = () => {
       title: <span style={{ color: '#722ed1' }}>上月快照</span>,
       children: [
         { title: <span>已到账{srcTip('上月利润表或月末盘点的自动快照')}</span>, key: 'prevBalance', width: 90, align: 'right',
-          render: (_: any, r: ProfitRecord) => { const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM'); const p = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm); return <Text type="secondary">{p ? fmt(p.currentBalance) : fmt(r.prevBalance)}</Text>; } },
+          render: (_: any, r: ProfitRecord) => <Text type="secondary">{fmt(r.prevBalance)}</Text> },
         { title: <span>待到账{srcTip('上月利润表或月末盘点的自动快照')}</span>, key: 'prevPending', width: 90, align: 'right',
-          render: (_: any, r: ProfitRecord) => { const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM'); const p = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm); return <Text type="secondary">{p ? fmt(p.pendingAmount) : fmt(r.prevPending)}</Text>; } },
+          render: (_: any, r: ProfitRecord) => <Text type="secondary">{fmt(r.prevPending)}</Text> },
         { title: <span>保证金{srcTip('上月利润表或月末盘点的自动快照')}</span>, key: 'prevDeposit', width: 90, align: 'right',
-          render: (_: any, r: ProfitRecord) => { const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM'); const p = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm); return <Text type="secondary">{p ? fmt(p.deposit) : fmt(r.prevDeposit)}</Text>; } },
+          render: (_: any, r: ProfitRecord) => <Text type="secondary">{fmt(r.prevDeposit)}</Text> },
         { title: <span>剩余推广费{srcTip('上月利润表或月末盘点的自动快照')}</span>, key: 'prevAdFunds', width: 100, align: 'right',
-          render: (_: any, r: ProfitRecord) => { const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM'); const p = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm); return <Text type="secondary">{p ? fmt(p.adFunds) : fmt(r.prevAdFunds)}</Text>; } },
+          render: (_: any, r: ProfitRecord) => <Text type="secondary">{fmt(r.prevAdFunds)}</Text> },
       ],
     },
     { title: <span>修正{srcTip('点击单元格可手动输入修正金额')}</span>, dataIndex: 'manualAdjustment', key: 'manualAdjustment', width: 100, align: 'right',
@@ -709,7 +743,7 @@ const ShopProfitPage: React.FC = () => {
         const extTotal = getExtRechargeTotal(r.shopId, r.calcMonth, r.shopName);
         const profitR0 = extTotal > 0 ? { ...dynR, adRecharges: [{ key: 'ext', date: '', amount: extTotal, remark: '' }] } : dynR;
         const profitR = { ...profitR0, taxPayable: calcTaxPayable(profitR0) };
-        const p = calcProfit(profitR);
+        const p = Number((r as any).profit ?? calcProfit(profitR));
         return <Text strong style={{ fontSize: 15, color: p >= 0 ? '#52c41a' : '#ff4d4f' }}>{p >= 0 ? '+' : ''}{fmt(p)}</Text>;
       },
     },
@@ -720,7 +754,7 @@ const ShopProfitPage: React.FC = () => {
         const dynR = prev ? { ...r, prevBalance: prev.currentBalance, prevPending: prev.pendingAmount, prevDeposit: prev.deposit, prevAdFunds: prev.adFunds } : r;
         const extTotal = getExtRechargeTotal(r.shopId, r.calcMonth, r.shopName);
         const profitR = extTotal > 0 ? { ...dynR, adRecharges: [{ key: 'ext', date: '', amount: extTotal, remark: '' }] } : dynR;
-        const d = calcInventoryDiff(profitR);
+        const d = Number((r as any).inventoryDiff ?? calcInventoryDiff(profitR));
         return <Text strong style={{ fontSize: 15, color: d >= 0 ? '#1890ff' : '#ff4d4f' }}>{d >= 0 ? '+' : ''}{fmt(d)}</Text>;
       },
     },
@@ -814,12 +848,18 @@ const ShopProfitPage: React.FC = () => {
           locale={{ emptyText: '暂无记录' }}
           summary={() => {
             if (displayRecords.length === 0) return null;
-            const sum = (field: keyof ProfitRecord) => displayRecords.reduce((s, r) => s + (Number(r[field]) || 0), 0);
-            const sumRecharge = displayRecords.reduce((s, r) => {
+            const serverTotals = serverShopReport?.month === serverReportMonth
+              && !appliedFilterShop && !appliedSearchPerson && !appliedSearchPlatform
+              ? serverShopReport?.shopProfit?.totals
+              : null;
+            const sum = (field: keyof ProfitRecord) => serverTotals
+              ? Number(serverTotals[field] ?? 0)
+              : displayRecords.reduce((s, r) => s + (Number(r[field]) || 0), 0);
+            const sumRecharge = Number(serverTotals?.totalRecharge ?? displayRecords.reduce((s, r) => {
               const extTotal = getExtRechargeTotal(r.shopId, r.calcMonth, r.shopName);
-              return s + (extTotal > 0 ? extTotal : totalRecharge(r.adRecharges));
-            }, 0);
-            const totalProfit = displayRecords.reduce((s: number, r: ProfitRecord) => {
+              return s + (Number((r as any).totalRecharge ?? (extTotal > 0 ? extTotal : totalRecharge(r.adRecharges))));
+            }, 0));
+            const totalProfit = Number(serverTotals?.profit ?? displayRecords.reduce((s: number, r: ProfitRecord) => {
               const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM');
               const prev = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm);
               const dynR = prev ? { ...r, prevBalance: prev.currentBalance, prevPending: prev.pendingAmount, prevDeposit: prev.deposit, prevAdFunds: prev.adFunds } : r;
@@ -827,10 +867,13 @@ const ShopProfitPage: React.FC = () => {
               const profitR0 = extTotal > 0 ? { ...dynR, adRecharges: [{ key: 'ext', date: '', amount: extTotal, remark: '' }] } : dynR;
               const profitR = { ...profitR0, taxPayable: calcTaxPayable(profitR0) };
               return s + calcProfit(profitR);
-            }, 0);
+            }, 0));
             const sumStyle: React.CSSProperties = { fontWeight: 600, fontSize: 12 };
             const sumReturnFee = sum('returnFee');
-            const sumTax = displayRecords.reduce((s, r) => s + calcTaxPayable(r), 0);
+            const sumTax = Number(serverTotals?.taxPayable ?? displayRecords.reduce(
+              (s, r) => s + Number((r as any).taxPayable ?? calcTaxPayable(r)),
+              0,
+            ));
             const sumManualAdj = sum('manualAdjustment');
             return (
               <Table.Summary.Row style={{ background: '#fafafa' }}>
@@ -884,14 +927,14 @@ const ShopProfitPage: React.FC = () => {
                 </Table.Summary.Cell>
                 <Table.Summary.Cell index={22} align="right">
                   {(() => {
-                    const totalInvDiff = displayRecords.reduce((s: number, r: ProfitRecord) => {
+                    const totalInvDiff = Number(serverTotals?.inventoryDiff ?? displayRecords.reduce((s: number, r: ProfitRecord) => {
                       const pm = dayjs(r.calcMonth + '-01').subtract(1, 'month').format('YYYY-MM');
                       const prev = records.find(x => x.shopId === r.shopId && x.calcMonth === pm) || monthEndRecords.find(x => x.shopId === r.shopId && x.calcMonth === pm);
                       const dynR = prev ? { ...r, prevBalance: prev.currentBalance, prevPending: prev.pendingAmount, prevDeposit: prev.deposit, prevAdFunds: prev.adFunds } : r;
                       const extTotal = getExtRechargeTotal(r.shopId, r.calcMonth, r.shopName);
                       const profitR = extTotal > 0 ? { ...dynR, adRecharges: [{ key: 'ext', date: '', amount: extTotal, remark: '' }] } : dynR;
-                      return s + calcInventoryDiff(profitR);
-                    }, 0);
+                      return s + Number((r as any).inventoryDiff ?? calcInventoryDiff(profitR));
+                    }, 0));
                     return <Text strong style={{ fontSize: 15, color: totalInvDiff >= 0 ? '#1890ff' : '#ff4d4f' }}>{totalInvDiff >= 0 ? '+' : ''}{fmt(totalInvDiff)}</Text>;
                   })()}
                 </Table.Summary.Cell>

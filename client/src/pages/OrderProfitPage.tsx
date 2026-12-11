@@ -6,6 +6,8 @@ import {
   DollarOutlined, ArrowUpOutlined, ArrowDownOutlined, WarningOutlined, ReloadOutlined, ExportOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import { fetchAnalyticsSummary } from '../utils/analyticsApi';
+import useDataOwner from '../hooks/useDataOwner';
 
 const { RangePicker } = DatePicker;
 
@@ -36,84 +38,37 @@ const loadProducts = (owner: string): any[] => {
 };
 
 const OrderProfitPage: React.FC = () => {
-  const owner = 'dev'; // TODO: get from context
+  const owner = useDataOwner();
   const [loading, setLoading] = useState(false);
-  const [orders, setOrders] = useState<any[]>([]);
-  const [products, setProducts] = useState<any[]>([]);
+  const [serverRows, setServerRows] = useState<OrderProfitRecord[]>([]);
 
   // Filters
   const [searchText, setSearchText] = useState('');
   const [dateRange, setDateRange] = useState<[dayjs.Dayjs | null, dayjs.Dayjs | null] | null>(null);
   const [marginFilter, setMarginFilter] = useState('');
 
-  useEffect(() => {
+  const reload = () => {
     setLoading(true);
-    setOrders(loadOrders(owner));
-    setProducts(loadProducts(owner));
-    setTimeout(() => setLoading(false), 100);
-  }, [owner]);
-
-  const refresh = () => {
-    setLoading(true);
-    setOrders(loadOrders(owner));
-    setProducts(loadProducts(owner));
-    setTimeout(() => setLoading(false), 100);
+    void fetchAnalyticsSummary<{ rows: OrderProfitRecord[] }>('order-profit')
+      .then(data => setServerRows(Array.isArray(data.rows) ? data.rows : []))
+      .catch(() => { /* 保留上一份服务端结果 */ })
+      .finally(() => setLoading(false));
   };
 
-  // Build product cost map
-  const costMap = useMemo(() => {
-    const map = new Map<string, number>();
-    products.forEach(p => {
-      const code = p.productCode || p.code || '';
-      const cost = Number(p.cost || p.costPrice || 0);
-      if (code && cost > 0) map.set(code, cost);
-    });
-    return map;
-  }, [products]);
+  useEffect(() => {
+    reload();
+    window.addEventListener('sync-data-updated', reload);
+    document.addEventListener('visibilitychange', reload);
+    return () => {
+      window.removeEventListener('sync-data-updated', reload);
+      document.removeEventListener('visibilitychange', reload);
+    };
+  }, [owner]);
 
   // Calculate profit data
   const profitData = useMemo((): OrderProfitRecord[] => {
-    return orders
-      .filter(o => o && o.id && o.orderStatus !== '已取消' && o.auditStatus !== '已取消')
-      .map(o => {
-        let items: any[] = [];
-        try {
-          items = o.orderItems ? (typeof o.orderItems === 'string' ? JSON.parse(o.orderItems) : o.orderItems) : [];
-        } catch { items = []; }
-
-        let salesAmount = 0;
-        let costAmount = 0;
-
-        items.forEach((it: any) => {
-          const qty = Number(it.quantity) || 0;
-          const price = Number(it.price || it.unitPrice) || 0;
-          const productCode = it.productCode || it.code || '';
-          const cost = costMap.get(productCode) || 0;
-
-          salesAmount += qty * price;
-          costAmount += qty * cost;
-        });
-
-        const profit = salesAmount - costAmount;
-        const margin = salesAmount > 0 ? (profit / salesAmount) * 100 : 0;
-
-        return {
-          key: o.id || o.key,
-          orderId: o.id,
-          orderNo: o.orderNo || o.id,
-          customerName: o.customerName || '',
-          salesAmount,
-          costAmount,
-          profit,
-          margin,
-          orderDate: o.createTime || o.payTime || '',
-          person: o.person || '',
-          status: o.orderStatus || '',
-          itemCount: items.length,
-        };
-      })
-      .filter(r => r.salesAmount > 0 || r.costAmount > 0);
-  }, [orders, costMap]);
+    return serverRows;
+  }, [serverRows]);
 
   // Apply filters
   const filteredData = useMemo(() => {
@@ -378,7 +333,7 @@ const OrderProfitPage: React.FC = () => {
               { label: '亏损(<0%)', value: 'loss' },
             ]}
           />
-          <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
           <Button icon={<ExportOutlined />} onClick={handleExport}>导出</Button>
         </Space>
       </Card>

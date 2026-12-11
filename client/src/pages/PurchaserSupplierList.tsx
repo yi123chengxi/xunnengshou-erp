@@ -35,7 +35,7 @@ import AsOfDebtModal from '../components/AsOfDebtModal';
 import { CertBadge, fetchCertBatch } from '../components/EnterpriseCertModal';
 import type { CertInfo } from '../components/EnterpriseCertModal';
 import {
-  recordSupplierPayment, loadSupplierPayments, toYuan, computeSupplierPartyCents,
+  recordSupplierPayment,
 } from '../utils/paySummary';
 import { writeProductList, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, declareShrink } from '../utils/serverSync';
@@ -72,11 +72,46 @@ const COOPERATION_APPLICATIONS_KEY = 'cooperation_applications';
 const TOKEN_STORAGE_KEY = 'cooperation_tokens';
 
 interface SupplierPayStats {
+  identity: string;
+  supplierId: string;
+  supplierIds: string[];
   supplierName: string;
+  supplierNames: string[];
+  supplierUsername: string;
+  supplierUsernames: string[];
+  supplierNo: string;
+  supplierNos: string[];
+  listed: boolean;
   purchaseAmount: number;
   paidAmount: number;
   dueAmount: number;
   paidCount: number;
+  orderOccupied: number;
+  baseCredit: number;
+  creditAdjustment: number;
+  effectiveCredit: number;
+  remainingCredit: number;
+  creditSource: string;
+  paymentRecords: any[];
+  occupyingOrders: {
+    key: string;
+    id: string;
+    items: any[];
+    totalAmount: number;
+    pushTime: string;
+  }[];
+}
+
+interface SupplierPaySummaryResponse {
+  generatedAt: string;
+  summary: SupplierPayStats[];
+  totals: {
+    purchaseAmount: number;
+    paidAmount: number;
+    dueAmount: number;
+    orderOccupied: number;
+    remainingCredit: number;
+  };
 }
 
 interface SupplierEntry {
@@ -188,8 +223,8 @@ const PurchaserSupplierList: React.FC = () => {
   const [plInputCode, setPlInputCode] = useState('');
   // 货品列表弹窗 - 勾选键（复制供应商货品用）
   const [plSelected, setPlSelected] = useState<React.Key[]>([]);
-  // 采购金额/已付货款/应付欠款：统一由服务端统计接口计算返回
-  const [paySummary, setPaySummary] = useState<Record<string, SupplierPayStats>>({});
+  // 采购、付款、授信、占用及明细统一由服务端统计接口计算返回。
+  const [paySummaryRows, setPaySummaryRows] = useState<SupplierPayStats[]>([]);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   // 付货款弹窗（付款金额 + 付款银行账户 + 付款截图）
   const [payModalVisible, setPayModalVisible] = useState(false);
@@ -208,7 +243,7 @@ const PurchaserSupplierList: React.FC = () => {
   const [applyCredit, setApplyCredit] = useState<string>('银行存款');
   // 已付货款明细弹窗（付款台账）
   const [payDetailVisible, setPayDetailVisible] = useState(false);
-  const [payDetailSupplier, setPayDetailSupplier] = useState<string>('');
+  const [payDetailSupplier, setPayDetailSupplier] = useState<SupplierEntry | null>(null);
   // 订单占用明细弹窗
   const [occVisible, setOccVisible] = useState(false);
   const [occSupplier, setOccSupplier] = useState<SupplierEntry | null>(null);
@@ -627,14 +662,42 @@ const PurchaserSupplierList: React.FC = () => {
   const inviteSupplier = useMemo(() => (invitePayload ? resolveUserByCompanyNo(invitePayload.no) : null), [invitePayload]);
 
   // ========== 采购金额/已付货款/应付欠款：服务端统一统计 ==========
-  const reloadPaySummary = useCallback(async () => {
+  const paySummarySeqRef = useRef(0);
+  const reloadPaySummary = useCallback(async (): Promise<SupplierPaySummaryResponse | null> => {
+    const seq = ++paySummarySeqRef.current;
     try {
-      const data = await fetchAnalyticsSummary<{ summary: SupplierPayStats[] }>('supplier-pay');
-      setPaySummary(Object.fromEntries((data.summary || []).map(row => [row.supplierName, row])));
+      const data = await fetchAnalyticsSummary<SupplierPaySummaryResponse>('supplier-pay');
+      if (seq === paySummarySeqRef.current) setPaySummaryRows(Array.isArray(data.summary) ? data.summary : []);
+      return data;
     } catch (error: any) {
-      message.error(error?.message || '采购付款统计加载失败');
+      // 网络失败保留上一份服务端结果，不能用本地缓存或 0 替代。
+      console.warn('[supplier-pay] 服务端统计加载失败:', error?.message || error);
+      return null;
     }
   }, []);
+  const resolvePayStats = useCallback((entry: SupplierEntry | null | undefined, rows: SupplierPayStats[]): SupplierPayStats | undefined => {
+    if (!entry) return undefined;
+    const idx = buildCredIndex();
+    const identity = idx.identity({
+      username: entry.supplierUsername,
+      no: entry.supplierNo,
+      name: entry.supplierName,
+    });
+    return rows.find(row => !!identity && row.identity === identity)
+      || rows.find(row => !!entry.id && (row.supplierId === entry.id || row.supplierIds?.includes(entry.id)))
+      || rows.find(row => !!entry.supplierUsername && (
+        row.supplierUsername === entry.supplierUsername
+        || row.supplierUsernames?.includes(String(entry.supplierUsername))
+      ))
+      || rows.find(row => !!entry.supplierNo && (
+        row.supplierNo === entry.supplierNo
+        || row.supplierNos?.includes(String(entry.supplierNo))
+      ));
+  }, []);
+  const supplierPayStatsOf = useCallback(
+    (entry: SupplierEntry | null | undefined) => resolvePayStats(entry, paySummaryRows),
+    [paySummaryRows, resolvePayStats],
+  );
   const reloadBankAccounts = useCallback(() => {
     try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]')); } catch { setBankAccounts([]); }
   }, []);
@@ -658,10 +721,19 @@ const PurchaserSupplierList: React.FC = () => {
       if (k.includes('pageData_finance_bank-account_')) reloadBankAccounts();
     };
     const handlePayVisibility = () => { if (document.visibilityState === 'visible') void reloadPaySummary(); };
+    const handleServerStatsRefresh = () => { void reloadPaySummary(); };
+    const timer = window.setInterval(() => { void reloadPaySummary(); }, 30_000);
     window.addEventListener('storage', handlePayStorage);
+    window.addEventListener('sync-data-updated', handleServerStatsRefresh);
+    window.addEventListener('customer-hydrated', handleServerStatsRefresh);
+    window.addEventListener('cooperation-applications-changed', handleServerStatsRefresh);
     document.addEventListener('visibilitychange', handlePayVisibility);
     return () => {
+      window.clearInterval(timer);
       window.removeEventListener('storage', handlePayStorage);
+      window.removeEventListener('sync-data-updated', handleServerStatsRefresh);
+      window.removeEventListener('customer-hydrated', handleServerStatsRefresh);
+      window.removeEventListener('cooperation-applications-changed', handleServerStatsRefresh);
       document.removeEventListener('visibilitychange', handlePayVisibility);
     };
   }, [reloadPaySummary, reloadBankAccounts]);
@@ -1031,100 +1103,42 @@ const PurchaserSupplierList: React.FC = () => {
     });
   }, [dataSource, makeMyPartyMatcher]);
 
-  useEffect(() => {
-    refreshPublishedCredit();
-    const timer = window.setInterval(refreshPublishedCredit, 30_000);
-    const onVis = () => { if (document.visibilityState === 'visible') refreshPublishedCredit(); };
-    let syncTimer: any = null;
-    const onSync = () => {
-      if (syncTimer) clearTimeout(syncTimer);
-      syncTimer = setTimeout(refreshPublishedCredit, 500);
-    };
-    document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('sync-data-updated', onSync);
-    return () => {
-      window.clearInterval(timer);
-      if (syncTimer) clearTimeout(syncTimer);
-      document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('sync-data-updated', onSync);
-    };
-  }, [refreshPublishedCredit]);
-
-  // 信用额度(元)：供应商端「客户基础信息」中授予我司的有效信用额度（初始额度+调整净额，由供应商调整）
+  // 信用额度(元)：直接采用服务端按双方主体凭证计算的有效额度。
   const supplierCreditMap = useMemo(() => {
     const map: Record<string, number> = {};
-    const same = makeMyPartyMatcher();
-    const myName = myParty.name;
     dataSource.forEach((s) => {
-      // 优先采用供应商发布的有效额度（跨浏览器权威值，与供应商端展示一致）
-      if (publishedCredit[s.id] !== undefined) { map[s.id] = publishedCredit[s.id]; return; }
-      const owner = resolveSupplierOwner(s.supplierName, s);
-      if (!owner) { map[s.id] = 0; return; }
-      let base = 0;
-      try {
-        const custs: any[] = JSON.parse(localStorage.getItem('customers_' + owner) || '[]');
-        const bps: any[] = JSON.parse(localStorage.getItem('boundPurchasers_' + owner) || '[]');
-        let adjId = '';
-        let adjName = myName;
-        const bp = bps.find((b: any) => same({ username: b.purchaserUsername, no: b.purchaserNo, name: b.purchaserName }))
-          || bps.find((b: any) => same({ username: b.purchaserUsername, no: b.purchaserNo, name: b.purchaserName }, true));
-        if (bp) {
-          const linked = bp.customerId ? custs.find((c: any) => c.id === bp.customerId) : null;
-          base = bp.credit !== undefined && bp.credit !== null ? Number(bp.credit) || 0 : Number(linked?.credit) || 0;
-          adjId = bp.id || '';
-          adjName = bp.purchaserName || myName;
-        } else {
-          const c = custs.find((c: any) => same({ name: c.name })) || custs.find((c: any) => same({ name: c.name }, true));
-          if (c) { base = Number(c.credit) || 0; adjId = c.id; adjName = c.name; }
-        }
-        const adjs: any[] = JSON.parse(localStorage.getItem('credit_adjustments_' + owner) || '[]');
-        const net = adjs
-          .filter((r: any) => (adjId && r.customerId === adjId) || (adjName && r.customerName === adjName))
-          .reduce((sum: number, r: any) => sum + (r.type === 'increase' ? r.amount : -r.amount), 0);
-        base = Math.round((base + net) * 100) / 100;
-      } catch { /* ignore */ }
-      map[s.id] = base;
+      const stats = supplierPayStatsOf(s);
+      if (stats) map[s.id] = stats.effectiveCredit;
     });
     return map;
-  }, [dataSource, makeMyPartyMatcher, myParty, resolveSupplierOwner, publishedCredit]);
+  }, [dataSource, supplierPayStatsOf]);
 
-  // 订单占用金额：从 purchaser_pushed_orders 实时计算每个供应商的已推送订单总额
+  // 订单占用金额：直接采用服务端按供应商主体计算的结果。
   const orderOccupationMap = useMemo(() => {
     const map: Record<string, number> = {};
-    try {
-      const pushed: any[] = JSON.parse(localStorage.getItem('purchaser_pushed_orders') || '[]');
-      const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-      pushed.filter(o => o.status === '已推送').forEach(o => {
-        const su = users.find((u: any) => u.username === o.supplierUsername);
-        const name = su?.companyName || o.supplierCompany || '';
-        if (name) map[name] = (map[name] || 0) + (Number(o.totalAmount) || 0);
-      });
-    } catch { /* ignore */ }
+    dataSource.forEach((supplier) => {
+      const stats = supplierPayStatsOf(supplier);
+      if (stats) map[supplier.id] = stats.orderOccupied;
+    });
     return map;
-  }, []);
+  }, [dataSource, supplierPayStatsOf]);
 
   // 获取指定供应商的占用订单明细：按条目凭证定位账号；同名歧义时不退回名称匹配（会把两家公司的订单混列）
   const getOccupationOrders = useCallback((entry: SupplierEntry | null) => {
-    try {
-      const supplierName = String(entry?.supplierName || '');
-      if (!supplierName) return [];
-      const pushed: any[] = JSON.parse(localStorage.getItem('purchaser_pushed_orders') || '[]');
-      const owner = resolveSupplierOwner(supplierName, entry);
-      if (!owner && !buildCredIndex().credOfName(supplierName)) return [];
-      return pushed.filter(o => o.status === '已推送' && (owner ? o.supplierUsername === owner : o.supplierCompany === supplierName));
-    } catch { return []; }
-  }, [resolveSupplierOwner]);
+    return supplierPayStatsOf(entry)?.occupyingOrders || [];
+  }, [supplierPayStatsOf]);
 
-  // 统计卡：采购金额/已付金额/欠款总额 = 供应商列表对应字段数值总和（读增量快照汇总）
+  // 统计卡直接使用服务端汇总，不在客户端从行值重新推导。
   const payTotals = useMemo(() => {
-    let purchase = 0; let paid = 0;
-    supplierList.forEach(s => {
-      const e = paySummary[s.supplierName];
-      purchase += e?.purchaseAmount || 0;
-      paid += e?.paidAmount || 0;
-    });
-    return { purchase, paid, due: purchase - paid };
-  }, [supplierList, paySummary]);
+    return paySummaryRows.filter(row => row.listed).reduce(
+      (totals, row) => ({
+        purchase: Math.round((totals.purchase + (Number(row.purchaseAmount) || 0)) * 100) / 100,
+        paid: Math.round((totals.paid + (Number(row.paidAmount) || 0)) * 100) / 100,
+        due: Math.round((totals.due + (Number(row.dueAmount) || 0)) * 100) / 100,
+      }),
+      { purchase: 0, paid: 0, due: 0 },
+    );
+  }, [paySummaryRows]);
 
   // 统计数据
   const stats = useMemo(() => {
@@ -1461,15 +1475,14 @@ const PurchaserSupplierList: React.FC = () => {
 
   const handleTerminate = async (record: SupplierEntry) => {
     // 终止条件：应付欠款（采购金额-已付货款）必须为 0 才可发起；
-    // 同名多家供应商必须按条目凭证（账号/编号）单独计算，名称聚合快照会把两家欠款混在一起互相阻塞
-    const res0 = await computeSupplierPartyCents(getDataOwner(), {
-      username: record.supplierUsername, no: record.supplierNo, name: record.supplierName,
-    });
-    if (!res0) {
-      message.error('无法核算该供应商的应付欠款（本地账单数据缺失，或同名供应商凭证不全），请刷新数据或在编辑中补全供应商编号后再发起终止');
+    // 由服务器按账号/编号解析同一主体，同名供应商不会互相混账。
+    const data = await reloadPaySummary();
+    const stats = resolvePayStats(record, data?.summary || []);
+    if (!data || !stats) {
+      message.error('无法从服务器核算该供应商的应付欠款，请稍后重试或在编辑中补全供应商编号');
       return;
     }
-    const due0 = Math.round(toYuan(res0.purchase - res0.paid) * 100) / 100;
+    const due0 = Number(stats.dueAmount) || 0;
     if (Math.abs(due0) > 0.001) {
       message.error(`供应商「${record.supplierName}」应付欠款 ¥${due0.toFixed(2)} 未结清，应付欠款为 0 时才可发起终止合作`);
       return;
@@ -1483,14 +1496,13 @@ const PurchaserSupplierList: React.FC = () => {
     terminateForm.validateFields().then(async () => {
       if (!terminatingSupplier) return;
       // 终止条件二次校验：应付欠款必须为 0（同样按条目凭证计算，不读名称聚合快照）
-      const resDue = await computeSupplierPartyCents(getDataOwner(), {
-        username: terminatingSupplier.supplierUsername, no: terminatingSupplier.supplierNo, name: terminatingSupplier.supplierName,
-      });
-      if (!resDue) {
-        message.error('无法核算该供应商的应付欠款（本地账单数据缺失，或同名供应商凭证不全），请刷新数据后再提交');
+      const latest = await reloadPaySummary();
+      const latestStats = resolvePayStats(terminatingSupplier, latest?.summary || []);
+      if (!latest || !latestStats) {
+        message.error('无法从服务器核算该供应商的应付欠款，请刷新数据后再提交');
         return;
       }
-      const due = Math.round(toYuan(resDue.purchase - resDue.paid) * 100) / 100;
+      const due = Number(latestStats.dueAmount) || 0;
       if (Math.abs(due) > 0.001) {
         message.error(`供应商「${terminatingSupplier.supplierName}」应付欠款 ¥${due.toFixed(2)} 未结清，应付欠款为 0 时才可发起终止合作`);
         return;
@@ -1731,30 +1743,33 @@ const PurchaserSupplierList: React.FC = () => {
     cooperationDate: { title: '合作日期', dataIndex: 'cooperationDate', key: 'cooperationDate', width: 120, render: (text: string) => text || '-' },
     // 信用额度 = 供应商端为我司设置的有效信用额度（含供应商调整）
     creditLimit: { title: <Tooltip title="供应商为我司设置的有效信用额度，含供应商侧额度调整，跨账号只读复刻"><span>信用额度(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'creditLimit', width: 120, align: 'right' as const,
-      render: (_: any, record: SupplierEntry) => { const v = supplierCreditMap[record.id] ?? 0; return <Text strong style={{ color: '#1890ff' }}>¥{v.toFixed(2)}</Text>; } },
-    // 采购金额 = 采购账单中对应供应商的采购总额（读增量快照，O(1)）
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.effectiveCredit || 0) - (supplierPayStatsOf(b)?.effectiveCredit || 0),
+      render: (_: any, record: SupplierEntry) => { const v = supplierPayStatsOf(record)?.effectiveCredit ?? supplierCreditMap[record.id] ?? 0; return <Text strong style={{ color: '#1890ff' }}>¥{v.toFixed(2)}</Text>; } },
+    // 采购金额 = 服务端按供应商主体统计的采购账单总额
     purchaseAmount: { title: <Tooltip title="采购账单中该供应商的采购总额累计，数据来源于采购账单明细"><span>采购金额(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'purchaseAmount', width: 120, align: 'right' as const,
-      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.purchaseAmount || 0) - (paySummary[b.supplierName]?.purchaseAmount || 0),
-      render: (_: any, record: SupplierEntry) => { const v = paySummary[record.supplierName]?.purchaseAmount || 0; return <Text strong>¥{v.toFixed(2)}</Text>; } },
-    // 已付货款 = 付款台账累计（读快照）；点击明细查看付款记录
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.purchaseAmount || 0) - (supplierPayStatsOf(b)?.purchaseAmount || 0),
+      render: (_: any, record: SupplierEntry) => { const v = supplierPayStatsOf(record)?.purchaseAmount || 0; return <Text strong>¥{v.toFixed(2)}</Text>; } },
+    // 已付货款 = 服务端付款台账累计；点击明细查看同源付款记录
     paidAmount: { title: <Tooltip title="已通过付款台账支付给该供应商的累计金额，点击明细可查看付款记录"><span>已付货款(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'paidAmount', width: 140, align: 'right' as const,
-      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.paidAmount || 0) - (paySummary[b.supplierName]?.paidAmount || 0),
-      render: (_: any, record: SupplierEntry) => { const v = paySummary[record.supplierName]?.paidAmount || 0; return (
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.paidAmount || 0) - (supplierPayStatsOf(b)?.paidAmount || 0),
+      render: (_: any, record: SupplierEntry) => { const v = supplierPayStatsOf(record)?.paidAmount || 0; return (
         <Space size={4}>
           <Text style={{ color: '#52c41a' }}>¥{v.toFixed(2)}</Text>
           <Button type="link" size="small" style={{ padding: 0, height: 'auto', fontSize: 12 }}
-            onClick={() => { setPayDetailSupplier(record.supplierName); setPayDetailVisible(true); }}>明细</Button>
+            onClick={() => { setPayDetailSupplier(record); setPayDetailVisible(true); }}>明细</Button>
         </Space> ); } },
-    // 应付欠款 = 采购金额 - 已付货款（快照直减，O(1)）
+    // 应付欠款 = 服务端返回的采购金额 - 已付货款
     dueAmount: { title: <Tooltip title="采购金额 - 已付货款，正数表示尚需支付，负数表示已超额付款"><span>应付欠款(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'dueAmount', width: 120, align: 'right' as const,
-      sorter: (a: SupplierEntry, b: SupplierEntry) => (paySummary[a.supplierName]?.dueAmount || 0) - (paySummary[b.supplierName]?.dueAmount || 0),
-      render: (_: any, record: SupplierEntry) => { const due = paySummary[record.supplierName]?.dueAmount || 0; return <Text strong style={{ color: due > 0 ? '#f5222d' : '#52c41a' }}>¥{due.toFixed(2)}</Text>; } },
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.dueAmount || 0) - (supplierPayStatsOf(b)?.dueAmount || 0),
+      render: (_: any, record: SupplierEntry) => { const due = supplierPayStatsOf(record)?.dueAmount || 0; return <Text strong style={{ color: due > 0 ? '#f5222d' : '#52c41a' }}>¥{due.toFixed(2)}</Text>; } },
     // 剩余额度 = 信用额度 + 已付货款 - 采购金额 - 订单占用（负值红色）
     remainingCredit: { title: <Tooltip title="信用额度 + 已付货款 - 采购金额 - 订单占用，即当前可用信用余额，负值表示超额"><span>剩余额度(元) <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'remainingCredit', width: 120, align: 'right' as const,
-      render: (_: any, record: SupplierEntry) => { const credit = supplierCreditMap[record.id] ?? 0; const due = paySummary[record.supplierName]?.dueAmount || 0; const occ = orderOccupationMap[record.supplierName] ?? 0; const rem = Math.round((credit - due - occ) * 100) / 100; return <Text strong style={{ color: rem < 0 ? '#f5222d' : '#52c41a' }}>¥{rem.toFixed(2)}</Text>; } },
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.remainingCredit || 0) - (supplierPayStatsOf(b)?.remainingCredit || 0),
+      render: (_: any, record: SupplierEntry) => { const rem = supplierPayStatsOf(record)?.remainingCredit || 0; return <Text strong style={{ color: rem < 0 ? '#f5222d' : '#52c41a' }}>¥{rem.toFixed(2)}</Text>; } },
     // 订单占用 = 已推送未发货订单总额（点击显示明细）
     orderOccupation: { title: <Tooltip title="已推送给供应商但尚未发货的订单占用金额，点击可查看详情。发货后自动释放"><span>订单占用 <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'orderOccupation', width: 120, align: 'right' as const,
-      render: (_: any, record: SupplierEntry) => { const occ = orderOccupationMap[record.supplierName] ?? 0; if (occ <= 0) return <Text style={{ color: '#999' }}>¥0.00</Text>; return <a style={{ color: '#1890ff', fontWeight: 600 }} onClick={() => { setOccSupplier(record); setOccVisible(true); }}>¥{occ.toFixed(2)}</a>; } },
+      sorter: (a: SupplierEntry, b: SupplierEntry) => (supplierPayStatsOf(a)?.orderOccupied || 0) - (supplierPayStatsOf(b)?.orderOccupied || 0),
+      render: (_: any, record: SupplierEntry) => { const occ = supplierPayStatsOf(record)?.orderOccupied || 0; if (occ <= 0) return <Text style={{ color: '#999' }}>¥0.00</Text>; return <a style={{ color: '#1890ff', fontWeight: 600 }} onClick={() => { setOccSupplier(record); setOccVisible(true); }}>¥{occ.toFixed(2)}</a>; } },
     productList: { title: <Tooltip title="该供应商发布的成品商品数量，点击查看完整商品列表"><span>货品列表 <InfoCircleOutlined style={{ color: '#bbb', fontSize: 12 }} /></span></Tooltip>, key: 'productList', width: 100, align: 'center' as const,
       render: (_: any, record: SupplierEntry) => {
         // 计数取跨浏览器取数结果（本地优先/服务端兜底），未取到前显示「查看」；按条目 id 取，同名两行不共享
@@ -2590,12 +2605,12 @@ const PurchaserSupplierList: React.FC = () => {
 
       {/* 已付货款明细弹窗：付款台账 + 重算修复 */}
       <Modal
-        title={<span style={{ color: PRIMARY }}><WalletOutlined style={{ marginRight: 8 }} />已付货款明细{payDetailSupplier ? ` - ${payDetailSupplier}` : ''}</span>}
+        title={<span style={{ color: PRIMARY }}><WalletOutlined style={{ marginRight: 8 }} />已付货款明细{payDetailSupplier ? ` - ${payDetailSupplier.supplierName}` : ''}</span>}
         open={payDetailVisible}
-        onCancel={() => setPayDetailVisible(false)}
+        onCancel={() => { setPayDetailVisible(false); setPayDetailSupplier(null); }}
         footer={[
           <Button key="repair" icon={<ReloadOutlined />} onClick={() => { void (async () => { await reloadPaySummary(); message.success('已从服务端重新加载采购付款统计'); })(); }}>刷新统计</Button>,
-          <Button key="close" type="primary" onClick={() => setPayDetailVisible(false)}>关闭</Button>,
+          <Button key="close" type="primary" onClick={() => { setPayDetailVisible(false); setPayDetailSupplier(null); }}>关闭</Button>,
         ]}
         width={760}
       >
@@ -2603,7 +2618,7 @@ const PurchaserSupplierList: React.FC = () => {
           bordered
           size="small"
           rowKey={(r: any) => r.key}
-          dataSource={loadSupplierPayments(getDataOwner(), payDetailSupplier)}
+          dataSource={supplierPayStatsOf(payDetailSupplier)?.paymentRecords || []}
           pagination={{ pageSize: 10, showTotal: (t) => `共 ${t} 条` }}
           locale={{ emptyText: '暂无付款记录' }}
           columns={[
