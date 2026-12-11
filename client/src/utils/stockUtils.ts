@@ -2,6 +2,7 @@
  * 库存变化日志工具函数
  * 共享存储键: stock_change_log_${owner}
  */
+import { readProductListSync, writeProductList } from './dataStore';
 
 export interface StockLogEntry {
   id: string;
@@ -63,15 +64,15 @@ export const updateProductStock = (
   owner?: string,
 ): void => {
   const o = owner || getDataOwner();
-  const productKey = `pageData_basic-data_product-list_${o}`;
   let productName = productCode;
   try {
-    const list: any[] = JSON.parse(localStorage.getItem(productKey) || '[]');
+    // 商品大表可能只存在 IndexedDB/服务器；只改 localStorage 会导致库存数字没有真正变化。
+    const list = [...readProductListSync(o)];
     const idx = list.findIndex((p: any) => p.productCode === productCode);
     if (idx >= 0) {
       productName = list[idx].shortName || list[idx].name || productCode;
       list[idx] = { ...list[idx], actualStock: newStock };
-      localStorage.setItem(productKey, JSON.stringify(list));
+      writeProductList(o, list);
     }
   } catch { /* ignore */ }
 
