@@ -210,6 +210,41 @@ describe('genericRecordApi 记录级同步', () => {
     expect(batches.some(body => body.upserts?.some((row: any) => row.shopName === '店铺一-修改'))).toBe(true);
     expect(localStorage.getItem(`generic_sync_dirty_v1_${SHOP_KEY}`)).toBeNull();
   });
+
+  it('通用记录快照返回 304 时自动无缓存重取，不显示为空', async () => {
+    let calls = 0;
+    let firstCacheMode = '';
+    let secondUrl = '';
+    (global as any).fetch = async (url: string, init?: any) => {
+      calls += 1;
+      if (calls === 1) {
+        firstCacheMode = String(init?.cache || '');
+        return { ok: false, status: 304, json: async () => null } as any;
+      }
+      secondUrl = String(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 200,
+          data: {
+            list: [{ key: 'shop-1', shopName: '店铺一', person: OWNER }],
+            total: 1,
+            updatedAt: 1000,
+            hasMore: false,
+            sortOrders: { 'shop-1': 0 },
+            recordVersions: { 'shop-1': 500 },
+          },
+        }),
+      } as any;
+    };
+    const api: Api = require('../genericRecordApi');
+    const snapshot = await api.hydrateGenericRecord(SHOP_KEY, true);
+    expect(snapshot.list.map(row => row.key)).toEqual(['shop-1']);
+    expect(calls).toBe(2);
+    expect(firstCacheMode).toBe('no-store');
+    expect(secondUrl).toContain('_nc=');
+  });
 });
 
 export {};

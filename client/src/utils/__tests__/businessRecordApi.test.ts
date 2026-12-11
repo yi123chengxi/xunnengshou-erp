@@ -461,6 +461,38 @@ describe('businessRecordApi 记录级同步', () => {
     const sentKeys = batches.flatMap(body => (body.upserts || []).map((row: any) => row.key));
     expect(sentKeys).toEqual(['mine']);
   });
+
+  it('记录快照返回 304 时自动无缓存重取，不把采购账单显示为空', async () => {
+    const urls: string[] = [];
+    const inits: any[] = [];
+    (global as any).fetch = async (url: string, init?: any) => {
+      urls.push(String(url));
+      inits.push(init || {});
+      if (urls.length === 1) {
+        return { ok: false, status: 304, json: async () => null } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 200,
+          data: {
+            list: [{ key: 'pb-1', outboundNo: 'OB-304' }],
+            total: 1,
+            updatedAt: 2000,
+            hasMore: false,
+            sortOrders: { 'pb-1': 0 },
+          },
+        }),
+      } as any;
+    };
+
+    const snapshot = await api.hydrateBusinessRecord(PURCHASE_KEY, true);
+    expect(snapshot.list.map(row => row.key)).toEqual(['pb-1']);
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toContain('_nc=');
+    expect(inits[0].cache).toBe('no-store');
+  });
 });
 
 export {};

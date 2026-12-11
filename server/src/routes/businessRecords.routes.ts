@@ -26,6 +26,15 @@ import { touchMetaCache } from './sync.routes';
 
 const router = Router();
 router.use(verifyJWT);
+// 记录快照属于按租户实时变化的数据。若允许浏览器/代理按 ETag 返回 304，
+// fetch 会得到无响应体的 304，客户端无法装配最新列表，页面会误显示为空。
+router.use((_req: Request, res: Response, next) => {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, max-age=0, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.vary('Authorization');
+  next();
+});
 
 const actorOf = (req: Request): string => String((req as any).user?.username || '');
 const roleOf = (req: Request): string => String((req as any).user?.role || '');

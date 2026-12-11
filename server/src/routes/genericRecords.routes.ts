@@ -25,6 +25,14 @@ import { companyIndex, hasCooperationRelation, rootOfAccount } from './cooperati
 
 const router = Router();
 router.use(verifyJWT);
+// 通用记录同样必须实时读取；禁止 304 条件缓存，避免查询账单/收款等页面时拿到空响应体。
+router.use((_req: Request, res: Response, next) => {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, max-age=0, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.vary('Authorization');
+  next();
+});
 
 function userOf(req: Request): SyncUser {
   return (req as any).user as SyncUser;

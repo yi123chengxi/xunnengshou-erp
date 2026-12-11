@@ -101,7 +101,19 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const request = (target: string) => fetch(target, {
+      ...init,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    let response = await request(url);
+    // 即使旧代理仍忽略 no-store 返回 304，也加一次性随机参数真取响应体。
+    // BusinessRecordApi 的调用方把 304 视为失败，不能让它继续表现为“账单为空”。
+    if (response.status === 304 && (!init.method || String(init.method).toUpperCase() === 'GET')) {
+      const separator = url.includes('?') ? '&' : '?';
+      response = await request(`${url}${separator}_nc=${Date.now()}`);
+    }
+    return response;
   } finally {
     clearTimeout(timer);
   }

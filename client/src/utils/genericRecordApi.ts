@@ -137,7 +137,18 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const request = (target: string) => fetch(target, {
+      ...init,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    let response = await request(url);
+    // 旧代理/旧部署可能仍对记录快照返回 304；没有响应体时本轮改为随机参数重取。
+    if (response.status === 304 && (!init.method || String(init.method).toUpperCase() === 'GET')) {
+      const separator = url.includes('?') ? '&' : '?';
+      response = await request(`${url}${separator}_nc=${Date.now()}`);
+    }
+    return response;
   } finally {
     clearTimeout(timer);
   }
