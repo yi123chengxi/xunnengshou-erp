@@ -23,6 +23,7 @@ import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOpt
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { reimByCreatedDesc, reimByCreatedAsc } from '../utils/reimbursementSort';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -581,7 +582,8 @@ const ReimbursementPage: React.FC = () => {
         }
         return true;
       })
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+      // 最近新增的排最上面（创建时间口径统一，小程序提交的单不再沉底）
+      .sort(reimByCreatedDesc),
     [records, currentUser, searchApplied, statusFilter, dateRangeApplied]);
 
   const reviewRecords = useMemo(() =>
@@ -590,7 +592,8 @@ const ReimbursementPage: React.FC = () => {
         if (searchApplied && !`${r.reimbursementNo}${r.title}${r.category}${r.applicantName}${r.description}`.toLowerCase().includes(searchApplied.toLowerCase())) return false;
         return true;
       })
-      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '')),
+      // 待审核保持先申请先处理，只把比较口径统一到创建时间
+      .sort(reimByCreatedAsc),
     [records, searchApplied]);
 
   const paymentRecords = useMemo(() =>
