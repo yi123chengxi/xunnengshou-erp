@@ -68,6 +68,7 @@ import { copyText } from '../utils/clipboard';
 import { loadSupplierReceiptInbox, markReceiptInboxHandled, inboxRowBelongsTo } from '../utils/supplierReceiptInbox';
 import type { SupplierReceiptInboxRow } from '../utils/supplierReceiptInbox';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
+import { claimedIdentitiesOf, pickUnlistedServerRows, resolveHeaderDebt, debtGapAmount } from '../utils/customerDebtReconcile';
 
 const { Text } = Typography;
 const { Option } = Select;
@@ -177,6 +178,7 @@ interface CustomerRecord {
   detailAddress?: string; // 详细地址
   purchaserNo?: string; // 采购商编号（采购商公司编号）
   remark?: string; // 备注（公司简称等）
+  serverGapRow?: boolean; // 服务端有挂账但本机无客户档案的「待核档案」占位行（只读，不参与任何写路径）
 }
 
 interface CustomerServerStats {
@@ -894,6 +896,9 @@ const CustomerInfo: React.FC = () => {
   // 财务列/额度/占用/明细全部以服务端统计接口为准；本地只保留客户资料编辑缓存。
   const [customerServerStats, setCustomerServerStats] = useState<CustomerServerStats[]>([]);
   const [customerArchivedStats, setCustomerArchivedStats] = useState<CustomerServerStats[]>([]);
+  // 服务端在册主体应收欠款合计（totals.dueAmount）：与老板看板「客户欠款总和」取自同一份服务端结果，
+  // 顶部总额优先用它，避开「本机列表行集小于服务端主体集」时两边少算
+  const [customerServerDueTotal, setCustomerServerDueTotal] = useState<number | null>(null);
   const customerStatsSeqRef = useRef(0);
   const reloadCustomerServerStats = useCallback(async (): Promise<CustomerCreditSummaryResponse | null> => {
     const seq = ++customerStatsSeqRef.current;
@@ -902,6 +907,8 @@ const CustomerInfo: React.FC = () => {
       if (seq === customerStatsSeqRef.current) {
         setCustomerServerStats(Array.isArray(data.rows) ? data.rows : []);
         setCustomerArchivedStats(Array.isArray(data.archivedRows) ? data.archivedRows : []);
+        const srvDue = Number(data.totals?.dueAmount);
+        setCustomerServerDueTotal(Number.isFinite(srvDue) ? srvDue : null);
       }
       return data;
     } catch (error: any) {
@@ -1289,7 +1296,7 @@ const CustomerInfo: React.FC = () => {
 
   // 合并客户和已绑定采购商的数据（用于显示）
   // 如果采购商关联了 customerId（从直接客户邀约合作），则更新该直接客户为合作采购商类型
-  const allCustomers = useMemo(() => {
+  const allCustomers = useMemo<CustomerRecord[]>(() => {
     // 归档全出口过滤：已归档主体两源均排除（搜索/导出/应收欠款总额自动联动）
     const actx = buildArchiveCtx();
 
@@ -1298,11 +1305,16 @@ const CustomerInfo: React.FC = () => {
       boundPurchasers.map(bp => resolveLinkedDirectCustomer(bp, customers)?.id).filter(Boolean) as string[]
     );
 
+    // 本机行已认领的服务端主体身份集：用于把「服务端有挂账、本机无档案」的主体单独补出来，
+    // 已认领的主体不补，保证一个主体只上一行、金额不重复累加
+    const claimedStats: CustomerServerStats[] = [];
+
     // 直接客户列表：过滤掉已升级为合作采购商的条目；采购总额/已收货款按账单明细自动统计；信用额度从独立数据库计算
     const directCustomers = customers
       .filter(c => !associatedCustomerIds.has(c.id) && !isArchivedCustomerRow(c, archives, actx))
       .map((c) => {
         const stats = customerStatsOf(c);
+        if (stats) claimedStats.push(stats);
         return {
           ...c,
           baseCredit: stats?.baseCredit ?? (Number(c.credit) || 0),
@@ -1330,6 +1342,7 @@ const CustomerInfo: React.FC = () => {
         purchaserNo: bp.purchaserNo || linkedDirect?.purchaserNo,
         name: bp.purchaserName,
       });
+      if (stats) claimedStats.push(stats);
       return {
         key: bp.key || bp.id || `purchaser-key-${i}`,
         id: linkedDirect?.id || bp.id,
@@ -1366,8 +1379,37 @@ const CustomerInfo: React.FC = () => {
         orderOccupied: stats?.orderOccupied,
       };
     });
-    return [...directCustomers, ...purchaserCustomers];
-  }, [customers, boundPurchasers, archives, dataRefreshKey, customerStatsIndex, customerStatsOf]);
+    // 服务端在册、但本机两源都认领不到的主体（其他设备/账号新增、绑定行被本机剪枝、镜像滞后）：
+    // 补成只读「待核档案」行，使顶部总额与老板看板一致且差额可逐项对上，不再静默少算
+    const serverGapRows: CustomerRecord[] = pickUnlistedServerRows(customerServerStats, claimedIdentitiesOf(claimedStats)).map((row, i) => ({
+      key: `server-gap-${row.identity || i}`,
+      id: String(row.customerId || `待核-${row.identity || i}`),
+      name: String(row.customerName || row.customerUsername || row.customerId || '未命名主体'),
+      level: '',
+      contact: '',
+      phone: '',
+      region: '-',
+      credit: Number(row.effectiveCredit) || 0,
+      baseCredit: Number(row.baseCredit) || 0,
+      status: 'pending',
+      date: '',
+      type: 'direct' as const,
+      salesman: '',
+      remark: '服务端有挂账，本机无客户资料，待核对',
+      purchaserUsername: String(row.customerUsername || ''),
+      purchaserNo: String(row.customerNo || ''),
+      totalPurchase: Number(row.purchaseAmount) || 0,
+      receivedPayment: Number(row.receivedAmount) || 0,
+      dueAmount: Number(row.dueAmount) || 0,
+      remainingCredit: row.remainingCredit,
+      orderOccupied: row.orderOccupied,
+      serverGapRow: true,
+    }));
+    return [...directCustomers, ...purchaserCustomers, ...serverGapRows];
+  }, [customers, boundPurchasers, archives, dataRefreshKey, customerServerStats, customerStatsIndex, customerStatsOf]);
+
+  // 待核档案行数（服务端挂账但本机无资料），供顶部提示与排查使用
+  const serverGapRowCount = useMemo(() => allCustomers.filter(c => c.serverGapRow).length, [allCustomers]);
 
   // 客户认证状态批量查询（按 purchaserUsername 查）
   const [custCertMap, setCustCertMap] = useState<Record<string, CertInfo>>({});
@@ -1397,7 +1439,7 @@ const CustomerInfo: React.FC = () => {
   useEffect(() => {
     const owner = getDataOwner();
     const idx = buildCredIndex();
-    const rows = allCustomers.map((c: CustomerRecord) => {
+    const rows = allCustomers.filter((c: CustomerRecord) => !c.serverGapRow).map((c: CustomerRecord) => {
       const anyC = c as any;
       const cred = idx.credOfName(String(c.name || '').trim());
       return {
@@ -1428,6 +1470,8 @@ const CustomerInfo: React.FC = () => {
   // 筛选数据
   const filteredData = useMemo(() => {
     return allCustomers.filter(item => {
+      // 待核档案只服务「全部客户」页签的总额对账，不进直接/已绑定分页以免混淆归属
+      if (item.serverGapRow && activeTab !== 'all') return false;
       const matchSearch = !searchText ||
         item.name.includes(searchText) ||
         item.contact.includes(searchText) ||
@@ -1453,11 +1497,24 @@ const CustomerInfo: React.FC = () => {
   // 业务员字段中已存在的业务员去重清单（供筛选弹窗选择）
   const salesmanOptions = useMemo(() => Array.from(new Set(allCustomers.map(c => c.salesman || '').filter(Boolean))), [allCustomers]);
 
-  // 应收欠款总额：筛选只决定显示哪些行，金额本身就是服务端返回的 dueAmount。
-  const totalDebt = useMemo(
+  // 应收欠款总额：上屏行合计（筛选后）与顶部取数分开算——
+  // 未筛选时取服务端在册主体合计（与老板看板同值），筛选生效或服务端未到位时退回上屏行合计
+  const listedDebtSum = useMemo(
     () => Math.round(filteredData.reduce((sum, customer) => sum + customerReceivableDebt(customer), 0) * 100) / 100,
     [filteredData],
   );
+  const isFilterActive = activeTab !== 'all'
+    || !!(searchText || codeSearchText || addressSearchText || levelFilter || typeFilter || salesmanFilter);
+  const totalDebt = useMemo(
+    () => resolveHeaderDebt({
+      filtersActive: isFilterActive,
+      serverDueAmount: customerServerDueTotal,
+      listedSum: listedDebtSum,
+    }),
+    [isFilterActive, customerServerDueTotal, listedDebtSum],
+  );
+  // 顶部总额与本页已上屏行金额的差（待核档案补行后应趋近 0，仅用于定位取不到数的情境）
+  const headerDebtGap = useMemo(() => debtGapAmount(totalDebt, listedDebtSum), [totalDebt, listedDebtSum]);
 
   // 解除合作处理
   const handleTerminateCooperation = (record: CustomerRecord) => {
@@ -2255,14 +2312,14 @@ const CustomerInfo: React.FC = () => {
       const rem = Number(c.remainingCredit) || 0;
       return [
         c.id, c.name, c.remark || '-', c.purchaserNo || '-',
-        c.type === 'direct' ? '直接客户' : '已合作采购商',
+        c.type === 'direct' ? (c.serverGapRow ? '待核档案' : '直接客户') : '已合作采购商',
         levelText(c.level), c.contact, c.phone, c.region,
         [c.province, c.city, c.district].filter(Boolean).join(''),
         c.detailAddress,
         Number(c.credit) || 0, Number(c.totalPurchase) || 0, Number(c.receivedPayment) || 0, debt, rem,
         Number(c.orderOccupied) || 0,
         c.salesman || '',
-        c.type === 'direct' ? '合作中' : (c.bindStatus || '已合作'),
+        c.serverGapRow ? '待核档案' : (c.type === 'direct' ? '合作中' : (c.bindStatus || '已合作')),
         c.date,
       ];
     });
@@ -2579,8 +2636,9 @@ const CustomerInfo: React.FC = () => {
             return (
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                 <span>{text}</span>
+                {record.serverGapRow && <Tag color="orange">待核档案</Tag>}
                 {certInfo !== undefined && <CertBadge info={certInfo} />}
-                {record.type === 'direct' && (
+                {record.type === 'direct' && !record.serverGapRow && (
                   <Tooltip title="发送合作申请给该客户">
                     <Button
                       type="link"
@@ -2632,7 +2690,9 @@ const CustomerInfo: React.FC = () => {
       dataIndex: 'level',
       key: 'level',
       width: 100,
-      render: (level: string, record: CustomerRecord) => (
+      render: (level: string, record: CustomerRecord) => record.serverGapRow ? (
+        <span style={{ color: '#bbb' }}>—</span>
+      ) : (
         <Select
           size="small"
           bordered={false}
@@ -2684,6 +2744,10 @@ const CustomerInfo: React.FC = () => {
             (Number(a.credit) || 0) - (Number(b.credit) || 0),
           render: (v: number, record: CustomerRecord) => {
             const effective = Number(v) || 0;
+            if (record.serverGapRow) {
+              // 待核档案本机没有额度调整记录，额度只按服务端现算值展示，不开放调整入口
+              return <Tooltip title="该主体在本机没有客户档案，额度以服务端统计为准"><span style={{ fontWeight: 600 }}>{effective}</span></Tooltip>;
+            }
             return (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
               <Tooltip title="点击查看额度调整明细">
@@ -2728,8 +2792,10 @@ const CustomerInfo: React.FC = () => {
       render: (v: number, record: CustomerRecord) => (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
           <span>{Number(v) || 0}</span>
-          <Button type="link" size="small" style={{ padding: 0, fontSize: 12, height: 'auto' }}
-            onClick={() => { setReceiptDetailCustomer(record); setReceiptDetailSearch(''); setReceiptDetailVisible(true); }}>明细</Button>
+          {!record.serverGapRow && (
+            <Button type="link" size="small" style={{ padding: 0, fontSize: 12, height: 'auto' }}
+              onClick={() => { setReceiptDetailCustomer(record); setReceiptDetailSearch(''); setReceiptDetailVisible(true); }}>明细</Button>
+          )}
         </div>
       ),
     },
@@ -2766,6 +2832,9 @@ const CustomerInfo: React.FC = () => {
         if (v === undefined || v === null) {
           return <Tooltip title="订单资料尚未同步到本机，稍后会自动刷新"><span style={{ color: '#bbb' }}>—</span></Tooltip>;
         }
+        if (record.serverGapRow) {
+          return <span style={{ fontWeight: 600, color: (Number(v) || 0) > 0 ? '#fa8c16' : '#999' }}>{Number(v) || 0}</span>;
+        }
         return (
           <Tooltip title="点击查看占用订单明细">
             <Button type="link" size="small"
@@ -2782,7 +2851,9 @@ const CustomerInfo: React.FC = () => {
       dataIndex: 'salesman',
       key: 'salesman',
       width: 120,
-      render: (text: string, record: CustomerRecord) => (
+      render: (text: string, record: CustomerRecord) => record.serverGapRow ? (
+        <span style={{ color: '#bbb' }}>—</span>
+      ) : (
         <Input
           size="small"
           value={text || ''}
@@ -2799,6 +2870,7 @@ const CustomerInfo: React.FC = () => {
       key: 'status',
       width: 120,
       render: (_: string, record) => {
+        if (record.serverGapRow) return <Badge status="default" text="待核档案" />;
         if (record.type === 'purchaser') {
           if (record.bindStatus === '已解除合作') return <Badge status="warning" text="已解除合作" />;
           if (record.bindStatus === '终止中' || record.bindStatus === '解除合作申请中') {
@@ -2816,6 +2888,15 @@ const CustomerInfo: React.FC = () => {
       width: 220,
       fixed: 'right',
       render: (_, record) => {
+        if (record.serverGapRow) {
+          // 待核档案是服务端挂账主体的只读占位行：没有本机客户档案 id，编辑/收款/合作/归档任一动作
+          // 都会写到一个并不存在的对象上，故不提供任何操作入口
+          return (
+            <Tooltip title="该欠款主体在本机还没有客户档案，请先核对主体归属；核对后在「新增客户」里建档即可并入正常行">
+              <span style={{ color: '#999', fontSize: 12 }}>待核对主体</span>
+            </Tooltip>
+          );
+        }
         return (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0 2px' }}>
           <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleView(record)}>
@@ -2938,11 +3019,20 @@ const CustomerInfo: React.FC = () => {
               { key: 'archived', label: (<span>已归档客户 <Badge count={archives.length} size="small" offset={[2, -2]} /></span>) },
             ]}
           />
-          <div style={{ fontSize: 13, height: 34, display: 'flex', alignItems: 'center' }}>
-            应收欠款总额：
-            <Text strong style={{ color: totalDebt > 0 ? '#ff4d4f' : '#52c41a', fontSize: 16 }}>
-              ¥{totalDebt.toFixed(2)}
-            </Text>
+          <div style={{ fontSize: 13, minWidth: 210 }}>
+            <div style={{ height: 34, display: 'flex', alignItems: 'center' }}>
+              应收欠款总额：
+              <Text strong style={{ color: totalDebt > 0 ? '#ff4d4f' : '#52c41a', fontSize: 16 }}>
+                ¥{totalDebt.toFixed(2)}
+              </Text>
+            </div>
+            {/* 未筛选时总额直接取服务端在册主体合计（与老板看板同源）；
+                本机无档案但服务端有挂账的主体以「待核档案」行显式列出，不再静默少算 */}
+            <div style={{ fontSize: 12, color: isFilterActive ? '#999' : (serverGapRowCount > 0 || Math.abs(headerDebtGap) > 0.005 ? '#fa8c16' : '#bbb') }}>
+              {isFilterActive ? '当前为筛选结果合计'
+                : serverGapRowCount > 0 ? `含 ${serverGapRowCount} 个待核档案（本机暂无客户资料）`
+                : Math.abs(headerDebtGap) > 0.005 ? `另有 ¥${headerDebtGap.toFixed(2)} 挂账主体未上屏` : '与老板看板客户欠款同源'}
+            </div>
           </div>
         </div>
       </Card>
