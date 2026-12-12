@@ -1,7 +1,7 @@
 import { store } from '../database/store';
 import {
+  listCustomerArchives,
   listCustomerCreditAdj,
-  listCustomerPaySummary,
   listCustomerProfiles,
 } from '../database/customer-store';
 import { listBoundPurchasers, listSupplierDirectory } from '../database/cooperation-store';
@@ -370,9 +370,10 @@ const currentDay = (): string => dayOf(new Date());
 
 export async function customerCreditSummary(owner: string) {
   const index = await buildServerPartyIndex();
-  const [profiles, boundRows, adjustmentRows, sources] = await Promise.all([
+  const [profiles, boundRows, archiveRows, adjustmentRows, sources] = await Promise.all([
     listCustomerProfiles(owner).then(recordsOf),
     listBoundPurchasers(owner).then(recordsOf),
+    listCustomerArchives(owner).then(recordsOf),
     listCustomerCreditAdj(owner).then(recordsOf),
     loadAnalyticsSources(owner, ['customerBills', 'receipts', 'orders'], { fresh: true }),
   ]);
@@ -383,11 +384,12 @@ export async function customerCreditSummary(owner: string) {
     customerUsernames: Set<string>;
     customerNos: Set<string>;
     customerNames: Set<string>;
+    active: boolean;
     profileCredit?: number;
     boundCredit?: number;
   };
   const parties = new Map<string, Party>();
-  const ensureParty = (party: PartyParts & { id?: any }): Party => {
+  const ensureParty = (party: PartyParts & { id?: any }, active = true): Party => {
     const identity = index.identity(party) || `id:${textOf(party.id)}`;
     if (!parties.has(identity)) {
       parties.set(identity, {
@@ -396,9 +398,12 @@ export async function customerCreditSummary(owner: string) {
         customerUsernames: new Set(),
         customerNos: new Set(),
         customerNames: new Set(),
+        active,
       });
     }
     const value = parties.get(identity)!;
+    // 归档主体只作展示分区用，一旦同主体又出现在册（归档后重新新增）即以在册为准
+    if (active) value.active = true;
     const id = textOf(party.id);
     const username = textOf(party.username);
     const no = textOf(party.no);
@@ -436,6 +441,17 @@ export async function customerCreditSummary(owner: string) {
         party.profileCredit = num(linked.credit);
       }
     }
+  }
+  // 归档主体也入册现算，但只进 archivedRows：归档客户不在客户列表显示，其欠款在
+  // 「已归档客户」页签按同一口径给数，避免该列继续吃各端上传的按名称派生旧快照
+  for (const archive of archiveRows) {
+    const profile: any = archive.snapshot?.directProfile || {};
+    const bound: any = archive.snapshot?.boundRow || {};
+    const username = textOf(archive.username || profile.purchaserUsername || bound.purchaserUsername);
+    const no = textOf(archive.no || profile.purchaserNo || bound.purchaserNo);
+    const name = textOf(archive.name || bound.purchaserName || profile.name || profile.customerName);
+    if (!username && !no && !name) continue;
+    ensureParty({ id: profile.id || profile.key, username, no, name }, false);
   }
 
   const identityByCustomerId = new Map<string, string>();
@@ -509,7 +525,7 @@ export async function customerCreditSummary(owner: string) {
     return money(net);
   };
 
-  const rows = Array.from(parties.values()).map((party) => {
+  const allRows = Array.from(parties.values()).map((party) => {
     const purchaseAmount = purchase.get(party.identity) || 0;
     const receivedAmount = received.get(party.identity) || 0;
     const orderOccupied = occupied.get(party.identity) || 0;
@@ -523,6 +539,7 @@ export async function customerCreditSummary(owner: string) {
     const fallbackName = Array.from(party.customerNames)[0] || '';
     return {
       identity: party.identity,
+      archived: !party.active,
       customerId: Array.from(party.customerIds)[0] || '',
       customerIds: Array.from(party.customerIds),
       customerUsername: Array.from(party.customerUsernames)[0] || '',
@@ -546,11 +563,19 @@ export async function customerCreditSummary(owner: string) {
         .slice()
         .sort((a, b) => String(b.createTime || '').localeCompare(String(a.createTime || ''))),
     };
-  }).sort((a, b) => a.customerName.localeCompare(b.customerName, 'zh-CN'));
+  });
+  const byCustomerName = (a: { customerName: string }, b: { customerName: string }) => (
+    a.customerName.localeCompare(b.customerName, 'zh-CN')
+  );
+  // rows 只含在册主体（客户列表顶部总额、首页与老板看板欠款均取此集），
+  // archivedRows 是同一批现算结果的归档分区，供「已归档客户」页签取数
+  const rows = allRows.filter(row => !row.archived).sort(byCustomerName);
+  const archivedRows = allRows.filter(row => row.archived).sort(byCustomerName);
 
   return {
     generatedAt: new Date().toISOString(),
     rows,
+    archivedRows,
     totals: {
       purchaseAmount: money(rows.reduce((sum, row) => sum + row.purchaseAmount, 0)),
       receivedAmount: money(rows.reduce((sum, row) => sum + row.receivedAmount, 0)),
@@ -847,7 +872,7 @@ export async function accountingReport(owner: string, period: string) {
   const sources = await loadAnalyticsSources(owner, [
     'ledgerSubjects', 'ledgerEntries', 'ledgerSummarySources', 'ledgerPeriodAmounts',
     'bankAccounts', 'products', 'otherReceivables', 'otherPayables', 'monthEndCheck',
-    'dailyBookkeeping', 'salaries', 'purchaserBills', 'supplierPayments',
+    'dailyBookkeeping', 'salaries',
   ], { fresh: true });
   const subjects: any[] = Array.isArray(sources.ledgerSubjects) ? sources.ledgerSubjects : [];
   const entries: any[] = Array.isArray(sources.ledgerEntries) ? sources.ledgerEntries : [];
@@ -921,20 +946,15 @@ export async function accountingReport(owner: string, period: string) {
     categoryTotals[row.category] = money((categoryTotals[row.category] || 0) + row.closingBalance);
   });
 
-  const customerSummary = await listCustomerPaySummary(owner);
-  const ar = customerSummary.reduce((sum, row) => {
-    try {
-      const item = JSON.parse(row.record_json);
-      return sum + (num(item.purchaseTotal) - num(item.receivedTotal)) / 100;
-    } catch {
-      return sum;
-    }
-  }, 0);
-  const purchases = sources.purchaserBills || [];
-  const payments = sources.supplierPayments || [];
-  const ap = purchases.filter((row: any) => !row?.voided)
-    .reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)
-    - payments.reduce((sum: number, row: any) => sum + paymentYuan(row), 0);
+  // 应收/应付与老板看板、客户基础信息、供应商列表同源：走服务端主体归集现算
+  // （在册主体才算、作废账单不计、预收多付照实冲减），不再读各端上传的派生快照，
+  // 也不自行按名称分组采购账单，以免账薄本期金额与上述列表页对不上
+  const [ledgerAr, ledgerAp] = await Promise.all([
+    customerCreditSummary(owner).then(res => debtTotals(res.rows)),
+    supplierPaySummary(owner).then(res => debtTotals((res.summary || []).filter((row: any) => row.listed))),
+  ]);
+  const ar = ledgerAr.total;
+  const ap = ledgerAp.total;
   const stockValue = (type: string) => (sources.products || [])
     .filter((product: any) => product.productType === type)
     .reduce((sum: number, product: any) => sum + num(product.actualStock) * num(product.costPrice), 0);
@@ -1705,7 +1725,8 @@ export async function supplierDashboard(owner: string) {
     'orders', 'products', 'customerBills', 'productionOrders', 'receipts',
   ]);
   const customers = await listCustomerProfiles(owner);
-  const customerPaySummary = await listCustomerPaySummary(owner);
+  // 应收欠款与「客户基础信息-应收欠款总额」同源：走服务端主体归集现算，不再读各端上传的派生快照
+  const receivable = debtTotals((await customerCreditSummary(owner)).rows);
   const orders = sources.orders || [];
   const products = sources.products || [];
   const production = sources.productionOrders || [];
@@ -1754,14 +1775,7 @@ export async function supplierDashboard(owner: string) {
     pendingShipCount,
     pendingPay: pendingPayOrders,
     pendingShip: pendingShipOrders,
-    debt: customerPaySummary.reduce((sum, row) => {
-      try {
-        const item = JSON.parse(row.record_json);
-        return sum + Math.max(0, (num(item.purchaseTotal) - num(item.receivedTotal)) / 100);
-      } catch {
-        return sum;
-      }
-    }, 0),
+    debt: receivable.positive,
     stockout: finished.filter((product: any) => num(product.actualStock) <= 0),
     stockoutCount: finished.filter((product: any) => num(product.actualStock) <= 0).length,
     stockQty: finished.reduce((sum: number, product: any) => sum + num(product.actualStock), 0),
@@ -1794,12 +1808,23 @@ export async function supplierDashboard(owner: string) {
   };
 }
 
+/**
+ * 老板看板指标。
+ * 客户欠款总和/供应商应付总和必须与各列表页同源：复用 customerCreditSummary / supplierPaySummary
+ * 的主体归集结果（按账号>编号>名称身份键归组、只计在册主体、作废账单不计、负数参与冲减）。
+ * 旧实现读 customer_pay_summary 派生快照（按名称存行、由各端算好后上传）并自行按名称分组采购账单，
+ * 既会把已归档/已删主体的残留行与无档案的历史名称计入，也滞后于账单收付款变更，
+ * 表现为看板金额比「客户基础信息-应收欠款总额」偏高。
+ */
 export async function bossDashboard(owner: string) {
   const sources = await loadAnalyticsSources(owner, [
     'bankAccounts', 'products', 'customerBills', 'purchaserBills', 'salaries',
-    'supplierPayments', 'receipts',
   ]);
-  const customerSummary = await listCustomerPaySummary(owner);
+  // 应付只取在册供应商（listed=目录里命中合作状态白名单），与「供应商-供应商列表」可见行一致
+  const [ar, ap] = await Promise.all([
+    customerCreditSummary(owner).then(res => debtTotals(res.rows)),
+    supplierPaySummary(owner).then(res => debtTotals((res.summary || []).filter((row: any) => row.listed))),
+  ]);
   const bankAccounts = sources.bankAccounts || [];
   const nowM = currentMonth();
   const lm = lastMonth();
@@ -1813,23 +1838,6 @@ export async function bossDashboard(owner: string) {
       if (transaction.type === 'out' || transaction.type === '支出') monthOut += num(transaction.amount);
     });
   });
-  const customerRows = customerSummary.map(row => {
-    try { return JSON.parse(row.record_json); } catch { return {}; }
-  });
-  const arTotal = customerRows.reduce((sum, row: any) => sum + (num(row.purchaseTotal) - num(row.receivedTotal)) / 100, 0);
-  const paidBySupplier = new Map<string, number>();
-  (sources.supplierPayments || []).forEach((row: any) => {
-    const name = String(row.supplierName || row.supplier || '').trim();
-    paidBySupplier.set(name, (paidBySupplier.get(name) || 0) + num(row.amountCents ?? num(row.amount) * 100) / 100);
-  });
-  const purchaseBySupplier = new Map<string, number>();
-  (sources.purchaserBills || []).forEach((row: any) => {
-    if (row.voided) return;
-    const name = String(row.supplier || row.supplierName || '').trim();
-    purchaseBySupplier.set(name, (purchaseBySupplier.get(name) || 0) + num(row.totalAmount));
-  });
-  const apRows = Array.from(new Set([...purchaseBySupplier.keys(), ...paidBySupplier.keys()]))
-    .map(name => (purchaseBySupplier.get(name) || 0) - (paidBySupplier.get(name) || 0));
   const stock = { raw: { amount: 0, qty: 0, count: 0 }, semi: { amount: 0, qty: 0, count: 0 }, finished: { amount: 0, qty: 0, count: 0 } };
   (sources.products || []).forEach((product: any) => {
     const bucket = product.productType === '原材料' ? stock.raw
@@ -1848,10 +1856,10 @@ export async function bossDashboard(owner: string) {
     generatedAt: new Date().toISOString(),
     bankBalance: currentMonthAccounts,
     bankCount: bankAccounts.length,
-    arTotal,
-    arCount: arRowsCount(customerRows),
-    apTotal: apRows.reduce((sum, value) => sum + value, 0),
-    apCount: apRows.filter(value => value > 0.005).length,
+    arTotal: ar.total,
+    arCount: ar.count,
+    apTotal: ap.total,
+    apCount: ap.count,
     raw: stock.raw,
     semi: stock.semi,
     finished: stock.finished,
@@ -1866,8 +1874,19 @@ export async function bossDashboard(owner: string) {
   };
 }
 
-function arRowsCount(rows: any[]): number {
-  return rows.filter(row => (num(row.purchaseTotal) - num(row.receivedTotal)) > 0.5).length;
+/**
+ * 欠款合计纯聚合（与列表页逐行相加同口径，单独抽出便于回归）：
+ * - total 含负数（预收/多付）冲减，等于「应收欠款总额」「应付欠款总额」的逐行合计；
+ * - positive 只取正欠款之和，供沿用「只算欠款方」历史语义的消费端（供应商仪表盘）；
+ * - count 只数正欠款主体，0.005 元阈值滤掉分位浮点残渣，避免「几厘钱也算一家」。
+ */
+export function debtTotals(rows: Array<{ dueAmount?: number }>): { total: number; positive: number; count: number } {
+  const values = (rows || []).map(row => money(row?.dueAmount));
+  return {
+    total: money(values.reduce((sum, value) => sum + value, 0)),
+    positive: money(values.reduce((sum, value) => sum + Math.max(0, value), 0)),
+    count: values.filter(value => value > 0.005).length,
+  };
 }
 
 export async function pageRows(owner: string, source: string) {

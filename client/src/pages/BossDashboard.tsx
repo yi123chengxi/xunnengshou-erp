@@ -1,15 +1,18 @@
 /**
  * 老板看板（财务管理-老板看板）：汇总老板日常最关心的经营指标
- * 口径与会计账薄数据源完全一致：
+ * 指标全部由服务端现算（/analytics/summary?scope=boss）：
  * - 银行账户余额总和：pageData_finance_bank-account_<owner> 的 balance 合计；
- * - 客户欠款总和/供应商应付总和：customer_pay_summary / supplier_pay_summary 快照（采购−已收 / 采购−已付）；
+ * - 客户欠款总和：与「客户管理-客户基础信息」顶部应收欠款总额同源（服务端按主体身份归组的
+ *   采购总额−已收货款，已归档/已删主体不计，作废账单不计，负数参与冲减）；
+ * - 供应商应付总和：与「供应商-供应商列表」应付欠款同源（采购金额−已付货款，只计在册供应商）；
+ *   家数只数欠款为正的主体；
  * - 原材料/半成品/成品库存总和：产品列表 actualStock × costPrice（含数量合计）；
  * - 上月工资发放总额：hr_salary_<owner> 上月 netPay 合计；
  * - 本月销售收入（供应商）/本月采购金额（采购商）：双端账单本月 totalAmount 合计；
  * - 本月银行收支：银行账户明细本月 in/out 合计。
- * 数据为本地存储快照，随同步事件/定时轮询自动刷新。
+ * 页面不自行取数，只随同步事件/可见性/60 秒轮询拉取服务端结果。
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, Col, Row, Space, Statistic, Typography } from 'antd';
 import {
   ReloadOutlined, BankOutlined, WalletOutlined, ShoppingCartOutlined,
@@ -56,7 +59,13 @@ const BossDashboard: React.FC = () => {
   const isPurchaser = location.pathname.startsWith('/purchaser');
   const [metrics, setMetrics] = useState<Metrics>(emptyMetrics);
   const [updatedAt, setUpdatedAt] = useState<string>('');
-  const refresh = useCallback(() => {
+  // 欠款/应付改为服务端现算后单次请求变重，事件风暴（storage 与 sync 连发）时限流，
+  // 手动刷新不受限；漏掉的刷新由 60 秒轮询与回焦刷新兜底
+  const lastFetchRef = useRef(0);
+  const refresh = useCallback((force = false) => {
+    const now = Date.now();
+    if (!force && now - lastFetchRef.current < 5000) return;
+    lastFetchRef.current = now;
     void fetchAnalyticsSummary<Metrics>('boss')
       .then(data => {
         setMetrics(data);
@@ -67,7 +76,7 @@ const BossDashboard: React.FC = () => {
   useEffect(() => {
     refresh();
     const onUpd = () => refresh();
-    const onVis = () => { if (document.visibilityState === 'visible') refresh(); };
+    const onVis = () => { if (document.visibilityState === 'visible') refresh(true); };
     const timer = window.setInterval(refresh, 60000);
     window.addEventListener('sync-data-updated', onUpd);
     window.addEventListener('storage', onUpd);
@@ -90,7 +99,7 @@ const BossDashboard: React.FC = () => {
             <Title level={4} style={{ margin: 0 }}>老板看板</Title>
             <Text type="secondary" style={{ fontSize: 12 }}>经营核心指标一览（{isPurchaser ? '采购商平台' : '供应商平台'}）{updatedAt ? ` · 更新于 ${updatedAt}` : ''}</Text>
           </Space>
-          <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={() => refresh(true)}>刷新</Button>
         </Space>
       </Card>
       <Row gutter={[12, 12]}>
@@ -137,7 +146,7 @@ const BossDashboard: React.FC = () => {
       </Row>
       <Card bodyStyle={{ padding: '10px 16px' }} style={{ marginTop: 12 }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          指标口径：银行余额/收支取银行账户与流水；客户欠款=采购总额−已收总额；供应商应付=采购总额−已付总额；库存金额=实际库存×成本价；上月工资=工资表上月实发合计；本月销售/采购取本月账单总额。数据随同步自动刷新，也可点击右上「刷新」。
+          指标口径：银行余额/收支取银行账户与流水；客户欠款=在册客户的（采购总额−已收货款）合计，与客户基础信息顶部「应收欠款总额」一致；供应商应付=在册供应商的（采购金额−已付货款）合计，与供应商列表「应付欠款」一致；库存金额=实际库存×成本价；上月工资=工资表上月实发合计；本月销售/采购取本月账单总额。数据随同步自动刷新，也可点击右上「刷新」。
         </Text>
       </Card>
     </div>

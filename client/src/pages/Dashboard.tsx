@@ -125,7 +125,7 @@ const Dashboard: React.FC = () => {
 
   const kpis = [
     { title: '本月销售额', value: money(stats.monthSales), icon: <RiseOutlined />, color: '#2d7a5f', tip: '本月已付款/已发货/已完成订单货品总额' },
-    { title: '应收欠款', value: money(stats.debt), icon: <DollarOutlined />, color: '#c0392b', tip: '客户采购总额-已收货款（正差合计）' },
+    { title: '应收欠款', value: money(stats.debt), icon: <DollarOutlined />, color: '#c0392b', tip: '在册客户（采购总额−已收货款）的正差合计，与客户基础信息应收欠款同源' },
     { title: '待付款订单', value: `${stats.pendingPay.length} 单`, icon: <ShoppingCartOutlined />, color: '#d48806', tip: '订单状态=待付款' },
     { title: '待发货订单', value: `${stats.pendingShip.length} 单`, icon: <InboxOutlined />, color: '#0958d9', tip: '订单状态=已付款待发货' },
     { title: '缺货成品', value: `${stats.stockout.length} 款`, icon: <WarningOutlined />, color: '#cf1322', tip: '成品库存≤0 的款式数' },

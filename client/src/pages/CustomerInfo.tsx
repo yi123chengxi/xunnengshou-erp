@@ -48,7 +48,7 @@ import { loadTenantUsers } from '../utils/tenantUsers';
 import { getProvinceOptions, getCityOptions, getDistrictOptions, CHINA_REGIONS } from '../utils/regions';
 import {
   loadCustomerSummary, ensureCustomerSummaryBuilt, incrementCustomerReceived,
-  verifyCustomerSummary, verifyCustomerPurchase, repairCustomerSummaryBulk, scheduleCustomerRefresh, startIdlePatrol, toYuan,
+  verifyCustomerSummary, verifyCustomerPurchase, repairCustomerSummaryBulk, scheduleCustomerRefresh, startIdlePatrol,
 } from '../utils/paySummary';
 import type { CustomerSummaryEntry } from '../utils/paySummary';
 import { canFn, usePermTick } from '../utils/perm';
@@ -181,6 +181,7 @@ interface CustomerRecord {
 
 interface CustomerServerStats {
   identity: string;
+  archived?: boolean;
   customerId: string;
   customerIds: string[];
   customerUsername: string;
@@ -211,12 +212,28 @@ interface CustomerServerStats {
 interface CustomerCreditSummaryResponse {
   generatedAt: string;
   rows: CustomerServerStats[];
+  archivedRows: CustomerServerStats[];
   totals: {
     purchaseAmount: number;
     receivedAmount: number;
     dueAmount: number;
     orderOccupied: number;
   };
+}
+
+// 服务端主体统计行 → 多路身份索引（身份键 > 档案 id > 账号 > 编号），主列表与归档页签共用
+function indexCustomerStats(list: CustomerServerStats[]) {
+  const byIdentity = new Map<string, CustomerServerStats>();
+  const byId = new Map<string, CustomerServerStats>();
+  const byUsername = new Map<string, CustomerServerStats>();
+  const byNo = new Map<string, CustomerServerStats>();
+  list.forEach((row) => {
+    if (row.identity) byIdentity.set(row.identity, row);
+    [...(row.customerIds || []), row.customerId].filter(Boolean).forEach(id => byId.set(String(id), row));
+    [...(row.customerUsernames || []), row.customerUsername].filter(Boolean).forEach(username => byUsername.set(String(username), row));
+    [...(row.customerNos || []), row.customerNo].filter(Boolean).forEach(no => byNo.set(String(no), row));
+  });
+  return { byIdentity, byId, byUsername, byNo };
 }
 
 // 绑定的采购商接口
@@ -876,12 +893,16 @@ const CustomerInfo: React.FC = () => {
 
   // 财务列/额度/占用/明细全部以服务端统计接口为准；本地只保留客户资料编辑缓存。
   const [customerServerStats, setCustomerServerStats] = useState<CustomerServerStats[]>([]);
+  const [customerArchivedStats, setCustomerArchivedStats] = useState<CustomerServerStats[]>([]);
   const customerStatsSeqRef = useRef(0);
   const reloadCustomerServerStats = useCallback(async (): Promise<CustomerCreditSummaryResponse | null> => {
     const seq = ++customerStatsSeqRef.current;
     try {
       const data = await fetchAnalyticsSummary<CustomerCreditSummaryResponse>('customer-credit');
-      if (seq === customerStatsSeqRef.current) setCustomerServerStats(Array.isArray(data.rows) ? data.rows : []);
+      if (seq === customerStatsSeqRef.current) {
+        setCustomerServerStats(Array.isArray(data.rows) ? data.rows : []);
+        setCustomerArchivedStats(Array.isArray(data.archivedRows) ? data.archivedRows : []);
+      }
       return data;
     } catch (error: any) {
       // 网络失败保留上一份服务端结果，不能用 0 覆盖，避免页面金额闪跳。
@@ -889,19 +910,7 @@ const CustomerInfo: React.FC = () => {
       return null;
     }
   }, []);
-  const customerStatsIndex = useMemo(() => {
-    const byIdentity = new Map<string, CustomerServerStats>();
-    const byId = new Map<string, CustomerServerStats>();
-    const byUsername = new Map<string, CustomerServerStats>();
-    const byNo = new Map<string, CustomerServerStats>();
-    customerServerStats.forEach((row) => {
-      if (row.identity) byIdentity.set(row.identity, row);
-      [...(row.customerIds || []), row.customerId].filter(Boolean).forEach(id => byId.set(String(id), row));
-      [...(row.customerUsernames || []), row.customerUsername].filter(Boolean).forEach(username => byUsername.set(String(username), row));
-      [...(row.customerNos || []), row.customerNo].filter(Boolean).forEach(no => byNo.set(String(no), row));
-    });
-    return { byIdentity, byId, byUsername, byNo };
-  }, [customerServerStats]);
+  const customerStatsIndex = useMemo(() => indexCustomerStats(customerServerStats), [customerServerStats]);
   const customerStatsOf = useCallback((party: { id?: any; purchaserUsername?: any; purchaserNo?: any; name?: any } | null | undefined) => {
     if (!party) return undefined;
     const idx = buildCredIndex();
@@ -915,6 +924,24 @@ const CustomerInfo: React.FC = () => {
       || (party.purchaserUsername ? customerStatsIndex.byUsername.get(String(party.purchaserUsername)) : undefined)
       || (party.purchaserNo ? customerStatsIndex.byNo.get(String(party.purchaserNo)) : undefined);
   }, [customerStatsIndex]);
+  // 已归档客户页签查数索引：归档分区与在册分区同批现算，归档写点推到服务端的瞬间
+  // 窗口内主体仍只在 rows，合入两个列表避免该列短暂归零
+  const archivedStatsIndex = useMemo(
+    () => indexCustomerStats([...customerServerStats, ...customerArchivedStats]),
+    [customerServerStats, customerArchivedStats],
+  );
+  // 归档登记册的 id 是归档条目号（非客户档案 id），只按身份键/账号/编号匹配
+  const archivedStatsOf = useCallback((party: { purchaserUsername?: any; purchaserNo?: any; name?: any } | null | undefined) => {
+    if (!party) return undefined;
+    const identity = buildCredIndex().identity({
+      username: party.purchaserUsername,
+      no: party.purchaserNo,
+      name: party.name,
+    });
+    return (identity ? archivedStatsIndex.byIdentity.get(identity) : undefined)
+      || (party.purchaserUsername ? archivedStatsIndex.byUsername.get(String(party.purchaserUsername)) : undefined)
+      || (party.purchaserNo ? archivedStatsIndex.byNo.get(String(party.purchaserNo)) : undefined);
+  }, [archivedStatsIndex]);
 
   useEffect(() => {
     void reloadCustomerServerStats();
@@ -1702,7 +1729,6 @@ const CustomerInfo: React.FC = () => {
       myNo = noOfUser(me);
       myCompany = me?.companyName || '';
     } catch { /* ignore */ }
-    const sumOf = (name: string) => custSummary[String(name || '').trim()];
     return archives.map((entry) => {
       const bp = entry.snapshot?.boundRow;
       const dp = entry.snapshot?.directProfile;
@@ -1724,15 +1750,17 @@ const CustomerInfo: React.FC = () => {
       }
       const originType: 'direct' | 'purchaser' = (entry.username || bp) ? 'purchaser' : 'direct';
       const statusText = originType === 'direct' ? '—' : status === 'approved' ? '已合作' : status === 'terminating' ? '终止中' : status === 'terminated' ? '已解除合作' : '—';
-      // 应收欠款与主列表同口径：采购总额-已收货款（含关联档案历史别名）
-      const baseName = String(bp?.purchaserName || entry.name || '').trim();
-      const extraName = dp?.name && dp.name !== baseName ? String(dp.name).trim() : '';
-      const purchase = toYuan(sumOf(baseName)?.purchaseTotal || 0) + (extraName ? toYuan(sumOf(extraName)?.purchaseTotal || 0) : 0);
-      const received = toYuan(sumOf(baseName)?.receivedTotal || 0) + (extraName ? toYuan(sumOf(extraName)?.receivedTotal || 0) : 0);
-      const debt = Math.round((purchase - received) * 100) / 100;
+      // 应收欠款与主列表同源：取服务端按主体身份现算的欠款（作废账单不计、预收多付照实冲减），
+      // 不再吃各端上传的按名称派生旧快照（归档/改名残留行会让该列虚高）
+      const stats = archivedStatsOf({
+        purchaserUsername: entry.username || dp?.purchaserUsername || bp?.purchaserUsername,
+        purchaserNo: entry.no || dp?.purchaserNo || bp?.purchaserNo,
+        name: entry.name || bp?.purchaserName || dp?.name || dp?.customerName,
+      });
+      const debt = Math.round(Number(stats?.dueAmount || 0) * 100) / 100;
       return { entry, name, no: entry.no || dp?.purchaserNo || bp?.purchaserNo || '', originType, statusText, debt };
     });
-  }, [archives, custSummary, dataRefreshKey]);
+  }, [archives, archivedStatsOf, dataRefreshKey]);
 
   // 已归档客户页签列
   const archivedColumns: ColumnsType<typeof archivedRows[number]> = [
