@@ -93,6 +93,9 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
     }
   }
 
+  // 应付欠款总额 = 当前列表所有供应商欠款之和（负数即预付/多付，一并计入）
+  const totalDue = list.reduce((sum, s) => sum + (Number(s.dueAmount) || 0), 0)
+
   return (
     <View>
       <View style={{ display: 'flex', padding: '16px 24px 0', alignItems: 'center' }}>
@@ -112,8 +115,11 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
         </View>
       </View>
       {loaded && !failed && (
-        <View style={{ padding: '8px 24px 0' }}>
+        <View style={{ padding: '8px 24px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <Text className="muted" style={{ fontSize: 15 }}>共 {list.length} 家供应商</Text>
+          <Text style={{ fontSize: 15, fontWeight: 600, color: totalDue > 0 ? '#f5222d' : '#52c41a' }}>
+            应付欠款总额 ¥{totalDue.toFixed(2)}
+          </Text>
         </View>
       )}
       {loaded && failed && <View className="empty">供应商数据暂不可用（服务端部署后即可用）</View>}
@@ -133,23 +139,20 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
                   <Text style={{ display: 'block', fontSize: 17, fontWeight: 600, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
                     {s.supplierName || s.shortName || '—'}
                   </Text>
-                  <Text style={{ display: 'block', fontSize: 13, marginTop: 4, color: due > 0 ? '#f5222d' : '#52c41a' }}>
+                  <Text style={{ display: 'block', fontSize: 15.6, marginTop: 4, color: due > 0 ? '#f5222d' : '#52c41a' }}>
                     应付欠款 ¥{due.toFixed(2)}
                   </Text>
-                  {s.addedDate ? <Text style={{ display: 'block', fontSize: 12, color: '#5a6d85', marginTop: 2 }}>添加于 {s.addedDate}</Text> : null}
                 </View>
                 <View style={{ flexShrink: 0, marginLeft: 8, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
                   <Text style={{ fontSize: 12, color: st.color, background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: '1px 8px' }}>
                     {st.text}
                   </Text>
-                  {s.cooperationStatus === 'approved' && (
-                    <View
-                      style={{ marginTop: 8, padding: '2px 10px', fontSize: 12, color: '#fff', background: '#fa8c16', borderRadius: 4 }}
-                      onClick={e => { e.stopPropagation(); openPay(s) }}
-                    >
-                      申请付款
-                    </View>
-                  )}
+                  <View
+                    style={{ marginTop: 8, padding: '2px 10px', fontSize: 12, color: '#fff', background: '#fa8c16', borderRadius: 4 }}
+                    onClick={e => { e.stopPropagation(); openPay(s) }}
+                  >
+                    申请付款
+                  </View>
                 </View>
               </View>
             </View>

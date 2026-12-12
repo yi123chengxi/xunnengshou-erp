@@ -1817,14 +1817,38 @@ export async function supplierDashboard(owner: string) {
  * 表现为看板金额比「客户基础信息-应收欠款总额」偏高。
  */
 export async function bossDashboard(owner: string) {
-  const sources = await loadAnalyticsSources(owner, [
-    'bankAccounts', 'products', 'customerBills', 'purchaserBills', 'salaries',
-  ]);
-  // 应付只取在册供应商（listed=目录里命中合作状态白名单），与「供应商-供应商列表」可见行一致
-  const [ar, ap] = await Promise.all([
+  const warnings: string[] = [];
+  // 看板各区块独立计算。此前任一子统计（尤其是供应商应付/授信查询）抛错都会让
+  // 整个 scope=boss 返回 500，客户欠款明明能独立算对也无法刷新。
+  const [sourcesResult, arResult, apResult] = await Promise.allSettled([
+    loadAnalyticsSources(owner, [
+      'bankAccounts', 'products', 'customerBills', 'purchaserBills', 'salaries',
+    ]),
     customerCreditSummary(owner).then(res => debtTotals(res.rows)),
+    // 应付只取在册供应商（listed=目录里命中合作状态白名单），与「供应商-供应商列表」可见行一致
     supplierPaySummary(owner).then(res => debtTotals((res.summary || []).filter((row: any) => row.listed))),
   ]);
+  const sources: Record<string, any> = sourcesResult.status === 'fulfilled' ? sourcesResult.value : {};
+  const sourcesAvailable = sourcesResult.status === 'fulfilled';
+  const arAvailable = arResult.status === 'fulfilled';
+  const apAvailable = apResult.status === 'fulfilled';
+  const ar = arResult.status === 'fulfilled' ? arResult.value : { total: 0, positive: 0, count: 0 };
+  const ap = apResult.status === 'fulfilled' ? apResult.value : { total: 0, positive: 0, count: 0 };
+  if (!sourcesAvailable) {
+    const reason = (sourcesResult as PromiseRejectedResult).reason;
+    console.error('[analytics] boss sources failed:', reason?.message || reason);
+    warnings.push('银行、库存或月度经营数据暂未加载');
+  }
+  if (!arAvailable) {
+    const reason = (arResult as PromiseRejectedResult).reason;
+    console.error('[analytics] boss customer debt failed:', reason?.message || reason);
+    warnings.push('客户欠款统计暂未加载');
+  }
+  if (!apAvailable) {
+    const reason = (apResult as PromiseRejectedResult).reason;
+    console.error('[analytics] boss supplier payable failed:', reason?.message || reason);
+    warnings.push('供应商应付统计暂未加载');
+  }
   const bankAccounts = sources.bankAccounts || [];
   const nowM = currentMonth();
   const lm = lastMonth();
@@ -1860,6 +1884,10 @@ export async function bossDashboard(owner: string) {
     arCount: ar.count,
     apTotal: ap.total,
     apCount: ap.count,
+    sourcesAvailable,
+    arAvailable,
+    apAvailable,
+    warnings,
     raw: stock.raw,
     semi: stock.semi,
     finished: stock.finished,

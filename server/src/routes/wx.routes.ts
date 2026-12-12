@@ -28,7 +28,7 @@ import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS, PURCHASER_MENU_KEYS as WX_PURCHASER_MENU_KEYS } from '../services/wxPerms';
 import { loadPendingStats, loadSalesMetrics, loadBankMetrics } from '../services/wxDashboard';
-import { supplierPaySummary } from '../services/analytics';
+import { supplierPaySummary, customerCreditSummary } from '../services/analytics';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
 
 dotenv.config();
@@ -3880,8 +3880,11 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
         };
       });
     } else if (page === 'customers') {
-      // 全量客户：直接客户档案 + 未关联直接客户的绑定采购商（与 Web loadAllCustomersFromStorage 同源，关联判定简化为同名）
-      const [custRows, bpRows, adjRows, billRows, receiptRows, orderRows] = await Promise.all([
+      // 全量客户与网页端 loadAllCustomersFromStorage 完全同源：
+      // 直接复用服务端 /analytics/summary?scope=customer-credit 的 customerCreditSummary —— 它已完成
+      // 身份归一（账号>编号>改名链）、绑定采购商与直接客户合并去重、归档过滤、最新公司名与全部金额计算。
+      // 手机端只按 customerId / 名称补联系信息并排版展示，绝不自己重算金额，避免两端出现两个数/重复客户。
+      const [custRows, bpRows, credit] = await Promise.all([
         readRows(`customers_${owner}`),
         // 绑定采购商已迁服务端权威真表（bound_purchasers）；迁移未完成（表空）时回退旧同步键，保证小程序不漏读
         (async () => {
@@ -3891,65 +3894,60 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
           }
           return readRows(`boundPurchasers_${owner}`);
         })(),
-        readRows(`credit_adjustments_${owner}`),
-        readRows(`pageData_customer_bill-detail_${owner}`),
-        readRows(`customerReceipts_${owner}`),
-        readRows(`pageData_sales_order-manage_${owner}`),
+        customerCreditSummary(owner).catch(() => null),
       ]);
       const nm = (v: any) => String(v || '').trim();
-      // 财务口径与 Web CustomerInfo 同源：采购总额=Σ账单明细 totalAmount；已收=Σ手工收款台账；
-      // 订单占用=未发货完成且余额支付订单 Σ productAmount；剩余额度=有效信用+已收−采购−占用；应收欠款=max(0,采购−已收)
-      const purchaseOf = (name: string) => billRows.reduce((s: number, r: any) => s + (nm(r.customerName) === name ? (Number(r.totalAmount) || 0) : 0), 0);
-      const receivedOf = (name: string) => receiptRows.reduce((s: number, r: any) => s + (nm(r.customerName) === name ? (Number(r.amount) || 0) : 0), 0);
-      const occupiedOf = (name: string) => orderRows.reduce((s: number, o: any) => {
-        if (nm(o.customerName) !== name) return s;
-        if (['待付款', '已发货', '已完成', '已取消'].includes(String(o.orderStatus || ''))) return s;
-        if (!(String(o.payMethod || '') === '余额支付' || String(o.orderTags || '').includes('余额支付') || String(o.orderTag || '').includes('余额支付'))) return s;
-        return s + (Number(o.productAmount) || 0);
-      }, 0);
-      const effectiveCredit = (id: string, name: string, base: number) => Math.round((base + adjRows
-        .filter((a: any) => String(a.customerId || '') === String(id || '') || nm(a.customerName) === name)
-        .reduce((s: number, a: any) => s + (a.type === 'increase' ? (Number(a.amount) || 0) : -(Number(a.amount) || 0)), 0)) * 100) / 100;
-      // 不同客户不同底色：浅色调色板按下标循环
+      const creditRows: any[] = credit && Array.isArray(credit.rows) ? credit.rows : [];
+      // 联系信息按主体 id / 名称索引，供统计行补充（统计行本身不含 contact/phone/region/level）
+      const metaById = new Map<string, any>();
+      const metaByName = new Map<string, any>();
+      [...custRows, ...bpRows].forEach((r: any) => {
+        const m = {
+          level: r.level || 'B',
+          contact: nm(r.contact || r.purchaserContact),
+          phone: nm(r.phone || r.purchaserPhone),
+          region: nm(r.region),
+        };
+        const ids = [String(r.id || ''), String(r.customerId || '')].filter(Boolean);
+        ids.forEach(id => { if (!metaById.has(id)) metaById.set(id, m); });
+        const ns = [nm(r.name || r.customerName), nm(r.purchaserName)].filter(Boolean);
+        ns.forEach(n => { if (!metaByName.has(n)) metaByName.set(n, m); });
+      });
+      const money2 = (v: any) => Math.round((Number(v) || 0) * 100) / 100;
       const CARD_BGS = ['#e6f4ff', '#f6ffed', '#fff7e6', '#fff1f0', '#f9f0ff', '#e6fffb'];
-      const direct = custRows.map((r: any) => ({
-        id: r.id, name: nm(pick(r.name, r.customerName)) || '客户', level: r.level,
-        contact: r.contact, phone: r.phone, region: r.region, credit: Number(r.credit) || 0,
-      }));
-      const directNames = new Set(direct.map(d => d.name));
-      const purchasers = bpRows
-        .filter((bp: any) => !directNames.has(nm(bp.purchaserName)))
-        .map((bp: any) => ({
-          id: bp.id, name: nm(bp.purchaserName) || '客户', level: bp.level || 'B',
-          contact: bp.purchaserContact, phone: bp.purchaserPhone, region: bp.region,
-          credit: bp.credit !== undefined && bp.credit !== null ? Number(bp.credit) || 0 : 0,
-        }));
       let debtAll = 0;
-      items = [...direct, ...purchasers].map((c: any, idx: number) => {
-        const purchase = purchaseOf(c.name);
-        const received = receivedOf(c.name);
-        const occupied = occupiedOf(c.name);
-        const credit = effectiveCredit(String(c.id || ''), c.name, c.credit);
-        const remain = Math.round((credit + received - purchase - occupied) * 100) / 100;
-        const debt = Math.max(0, Math.round((purchase - received) * 100) / 100);
+      items = creditRows.map((c: any, idx: number) => {
+        const name = nm(c.customerName) || '客户';
+        const meta = metaById.get(String(c.customerId || ''))
+          || metaById.get(String((c.customerIds || [])[0] || ''))
+          || metaByName.get(name)
+          || (c.customerNames || []).map((n: string) => metaByName.get(nm(n))).find(Boolean)
+          || { level: 'B', contact: '', phone: '', region: '' };
+        const creditVal = money2(c.effectiveCredit);
+        const purchase = money2(c.purchaseAmount);
+        const received = money2(c.receivedAmount);
+        const occupied = money2(c.orderOccupied);
+        const remain = money2(c.remainingCredit);
+        const debt = money2(c.dueAmount);
         debtAll += debt;
         return {
-          key: c.id || c.name, title: c.name,
-          tag: c.level,
+          key: c.identity || c.customerId || name,
+          title: name,
+          tag: meta.level || 'B',
           cardBg: CARD_BGS[idx % CARD_BGS.length],
-          // 第二行信用/剩余额度、第三行采购总额/应收欠款（用户指定）
-          sub: [`信用额度 ${yuan(credit)}　剩余额度 ${yuan(remain)}`, `采购总额 ${yuan(purchase)}　应收欠款 ${yuan(debt)}`],
+          sub: [`信用额度 ${yuan(creditVal)}　剩余额度 ${yuan(remain)}`, `采购总额 ${yuan(purchase)}　应收欠款 ${yuan(debt)}`],
           subSizes: [13, 13],
           fields: [
-            ['客户名称', c.name], ['等级', pick(c.level, '—')], ['客户编号', String(c.id || '—')],
-            ['联系人', pick(c.contact, '—')], ['电话', pick(c.phone, '—')], ['地区', pick(c.region, '—')],
-            ['信用额度', yuan(credit)], ['剩余额度', yuan(remain)],
+            ['客户名称', name], ['等级', meta.level || '—'], ['客户编号', String(c.customerId || c.customerNo || '—')],
+            ['联系人', meta.contact || '—'], ['电话', meta.phone || '—'], ['地区', meta.region || '—'],
+            ['信用额度', yuan(creditVal)], ['剩余额度', yuan(remain)],
             ['采购总额', yuan(purchase)], ['已收货款', yuan(received)], ['订单占用', yuan(occupied)], ['应收欠款', yuan(debt)],
           ] as [string, string][],
         };
       });
-      // 应收欠款总额 = 所有客户该字段之和（用户口径：全量而非当前筛选）
+      // 应收欠款总额 = 所有在册客户欠款之和（与网页端顶部统计同源）
       customersDebtTotal = Math.round(debtAll * 100) / 100;
+
     } else if (page === 'bill-detail' || page === 'reconciliation') {
       // 账单明细/对账管理：与 Web 账单明细同键（pageData_customer_bill-detail）；extra=客户名时按客户过滤（客户卡入口带入）
       const rows = await readRows(`pageData_customer_bill-detail_${owner}`);

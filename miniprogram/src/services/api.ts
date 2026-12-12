@@ -98,6 +98,23 @@ export interface DashboardData {
 
 export const getDashboard = () => request<DashboardData>('/wx/dashboard')
 
+/** 老板看板（服务端 /analytics/summary?scope=boss 按网页版同口径算好后下发，手机端只展示）
+ *  与网页端 BossDashboard 的 Metrics 结构逐字段一致；所有指标均为服务端计算值 */
+export interface BossDashboardMetrics {
+  bankBalance: number; bankCount: number
+  arTotal: number; arCount: number
+  apTotal: number; apCount: number
+  raw: { amount: number; qty: number; count: number }
+  semi: { amount: number; qty: number; count: number }
+  finished: { amount: number; qty: number; count: number }
+  lastMonthSalary: number; lastMonthSalaryCount: number; lastMonthLabel: string
+  monthSales: number; monthSalesCount: number
+  monthIn: number; monthInCount: number
+  monthOut: number; monthOutCount: number
+  curMonthLabel: string
+}
+export const getBossDashboard = () => request<BossDashboardMetrics>('/analytics/summary?scope=boss')
+
 /** 菜单点可见性（服务端按网页版 PERM_V2 复算）：用于小程序菜单栏与网页版同权限隐藏 */
 export const getWxMenus = () => request<{ perms: Record<string, boolean> }>('/wx/menus')
 

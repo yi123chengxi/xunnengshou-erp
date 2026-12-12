@@ -14,6 +14,7 @@ export const MODULES: MenuModule[] = [
       { key: 'reimburse', title: '报销申请' },
       { key: 'bookkeeping', title: '日常记账' },
       { key: 'bank-account', title: '银行账户' },
+      { key: 'boss-dashboard', title: '老板看板' },
     ],
   },
   {
@@ -138,6 +139,7 @@ export const childTitle = (id: string): string => {
 export const CHILD_MENU_KEYS: Record<string, string[]> = {
   approvals: ['finance/reimbursement', 'finance/payment-request'],
   'bank-account': ['finance/bank-account'],
+  'boss-dashboard': ['finance/boss-dashboard'],
   orders: ['sales/order-manage'],
   'print-picking': ['sales/order-manage'],
   production: ['production/production-order'],

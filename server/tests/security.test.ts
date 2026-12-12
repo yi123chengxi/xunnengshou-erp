@@ -1494,6 +1494,22 @@ test('21. 商品清单迁移到记录级表，增量写入幂等且旧整键写�
   assert.equal(afterConfirmed.json.data.list.length, 0, '页面明确删除最后一条后仍应允许正常清空');
 });
 
+test('老板看板客户欠款与客户基础信息同源，并返回分区可用状态', async () => {
+  const customerCredit = await GET('/api/analytics/summary?scope=customer-credit', tokA);
+  assert.equal(customerCredit.status, 200, JSON.stringify(customerCredit.json));
+  const boss = await GET('/api/analytics/summary?scope=boss', tokA);
+  assert.equal(boss.status, 200, JSON.stringify(boss.json));
+  assert.equal(
+    boss.json.data.arTotal,
+    customerCredit.json.data.totals.dueAmount,
+    '老板看板客户欠款必须与客户基础信息应收欠款总额一致',
+  );
+  assert.equal(typeof boss.json.data.arAvailable, 'boolean');
+  assert.equal(typeof boss.json.data.apAvailable, 'boolean');
+  assert.equal(typeof boss.json.data.sourcesAvailable, 'boolean');
+  assert.ok(Array.isArray(boss.json.data.warnings));
+});
+
 test('21a. MySQL 记录级分页不使用 LIMIT/OFFSET 占位符', () => {
   assert.equal(mysqlPageClause(20000, 0), 'LIMIT 20000 OFFSET 0');
   assert.equal(mysqlPageClause('25', '-3'), 'LIMIT 25 OFFSET 0');

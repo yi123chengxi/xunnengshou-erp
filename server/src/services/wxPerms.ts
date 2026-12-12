@@ -35,6 +35,8 @@ export const SUPPLIER_MENU_KEYS = [
   'production/processing-order', 'production/purchase-requisition',
   'production/workflow-templates', 'production/production-schedule',
   'sales/order-manage', 'finance/bank-account', 'finance/reimbursement', 'finance/payment-request',
+  // 老板看板：与网页端 finance/boss-dashboard 同键；子账号按角色/权限勾选判定，主账号恒放行
+  'finance/boss-dashboard',
 ];
 /**
  * 采购商平台「供应商」分组菜单点（网页版 PERM_MENUS.purchaser 的 suppliers 分组）。

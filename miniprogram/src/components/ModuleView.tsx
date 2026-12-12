@@ -12,6 +12,7 @@ import LeaveView from './LeaveView'
 import ListView from './ListView'
 import BookkeepingView from './BookkeepingView'
 import BankAccountsView from './BankAccountsView'
+import BossDashboardView from './BossDashboardView'
 import WarehouseStatsView from './WarehouseStatsView'
 import NewStyleProgressView from './NewStyleProgressView'
 import ScheduleBoardView from './ScheduleBoardView'
@@ -141,6 +142,8 @@ const ModuleView = ({
       // 以下子菜单与 Web 同页面同源数据，服务端 /wx/lists/:page 映射展示结构
       case 'bookkeeping': return <BookkeepingView tick={tick} />
       case 'bank-account': return <BankAccountsView tick={tick} />
+      // 老板看板：服务端 /analytics/summary?scope=boss 算好后下发，手机端只展示
+      case 'boss-dashboard': return <BossDashboardView tick={tick} />
       case 'production': return <ListView page="production" square detail tick={tick} />
       case 'purchase': return <ListView page="purchase" square tick={tick} />
       // 打单拣货：订单派生视图（已审核+已付款），卡片三行 + 订单详情 + 立即发货（可改数量、缺货拆分）

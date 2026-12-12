@@ -13,7 +13,7 @@
  * 页面不自行取数，只随同步事件/可见性/60 秒轮询拉取服务端结果。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Card, Col, Row, Space, Statistic, Typography } from 'antd';
+import { Alert, Button, Card, Col, Row, Space, Statistic, Typography } from 'antd';
 import {
   ReloadOutlined, BankOutlined, WalletOutlined, ShoppingCartOutlined,
   InboxOutlined, GoldOutlined, ExperimentOutlined, TeamOutlined, FundOutlined,
@@ -34,6 +34,10 @@ interface Metrics {
   monthSales: number; monthSalesCount: number;
   monthIn: number; monthInCount: number; monthOut: number; monthOutCount: number;
   curMonthLabel: string;
+  sourcesAvailable?: boolean;
+  arAvailable?: boolean;
+  apAvailable?: boolean;
+  warnings?: string[];
 }
 
 const emptyStock = (): StockAgg => ({ amount: 0, qty: 0, count: 0 });
@@ -47,7 +51,7 @@ const emptyMetrics = (): Metrics => {
     lastMonthSalary: 0, lastMonthSalaryCount: 0, lastMonthLabel: '',
     monthSales: 0, monthSalesCount: 0,
     monthIn: 0, monthInCount: 0, monthOut: 0, monthOutCount: 0,
-    curMonthLabel: '',
+    curMonthLabel: '', sourcesAvailable: true, arAvailable: true, apAvailable: true, warnings: [],
   };
   return m;
 };
@@ -59,6 +63,7 @@ const BossDashboard: React.FC = () => {
   const isPurchaser = location.pathname.startsWith('/purchaser');
   const [metrics, setMetrics] = useState<Metrics>(emptyMetrics);
   const [updatedAt, setUpdatedAt] = useState<string>('');
+  const [syncNotice, setSyncNotice] = useState<{ type: 'warning' | 'error'; text: string } | null>(null);
   // 欠款/应付改为服务端现算后单次请求变重，事件风暴（storage 与 sync 连发）时限流，
   // 手动刷新不受限；漏掉的刷新由 60 秒轮询与回焦刷新兜底
   const lastFetchRef = useRef(0);
@@ -68,10 +73,43 @@ const BossDashboard: React.FC = () => {
     lastFetchRef.current = now;
     void fetchAnalyticsSummary<Metrics>('boss')
       .then(data => {
-        setMetrics(data);
+        setMetrics(prev => {
+          const sourceFallback = data.sourcesAvailable === false ? {
+            bankBalance: prev.bankBalance,
+            bankCount: prev.bankCount,
+            raw: prev.raw,
+            semi: prev.semi,
+            finished: prev.finished,
+            lastMonthSalary: prev.lastMonthSalary,
+            lastMonthSalaryCount: prev.lastMonthSalaryCount,
+            lastMonthLabel: prev.lastMonthLabel,
+            monthSales: prev.monthSales,
+            monthSalesCount: prev.monthSalesCount,
+            monthIn: prev.monthIn,
+            monthInCount: prev.monthInCount,
+            monthOut: prev.monthOut,
+            monthOutCount: prev.monthOutCount,
+            curMonthLabel: prev.curMonthLabel,
+          } : {};
+          const debtFallback = {
+            ...(data.arAvailable === false ? { arTotal: prev.arTotal, arCount: prev.arCount } : {}),
+            ...(data.apAvailable === false ? { apTotal: prev.apTotal, apCount: prev.apCount } : {}),
+          };
+          return { ...prev, ...data, ...sourceFallback, ...debtFallback };
+        });
         setUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+        const warningText = Array.isArray(data.warnings) && data.warnings.length > 0
+          ? data.warnings.join('；')
+          : '';
+        setSyncNotice(warningText ? { type: 'warning', text: warningText } : null);
       })
-      .catch(() => { /* 保留上一次服务端结果，不清空看板 */ });
+      .catch((error: any) => {
+        // 保留上一次成功结果，但必须让用户知道当前不是最新数据，不能静默假装刷新成功。
+        setSyncNotice({
+          type: 'error',
+          text: error?.response?.data?.message || error?.message || '老板看板统计加载失败，当前显示上次成功结果',
+        });
+      });
   }, []);
   useEffect(() => {
     refresh();
@@ -102,6 +140,15 @@ const BossDashboard: React.FC = () => {
           <Button icon={<ReloadOutlined />} onClick={() => refresh(true)}>刷新</Button>
         </Space>
       </Card>
+      {syncNotice && (
+        <Alert
+          type={syncNotice.type}
+          showIcon
+          message={syncNotice.text}
+          action={<Button size="small" onClick={() => refresh(true)}>重试</Button>}
+          style={{ marginBottom: 12 }}
+        />
+      )}
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={12} xl={6}>
           <Card bodyStyle={CARD_BODY}><Statistic title={<Space><BankOutlined style={{ color: '#1677ff' }} />银行账户余额总和</Space>} value={metrics.bankBalance} precision={2} prefix="¥" valueStyle={{ color: '#1677ff' }} />
