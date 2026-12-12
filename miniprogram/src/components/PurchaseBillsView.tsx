@@ -106,10 +106,10 @@ const PurchaseBillsView = ({ tick = 0 }: { tick?: number }) => {
             {detailItem.items.map((it, i) => (
               <View key={`${it.productCode}-${i}`} style={{ padding: '6px 0', borderBottom: '1px solid #f2f4f7' }}>
                 <Text style={{ display: 'block', fontSize: 13, color: '#1f2733' }}>
-                  {it.styleCode || '—'}　{it.productCode || ''}
+                  {it.productCode || '—'}　{it.color || ''} {it.spec || ''}
                 </Text>
                 <Text style={{ display: 'block', fontSize: 12, color: '#5a6d85', marginTop: 2 }}>
-                  {it.color || ''} {it.spec || ''}　数量 {it.quantity}　单价 {money(it.unitPrice)}　金额 {money(it.amount)}
+                  款式编码 {it.styleCode || '—'}　数量 {it.quantity}　单价 {money(it.unitPrice)}　金额 {money(it.amount)}
                 </Text>
               </View>
             ))}

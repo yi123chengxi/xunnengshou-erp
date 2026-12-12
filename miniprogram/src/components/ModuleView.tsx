@@ -185,7 +185,7 @@ const ModuleView = ({
           fontSize: moduleKey === 'finance' || moduleKey === 'warehouse' || moduleKey === 'order' || moduleKey === 'product' || moduleKey === 'production-mgmt' || moduleKey === 'customer' || moduleKey === 'hr' || moduleKey === 'suppliers' ? 16 : (moduleKey === 'ecommerce' ? 22 : 32),
         }}
       >
-        {mod.icon} {moduleKey === 'ecommerce' || moduleKey === 'order' || moduleKey === 'hr' || moduleKey === 'finance' || (moduleKey === 'product' && child === 'molds') ? (mod.children.find(c => c.key === child)?.title || mod.title) : (moduleKey === 'production-mgmt' && child === 'production-schedule' ? '生产排期' : (moduleKey === 'customer' ? (mod.children.find(c => c.key === child)?.title || '客户列表') : mod.title))}
+        {mod.icon} {moduleKey === 'ecommerce' || moduleKey === 'order' || moduleKey === 'hr' || moduleKey === 'finance' || (moduleKey === 'product' && child === 'molds') ? (mod.children.find(c => c.key === child)?.title || mod.title) : (moduleKey === 'suppliers' && child === 'sup-bill' ? '采购账单' : (moduleKey === 'production-mgmt' && child === 'production-schedule' ? '生产排期' : (moduleKey === 'customer' ? (mod.children.find(c => c.key === child)?.title || '客户列表') : mod.title)))}
       </View>
       {renderChild()}
       {/* 底部子菜单条：固定在 Tab 栏上方（实测高度定位，未测得前用 96px 兜底） */}
