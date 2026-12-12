@@ -28,6 +28,7 @@ import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS, PURCHASER_MENU_KEYS as WX_PURCHASER_MENU_KEYS } from '../services/wxPerms';
 import { loadPendingStats, loadSalesMetrics, loadBankMetrics } from '../services/wxDashboard';
+import { supplierPaySummary } from '../services/analytics';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
 
 dotenv.config();
@@ -2460,19 +2461,100 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
 // - 对账管理：分平台对账库 recon_db_purchaser_<owner>（本方=采购商，故 ourAmount 为采方金额）
 // 全部按 ownerOf(user.username) 做租户隔离；均为只读，不引入任何写路径，避免小程序误写权威真表。
 
-/** GET /api/wx/purchaser-suppliers?q= —— 采购商供应商列表（supplier_directory 真表） */
+/** GET /api/wx/purchaser-suppliers?q= —— 采购商供应商列表（与 Web PurchaserSupplierList 同口径）
+ *  数据源为 supplier_directory 真表；但真表混入了商品列表的供应商（无合作状态的历史行），
+ *  故在服务端复用网页端加载时的三项自愈，确保小程序看到的与网页「供应商-供应商列表」一致：
+ *  1) 状态白名单：只放行 approved/pending/terminating/terminated，空状态行直接排除；
+ *  2) 剪掉自引用行（supplierUsername === owner）与三无行（账号/编号/名称全空）；
+ *  3) 同源去重：按账号 > 公司编号 > 名称分组，保留凭证全/状态新的主条目并吸收空字段。
+ *  应付欠款取 supplierPaySummary（与 Web /analytics/summary?scope=supplier-pay 同源，
+ *  即「采购金额 − 已付货款」）算好的 dueAmount，服务端直接挂到每行下发；小程序不再自行匹配，
+ *  也不再依赖单独统计接口（那条新路由在未部署环境为 404，曾导致欠款恒为 0）。
+ */
 router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response) => {
   try {
     if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/list'))) return;
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const q = String(req.query.q || '').trim().toLowerCase();
+
+    // 统计口径与 Web supplier-pay 完全一致；失败不拖垮列表（欠款退化为 0）
+    let payRows: any[] = [];
+    try {
+      const stats = await supplierPaySummary(owner);
+      payRows = Array.isArray(stats?.summary) ? stats.summary : [];
+    } catch (e: any) {
+      console.error('[wx] purchaser-suppliers pay stats error:', e.message);
+    }
+    const strs = (v: any): string[] => Array.isArray(v) ? v.map((x: any) => String(x || '')).filter(Boolean) : [];
+    /** 与 Web resolvePayStats 同款多键匹配：id / 账号 / 编号 / 名称（统计行已按身份聚合各别名） */
+    const dueOf = (s: any): number => {
+      const id = String(s.id || '').trim();
+      const uname = String(s.supplierUsername || '').trim();
+      const no = String(s.supplierNo || '').trim();
+      const name = String(s.supplierName || '').trim();
+      const hit = payRows.find((r: any) =>
+        (!!id && (String(r.supplierId || '') === id || strs(r.supplierIds).includes(id))) ||
+        (!!uname && (String(r.supplierUsername || '') === uname || strs(r.supplierUsernames).includes(uname))) ||
+        (!!no && (String(r.supplierNo || '') === no || strs(r.supplierNos).includes(no))) ||
+        (!!name && (String(r.supplierName || '') === name || strs(r.supplierNames).includes(name)))
+      );
+      return Number(hit?.dueAmount) || 0;
+    };
+
     const rows = await listSupplierDirectory(owner);
     const parsed = rows.map(r => { try { return JSON.parse(r.record_json || '{}'); } catch { return null; } }).filter((x: any) => x && typeof x === 'object');
+
+    // 1) 状态白名单 + 自引用/三无剪枝（与 Web supplierList 同口径）
+    const STATUS_SET = new Set(['approved', 'pending', 'terminating', 'terminated']);
+    const valid = parsed.filter((s: any) => {
+      if (!STATUS_SET.has(String(s.cooperationStatus || ''))) return false;
+      const uname = String(s.supplierUsername || '').trim();
+      if (uname && uname === owner) return false;
+      if (!uname && !String(s.supplierNo || '').trim() && !String(s.supplierName || '').trim()) return false;
+      return true;
+    });
+
+    // 2) 同源去重：账号 > 公司编号 > 名称分组，主条目取凭证全/状态新/时间新者
+    const keyOf = (s: any): string => {
+      const uname = String(s.supplierUsername || '').trim();
+      if (uname) return 'u:' + uname;
+      const no = String(s.supplierNo || '').trim();
+      if (no) return 'n:' + no.toUpperCase();
+      return 'c:' + String(s.supplierName || '').trim();
+    };
+    const tsOf = (s: any): number => Number(s.statusTs || 0) || Date.parse(String(s.addedDate || '').replace(/-/g, '/')) || 0;
+    const weightOf = (s: any): number =>
+      (String(s.supplierUsername || '').trim() ? 4 : 0) +
+      (String(s.supplierNo || '').trim() ? 2 : 0) +
+      (['approved', 'terminating'].includes(String(s.cooperationStatus || '')) ? 8 : 0);
+    const groups = new Map<string, any[]>();
+    valid.forEach((s: any) => {
+      const k = keyOf(s);
+      const g = groups.get(k);
+      if (g) g.push(s); else groups.set(k, [s]);
+    });
+    const merged: any[] = [];
+    groups.forEach((g: any[]) => {
+      if (g.length === 1) { merged.push(g[0]); return; }
+      const primary = g.slice().sort((a, b) => (weightOf(b) - weightOf(a)) || (tsOf(b) - tsOf(a)))[0];
+      const out: any = { ...primary };
+      g.forEach((o: any) => {
+        if (o === primary) return;
+        Object.keys(o).forEach(k => {
+          const v = (o as any)[k];
+          if (v !== undefined && v !== '' && (out[k] === undefined || out[k] === '')) out[k] = v;
+        });
+        if (o.addedDate && (!out.addedDate || String(o.addedDate) < String(out.addedDate))) out.addedDate = o.addedDate;
+      });
+      merged.push(out);
+    });
+
     const hit = (s: any): boolean => !q || [s.supplierName, s.shortName, s.contactPerson, s.contactPhone, s.supplierUsername]
       .some(v => String(v || '').toLowerCase().includes(q));
+
     // 不下发 cooperationToken：那是跨租户身份凭证，小程序只读列表用不到，避免经接口外泄
-    const list = parsed.filter(hit).map((s: any) => ({
+    const list = merged.filter(hit).map((s: any) => ({
       id: String(s.id || ''),
       supplierName: String(s.supplierName || ''),
       shortName: String(s.shortName || ''),
@@ -2485,11 +2567,100 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       terminateApplyDate: String(s.terminateApplyDate || ''),
       supplierInitiated: !!s.supplierInitiated,
       supplierUsername: String(s.supplierUsername || ''),
+      supplierNo: String(s.supplierNo || ''),
+      // 应付欠款：服务端按 supplier-pay 同源统计算好，小程序直接用，不再自行匹配
+      dueAmount: dueOf(s),
+      // 申请付款所需的供应商收款账户（与 Web PurchaserSupplierList 同字段口径）
+      accountName: String(s.accountName || ''),
+      bankName: String(s.bankName || ''),
+      branchName: String(s.branchName || ''),
+      bankAccountNo: String(s.bankAccountNo || ''),
       remark: String(s.remark || ''),
     }));
     res.json({ code: 200, data: { list, total: list.length } });
   } catch (err: any) {
     console.error('[wx] purchaser-suppliers error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** GET /api/wx/purchaser-supplier-pay —— 供应商付款统计（与 Web supplier-pay 同源，供列表显示应付欠款） */
+router.get('/purchaser-supplier-pay', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/list'))) return;
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const data = await supplierPaySummary(owner);
+    const strs = (v: any): string[] => Array.isArray(v) ? v.map((x: any) => String(x || '')).filter(Boolean) : [];
+    const summary = (Array.isArray(data?.summary) ? data.summary : []).map((r: any) => ({
+      identity: String(r.identity || ''),
+      supplierId: String(r.supplierId || ''),
+      supplierIds: strs(r.supplierIds),
+      supplierUsername: String(r.supplierUsername || ''),
+      supplierUsernames: strs(r.supplierUsernames),
+      supplierNo: String(r.supplierNo || ''),
+      supplierNos: strs(r.supplierNos),
+      supplierName: String(r.supplierName || ''),
+      supplierNames: strs(r.supplierNames),
+      dueAmount: Number(r.dueAmount) || 0,
+    }));
+    res.json({ code: 200, data: { summary, totals: data?.totals || null } });
+  } catch (err: any) {
+    console.error('[wx] purchaser-supplier-pay error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/** POST /api/wx/payment-requests —— 供应商货款申请付款（与 Web handleApplyPaySubmit 同口径写入 payment_requests_<owner>） */
+router.post('/payment-requests', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const supplierName = String(req.body.supplierName || '').trim();
+    const amount = Number(req.body.amount);
+    const accountName = String(req.body.accountName || '').trim();
+    const bankAccountNo = String(req.body.bankAccountNo || '').trim();
+    if (!supplierName || !(amount > 0)) {
+      res.status(400).json({ code: 400, message: '供应商与付款金额(>0)为必填' });
+      return;
+    }
+    if (!accountName || !bankAccountNo) {
+      res.status(400).json({ code: 400, message: '供应商银行账户信息不完整，请先在网页端补充' });
+      return;
+    }
+    const dsKey = `payment_requests_${owner}`;
+    const rows = await readRows(dsKey);
+    const prefix = `FK${localYmd().replace(/-/g, '')}`;
+    const seq = rows.filter((r: any) => String(r.requestNo || '').startsWith(prefix)).length + 1;
+    const now = new Date().toISOString();
+    const rec: any = {
+      key: `payreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      requestNo: `${prefix}${String(seq).padStart(3, '0')}`,
+      amount,
+      category: '应付账款-采购支出',
+      description: `供应商货款-${supplierName}`,
+      recvType: 'bank',
+      recvAccountName: accountName,
+      recvBankName: String(req.body.bankName || '').trim(),
+      recvBranchName: String(req.body.branchName || '').trim(),
+      recvBankAccount: bankAccountNo,
+      source: 'supplier',
+      supplierName,
+      supplierUsername: String(req.body.supplierUsername || '').trim(),
+      debitSubject: '应付账款',
+      creditSubject: '银行存款',
+      status: 'pending_review',
+      applicant: user.username,
+      applicantName: await displayNameOf(user.username),
+      applyDate: localYmd(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await writeRows(dsKey, [rec, ...rows], owner);
+    notifyWebReload([dsKey], owner);
+    res.json({ code: 200, data: { saved: true, record: rec } });
+  } catch (err: any) {
+    console.error('[wx] payment-request create error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
   }
 });

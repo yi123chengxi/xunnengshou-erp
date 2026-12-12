@@ -1,6 +1,9 @@
 import { useState, useEffect } from 'react'
 import { View, Text, Input } from '@tarojs/components'
-import { getPurchaserSuppliers, PurchaserSupplierBrief } from '../services/api'
+import Taro from '@tarojs/taro'
+import {
+  getPurchaserSuppliers, createPaymentRequest, PurchaserSupplierBrief,
+} from '../services/api'
 
 /** 合作状态 → 文案与配色（与 Web PurchaserSupplierList 的状态语义一致） */
 const STATUS: Record<string, { text: string; color: string; bg: string; border: string }> = {
@@ -23,9 +26,13 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
   const [detailItem, setDetailItem] = useState<PurchaserSupplierBrief | null>(null)
+  const [payTarget, setPayTarget] = useState<PurchaserSupplierBrief | null>(null)
+  const [payAmount, setPayAmount] = useState('')
+  const [payBusy, setPayBusy] = useState(false)
 
   useEffect(() => {
     setLoaded(false)
+    // 应付欠款随列表由服务端算好下发（与网页 supplier-pay 同源），无需单独统计请求
     getPurchaserSuppliers(applied)
       .then(d => { setList(d.list || []); setFailed(false) })
       .catch(() => setFailed(true))
@@ -37,6 +44,7 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
     ['供应商名称', s.supplierName || '—'],
     ['简称', s.shortName || '—'],
     ['合作状态', statusOf(s.cooperationStatus).text],
+    ['应付欠款', `¥${Number(s.dueAmount || 0).toFixed(2)}`],
     ['联系人', s.contactPerson || '—'],
     ['联系电话', s.contactPhone || '—'],
     ['邮箱', s.email || '—'],
@@ -46,6 +54,44 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
     ['供应商账号', s.supplierUsername || '—'],
     ['备注', s.remark || '—'],
   ]
+
+  const openPay = (s: PurchaserSupplierBrief) => {
+    setPayTarget(s)
+    setPayAmount('')
+  }
+
+  const submitPay = async () => {
+    const amt = Number(payAmount)
+    if (!(amt > 0)) {
+      Taro.showToast({ title: '请输入大于 0 的付款金额', icon: 'none' })
+      return
+    }
+    if (!payTarget) return
+    if (!payTarget.accountName || !payTarget.bankAccountNo) {
+      Taro.showToast({ title: '供应商银行账户信息不完整，请先在网页端补充', icon: 'none' })
+      return
+    }
+    if (payBusy) return
+    setPayBusy(true)
+    try {
+      await createPaymentRequest({
+        supplierName: payTarget.supplierName,
+        supplierUsername: payTarget.supplierUsername,
+        amount: amt,
+        accountName: payTarget.accountName,
+        bankName: payTarget.bankName,
+        branchName: payTarget.branchName,
+        bankAccountNo: payTarget.bankAccountNo,
+      })
+      Taro.showToast({ title: '付款申请已提交，等待审核', icon: 'success' })
+      setPayTarget(null)
+      setPayAmount('')
+    } catch (e: any) {
+      Taro.showToast({ title: e.message || '提交失败', icon: 'none' })
+    } finally {
+      setPayBusy(false)
+    }
+  }
 
   return (
     <View>
@@ -75,28 +121,42 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
       <View style={{ padding: '0 24px' }}>
         {list.map(s => {
           const st = statusOf(s.cooperationStatus)
+          const due = Number(s.dueAmount || 0)
           return (
             <View
               key={s.id}
               style={{ background: '#fff', borderRadius: 0, padding: '10px 14px', marginTop: 8 }}
               onClick={() => setDetailItem(s)}
             >
-              <View style={{ display: 'flex', alignItems: 'center' }}>
-                <Text style={{ flex: 1, minWidth: 0, fontSize: 17, fontWeight: 600, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
-                  {s.supplierName || s.shortName || '—'}
-                </Text>
-                <Text style={{ flexShrink: 0, marginLeft: 8, fontSize: 12, color: st.color, background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: '1px 8px' }}>
-                  {st.text}
-                </Text>
+              <View style={{ display: 'flex', alignItems: 'flex-start' }}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={{ display: 'block', fontSize: 17, fontWeight: 600, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
+                    {s.supplierName || s.shortName || '—'}
+                  </Text>
+                  <Text style={{ display: 'block', fontSize: 13, marginTop: 4, color: due > 0 ? '#f5222d' : '#52c41a' }}>
+                    应付欠款 ¥{due.toFixed(2)}
+                  </Text>
+                  {s.addedDate ? <Text style={{ display: 'block', fontSize: 12, color: '#5a6d85', marginTop: 2 }}>添加于 {s.addedDate}</Text> : null}
+                </View>
+                <View style={{ flexShrink: 0, marginLeft: 8, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+                  <Text style={{ fontSize: 12, color: st.color, background: st.bg, border: `1px solid ${st.border}`, borderRadius: 6, padding: '1px 8px' }}>
+                    {st.text}
+                  </Text>
+                  {s.cooperationStatus === 'approved' && (
+                    <View
+                      style={{ marginTop: 8, padding: '2px 10px', fontSize: 12, color: '#fff', background: '#fa8c16', borderRadius: 4 }}
+                      onClick={e => { e.stopPropagation(); openPay(s) }}
+                    >
+                      申请付款
+                    </View>
+                  )}
+                </View>
               </View>
-              <Text style={{ display: 'block', fontSize: 13, color: '#1f2733', marginTop: 4 }}>
-                {s.contactPerson || '—'}　{s.contactPhone || ''}
-              </Text>
-              {s.addedDate ? <Text style={{ display: 'block', fontSize: 12, color: '#5a6d85', marginTop: 2 }}>添加于 {s.addedDate}</Text> : null}
             </View>
           )
         })}
       </View>
+
       {/* 详情弹层 */}
       {detailItem && (
         <View>
@@ -112,6 +172,65 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
                 <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#1f2733', wordBreak: 'break-all' }}>{value}</Text>
               </View>
             ))}
+          </View>
+        </View>
+      )}
+
+      {/* 申请付款弹层（与网页端申请付款同口径：供应商银行账户 + 金额 → 财务付款申请待审核） */}
+      {payTarget && (
+        <View>
+          <View style={{ position: 'fixed', left: 0, top: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1100 }} onClick={() => setPayTarget(null)} />
+          <View style={{ position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', padding: '16px 20px 28px', zIndex: 1101, maxHeight: '80%', boxSizing: 'border-box', overflowY: 'scroll' }}>
+            <View style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 16, fontWeight: 600 }}>
+                申请付款 - {payTarget.supplierName || ''}
+              </Text>
+              <Text style={{ fontSize: 18, color: '#86909c' }} onClick={() => setPayTarget(null)}>×</Text>
+            </View>
+            {([
+              ['账户名称', payTarget.accountName],
+              ['开户银行', payTarget.bankName],
+              ['支行名称', payTarget.branchName],
+              ['银行账户', payTarget.bankAccountNo],
+            ] as [string, string][]).map(([label, value]) => (
+              <View key={label} style={{ display: 'flex', alignItems: 'flex-start', padding: '5px 0', borderBottom: '1px solid #f2f4f7' }}>
+                <Text style={{ flexShrink: 0, width: 80, fontSize: 13, color: '#86909c' }}>{label}</Text>
+                <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#1f2733', wordBreak: 'break-all' }}>{value || '—'}</Text>
+              </View>
+            ))}
+            {(!payTarget.accountName || !payTarget.bankAccountNo) && (
+              <Text style={{ display: 'block', marginTop: 8, padding: '6px 10px', fontSize: 12, color: '#874d00', background: '#fffbe6', border: '1px solid #ffe58f' }}>
+                供应商银行账户信息不完整，请先在网页端补充后再申请
+              </Text>
+            )}
+            <View style={{ display: 'flex', alignItems: 'center', marginTop: 12 }}>
+              <Text style={{ width: 92, fontSize: 14, color: '#1f2733' }}>付款金额</Text>
+              <Input
+                style={{ flex: 1, height: 38, lineHeight: '38px', fontSize: 15, padding: '0 10px', background: '#fff', border: '1px solid #c9d4e3', borderRadius: 0, boxSizing: 'border-box' }}
+                type="digit"
+                placeholder="请输入付款金额"
+                placeholderStyle="color:#b0bcca"
+                value={payAmount}
+                onInput={e => setPayAmount(e.detail.value)}
+              />
+            </View>
+            <Text style={{ display: 'block', marginTop: 8, fontSize: 11, color: '#999' }}>
+              提交后进入「财务管理-收/付申请」待审核，出纳支付后写入已付货款明细
+            </Text>
+            <View style={{ display: 'flex', marginTop: 16 }}>
+              <View
+                style={{ flex: 1, height: 40, lineHeight: '40px', textAlign: 'center', fontSize: 15, color: '#5a6d85', background: '#f2f4f7', borderRadius: 0 }}
+                onClick={() => setPayTarget(null)}
+              >
+                取消
+              </View>
+              <View
+                style={{ flex: 1, marginLeft: 12, height: 40, lineHeight: '40px', textAlign: 'center', fontSize: 15, color: '#fff', background: payBusy ? '#ffc069' : '#fa8c16', borderRadius: 0, opacity: payBusy ? 0.7 : 1 }}
+                onClick={submitPay}
+              >
+                {payBusy ? '提交中...' : '提交申请'}
+              </View>
+            </View>
           </View>
         </View>
       )}

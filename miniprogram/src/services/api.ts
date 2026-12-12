@@ -518,11 +518,47 @@ export interface PurchaserSupplierBrief {
   terminateApplyDate: string
   supplierInitiated: boolean
   supplierUsername: string
+  supplierNo: string
+  /** 应付欠款（服务端按 supplier-pay 同源统计算好，= 采购金额 − 已付货款） */
+  dueAmount: number
+  /** 申请付款所需的供应商收款账户（与网页端同字段口径） */
+  accountName: string
+  bankName: string
+  branchName: string
+  bankAccountNo: string
   remark: string
 }
 
 export const getPurchaserSuppliers = (q = '') =>
   request<{ list: PurchaserSupplierBrief[]; total: number }>(`/wx/purchaser-suppliers?q=${encodeURIComponent(q)}`)
+
+/** 供应商付款统计行（与 Web supplier-pay 同源，用于显示应付欠款） */
+export interface SupplierPaySummaryRow {
+  identity: string
+  supplierId: string
+  supplierIds: string[]
+  supplierUsername: string
+  supplierUsernames: string[]
+  supplierNo: string
+  supplierNos: string[]
+  supplierName: string
+  supplierNames: string[]
+  dueAmount: number
+}
+
+export const getPurchaserSupplierPay = () =>
+  request<{ summary: SupplierPaySummaryRow[]; totals: any }>('/wx/purchaser-supplier-pay')
+
+/** 申请付款（供应商货款 → 财务管理-收/付申请，与网页端同口径） */
+export const createPaymentRequest = (body: {
+  supplierName: string
+  supplierUsername?: string
+  amount: number
+  accountName: string
+  bankName?: string
+  branchName?: string
+  bankAccountNo: string
+}) => request<{ saved: boolean; record: any }>('/wx/payment-requests', { method: 'POST', data: body })
 
 /** 采购商视角的合作申请（服务端 cooperation_apps 真表下发，已排除作废申请） */
 export interface CooperationAppBrief {
