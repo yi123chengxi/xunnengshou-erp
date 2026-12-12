@@ -25,7 +25,7 @@ import {
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { syncGenericRecordChanges } from '../utils/genericRecordApi';
-import { attachImageToRecord } from '../utils/imageSpace';
+import { attachImageToRecord, resolveImageValue } from '../utils/imageSpace';
 import {
   fetchDailyBookkeepingLight, fetchDailyBookkeepingRecord,
   migrateLegacyDailyBookkeepingImages, readDailyBookkeepingViewCache,
@@ -1535,13 +1535,14 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     { title: '收款银行', dataIndex: 'recvBank', key: 'recvBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.recvAccountKey || '', r.recvAccount || '', v) },
     { title: '付款银行', dataIndex: 'payBank', key: 'payBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.payAccountKey || '', r.payAccount || '', v) },
     { title: '记账说明', dataIndex: 'remark', key: 'remark', width: 220, render: (v: string) => v || '—' },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string, r: BookRecord) => (
-      v
-        ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
+    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string, r: BookRecord) => {
+      const imageSrc = resolveImageValue(v);
+      return imageSrc
+        ? <Image src={imageSrc} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
         : r.hasImage
           ? <Button size="small" type="link" onClick={() => { void openVoucherDetail(r); }}>查看</Button>
-          : <span style={{ color: '#ccc' }}>—</span>
-    ) },
+          : <span style={{ color: '#ccc' }}>—</span>;
+    } },
     { title: '记账人', dataIndex: 'person', key: 'person', width: 90, align: 'center', render: (v: string) => v || '—' },
     { title: '操作', key: 'action', width: 180, align: 'center', render: (_v: any, r: BookRecord) => {
       if (r.isVoided) return <span style={{ color: '#bbb', fontSize: 12 }}>已作废</span>;
@@ -2143,7 +2144,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
             {formImage ? (
               <div style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={formImage} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
+                <Image src={resolveImageValue(formImage)} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
                 <Button size="small" danger type="text" icon={<DeleteOutlined />}
                   onClick={() => setFormImage('')}
                   style={{ position: 'absolute', top: -8, right: -8, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
@@ -2398,7 +2399,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
               {/* 附件图片 */}
               {r.image && (
                 <div style={{ marginTop: 8 }}>
-                  <Image src={r.image} width={120} style={{ borderRadius: 4, border: '1px solid #eee' }} />
+                  <Image src={resolveImageValue(r.image)} width={120} style={{ borderRadius: 4, border: '1px solid #eee' }} />
                 </div>
               )}
               {/* 签章区 */}
