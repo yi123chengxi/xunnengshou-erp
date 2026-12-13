@@ -2124,7 +2124,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     } catch { message.error('创建失败'); }
   }, [newProcId, newProcName, newProcType, newProcLaborPrice, newProcTimeQuota, newProcSetupTime, newProcEquipment, newProcStatus, newProcPerson, newProcRemark]);
 
-  // 批量添加 BOM 确认（合并追加模式，不覆盖已有BOM）
+  // 批量添加 BOM 确认：当前弹窗中的清单是最终结果，应用到目标规格时完整覆盖原有 BOM。
   const handleBatchBomConfirm = useCallback(() => {
     if (!selectedProduct || !selectedProduct._isGroup) return;
     const newSemi = bomSemiProducts;
@@ -2138,7 +2138,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       ? variants.filter((v: any) => (v.color || '') === selectedProduct._colorGroup)
       : variants;
     if (targets.length === 0) { message.warning('没有找到目标变体'); return; }
-    // 合并 BOM 到每个变体（追加而非替换）
+    // 覆盖 BOM 到每个变体：删除的物料、半成品和工序自然从目标规格中移除。
     const owner = getDataOwner();
     const plKey = productListKey(owner);
     let savedCount = 0;
@@ -2149,26 +2149,26 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       const updated = all.map((p: any) => {
         const isTarget = targets.some((t: any) => t.key === p.key);
         if (!isTarget) return p;
-        // 读取已有 BOM
-        let existing = { semiProducts: [], rawMaterials: [], processes: [] };
-        try {
-          const existRaw = readBomRaw(p.key);
-          if (existRaw) existing = JSON.parse(existRaw);
-        } catch { /* ignore */ }
-        // 合并（去重）
-        const merged = {
-          semiProducts: [...(existing.semiProducts || []), ...newSemi.filter(n => !(existing.semiProducts || []).some((e: any) => e.key === n.key))],
-          rawMaterials: [...(existing.rawMaterials || []), ...newRaw.filter(n => !(existing.rawMaterials || []).some((e: any) => e.key === n.key))],
-          processes: [...(existing.processes || []), ...newProc.filter(n => !(existing.processes || []).some((e: any) => e.key === n.key))],
+        const replacement = {
+          semiProducts: newSemi.map((item: any) => ({ ...item })),
+          rawMaterials: newRaw.map((item: any) => ({ ...item })),
+          processes: newProc.map((item: any) => ({ ...item })),
         };
-        persistBomJson(p.key, JSON.stringify(merged));
-        const cost = calcBomCost(merged);
-        mergedBomMap[p.key] = merged;
+        persistBomJson(p.key, JSON.stringify(replacement));
+        const cost = calcBomCost(replacement);
+        mergedBomMap[p.key] = replacement;
         savedCount++;
         return { ...p, costPrice: cost.toFixed(2) };
       });
       persistProductListJson(owner, JSON.stringify(updated));
-    } catch { /* ignore */ }
+    } catch {
+      message.error('应用到所有规格失败，请刷新页面后重试');
+      return;
+    }
+    if (savedCount === 0) {
+      message.error('未找到需要更新的规格，请刷新页面后重试');
+      return;
+    }
     // 更新状态
     setBomMap(prev => ({ ...prev, ...mergedBomMap }));
     setFinishedProducts(prev => prev.map(p => {
@@ -2177,7 +2177,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       return { ...p, costPrice: calcBomCost(merged).toFixed(2) };
     }));
     setBatchBomVisible(false);
-    message.success(`BOM 已追加到 ${savedCount} 个规格`);
+    message.success(`BOM 已覆盖应用到 ${savedCount} 个规格，已删除的项目不再保留`);
   }, [selectedProduct, bomSemiProducts, bomRawMaterials, bomProcesses]);
 
 
@@ -2994,8 +2994,8 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       >
         <div style={{ marginBottom: 8, padding: '6px 12px', background: '#e6f7ff', border: '1px solid #91d5ff', borderRadius: 6, fontSize: 12 }}>
           {selectedProduct?._colorGroup
-            ? `将应用到「${selectedProduct._colorGroup}」的 ${(selectedProduct.variants || []).filter((v: any) => (v.color || '') === selectedProduct._colorGroup).length} 个规格`
-            : `将应用到所有 ${(selectedProduct?.variants || []).length} 个规格`}
+            ? `将覆盖应用到「${selectedProduct._colorGroup}」的 ${(selectedProduct.variants || []).filter((v: any) => (v.color || '') === selectedProduct._colorGroup).length} 个规格；当前清单中已删除的项目会同步移除`
+            : `将覆盖应用到所有 ${(selectedProduct?.variants || []).length} 个规格；当前清单中已删除的项目会同步移除`}
         </div>
         <Tabs
           activeKey={batchBomActiveTab}
