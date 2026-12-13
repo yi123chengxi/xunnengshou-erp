@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, Tabs, Badge,
-  Row, Col, Select, Tag, Empty, Image, Descriptions, Tooltip,
+  Row, Col, Select, Tag, Empty, Image, Descriptions, Tooltip, Alert,
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, CheckOutlined, CloseOutlined, DollarOutlined,
@@ -23,6 +23,7 @@ import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOpt
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { hydrateGenericRecord } from '../utils/genericRecordApi';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -116,6 +117,8 @@ const PaymentRequestPage: React.FC = () => {
   const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
 
   const [records, setRecords] = useState<PaymentRequestRec[]>([]);
+  const [recordsLoading, setRecordsLoading] = useState(false);
+  const [syncError, setSyncError] = useState('');
   const [activeTab, setActiveTab] = useState('my');
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   const paymentBankOptions = useMemo(
@@ -224,8 +227,24 @@ const PaymentRequestPage: React.FC = () => {
       setCustomerOptions(opts);
     } catch { setCustomerOptions([]); }
   }, [storageKey]);
+  const hydrateFromServer = useCallback(async (force = true) => {
+    if (force) setRecordsLoading(true);
+    setSyncError('');
+    try {
+      await hydrateGenericRecord(storageKey, force);
+      load();
+    } catch (error: any) {
+      load(); // 同步失败时仍然展示本机已有记录，但不能把空缓存当“暂无数据”
+      setSyncError(error?.message || '收/付申请同步失败，请检查网络后重试');
+    } finally {
+      if (force) setRecordsLoading(false);
+    }
+  }, [storageKey, load]);
   useEffect(() => {
     load();
+    // 页面代码继续使用 localStorage 兼容镜像，但该键已是服务端记录级真表。
+    // 挂载时必须主动水合一次，不能只等 60 秒轮询，否则新电脑/清缓存后会长时间空表。
+    void hydrateFromServer(true);
     const ownerOfKey = storageKey.replace(/^payment_requests_/, '');
     const onStorage = (e: StorageEvent) => { if (e.key === storageKey || (e.key || '').includes('pageData_finance_bank-account_') || e.key === managersKey) load(); };
     // 同标签页其他页面（如订单分期登记）写入收款确认单后即时刷新（本页被保活，不会重新挂载）
@@ -250,7 +269,13 @@ const PaymentRequestPage: React.FC = () => {
       window.removeEventListener('focus', onResume);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [load, storageKey, managersKey]);
+  }, [load, hydrateFromServer, storageKey, managersKey]);
+
+  // 保活页面需要主动做低频增量回源；sync-data-updated 只能覆盖“别端刚写入”的场景。
+  useEffect(() => {
+    const timer = setInterval(() => { void hydrateFromServer(false); }, 60000);
+    return () => clearInterval(timer);
+  }, [hydrateFromServer]);
 
   // 兜底刷新：其他页面（品牌保证金等）写入收/付款申请时若未派发事件，定时比对存储原文自动重载
   const lastRawRef = useRef<string>('');
@@ -453,6 +478,9 @@ const PaymentRequestPage: React.FC = () => {
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const res = await recordSupplierPayment({
         owner, supplierName: payTarget.supplierName, amountYuan: payTarget.amount,
+        // 供应商凭证随单落台账：同名独立账号存在时只存名称会在服务端归不进目录主体
+        supplierUsername: (payTarget as any).supplierUsername || '',
+        supplierNo: (payTarget as any).supplierNo || '',
         // 必须带 key：同户名多账户时只传户名会被 paySummary 按 find-first 命中另一个账户
         bankAccount: bank.name, bankAccountKey: String(bank.key || ''),
         screenshot: payShot, operator: payerName,
@@ -1141,7 +1169,14 @@ const PaymentRequestPage: React.FC = () => {
     bordered: true,
     pagination: { pageSize: 15, showTotal: (t: number) => `共 ${t} 条` },
     scroll: { x: 1400 },
-    locale: { emptyText: <Empty description="暂无记录" /> },
+    loading: recordsLoading,
+    locale: {
+      emptyText: recordsLoading
+        ? <Empty description="正在同步收/付申请…" />
+        : syncError
+          ? <Empty description="收/付申请同步失败，请点击上方“重试同步”" />
+          : <Empty description="暂无记录" />,
+    },
   };
 
   return (
@@ -1150,6 +1185,16 @@ const PaymentRequestPage: React.FC = () => {
         <div style={{ marginBottom: 16 }}>
           <Title level={4} style={{ margin: 0, color: PRIMARY }}><WalletOutlined style={{ marginRight: 8 }} />收/付申请</Title>
         </div>
+        {syncError && (
+          <Alert
+            type="error"
+            showIcon
+            message={syncError}
+            description="当前显示本机已有数据；服务器同步成功前请不要把空表理解为没有申请记录。"
+            action={<Button size="small" onClick={() => { void hydrateFromServer(true); }}>重试同步</Button>}
+            style={{ marginBottom: 12 }}
+          />
+        )}
         <Tabs activeKey={activeTab} onChange={setActiveTab} tabBarExtraContent={activeTab === 'my' ? (
           <Space>
             <Button type="primary" icon={<PlusOutlined />} style={{ backgroundColor: '#52c41a', borderColor: '#52c41a' }} onClick={() => { setReceiptFormAmount(null); setReceiptFormPayer(''); setReceiptFormDesc(''); setReceiptFormCustomerName(''); setReceiptFormCustomerId(''); setReceiptFormBankKey(''); setReceiptFormDebit('银行存款'); setReceiptFormCredit('其他应收款'); setReceiptModalVisible(true); }}>新增收款</Button>
