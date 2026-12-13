@@ -41,6 +41,9 @@ import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archi
 import type { CustomerArchiveEntry } from '../utils/customerArchive';
 import { flushCooperationUpload } from '../utils/cooperationApi';
 import { flushCustomerUpload, hydrateCustomer } from '../utils/customerApi';
+import {
+  CUSTOMER_CODE_PREFIX, ensureEntityCodes, findSameNameEntry, genCustomerCode, resolveCustomerCode,
+} from '../utils/entityCode';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { safeSetItem } from '../utils/storageQuota';
 import { isAccountingMode, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -1049,6 +1052,29 @@ const CustomerInfo: React.FC = () => {
   const [receiptDetailVisible, setReceiptDetailVisible] = useState(false);
   const [receiptDetailCustomer, setReceiptDetailCustomer] = useState<CustomerRecord | null>(null);
   const [receiptDetailSearch, setReceiptDetailSearch] = useState('');  // 收款明细弹窗搜索关键字
+
+  // 客户编码存量回填（幂等）：缺编码或编码重复的直接客户自动补发一个全系统不重复的编码。
+  // 已有且不重复的编码一律保留：编码已随账单/收款落库，改号会让历史行失去归属
+  useEffect(() => {
+    try {
+      const key = getCustomersStorageKey();
+      const list = loadCustomersFromStorage();
+      if (!list.length) return;
+      const res = ensureEntityCodes(list, {
+        kind: 'customer',
+        owner: getDataOwner(),
+        prefix: CUSTOMER_CODE_PREFIX,
+        codeOf: (c) => String(c?.id || ''),
+        setCode: (c, code) => ({ ...c, id: code }),
+        nameOf: (c) => String(c?.name || ''),
+      });
+      if (!res.changed) return;
+      const json = JSON.stringify(res.list);
+      localStorage.setItem(key, json);
+      saveDataset(key, json);
+      setCustomers(res.list);
+    } catch { /* ignore */ }
+  }, []);
 
   // 存量收款明细一次性回填编号（SK-YYYYMMDD-序号，互不重复）
   useEffect(() => {
@@ -2079,6 +2105,22 @@ const CustomerInfo: React.FC = () => {
           return;
         }
       }
+      // 同名拦截：客户列表已存在同名客户（直接客户 + 已绑定采购商，排除编辑自身）则不允许保存。
+      // 同名是数据串号的根源：两条同名客户无法分辨账单/收款到底属于哪一条
+      const wantCustName = String(values.name || '').trim();
+      if (wantCustName) {
+        const dupName = findSameNameEntry(
+          loadAllCustomersFromStorage(),
+          wantCustName,
+          (c: any) => String(c?.name || ''),
+          editingCustomer?.id || '',
+          (c: any) => String(c?.id || ''),
+        );
+        if (dupName) {
+          message.error(`客户列表中已存在同名客户「${wantCustName}」（客户编码 ${(dupName as any).id}），不能重复保存`);
+          return;
+        }
+      }
       if (editingCustomer) {
         const updatedCredit = values.credit !== undefined && values.credit !== '' && values.credit !== null
           ? Number(values.credit)
@@ -2210,7 +2252,8 @@ const CustomerInfo: React.FC = () => {
       }
       const newCustomer: CustomerRecord = {
         key: `direct-${Date.now()}`,
-        id: `CUST-${Date.now()}`,
+        // 客户编码：新增即自动发号（随机、全系统不重复），账单/收款等数据按它归属，同名客户不互串
+        id: genCustomerCode(getDataOwner(), wantCustName, loadAllCustomersFromStorage().map((c) => String(c?.id || ''))),
         name: values.name,
         level: values.level || 'B',
         contact: values.contact || '',
@@ -2522,6 +2565,8 @@ const CustomerInfo: React.FC = () => {
       recordType: 'receipt',
       payerName: receiptCustomer.name,
       customerId: receiptCustomer.id || '',
+      // 客户编码随单落库：确认收款后写入收款台账时直接沿用，同名客户不会归错
+      customerCode: resolveCustomerCode(owner, receiptCustomer.name, receiptCustomer.id),
       recvBankKey: receiptBankKey || undefined,
       applicant: localStorage.getItem('username') || '',
       applicantName: (() => { try { const un = localStorage.getItem('username') || ''; const u = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).find((x: any) => x.username === un); return u?.displayName || u?.contactPerson || u?.name || un || '—'; } catch { return '—'; } })(),

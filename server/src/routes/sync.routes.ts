@@ -65,7 +65,9 @@ const APPEND_ONLY_KEYS = ['market_trade_orders', 'purchaser_pushed_orders'];
 // 把已完成/已删除的对账记录重新写回，导致「刷新后又出现」「对账结果不回写」。
 // company_renames（全局改名登记簿）同口径：读侧已按握手凭证过滤（各端只看到自己+合作方的行），
 // 若整键替换上传会用残缺副本抹掉他人改名行，故恒并集（按行 key 去重）保留服务端全量。
-const MERGE_ALWAYS_KEYS = ['recon_records', 'company_renames'];
+// entity_codes（供应商/客户编码全局登记簿）同口径：编码必须全系统唯一，
+// 任何一端拿着残缺副本整键上传都会抹掉他人刚登记的编码，导致后续发号撞号，故恒并集（按行 key=code 去重）。
+const MERGE_ALWAYS_KEYS = ['recon_records', 'company_renames', 'entity_codes'];
 // 墓碑语义键前缀：分平台对账独立库（recon_db_supplier_<账号> / recon_db_purchaser_<账号>）；
 // 客户删除墓碑（customer_del_tomb_<账号>）为 append-only：未同步墓碑的陈旧端整键上传
 // 不得抹掉其他端刚登记的删除记录，否则已删客户会在派生兜底链路重新复活

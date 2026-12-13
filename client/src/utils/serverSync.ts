@@ -121,7 +121,7 @@ const SYNC_PREFIXES = [
   // 须跨端同步（服务端恒并集，见 sync.routes MERGE_ALWAYS_PREFIXES），归属严格私有
   'customer_del_tomb_',
 ];
-const SYNC_EXACT = ['registeredUsers', 'subscription_orders', 'storage_orders', 'market_ratings', 'market_trade_orders', 'market_visitor_cart_shares', 'market_mold_listings', 'purchaser_pushed_orders', 'cooperation_applications', 'cooperation_invites', 'recon_records', 'recon_feedback', 'company_renames'];
+const SYNC_EXACT = ['registeredUsers', 'subscription_orders', 'storage_orders', 'market_ratings', 'market_trade_orders', 'market_visitor_cart_shares', 'market_mold_listings', 'purchaser_pushed_orders', 'cooperation_applications', 'cooperation_invites', 'recon_records', 'recon_feedback', 'company_renames', 'entity_codes'];
 // market_publish_orders 已退役为「商机市场独立库（/api/market/*）的本地只读缓存」，
 // 不再参与全局键同步：写入只走 marketApi.writeMarketCache（safeSetItem，不 saveDataset），
 // 读取靠 fetchMarketListings 水合，避免旧全局键整键替换/墓碑并集把权威数据覆盖
@@ -257,6 +257,9 @@ function keyOwner(key: string): string | null {
   if (key === 'cooperation_applications') return null;
   // 对账记录/对账反馈/公司改名记录为双方跨租户协作数据：全局共享同步，保证发起方与接收方跨浏览器互见
   if (key === 'recon_records' || key === 'recon_feedback' || key === 'company_renames') return null;
+  // 供应商/客户编码全局登记簿（entity_codes）：编码必须全系统唯一，各端生成时都要看到全网已占用编码，
+  // 故按全局键处理（服务端恒并集合并，任何一端的陈旧副本都不会抹掉他人刚登记的编码）
+  if (key === 'entity_codes') return null;
   // 分平台对账独立库（recon_db_supplier_<账号> / recon_db_purchaser_<账号>）：跨租户协作数据，全局同步
   if (key.startsWith('recon_db_')) return null;
   // 账号个人三态覆写（user_perm_overrides_<账号>）：与 registeredUsers 内的 permOverrides 同源共享，

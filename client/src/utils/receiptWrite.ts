@@ -7,6 +7,7 @@
 // - 硬约束：本模块任何路径都不写账单明细/对账键（分段金额不入账单）
 import { isAccountingMode, writeAutoEntries, pushBankTransaction } from './accountingBridge';
 import { resolveCompanyCred } from './nameSync';
+import { resolveCustomerCode, uniqueSupplierCodeByName } from './entityCode';
 import {
   incrementCustomerReceived, recordSupplierPayment, refreshSupplierPaid, supplierPaymentsKey, toCents,
 } from './paySummary';
@@ -177,6 +178,8 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
         customerId: customerId || '',
         customerUsername: rwCred?.username || '',
         customerNo: rwCred?.companyNo || '',
+        // 客户编码随台账落库：未建立合作的同名客户没有平台凭证，只能靠编码区分归属
+        customerCode: resolveCustomerCode(owner, counterparty, customerId),
         amount: amt,
         receiptDate: String(record.time || '').slice(0, 10),
         operator: record.operator || '',
@@ -202,6 +205,8 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
         list.push({
           key: `pay-${record.key}`,
           supplierName: counterparty,
+          // 供应商编码随台账落库（与 recordSupplierPayment 同一口径）：同名供应商不互串
+          supplierCode: uniqueSupplierCodeByName(owner, counterparty),
           amountCents: toCents(amt),
           amount: amt,
           bankAccount: record.account || '',

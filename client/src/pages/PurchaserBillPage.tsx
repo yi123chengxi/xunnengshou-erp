@@ -308,8 +308,9 @@ const PurchaserBillPage: React.FC = () => {
   const [outboundNo, setOutboundNo] = useState('');
   const [prefix, setPrefix] = useState('');
   const [supplier, setSupplier] = useState('');
-  // 供应商身份凭证（账号/编号）：两家独立公司同名时名称不足以定位，选供应商时一并记下
-  const [supCred, setSupCred] = useState<{ username: string; no: string }>({ username: '', no: '' });
+  // 供应商身份凭证（账号/编号/编码）：两家独立公司同名时名称不足以定位，选供应商时一并记下
+  // code = 本方供应商列表的供应商编码（全系统唯一）：未建立合作的供应商没有平台账号/编号，只能靠编码归属
+  const [supCred, setSupCred] = useState<{ username: string; no: string; code: string }>({ username: '', no: '', code: '' });
   const [billDate, setBillDate] = useState(dayjs());
   const [items, setItems] = useState<BillItem[]>(emptyRows());
   // 新建弹窗：明细行勾选状态 + 批量填充
@@ -359,7 +360,7 @@ const PurchaserBillPage: React.FC = () => {
   const [eOutboundNo, setEOutboundNo] = useState('');
   const [ePrefix, setEPrefix] = useState('');
   const [eSupplier, setESupplier] = useState('');
-  const [eSupCred, setESupCred] = useState<{ username: string; no: string }>({ username: '', no: '' });
+  const [eSupCred, setESupCred] = useState<{ username: string; no: string; code: string }>({ username: '', no: '', code: '' });
   const [eDate, setEDate] = useState(dayjs());
   const [eItems, setEItems] = useState<BillItem[]>(emptyRows());
   // 编辑弹窗：明细行勾选状态 + 批量填充
@@ -574,12 +575,23 @@ const PurchaserBillPage: React.FC = () => {
     } catch { /* ignore */ }
     return '';
   };
+  // 供应商编码：按名称在本方供应商列表中**唯一**命中时取其编码。
+  // 同名多条时宁缺毋滥（返回 ''），绝不 find-first：挂错编码比不挂编码更难查（它会把账单归到别家）
+  const resolveSupplierCodeByName = (name: string): string => {
+    const nm = String(name || '').trim();
+    if (!nm) return '';
+    try {
+      const list: any[] = JSON.parse(localStorage.getItem(supplierStorageKey) || '[]');
+      const hits = (Array.isArray(list) ? list : []).filter((x: any) => String(x?.supplierName || '').trim() === nm && String(x?.supplierCode || '').trim());
+      return hits.length === 1 ? String(hits[0].supplierCode).trim() : '';
+    } catch { return ''; }
+  };
   // 供应商候选：与「供应商 - 供应商列表」页严格同一口径（只取列表键中带合作状态的条目）
   // 商品导入自动创建的裸条目（仅 id/名称/简称，无 cooperationStatus）在列表页不显示，
   // 此处也不得混入选择弹窗；卡片状态只有供应商列表页加载时才会把 pending 升级为 approved，
   // 账单页直接读原始键会长期判空，因此这里同步套用审批自愈
   const supplierOptions = useMemo(() => {
-    const out: { name: string; prefix: string; status: string; username: string; no: string }[] = [];
+    const out: { name: string; prefix: string; status: string; username: string; no: string; code: string }[] = [];
     const seen = new Set<string>();
     const seenNames = new Set<string>();
     let list: any[] = [];
@@ -598,8 +610,10 @@ const PurchaserBillPage: React.FC = () => {
       if (!name) return;
       const un = String(s.supplierUsername || '').trim();
       const no = String(s.supplierNo || '').trim();
+      const code = String(s.supplierCode || '').trim();
       // 去重键用身份凭证而非公司名：同名两家公司的两条卡片必须各自成项，否则第二家永远选不到
-      const dedupeKey = un || no || `n:${name}`;
+      // 未建立合作的同名供应商既无账号也无编号，靠供应商编码区分
+      const dedupeKey = un || no || code || `n:${name}`;
       if (seen.has(dedupeKey)) return;
       let status = rawStatus;
       // 审批自愈：卡片仍为 pending，但存在已通过且未作废的合作申请 → 视为已合作（与供应商列表页判定一致）
@@ -614,7 +628,7 @@ const PurchaserBillPage: React.FC = () => {
       if (status === 'rejected') return;
       seen.add(dedupeKey);
       seenNames.add(name);
-      out.push({ name, prefix: String(s.orderPrefix || resolvePrefix(name, s) || ''), status, username: un, no });
+      out.push({ name, prefix: String(s.orderPrefix || resolvePrefix(name, s) || ''), status, username: un, no, code });
     });
     out.sort((a, b) => (SUP_STATUS_ORDER[a.status] ?? 9) - (SUP_STATUS_ORDER[b.status] ?? 9));
     return out;
@@ -1114,7 +1128,7 @@ const PurchaserBillPage: React.FC = () => {
     setPrefix(p);
     // 仅在当前租户的已合作供应商列表中按单号前缀匹配
     const matched = supplierOptions.find(o => String(o.prefix || '') === String(p));
-    if (matched) { setSupplier(matched.name); setSupCred({ username: matched.username, no: matched.no }); }
+    if (matched) { setSupplier(matched.name); setSupCred({ username: matched.username, no: matched.no, code: matched.code }); }
   };
 
   // 明细行更新
@@ -1132,7 +1146,7 @@ const PurchaserBillPage: React.FC = () => {
   const totalAmount = useMemo(() => Math.round(items.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100, [items]);
 
   const resetCreate = () => {
-    setOutboundNo(''); setPrefix(''); setSupplier(''); setSupCred({ username: '', no: '' }); setBillDate(dayjs());
+    setOutboundNo(''); setPrefix(''); setSupplier(''); setSupCred({ username: '', no: '', code: '' }); setBillDate(dayjs());
     setItems(emptyRows());
     setBillImage('');
   };
@@ -1170,6 +1184,8 @@ const PurchaserBillPage: React.FC = () => {
     // 供应商身份凭证：优先选供应商时记下的账号，其次名称唯一命中（同名两家公司时宁缺毋滥）
     const supOwner = supCred.username || resolveSupplierOwnerOfEntry({ supplierName: supplier });
     const supNoVal = supCred.no || noFromUsername(supOwner);
+    // 供应商编码随账单落库：选供应商时记下的编码优先，其次按名称在本方列表唯一命中
+    const supCodeVal = supCred.code || resolveSupplierCodeByName(supplier);
     const rec: BillRecord = {
       key: `bill-${Date.now()}`,
       outboundNo: outboundNo.trim(),
@@ -1177,6 +1193,7 @@ const PurchaserBillPage: React.FC = () => {
       supplier,
       supplierUsername: supOwner,
       supplierNo: supNoVal,
+      supplierCode: supCodeVal,
       date: billDate ? billDate.format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD'),
       items: validItems,
       images: billImage ? [billImage] : [],
@@ -1367,7 +1384,7 @@ const PurchaserBillPage: React.FC = () => {
   const openEdit = (r: BillRecord) => {
     setEditKey(r.key);
     setEOutboundNo(r.outboundNo); setEPrefix(r.prefix); setESupplier(r.supplier);
-    setESupCred({ username: String((r as any).supplierUsername || ''), no: String((r as any).supplierNo || '') });
+    setESupCred({ username: String((r as any).supplierUsername || ''), no: String((r as any).supplierNo || ''), code: String((r as any).supplierCode || '') });
     setEDate(r.date ? dayjs(r.date) : dayjs());
     setEItems(r.items && r.items.length ? r.items.map(x => ({ ...x })) : emptyRows());
     setEditImage(r.purchaserImages?.[0] || '');
@@ -1379,7 +1396,7 @@ const PurchaserBillPage: React.FC = () => {
     setEPrefix(p);
     // 仅在当前租户的已合作供应商列表中按单号前缀匹配
     const matched = supplierOptions.find(o => String(o.prefix || '') === String(p));
-    if (matched) { setESupplier(matched.name); setESupCred({ username: matched.username, no: matched.no }); }
+    if (matched) { setESupplier(matched.name); setESupCred({ username: matched.username, no: matched.no, code: matched.code }); }
   };
   const updateEditItem = (idx: number, patch: Partial<BillItem>) => {
     setEItems(prev => prev.map((it, i) => {
@@ -1408,10 +1425,13 @@ const PurchaserBillPage: React.FC = () => {
     const supChanged = String(oldRec?.supplier || '').trim() !== String(eSupplier || '').trim();
     let supUsername = (oldRec as any)?.supplierUsername || '';
     let supNo = (oldRec as any)?.supplierNo || '';
+    let supCode = (oldRec as any)?.supplierCode || '';
     if (supChanged) {
       // 选供应商时记下的凭证优先；名称/简称/编号只在唯一命中时认，
       // 同名两家公司时不得 find-first 把账单挂到别家账号上
       supUsername = eSupCred.username || ''; supNo = eSupCred.no || '';
+      // 换供应商后旧编码必须作废：留着旧编码会把账单继续归到换前的供应商
+      supCode = eSupCred.code || '';
       try {
         const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
         const nm = String(eSupplier || '').trim();
@@ -1433,6 +1453,8 @@ const PurchaserBillPage: React.FC = () => {
         }
       } catch { /* ignore */ }
     }
+    // 存量账单无编码时按当前供应商名唯一命中补上（只填空，不覆盖已有编码）
+    if (!supCode) supCode = resolveSupplierCodeByName(eSupplier);
     const updated = all.map(b => b.key === editKey ? {
       ...b,
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
@@ -1440,6 +1462,7 @@ const PurchaserBillPage: React.FC = () => {
       items: validItems, totalQty: eTotalQty, totalAmount: eTotalAmount,
       // 换供应商：凭据重解析 + 人工编辑标记（名称自愈跳过该行供应商名改写）
       ...(supChanged ? { supplierUsername: supUsername, supplierNo: supNo, _supEdited: true } : {}),
+      supplierCode: supCode,
       // 对账相关字段保留原值，不在编辑弹窗中修改
       // reconcileResult / diffNote / supplierReconciler / purchaserReconciler 保持原值
       images: editImage ? [editImage] : [], purchaserImages: editImage ? [editImage] : [],
@@ -2050,9 +2073,9 @@ const PurchaserBillPage: React.FC = () => {
           return (
             <div style={{ maxHeight: 360, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
               {opts.map(o => (
-                <Button key={`${o.username || o.no || o.name}|${o.prefix}`} block onClick={() => {
-                  if (supplierPickTarget === 'create') { setSupplier(o.name); setSupCred({ username: o.username, no: o.no }); }
-                  else { setESupplier(o.name); setESupCred({ username: o.username, no: o.no }); }
+                <Button key={`${o.username || o.no || o.code || o.name}|${o.prefix}`} block onClick={() => {
+                  if (supplierPickTarget === 'create') { setSupplier(o.name); setSupCred({ username: o.username, no: o.no, code: o.code }); }
+                  else { setESupplier(o.name); setESupCred({ username: o.username, no: o.no, code: o.code }); }
                   setSupplierPickVisible(false);
                 }}
                   style={{ justifyContent: 'flex-start', textAlign: 'left' }}>
@@ -2060,6 +2083,8 @@ const PurchaserBillPage: React.FC = () => {
                   {o.prefix ? <Tag color="green" style={{ marginLeft: 8 }}>{o.prefix}</Tag> : null}
                   {/* 同名两家公司靠公司编号区分，否则用户无法判断选的是哪一家 */}
                   {o.no ? <Tag style={{ marginLeft: 4 }}>{o.no}</Tag> : null}
+                  {/* 未建立合作的供应商没有公司编号，展示供应商编码供区分 */}
+                  {!o.no && o.code ? <Tag color="geekblue" style={{ marginLeft: 4 }}>{o.code}</Tag> : null}
                   {SUP_STATUS_TAG[o.status] ? <Tag color={SUP_STATUS_TAG[o.status].color} style={{ marginLeft: 4 }}>{SUP_STATUS_TAG[o.status].text}</Tag> : null}
                 </Button>
               ))}

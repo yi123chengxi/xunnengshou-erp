@@ -8,6 +8,7 @@
 
 import { buildCredIndex } from './nameSync';
 import type { CredIndex } from './nameSync';
+import { uniqueSupplierCodeByName } from './entityCode';
 import { readFreshDataset } from './dataStore';
 import { pushBankTransaction } from './accountingBridge';
 
@@ -54,6 +55,8 @@ export const supplierSummaryKey = (owner: string) => `supplier_pay_summary_${own
 export const supplierPaymentsKey = (owner: string) => `supplier_payments_${owner}`;
 export const customerSummaryKey = (owner: string) => `customer_pay_summary_${owner}`;
 const billsKey = (owner: string) => `purchaser_bills_${owner}`;
+const supplierListKey = (owner: string) => `purchaser_suppliers_${owner}`;
+const customerListKey = (owner: string) => `customers_${owner}`;
 const ordersKey = (owner: string) => `pageData_sales_order-manage_${owner}`;
 const receiptsKey = (owner: string) => `customerReceipts_${owner}`;
 const bankKey = (owner: string) => `pageData_finance_bank-account_${owner}`;
@@ -82,10 +85,17 @@ const buildTargetIndex = (names: Set<string>) => {
 // 行 → 目标归属：先按凭证身份键；未命中再退纯名称身份键，
 // 覆盖「同名多个独立账号」的行凭证被按名称补到另一账号的场景（凭证分叉但名称即主体），
 // 不会重复计入：每行仍只命中一个目标。主/子账号同一主体由 buildCredIndex 归一保证。
+// 编码层（codeFor）优先级最高：行上带供应商/客户编码时**只认编码**——
+// 编码命中本方列表 → 归该主体；编码不在本方列表 → 不归任何主体（绝不按名称并入）。
+// 这就是「不在我供应商列表中的供应商数据不要串了」的落点：未建立合作的同名供应商没有平台凭证，
+// 只有编码能区分它们；codeFor 为 null 表示本方列表读不到编码（老数据/未水合），退回凭证+名称口径。
 const matchTarget = (
   idx: CredIndex, targetFor: Map<string, string>,
-  p: { username?: any; no?: any; name?: any },
+  p: { username?: any; no?: any; name?: any; code?: any },
+  codeFor?: Map<string, string> | null,
 ): string | undefined => {
+  const code = trimName(p?.code);
+  if (code && codeFor) return codeFor.get(code);
   const k = idx.identity(p);
   const t = k ? targetFor.get(k) : undefined;
   if (t) return t;
@@ -93,6 +103,64 @@ const matchTarget = (
   if (!nm) return undefined;
   const k2 = idx.identity({ name: nm });
   return k2 && k2 !== k ? targetFor.get(k2) : undefined;
+};
+
+/**
+ * 构建「编码 → 目标名」映射：只收录名称在本次统计目标内的条目。
+ * 本方列表读不到任何编码时返回 null（禁用编码层），避免镜像未水合的窗口里
+ * 带编码的行全被判为「不在列表」而把采购/已付汇总算成 0。
+ */
+const buildCodeTargetMap = (
+  listKey: string, targets: Set<string>,
+  codeOf: (row: any) => string, nameOf: (row: any) => string,
+): Map<string, string> | null => {
+  const rows: any[] = readJson(listKey, []) || [];
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const map = new Map<string, string>();
+  let anyCode = false;
+  rows.forEach((row) => {
+    const code = trimName(codeOf(row));
+    if (!code) return;
+    anyCode = true;
+    const name = trimName(nameOf(row));
+    if (name && targets.has(name) && !map.has(code)) map.set(code, name);
+  });
+  return anyCode ? map : null;
+};
+
+/** 供应商编码 → 名称（本方供应商列表口径） */
+const supplierCodeTargetMap = (owner: string, targets: Set<string>): Map<string, string> | null =>
+  buildCodeTargetMap(supplierListKey(owner), targets, (r) => r?.supplierCode, (r) => r?.supplierName);
+
+/** 客户编码 → 名称（客户基础信息口径；客户编码即条目 id） */
+const customerCodeTargetMap = (owner: string, targets: Set<string>): Map<string, string> | null =>
+  buildCodeTargetMap(customerListKey(owner), targets, (r) => r?.customerCode || r?.id, (r) => r?.name || r?.customerName);
+
+// 收款台账行的客户编码：只认显式的 customerCode。
+// 不得拿 customerId 当编码：采购商行的 customerId 是 BIND-* 而直接客户行是 CUST-*，
+// 两者不在同一个编码空间，当作编码严格匹配会让已绑定采购商的收款全部丢失
+const receiptCustomerCode = (r: any): string => trimName(r?.customerCode);
+
+/**
+ * 某主体名下的全部编码（同名多条时各自成集）：明细弹窗过滤用。
+ * 返回 null = 本方列表没有编码体系（老数据），调用方退回名称/身份键口径。
+ */
+const codesOfName = (
+  listKey: string, name: string,
+  codeOf: (row: any) => string, nameOf: (row: any) => string,
+): Set<string> | null => {
+  const rows: any[] = readJson(listKey, []) || [];
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const nm = trimName(name);
+  const out = new Set<string>();
+  let anyCode = false;
+  rows.forEach((row) => {
+    const code = trimName(codeOf(row));
+    if (!code) return;
+    anyCode = true;
+    if (trimName(nameOf(row)) === nm) out.add(code);
+  });
+  return anyCode ? out : null;
 };
 
 // ================= 采购商侧：供应商快照 =================
@@ -105,12 +173,13 @@ const payCents = (p: any): number => Number(p?.amountCents ?? toCents(p?.amount)
 const computeSupPurchaseCents = async (owner: string, targets: Set<string>): Promise<Map<string, number> | null> => {
   const per = new Map<string, number>();
   const { idx, targetFor } = buildTargetIndex(targets);
+  const codeFor = supplierCodeTargetMap(owner, targets);
   const src = await readFreshRows(billsKey(owner));
   if (!src.present) return null;
   src.rows.forEach(b => {
     // 作废行保留但不计入采购总额统计
     if (b?.voided) return;
-    const t = matchTarget(idx, targetFor, { username: b?.supplierUsername, no: b?.supplierNo, name: b?.supplier });
+    const t = matchTarget(idx, targetFor, { username: b?.supplierUsername, no: b?.supplierNo, name: b?.supplier, code: b?.supplierCode }, codeFor);
     if (!t) return;
     per.set(t, (per.get(t) || 0) + toCents(b?.totalAmount));
   });
@@ -121,9 +190,10 @@ const computeSupPurchaseCents = async (owner: string, targets: Set<string>): Pro
 const computeSupPaidCents = (owner: string, targets: Set<string>): Map<string, { cents: number; count: number }> => {
   const per = new Map<string, { cents: number; count: number }>();
   const { idx, targetFor } = buildTargetIndex(targets);
+  const codeFor = supplierCodeTargetMap(owner, targets);
   const pays: any[] = readJson(supplierPaymentsKey(owner), []) || [];
   pays.forEach(p => {
-    const t = matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName });
+    const t = matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName, code: p?.supplierCode }, codeFor);
     if (!t) return;
     const e = per.get(t) || { cents: 0, count: 0 };
     e.cents += payCents(p); e.count += 1;
@@ -137,27 +207,32 @@ const computeSupPaidCents = (owner: string, targets: Set<string>): Map<string, {
 // 无凭证/凭证未注册时仅当名称唯一命中注册主体才退名称；同名歧义返回 null（调用方应阻止操作并提示补凭证）。
 // 返回 null 亦表示账单源表本地缺失，调用方不得按 0 处理。
 export const computeSupplierPartyCents = async (
-  owner: string, party: { username?: string; no?: string; name?: string },
+  owner: string, party: { username?: string; no?: string; name?: string; code?: string },
 ): Promise<{ purchase: number; paid: number } | null> => {
   const idx = buildCredIndex();
+  const code = trimName(party.code);
   let k = idx.identity({ username: party.username, no: party.no });
   if (!k.startsWith('u:')) {
     const kn = idx.identityOfName(trimName(party.name));
-    if (!kn.startsWith('u:')) return null;
+    // 带供应商编码时不再要求解出平台账号：未建立合作的供应商永远没有 'u:' 身份，
+    // 但它们有编码，守卫可以按「编码 + 折叠名」单独核算
+    if (!kn.startsWith('u:') && !code) return null;
     k = kn;
   }
   const targetFor = new Map<string, string>([[k, 'party']]);
+  // 编码层：带别的编码的行（同名另一家供应商）一律不归本主体
+  const codeFor = code ? new Map<string, string>([[code, 'party']]) : null;
   const src = await readFreshRows(billsKey(owner));
   if (!src.present) return null;
   let purchase = 0;
   src.rows.forEach(b => {
     if (b?.voided) return;
-    if (matchTarget(idx, targetFor, { username: b?.supplierUsername, no: b?.supplierNo, name: b?.supplier })) purchase += toCents(b?.totalAmount);
+    if (matchTarget(idx, targetFor, { username: b?.supplierUsername, no: b?.supplierNo, name: b?.supplier, code: b?.supplierCode }, codeFor)) purchase += toCents(b?.totalAmount);
   });
   let paid = 0;
   const pays: any[] = readJson(supplierPaymentsKey(owner), []) || [];
   pays.forEach(p => {
-    if (matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName })) paid += payCents(p);
+    if (matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName, code: p?.supplierCode }, codeFor)) paid += payCents(p);
   });
   return { purchase, paid };
 };
@@ -240,6 +315,9 @@ export interface SupplierPaymentInput {
    *  归不进目录主体，已付货款明细查不到；带凭证后任何一端都能精确归属 */
   supplierUsername?: string;
   supplierNo?: string;
+  /** 供应商编码（本方列表自动发号、全系统唯一）：未建立合作的同名供应商没有平台凭证，
+   *  台账行带上编码后才能归到正确的那一家（匹配侧编码优先，不在列表的编码不并入） */
+  supplierCode?: string;
   screenshot?: string; operator?: string;
 }
 export const recordSupplierPayment = async (
@@ -251,6 +329,9 @@ export const recordSupplierPayment = async (
   if (!trimName(input.bankAccount) && !trimName(input.bankAccountKey)) return { ok: false, msg: '请选择付款银行账户' };
   // 快照键缺失时先做一次性迁移构建，避免增量写入创建 purchaseTotal=0 的空条目
   void ensureSupplierSummaryBuilt(input.owner);
+  // 编码兜底：调用方（如收/付申请支付链路）未显式传编码时，按名称在本方列表唯一命中补上，
+  // 保证台账行一定带编码；同名多条时宁缺毋滥（缺编码仅退化到凭证/名称口径，挂错编码会归到别家）
+  const supplierCode = trimName(input.supplierCode) || uniqueSupplierCodeByName(input.owner, input.supplierName);
   const payKey = supplierPaymentsKey(input.owner);
   const sumKey = supplierSummaryKey(input.owner);
   const bk = bankKey(input.owner);
@@ -277,6 +358,7 @@ export const recordSupplierPayment = async (
       supplierName: trimName(input.supplierName),
       supplierUsername: trimName(input.supplierUsername),
       supplierNo: trimName(input.supplierNo),
+      supplierCode: trimName(supplierCode),
       amountCents: cents,
       amount: toYuan(cents),
       bankAccount: shownBank,
@@ -316,14 +398,24 @@ export const recordSupplierPayment = async (
 };
 
 // 付款明细（已付货款-明细弹窗数据源）：最近发生的付款排在最上面
-// 过滤同样走身份键，保证改名前的付款能在当前供应商名下查到
-export const loadSupplierPayments = (owner: string, supplierName: string): any[] => {
+// 过滤同样走身份键，保证改名前的付款能在当前供应商名下查到；
+// 台账行带供应商编码时只认编码：同名供应商的付款不会互相冒到对方的明细里
+export const loadSupplierPayments = (owner: string, supplierName: string, supplierCode?: string): any[] => {
   const pays: any[] = readJson(supplierPaymentsKey(owner), []) || [];
   const idx = buildCredIndex();
   const want = idx.identityOfName(supplierName);
   const nm = trimName(supplierName);
+  const code = trimName(supplierCode);
+  // 本方列表中该名称名下的全部编码（同名多条时各自成集）
+  const ownCodes = codesOfName(supplierListKey(owner), nm, (r) => r?.supplierCode, (r) => r?.supplierName);
   return pays
     .filter(p => {
+      const rowCode = trimName(p?.supplierCode);
+      if (rowCode) {
+        if (code) return rowCode === code;
+        // ownCodes 为 null = 本方列表读不到编码体系（镜像未水合），不得据此否决，退回名称口径
+        if (ownCodes) return ownCodes.has(rowCode);
+      }
       if (nm && trimName(p?.supplierName) === nm) return true;
       return !!want && matchTarget(idx, new Map([[want, want]]), { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName }) !== undefined;
     })
@@ -345,6 +437,7 @@ export { billDetailKey as customerBillDetailKey, ordersKey as customerOrdersKey,
 export const computePurchaseCents = async (owner: string, targets: Set<string>): Promise<Map<string, number> | null> => {
   const per = new Map<string, number>();
   const { idx, targetFor } = buildTargetIndex(targets);
+  const codeFor = customerCodeTargetMap(owner, targets);
   const src = await readFreshRows(billDetailKey(owner));
   // 账单明细源表本地完全缺失（大表缓存被淘汰/新设备未拉取）：返回 null，
   // 调用方不得把快照覆写为 0——采购总额「一会 0 一会正确」跳动的根因防线
@@ -352,7 +445,7 @@ export const computePurchaseCents = async (owner: string, targets: Set<string>):
   src.rows.forEach(b => {
     // 作废行保留但不计入客户采购总额统计
     if (b?.voided) return;
-    const t = matchTarget(idx, targetFor, { username: b?.customerUsername, no: b?.customerNo, name: b?.customerName });
+    const t = matchTarget(idx, targetFor, { username: b?.customerUsername, no: b?.customerNo, name: b?.customerName, code: b?.customerCode }, codeFor);
     if (!t) return;
     per.set(t, (per.get(t) || 0) + toCents(b?.totalAmount));
   });
@@ -363,10 +456,11 @@ export const computePurchaseCents = async (owner: string, targets: Set<string>):
 const computeReceivedCents = (owner: string, targets: Set<string>, idNameMap: Record<string, string>): Map<string, { cents: number; count: number }> => {
   const per = new Map<string, { cents: number; count: number }>();
   const { idx, targetFor } = buildTargetIndex(targets);
+  const codeFor = customerCodeTargetMap(owner, targets);
   const recs: any[] = readJson(receiptsKey(owner), []) || [];
   recs.forEach(r => {
     const mappedName = r?.customerId ? trimName(idNameMap[r.customerId]) : '';
-    const t = matchTarget(idx, targetFor, { username: r?.customerUsername, no: r?.customerNo, name: mappedName || trimName(r?.customerName) });
+    const t = matchTarget(idx, targetFor, { username: r?.customerUsername, no: r?.customerNo, name: mappedName || trimName(r?.customerName), code: receiptCustomerCode(r) }, codeFor);
     if (!t) return;
     const e = per.get(t) || { cents: 0, count: 0 };
     e.cents += toCents(r?.amount); e.count += 1;
@@ -375,13 +469,17 @@ const computeReceivedCents = (owner: string, targets: Set<string>, idNameMap: Re
   return per;
 };
 
-// 收款台账行归属判定器（弹窗明细与快照同源）：身份键优先，ID/名称兜底
-export const makeReceiptMatcher = (custName: string, custId?: string, idNameMap: Record<string, string> = {}) => {
+// 收款台账行归属判定器（弹窗明细与快照同源）：客户编码优先 → 身份键 → ID/名称兜底
+// 行带客户编码时只认编码：同名客户的收款不会互相冒到对方明细里
+export const makeReceiptMatcher = (custName: string, custId?: string, idNameMap: Record<string, string> = {}, custCode?: string) => {
   const idx = buildCredIndex();
   const nm = trimName(custName);
   const want = idx.identityOfName(nm);
   const id = trimName(custId);
+  const code = trimName(custCode);
   return (r: any): boolean => {
+    const rowCode = receiptCustomerCode(r);
+    if (rowCode && code) return rowCode === code;
     if (id && trimName(r?.customerId) === id) return true;
     if (nm && trimName(r?.customerName) === nm) return true;
     if (!want) return false;

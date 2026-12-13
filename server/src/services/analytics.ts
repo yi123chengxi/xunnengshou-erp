@@ -634,18 +634,21 @@ export async function supplierPaySummary(owner: string) {
     supplierIds: Set<string>;
     supplierUsernames: Set<string>;
     supplierNos: Set<string>;
+    /** 供应商编码（采购商列表自动发号、全系统唯一）：未建立合作的同名供应商只能靠它归属 */
+    supplierCodes: Set<string>;
     supplierNames: Set<string>;
     listed: boolean;
   };
   const suppliers = new Map<string, Supplier>();
-  const ensureSupplier = (party: PartyParts & { id?: any }, listed = false): Supplier => {
-    const identity = index.identity(party) || `id:${textOf(party.id)}`;
+  const ensureSupplier = (party: PartyParts & { id?: any; code?: any }, listed = false, forceIdentity = ''): Supplier => {
+    const identity = forceIdentity || index.identity(party) || `id:${textOf(party.id)}`;
     if (!suppliers.has(identity)) {
       suppliers.set(identity, {
         identity,
         supplierIds: new Set(),
         supplierUsernames: new Set(),
         supplierNos: new Set(),
+        supplierCodes: new Set(),
         supplierNames: new Set(),
         listed: false,
       });
@@ -654,22 +657,31 @@ export async function supplierPaySummary(owner: string) {
     const id = textOf(party.id);
     const username = textOf(party.username);
     const no = textOf(party.no);
+    const code = textOf(party.code);
     const name = textOf(party.name);
     if (id) supplier.supplierIds.add(id);
     if (username) supplier.supplierUsernames.add(username);
     if (no) supplier.supplierNos.add(no);
+    if (code) supplier.supplierCodes.add(code);
     if (name) supplier.supplierNames.add(name);
     if (listed) supplier.listed = true;
     return supplier;
   };
 
   directoryRows.forEach((row: any) => {
+    const code = textOf(row.supplierCode);
+    const hasCred = !!(textOf(row.supplierUsername) || textOf(row.supplierNo));
+    // 无平台凭证但已发编码的条目（未建立合作的供应商）：以编码为身份锚。
+    // 否则两条同名条目会折叠进同一个 n:名称 实体，编码也就失去了区分意义；
+    // 已建立合作的条目仍用账号身份（后续该条获得凭证时，编码→身份映射自然跟着指到新身份，历史行不会分裂）
+    const forcedIdentity = (!hasCred && code) ? `c:${code}` : '';
     ensureSupplier({
       id: row.id || row.key,
       username: row.supplierUsername,
       no: row.supplierNo,
+      code,
       name: row.supplierName || row.name,
-    }, ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)));
+    }, ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)), forcedIdentity);
   });
   const identityBySupplierId = new Map<string, string>();
   suppliers.forEach((supplier) => {
@@ -706,6 +718,31 @@ export async function supplierPaySummary(owner: string) {
     };
   };
 
+  // ============ 供应商编码层（优先级高于账号/编号/名称）============
+  // 未建立合作的供应商在平台没有账号也没有公司编号，两家公司同名时无论按名称还是按身份键
+  // 都无法分辨，账单/付款会归到同一家。采购商列表给每条供应商发了全系统唯一的编码并随单落库，
+  // 因此：行上带编码时**只认编码**——编码在本所有者目录里 → 归该主体；不在 → 不归任何目录主体
+  // （独立成 c:<编码> 实体，金额仍可见但不会串到同名供应商头上）。
+  // 目录里一个编码都还没回填时（存量未水合）不启用本层，退回凭证+名称口径，避免把全部汇总算成 0。
+  const identityBySupplierCode = new Map<string, string>();
+  suppliers.forEach((supplier) => {
+    supplier.supplierCodes.forEach((code) => {
+      const prev = identityBySupplierCode.get(code);
+      if (prev === undefined) identityBySupplierCode.set(code, supplier.identity);
+      else if (prev !== supplier.identity) identityBySupplierCode.set(code, '');
+    });
+  });
+  const codeLayerOn = Array.from(identityBySupplierCode.values()).some(Boolean);
+  type SupplierCodeHit = { kind: 'none' } | { kind: 'hit'; identity: string } | { kind: 'miss'; code: string };
+  const supplierCodeHit = (row: any): SupplierCodeHit => {
+    if (!codeLayerOn) return { kind: 'none' };
+    const code = textOf(row?.supplierCode);
+    if (!code) return { kind: 'none' };
+    const identity = identityBySupplierCode.get(code);
+    // 目录内编码撞号（理论上不可能）按「不在目录」处理：宁可不归，也绝不猜一家
+    return identity ? { kind: 'hit', identity } : { kind: 'miss', code };
+  };
+
   const purchase = new Map<string, number>();
   const paid = new Map<string, { amount: number; count: number }>();
   const occupied = new Map<string, number>();
@@ -718,25 +755,37 @@ export async function supplierPaySummary(owner: string) {
 
   (sources.purchaserBills || []).forEach((bill: any) => {
     if (bill?.voided) return;
+    const codeHit = supplierCodeHit(bill);
+    if (codeHit.kind === 'hit') { addPurchase(codeHit.identity, num(bill?.totalAmount)); return; }
+    // 编码不在本所有者目录：这张账单不属于本方任何供应商，绝不按名称并入同名供应商
+    if (codeHit.kind === 'miss') return;
     const identity = supplierIdentityOf(bill);
     if (identity) {
       ensureSupplier({
         id: bill?.supplierId,
         username: bill?.supplierUsername,
         no: bill?.supplierNo,
+        code: bill?.supplierCode,
         name: bill?.supplier || bill?.supplierName,
       });
       addPurchase(identity, num(bill?.totalAmount));
     }
   });
   (sources.supplierPayments || []).forEach((row: any) => {
-    const cred = directoryCredByName(row);
-    const supplier = ensureSupplier({
-      id: row?.supplierId,
-      username: row?.supplierUsername || cred.username,
-      no: row?.supplierNo || cred.no,
-      name: row?.supplierName || row?.supplier,
-    });
+    const codeHit = supplierCodeHit(row);
+    const cred = codeHit.kind === 'none' ? directoryCredByName(row) : { username: '', no: '' };
+    const supplier = codeHit.kind === 'hit'
+      ? suppliers.get(codeHit.identity)!
+      : (codeHit.kind === 'miss'
+        // 台账行的编码不在本目录 → 独立实体（保留金额可见，不串到同名供应商头上）
+        ? ensureSupplier({ name: row?.supplierName || row?.supplier, code: codeHit.code }, false, `c:${codeHit.code}`)
+        : ensureSupplier({
+          id: row?.supplierId,
+          username: row?.supplierUsername || cred.username,
+          no: row?.supplierNo || cred.no,
+          code: row?.supplierCode,
+          name: row?.supplierName || row?.supplier,
+        }));
     const value = paid.get(supplier.identity) || { amount: 0, count: 0 };
     value.amount = money(value.amount + paymentYuan(row));
     value.count += 1;
@@ -745,6 +794,7 @@ export async function supplierPaySummary(owner: string) {
     paymentRecords.get(supplier.identity)!.push({
       key: textOf(row?.key || row?.id),
       supplierName: textOf(row?.supplierName || row?.supplier),
+      supplierCode: textOf(row?.supplierCode),
       amount: paymentYuan(row),
       bankAccount: textOf(row?.bankAccount),
       bankAccountKey: textOf(row?.bankAccountKey),
@@ -879,6 +929,8 @@ export async function supplierPaySummary(owner: string) {
       supplierUsernames: Array.from(supplier.supplierUsernames),
       supplierNo: Array.from(supplier.supplierNos)[0] || (root ? index.noOf(root) : ''),
       supplierNos: Array.from(supplier.supplierNos),
+      supplierCode: Array.from(supplier.supplierCodes)[0] || '',
+      supplierCodes: Array.from(supplier.supplierCodes),
       supplierName: root ? index.currentName(root) : fallbackName,
       supplierNames: Array.from(supplier.supplierNames),
       listed: supplier.listed,

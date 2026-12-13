@@ -8,6 +8,8 @@
 const BOOTSTRAP_EXACT = new Set([
   'registeredUsers',
   'company_renames',
+  // 供应商/客户编码全局登记簿：启动即拉，否则新增主体时看不到全网已占用编码，无法保证全系统不重复
+  'entity_codes',
   'subscription_orders',
   'storage_orders',
 ]);

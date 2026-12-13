@@ -103,6 +103,8 @@ export function isPublicKey(key: string): boolean {
 const SHARED_EXACT = new Set([
   'registeredUsers', 'subscription_orders', 'storage_orders', 'purchaser_pushed_orders',
   'cooperation_applications', 'cooperation_invites', 'recon_records', 'recon_feedback', 'company_renames',
+  // 供应商/客户编码全局登记簿：编码全系统唯一，各端生成时均需看到全网已占用编码
+  'entity_codes',
 ]);
 const SHARED_PREFIXES = [
   'market_', 'recon_db_', 'print_template_', 'dev_', 'cooperation_', 'brandauth_',

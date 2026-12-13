@@ -47,6 +47,8 @@ interface JestMatchers {
   toBeGreaterThanOrEqual(expected: number): void;
   toHaveLength(expected: number): void;
   toContain(expected: any): void;
+  toMatch(expected: RegExp | string): void;
+  toMatchObject(expected: any): void;
   toHaveBeenCalled(): void;
   toHaveBeenCalledTimes(expected: number): void;
   not: JestMatchers;

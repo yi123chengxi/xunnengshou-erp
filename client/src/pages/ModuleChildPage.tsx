@@ -134,6 +134,7 @@ import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegist
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
+import { uniqueCustomerCodeByName } from '../utils/entityCode';
 import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { normBillDay } from '../utils/billDate';
@@ -3355,6 +3356,9 @@ const ModuleChildPage: React.FC = () => {
           customerName: custName,
           customerUsername: prev?.customerUsername || o.customerUsername || rowCred?.username || '',
           customerNo: prev?.customerNo || o.customerNo || rowCred?.companyNo || '',
+          // 客户编码随账单行落库：未建立合作的同名客户没有平台凭证，只能靠编码区分归属；
+          // 按名称在本方客户列表【唯一】命中才补，同名多条时宁缺毋滥（挂错编码比不挂更难查）
+          customerCode: prev?.customerCode || o.customerCode || uniqueCustomerCodeByName(owner, custName),
           auxDocNo: prev?.auxDocNo || '',
           // 人工改客户标记随重建保留，名称自愈持续跳过该行客户名改写
           ...(prev?._custEdited ? { _custEdited: true } : {}),
@@ -5399,11 +5403,15 @@ const ModuleChildPage: React.FC = () => {
       // 若仅存储有标记会被内存副本抹掉，名称自愈随即把客户名改回旧客户
       const credNow = resolveCompanyCred(String(billAddCustomer || '').trim());
       const credPatch: Record<string, any> = { customerUsername: custUsername || credNow?.username || '', customerNo: custNo || credNow?.companyNo || '' };
+      // 客户编码：换客户后旧编码必须作废（留着会把账单继续归到换前的客户），改按新客户名唯一命中重取；
+      // 未换客户时只补空缺，不覆盖行上已有编码
+      const custCodeNow = uniqueCustomerCodeByName(getDataOwner(), String(billAddCustomer || '').trim());
       if (custChanged) credPatch._custEdited = true;
       setDataSource(prev => prev.map(r => (r.key === billAddEditKey ? {
         ...r,
         ...newRec,
         ...credPatch,
+        customerCode: custChanged ? custCodeNow : (String((r as any).customerCode || '').trim() || custCodeNow),
         receivableAmount: totalAmount - (Number(r.paidAmount) || 0),
         billLog: diffDetail ? appendBillLogEntry(r.billLog, '编辑账单', undefined, diffDetail) : r.billLog,
       } : r)));
@@ -5464,6 +5472,8 @@ const ModuleChildPage: React.FC = () => {
       customerName: billAddCustomer,
       customerUsername: manualCred?.username || '',
       customerNo: manualCred?.companyNo || '',
+      // 客户编码随手工账单行落库：同名客户没有平台凭证时只能靠编码区分归属
+      customerCode: uniqueCustomerCodeByName(getDataOwner(), String(billAddCustomer || '').trim()),
       outboundDate,
       createdAt: new Date().toISOString(),
       totalCount: totalQty,

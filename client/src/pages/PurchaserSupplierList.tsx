@@ -49,6 +49,9 @@ import {
 } from '../utils/cooperationCred';
 import type { CooperationInvitePayload } from '../utils/cooperationInvite';
 import { dedupePurchaserSuppliers } from '../utils/cooperationDedupe';
+import {
+  SUPPLIER_CODE_PREFIX, ensureEntityCodes, findSameNameEntry, genSupplierCode,
+} from '../utils/entityCode';
 import { pruneInvalidCooperationRows } from '../utils/cooperationReconcile';
 import { hydrateCooperation } from '../utils/cooperationApi';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
@@ -81,6 +84,9 @@ interface SupplierPayStats {
   supplierUsernames: string[];
   supplierNo: string;
   supplierNos: string[];
+  /** 供应商编码（服务端回传）：未建立合作的同名供应商在服务端以 c:<编码> 为身份，只能靠编码对上 */
+  supplierCode: string;
+  supplierCodes: string[];
   listed: boolean;
   purchaseAmount: number;
   paidAmount: number;
@@ -135,6 +141,11 @@ interface SupplierEntry {
   district?: string;
   address?: string;
   supplierNo?: string;
+  /** 供应商编码：本方列表内自动生成、全系统唯一（entity_codes 登记簿排重）。
+   *  与 supplierNo（对方平台公司编号，只有已注册供应商才有）语义不同：
+   *  未建立合作的供应商没有平台凭证，同名时账单/付款会互相串，编码就是它们的归属主键。
+   *  业务写入一律随单落编码，匹配侧编码优先，编码不在本方列表的行不按名称并入。 */
+  supplierCode?: string;
   orderPrefix?: string;
   accountName?: string;   // 收款账户名称
   bankName?: string;      // 开户银行
@@ -317,6 +328,7 @@ const PurchaserSupplierList: React.FC = () => {
   const [fieldConfigVisible, setFieldConfigVisible] = useState(false);
   const ALL_FIELDS = [
     { key: 'supplierName', label: '供应商名称' },
+    { key: 'supplierCode', label: '供应商编码' },
     { key: 'certStatus', label: '认证状态' },
     { key: 'supplierNo', label: '供应商编号' },
     { key: 'orderPrefix', label: '单号前缀' },
@@ -536,9 +548,20 @@ const PurchaserSupplierList: React.FC = () => {
         }
         return s;
       });
-      setDataSource(updated);
+      // 供应商编码存量回填（幂等）：旧条目无编码 → 自动发一个全系统不重复的编码，
+      // 否则历史供应商在账单/付款归属上仍只能按名称匹配，同名供应商依旧互串
+      const coded = ensureEntityCodes(updated, {
+        kind: 'supplier',
+        owner: getDataOwner(),
+        prefix: SUPPLIER_CODE_PREFIX,
+        codeOf: (s) => String(s?.supplierCode || ''),
+        setCode: (s, code) => ({ ...s, supplierCode: code }),
+        nameOf: (s) => String(s?.supplierName || ''),
+      });
+      if (coded.changed) hasChange = true;
+      setDataSource(coded.list);
       if (hasChange) {
-        localStorage.setItem(storageKey, JSON.stringify(updated));
+        localStorage.setItem(storageKey, JSON.stringify(coded.list));
       }
     } catch { /* ignore */ }
   }, [storageKey, username]);
@@ -678,12 +701,16 @@ const PurchaserSupplierList: React.FC = () => {
   const resolvePayStats = useCallback((entry: SupplierEntry | null | undefined, rows: SupplierPayStats[]): SupplierPayStats | undefined => {
     if (!entry) return undefined;
     const idx = buildCredIndex();
+    const code = String(entry.supplierCode || '').trim();
     const identity = idx.identity({
       username: entry.supplierUsername,
       no: entry.supplierNo,
       name: entry.supplierName,
     });
-    return rows.find(row => !!identity && row.identity === identity)
+    // 编码优先：未建立合作的同名供应商在双方都只能解析出 n:名称 身份，
+    // 按身份/名称匹配会把两家的金额归到同一条；编码全系统唯一，对上就是同一家
+    return (code ? rows.find(row => row.supplierCode === code || row.supplierCodes?.includes(code)) : undefined)
+      || rows.find(row => !!identity && row.identity === identity)
       || rows.find(row => !!entry.id && (row.supplierId === entry.id || row.supplierIds?.includes(entry.id)))
       || rows.find(row => !!entry.supplierUsername && (
         row.supplierUsername === entry.supplierUsername
@@ -773,6 +800,8 @@ const PurchaserSupplierList: React.FC = () => {
       owner: getDataOwner(), supplierName: payTarget.supplierName, amountYuan: payAmount,
       // 供应商凭证随台账留存：同名独立账号存在时只存名称会在服务端归不进目录主体
       supplierUsername: payTarget.supplierUsername || '', supplierNo: payTarget.supplierNo || '',
+      // 供应商编码随台账留存：未建立合作（无平台凭证）的同名供应商靠编码区分归属
+      supplierCode: payTarget.supplierCode || '',
       bankAccount: payBankName, bankAccountKey: payBank, screenshot: payShot, operator,
     });
     if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
@@ -844,6 +873,8 @@ const PurchaserSupplierList: React.FC = () => {
       // 供应商账号/编号随单落库：支付成功后据此写台账凭证与投递待登记（公司名重名/改名也能对上）
       supplierUsername: applyPayTarget.supplierUsername || '',
       supplierNo: applyPayTarget.supplierNo || '',
+      // 供应商编码随单落库：未建立合作的同名供应商靠编码区分，支付后写入台账同一编码
+      supplierCode: applyPayTarget.supplierCode || '',
       debitSubject: applyDebit || '应付账款',
       creditSubject: applyCredit || '银行存款',
       status: 'pending_review',
@@ -1316,10 +1347,19 @@ const PurchaserSupplierList: React.FC = () => {
   // 新增供应商（与编辑窗口同一界面/功能：填写供应商编号可申请合作，不再生成邀约链接）
   const handleAddSupplier = () => {
     addForm.validateFields().then((values) => {
+      const existing: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      // 同名拦截：本方供应商列表已存在同名供应商时不允许再新增。
+      // 同名是数据串号的根源：两条同名条目无法分辨账单/付款到底属于哪一条
+      const wantName = String(values.supplierName || '').trim();
+      const sameName = findSameNameEntry(existing, wantName, (s) => String(s?.supplierName || ''));
+      if (sameName) {
+        const codeText = String(sameName.supplierCode || '').trim();
+        message.error(`供应商列表中已存在同名供应商「${wantName}」${codeText ? `（供应商编码 ${codeText}）` : ''}，不能重复新增`);
+        return;
+      }
       // 供应商编号查重：编号已在供应商列表中存在则不允许保存
       const sno = String(values.supplierNo || '').trim();
       if (sno) {
-        const existing: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
         const dup = existing.find((s) => (String(s.supplierNo || '').trim() || resolveSupplierNo(s)) === sno);
         if (dup) {
           message.error(`供应商编号 ${sno} 已存在（供应商：${dup.supplierName}），不能重复保存`);
@@ -1328,6 +1368,8 @@ const PurchaserSupplierList: React.FC = () => {
       }
       const newSupplier: SupplierEntry = {
         id: `SP-${Date.now()}`,
+        // 供应商编码：新增即自动发号，全系统不重复（登记簿 + 本列表现有编码双重排重）
+        supplierCode: genSupplierCode(getDataOwner(), wantName, existing.map((s) => String(s?.supplierCode || ''))),
         supplierName: values.supplierName,
         shortName: values.shortName || '',
         contactPerson: values.contactPerson || '',
@@ -1399,6 +1441,14 @@ const PurchaserSupplierList: React.FC = () => {
     editForm.validateFields().then((values) => {
       if (!editingSupplier) return;
       const allData: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      // 同名拦截（排除自身）：改成本列表已有的名称同样会造成两条同名条目无法分辨
+      const editName = String(values.supplierName || '').trim();
+      const sameNameEdit = findSameNameEntry(allData, editName, (s) => String(s?.supplierName || ''), editingSupplier.id, (s) => String(s?.id || ''));
+      if (sameNameEdit) {
+        const codeText = String(sameNameEdit.supplierCode || '').trim();
+        message.error(`供应商列表中已存在同名供应商「${editName}」${codeText ? `（供应商编码 ${codeText}）` : ''}，不能重复保存`);
+        return;
+      }
       // 供应商编号查重：排除自身后编号已存在则不允许保存
       const snoEdit = String(values.supplierNo || '').trim();
       if (snoEdit) {
@@ -1724,6 +1774,12 @@ const PurchaserSupplierList: React.FC = () => {
           {certInfo !== undefined && <CertBadge info={certInfo} />}
         </div>
       );
+    } },
+    supplierCode: { title: '供应商编码', key: 'supplierCode', width: 130, render: (_: any, record: SupplierEntry) => {
+      const code = String(record.supplierCode || '').trim();
+      return code
+        ? <Tooltip title="系统自动生成的唯一编码：账单、付款、收付申请等数据按它归属，同名供应商之间不会互串"><Tag color="geekblue">{code}</Tag></Tooltip>
+        : <Text type="secondary">-</Text>;
     } },
     certStatus: { title: '认证状态', key: 'certStatus', width: 100, render: (_: any, record: SupplierEntry) => {
       const un = String(record.supplierUsername || '').trim();
