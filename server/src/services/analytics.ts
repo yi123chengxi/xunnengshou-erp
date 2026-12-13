@@ -368,6 +368,32 @@ const currentMonth = (): string => recentMonths(1)[0];
 const lastMonth = (): string => recentMonths(2)[0];
 const currentDay = (): string => dayOf(new Date());
 
+/**
+ * 销售口径订单（首页 KPI 与老板看板共用同一判定，不得再各拼一套状态白名单）：
+ * 只排除已取消（含审核层取消）与待付款，其余订单一律计入销售。
+ */
+export const isSaleCountedOrder = (row: any): boolean => {
+  if (!row) return false;
+  const status = textOf(row.orderStatus);
+  if (status === '已取消' || status === '待付款') return false;
+  return textOf(row.auditStatus) !== '已取消';
+};
+/**
+ * 订单口径的月度销售：金额取 productAmount（即订单管理列表「货品总额」列），
+ * 归月按付款时间优先、无付款时间回退创建时间，与首页趋势图同一时间轴。
+ */
+export function monthOrderSales(rows: any[], month: string): { amount: number; count: number } {
+  let amount = 0;
+  let count = 0;
+  (rows || []).forEach((order: any) => {
+    if (!isSaleCountedOrder(order)) return;
+    if (monthOf(order.payTime || order.createTime || order.date) !== month) return;
+    amount += num(order.productAmount);
+    count += 1;
+  });
+  return { amount: money(amount), count };
+}
+
 export async function customerCreditSummary(owner: string) {
   const index = await buildServerPartyIndex();
   const [profiles, boundRows, archiveRows, adjustmentRows, sources] = await Promise.all([
@@ -402,7 +428,7 @@ export async function customerCreditSummary(owner: string) {
       });
     }
     const value = parties.get(identity)!;
-    // 归档主体只作展示分区用，一旦同主体又出现在册（归档后重新新增）即以在册为准
+    // 在册种子先置 active，归档主体在下方统一压制（归档判定晚于本函数所有调用）
     if (active) value.active = true;
     const id = textOf(party.id);
     const username = textOf(party.username);
@@ -444,6 +470,7 @@ export async function customerCreditSummary(owner: string) {
   }
   // 归档主体也入册现算，但只进 archivedRows：归档客户不在客户列表显示，其欠款在
   // 「已归档客户」页签按同一口径给数，避免该列继续吃各端上传的按名称派生旧快照
+  const archivedIdentities = new Set<string>();
   for (const archive of archiveRows) {
     const profile: any = archive.snapshot?.directProfile || {};
     const bound: any = archive.snapshot?.boundRow || {};
@@ -451,8 +478,14 @@ export async function customerCreditSummary(owner: string) {
     const no = textOf(archive.no || profile.purchaserNo || bound.purchaserNo);
     const name = textOf(archive.name || bound.purchaserName || profile.name || profile.customerName);
     if (!username && !no && !name) continue;
-    ensureParty({ id: profile.id || profile.key, username, no, name }, false);
+    archivedIdentities.add(ensureParty({ id: profile.id || profile.key, username, no, name }, false).identity);
   }
+  // 归档命中即无条件压制：与前端 customerArchive.archiveActiveForParty「不做时间戳让位」同语义。
+  // 归档条目只能由「恢复」或新合作批准写点显式解除，所以同主体仍留在档案表/绑定表时也必须移出
+  // 在册口径——历史上这里按「在册优先」放行，导致用户归档成功的客户继续计入客户欠款总和。
+  parties.forEach((party) => {
+    if (archivedIdentities.has(party.identity)) party.active = false;
+  });
 
   const identityByCustomerId = new Map<string, string>();
   parties.forEach((party) => {
@@ -1746,7 +1779,7 @@ export async function supplierDashboard(owner: string) {
     const status = String(order.orderStatus || '');
     if (status === '待付款') pendingPayCount += 1;
     if (status === '已付款') pendingShipCount += 1;
-    if (status !== '已取消' && status !== '待付款' && (order.payTime || ['已付款', '已发货', '已完成'].includes(status))) {
+    if (isSaleCountedOrder(order)) {
       const amount = num(order.productAmount);
       const month = monthOf(order.payTime || order.createTime || order.date);
       if (month in trend) trend[month] += amount;
@@ -1822,7 +1855,7 @@ export async function bossDashboard(owner: string) {
   // 整个 scope=boss 返回 500，客户欠款明明能独立算对也无法刷新。
   const [sourcesResult, arResult, apResult] = await Promise.allSettled([
     loadAnalyticsSources(owner, [
-      'bankAccounts', 'products', 'customerBills', 'purchaserBills', 'salaries',
+      'bankAccounts', 'products', 'orders', 'purchaserBills', 'salaries',
     ]),
     customerCreditSummary(owner).then(res => debtTotals(res.rows)),
     // 应付只取在册供应商（listed=目录里命中合作状态白名单），与「供应商-供应商列表」可见行一致
@@ -1855,11 +1888,13 @@ export async function bossDashboard(owner: string) {
   const currentMonthAccounts = bankAccounts.reduce((sum: number, bank: any) => sum + num(bank.balance), 0);
   let monthIn = 0;
   let monthOut = 0;
+  let monthInCount = 0;
+  let monthOutCount = 0;
   bankAccounts.forEach((bank: any) => {
     (Array.isArray(bank.transactions) ? bank.transactions : []).forEach((transaction: any) => {
       if (monthOf(transaction.date || transaction.time) !== nowM) return;
-      if (transaction.type === 'in' || transaction.type === '收入') monthIn += num(transaction.amount);
-      if (transaction.type === 'out' || transaction.type === '支出') monthOut += num(transaction.amount);
+      if (transaction.type === 'in' || transaction.type === '收入') { monthIn += num(transaction.amount); monthInCount += 1; }
+      if (transaction.type === 'out' || transaction.type === '支出') { monthOut += num(transaction.amount); monthOutCount += 1; }
     });
   });
   const stock = { raw: { amount: 0, qty: 0, count: 0 }, semi: { amount: 0, qty: 0, count: 0 }, finished: { amount: 0, qty: 0, count: 0 } };
@@ -1874,7 +1909,11 @@ export async function bossDashboard(owner: string) {
     bucket.count += 1;
   });
   const salaryRows = (sources.salaries || []).filter((row: any) => row.month === lm);
-  const monthBills = [...(sources.customerBills || []), ...(sources.purchaserBills || [])]
+  // 本月销售改按「订单管理」口径（与首页本月销售额同一判定）：旧实现把客户账单与采购账单
+  // 合并求和输出为单一字段，供应商端看到的实际是当月采购额（实测 16,264,503.65 全来自采购账单）
+  const sales = monthOrderSales(sources.orders || [], nowM);
+  // 采购商端看板的「本月采购金额」仍取采购账单合计（采购商自己下的采购单），与供应商端订单口径分流
+  const monthPurchaserBills = (sources.purchaserBills || [])
     .filter((row: any) => !row.voided && monthOf(row.date || row.billDate) === nowM);
   return {
     generatedAt: new Date().toISOString(),
@@ -1893,10 +1932,14 @@ export async function bossDashboard(owner: string) {
     finished: stock.finished,
     lastMonthSalary: salaryRows.reduce((sum: number, row: any) => sum + num(row.netPay), 0),
     lastMonthSalaryCount: salaryRows.length,
-    monthSales: monthBills.reduce((sum: number, row: any) => sum + num(row.totalAmount), 0),
-    monthSalesCount: monthBills.length,
+    monthSales: sales.amount,
+    monthSalesCount: sales.count,
+    monthPurchases: money(monthPurchaserBills.reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)),
+    monthPurchasesCount: monthPurchaserBills.length,
     monthIn,
+    monthInCount,
     monthOut,
+    monthOutCount,
     curMonthLabel: nowM,
     lastMonthLabel: lm,
   };

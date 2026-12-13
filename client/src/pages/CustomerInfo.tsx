@@ -37,7 +37,7 @@ import type { CertInfo } from '../components/EnterpriseCertModal';
 import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
-import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archiveActiveForParty, pruneArchivedBound, unarchiveParty, migrateTombsToArchive } from '../utils/customerArchive';
+import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archiveActiveForParty, pruneArchivedBound, unarchiveParty, migrateTombsToArchive, customerArchiveKey } from '../utils/customerArchive';
 import type { CustomerArchiveEntry } from '../utils/customerArchive';
 import { flushCooperationUpload } from '../utils/cooperationApi';
 import { flushCustomerUpload, hydrateCustomer } from '../utils/customerApi';
@@ -1706,6 +1706,29 @@ const CustomerInfo: React.FC = () => {
     message.success(`客户「${record.name}」已归档，可在「已归档客户」页签随时恢复`);
   };
 
+  // 待核档案（服务端有挂账、本机无客户资料）的归档出口：这类主体本机没有档案行可移，
+  // 只登记归档条目并立即推送，服务端现算即把它移出在册口径，欠款不再计入客户欠款总和。
+  // 不受正常行「应收欠款为 0 才给归档入口」的守卫限制：该守卫是防止把仍有未结账款的真实客户
+  // 移出列表，而待核档案本身就是无法核对归属的脏主体，不给出口即等于总额永久虚高
+  const handleArchiveServerGap = (record: CustomerRecord) => {
+    if (!fnOk('delete')) { message.warning('无归档权限'); return; }
+    const owner = getDataOwner();
+    appendCustomerArchive(owner, {
+      username: record.purchaserUsername || '', no: record.purchaserNo || '', name: record.name,
+      archivedBy: getCurrentUserDisplayName(),
+    });
+    reloadArchives();
+    setDataRefreshKey(k => k + 1);
+    // 归档册必须当场上服务端，否则防抖窗口内的下一轮现算仍会把它算进欠款总额
+    const archiveKey = customerArchiveKey(owner);
+    void flushDatasetUploadAsync(archiveKey, localStorage.getItem(archiveKey) || '[]')
+      .then((ok) => {
+        if (!ok) console.warn('[customer_archive] 归档上传未成功，已交给持久化队列处理', archiveKey);
+        return reloadCustomerServerStats();
+      });
+    message.success(`主体「${record.name}」已归档，其挂账不再计入客户欠款总和，可在「已归档客户」页签随时恢复`);
+  };
+
   // 恢复归档客户：解除归档 + snapshot 回写（bound 行写镜像并立即推送；直客档案写回 customers_）；
   // 若服务端首注门禁拒写，兜底派生会在归档解除后自愈重建
   const handleRestoreArchived = (entry: CustomerArchiveEntry) => {
@@ -2889,12 +2912,27 @@ const CustomerInfo: React.FC = () => {
       fixed: 'right',
       render: (_, record) => {
         if (record.serverGapRow) {
-          // 待核档案是服务端挂账主体的只读占位行：没有本机客户档案 id，编辑/收款/合作/归档任一动作
-          // 都会写到一个并不存在的对象上，故不提供任何操作入口
+          // 待核档案是服务端挂账主体的只读占位行：没有本机客户档案 id，编辑/收款/合作任一动作
+          // 都会写到一个并不存在的对象上，因此只开放「归档」这一个清出口
           return (
-            <Tooltip title="该欠款主体在本机还没有客户档案，请先核对主体归属；核对后在「新增客户」里建档即可并入正常行">
-              <span style={{ color: '#999', fontSize: 12 }}>待核对主体</span>
-            </Tooltip>
+            <Space size={0}>
+              <Tooltip title="该欠款主体在本机还没有客户档案：先核对主体归属，确属本公司客户请在「新增客户」里建档即可并入正常行；确认是脏数据可归档，归档后不再计入客户欠款总和">
+                <span style={{ color: '#999', fontSize: 12 }}>待核对主体</span>
+              </Tooltip>
+              {fnOk('delete') && (
+                <Popconfirm
+                  title="确定归档该待核主体？"
+                  description="归档后该主体的挂账不再计入客户欠款总和（账单本身不删除），可在「已归档客户」页签随时恢复。"
+                  okText="确定"
+                  cancelText="取消"
+                  onConfirm={() => handleArchiveServerGap(record)}
+                >
+                  <Button type="link" size="small" icon={<InboxOutlined />}>
+                    归档
+                  </Button>
+                </Popconfirm>
+              )}
+            </Space>
           );
         }
         return (

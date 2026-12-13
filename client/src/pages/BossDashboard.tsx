@@ -8,8 +8,9 @@
  *   家数只数欠款为正的主体；
  * - 原材料/半成品/成品库存总和：产品列表 actualStock × costPrice（含数量合计）；
  * - 上月工资发放总额：hr_salary_<owner> 上月 netPay 合计；
- * - 本月销售收入（供应商）/本月采购金额（采购商）：双端账单本月 totalAmount 合计；
- * - 本月银行收支：银行账户明细本月 in/out 合计。
+ * - 本月销售收入（供应商）：订单管理本月订单的货品总额，排除已取消/待付款（与首页「本月销售额」同一判定）；
+ *   本月采购金额（采购商）：本月采购账单 totalAmount 合计；
+ * - 本月银行收支：银行账户明细本月 in/out 合计（含笔数）。
  * 页面不自行取数，只随同步事件/可见性/60 秒轮询拉取服务端结果。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -32,6 +33,7 @@ interface Metrics {
   raw: StockAgg; semi: StockAgg; finished: StockAgg;
   lastMonthSalary: number; lastMonthSalaryCount: number; lastMonthLabel: string;
   monthSales: number; monthSalesCount: number;
+  monthPurchases: number; monthPurchasesCount: number;
   monthIn: number; monthInCount: number; monthOut: number; monthOutCount: number;
   curMonthLabel: string;
   sourcesAvailable?: boolean;
@@ -50,6 +52,7 @@ const emptyMetrics = (): Metrics => {
     raw: emptyStock(), semi: emptyStock(), finished: emptyStock(),
     lastMonthSalary: 0, lastMonthSalaryCount: 0, lastMonthLabel: '',
     monthSales: 0, monthSalesCount: 0,
+    monthPurchases: 0, monthPurchasesCount: 0,
     monthIn: 0, monthInCount: 0, monthOut: 0, monthOutCount: 0,
     curMonthLabel: '', sourcesAvailable: true, arAvailable: true, apAvailable: true, warnings: [],
   };
@@ -85,6 +88,8 @@ const BossDashboard: React.FC = () => {
             lastMonthLabel: prev.lastMonthLabel,
             monthSales: prev.monthSales,
             monthSalesCount: prev.monthSalesCount,
+            monthPurchases: prev.monthPurchases,
+            monthPurchasesCount: prev.monthPurchasesCount,
             monthIn: prev.monthIn,
             monthInCount: prev.monthInCount,
             monthOut: prev.monthOut,
@@ -179,8 +184,8 @@ const BossDashboard: React.FC = () => {
             <Text type="secondary" style={{ fontSize: 12 }}>数量合计 {metrics.finished.qty.toLocaleString('zh-CN')} · {metrics.finished.count} 种成品</Text></Card>
         </Col>
         <Col xs={24} sm={12} xl={6}>
-          <Card bodyStyle={CARD_BODY}><Statistic title={<Space><FundOutlined style={{ color: '#52c41a' }} />{isPurchaser ? '本月采购金额' : '本月销售收入'}</Space>} value={metrics.monthSales} precision={2} prefix="¥" valueStyle={{ color: '#52c41a' }} />
-            <Text type="secondary" style={{ fontSize: 12 }}>{metrics.curMonthLabel} · {metrics.monthSalesCount} 笔账单</Text></Card>
+          <Card bodyStyle={CARD_BODY}><Statistic title={<Space><FundOutlined style={{ color: '#52c41a' }} />{isPurchaser ? '本月采购金额' : '本月销售收入'}</Space>} value={isPurchaser ? metrics.monthPurchases : metrics.monthSales} precision={2} prefix="¥" valueStyle={{ color: '#52c41a' }} />
+            <Text type="secondary" style={{ fontSize: 12 }}>{metrics.curMonthLabel} · {isPurchaser ? `${metrics.monthPurchasesCount} 笔采购单` : `${metrics.monthSalesCount} 笔订单`}</Text></Card>
         </Col>
         <Col xs={24} sm={12} xl={6}>
           <Card bodyStyle={CARD_BODY}><Statistic title={<Space><ArrowUpOutlined style={{ color: '#52c41a' }} />本月银行收入</Space>} value={metrics.monthIn} precision={2} prefix="¥" valueStyle={{ color: '#52c41a' }} />
@@ -193,7 +198,7 @@ const BossDashboard: React.FC = () => {
       </Row>
       <Card bodyStyle={{ padding: '10px 16px' }} style={{ marginTop: 12 }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          指标口径：银行余额/收支取银行账户与流水；客户欠款=在册客户的（采购总额−已收货款）合计，与客户基础信息顶部「应收欠款总额」一致；供应商应付=在册供应商的（采购金额−已付货款）合计，与供应商列表「应付欠款」一致；库存金额=实际库存×成本价；上月工资=工资表上月实发合计；本月销售/采购取本月账单总额。数据随同步自动刷新，也可点击右上「刷新」。
+          指标口径：银行余额/收支取银行账户与流水；客户欠款=在册客户的（采购总额−已收货款）合计，已归档客户不计，与客户基础信息顶部「应收欠款总额」一致；供应商应付=在册供应商的（采购金额−已付货款）合计，与供应商列表「应付欠款」一致；库存金额=实际库存×成本价；上月工资=工资表上月实发合计；本月销售收入=订单管理本月订单货品总额（排除已取消/待付款，与首页本月销售额同源），采购商端本月采购金额=本月采购账单合计。数据随同步自动刷新，也可点击右上「刷新」。
         </Text>
       </Card>
     </div>

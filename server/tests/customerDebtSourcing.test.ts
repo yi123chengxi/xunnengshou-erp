@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { store } from '../src/database/store';
 import { upsertCustomerArchiveRow, upsertCustomerProfileRow } from '../src/database/customer-store';
+import { upsertBoundPurchaserRow } from '../src/database/cooperation-store';
 import { accountingReport, bossDashboard, customerCreditSummary, debtTotals } from '../src/services/analytics';
 import { replaceBusinessRecordsFromLegacyRows } from '../src/services/business-records';
 import { syncGenericRecords } from '../src/services/generic-sync';
@@ -78,4 +79,58 @@ test('老板看板客户欠款总和与账薄应收账款取数同源于在册�
   assert.equal(boss.arCount, 1);
   const report = await accountingReport(OWNER, currentPeriod());
   assert.equal(report.sourceValues.ar, 600);
+});
+
+/**
+ * 归档压制回归（线上实测：历史脏数据主体归档后仍留在客户欠款总和里）：
+ * 同主体同时挂在 customer_profiles 与 bound_purchasers 时，只要归档登记册有一条命中，
+ * 就必须整族移出在册口径——服务端原实现按「在册优先」放行，导致用户归档成功的客户继续被算进总额。
+ * 语义与前端 customerArchive.archiveActiveForParty 一致：命中即压制、不做时间戳让位。
+ */
+const GHOST = 'debtarchghost';
+
+async function seedGhost(): Promise<void> {
+  const ts = Date.now();
+  // registeredUsers 是全平台单键，必须写超集，不能把上一批用例的账号抹掉
+  await store.forceUpsertDataset('registeredUsers', JSON.stringify([
+    { username: OWNER, companyName: '甲源制刷厂', companyNo: 'AAA11111' },
+    { username: 'custactive', companyName: '在册客户甲', companyNo: 'ACT22222' },
+    { username: 'custarch', companyName: '归档客户乙', companyNo: 'ARC33333' },
+    { username: GHOST, companyName: '丙源制刷厂', companyNo: 'CCC00000' },
+    { username: 'custghost', companyName: '串数据客户丙', companyNo: 'GST44444' },
+  ]), GHOST, ts);
+  await upsertCustomerProfileRow(GHOST, 'cust-9', JSON.stringify({
+    id: 'cust-9', name: '串数据客户丙', purchaserUsername: 'custghost', purchaserNo: 'GST44444',
+  }), ts);
+  await upsertBoundPurchaserRow(GHOST, 'bind-9', JSON.stringify({
+    id: 'bind-9', purchaserUsername: 'custghost', purchaserNo: 'GST44444', purchaserName: '串数据客户丙',
+  }), ts);
+  await replaceBusinessRecordsFromLegacyRows(`pageData_customer_bill-detail_${GHOST}`, [
+    { key: 'bill-9', customerName: '串数据客户丙', customerUsername: 'custghost', totalAmount: 300, date: recentDate(1), voided: false },
+  ]);
+}
+
+test('归档前：档案表与绑定表同时在册的主体计入欠款总和', async () => {
+  await seedGhost();
+  const before = await customerCreditSummary(GHOST);
+  assert.deepEqual((before.rows as any[]).map(row => row.customerName), ['串数据客户丙']);
+  assert.equal(before.totals.dueAmount, 300);
+});
+
+test('归档命中即无条件压制：仍在档案表/绑定表也整族移出在册口径，只留 archivedRows', async () => {
+  // 客户端「归档」按钮写入的真实形状：只有 username/no/name，不带 snapshot
+  await upsertCustomerArchiveRow(GHOST, 'arch-9', JSON.stringify({
+    id: 'arch-9', username: 'custghost', no: 'GST44444', name: '串数据客户丙',
+    archivedAt: Date.now(), archivedBy: '老板', origin: 'manual',
+  }), Date.now());
+  const after = await customerCreditSummary(GHOST);
+  assert.deepEqual(after.rows as any[], []);
+  assert.equal(after.totals.dueAmount, 0);
+  assert.deepEqual(Object.values(debtTotals(after.rows as any[])), [0, 0, 0]);
+  const archived = after.archivedRows as any[];
+  assert.deepEqual(archived.map(row => row.customerName), ['串数据客户丙']);
+  assert.equal(archived[0].dueAmount, 300);
+  assert.equal(archived[0].archived, true);
+  // 看板与账薄只吃 rows：归档主体的 300 不得回流
+  assert.equal((await bossDashboard(GHOST)).arTotal, 0);
 });
