@@ -2461,6 +2461,8 @@ const ModuleChildPage: React.FC = () => {
   const editingCellRef = useRef(editingCell);
   editingCellRef.current = editingCell;
   const inlineInputRef = useRef<any>(null);
+  const inlineEditValueRef = useRef<any>(null);
+  const inlineEditSavingRef = useRef(false);
 
   // 供应商数据（从采购商供应商列表加载）
   const [supplierOptions, setSupplierOptions] = useState<{ id: string; supplierName: string; shortName: string }[]>([]);
@@ -2525,6 +2527,8 @@ const ModuleChildPage: React.FC = () => {
       message.info('该字段不可修改');
       return;
     }
+    inlineEditValueRef.current = record[dataIndex];
+    inlineEditSavingRef.current = false;
     setEditingCell({ recordKey: record.key, dataIndex, value: record[dataIndex] });
     setTimeout(() => {
       if (inlineInputRef.current) {
@@ -2677,12 +2681,14 @@ const ModuleChildPage: React.FC = () => {
   // 保存行内编辑（使用 ref 避免闭包问题）
   const handleInlineEditSave = useCallback(() => {
     const cell = editingCellRef.current;
-    if (!cell) return;
-    const { recordKey, dataIndex, value } = cell;
+    if (!cell || inlineEditSavingRef.current) return;
+    inlineEditSavingRef.current = true;
+    const { recordKey, dataIndex } = cell;
+    const value = inlineEditValueRef.current;
     // 唯一性检查：商品编码、国标码
     if (dataIndex === 'productCode' || dataIndex === 'nationalCode') {
       const record = dataSource.find(r => r.key === recordKey);
-      if (!record) return;
+      if (!record) { inlineEditSavingRef.current = false; return; }
       const pc = dataIndex === 'productCode' ? String(value || '').trim() : String(record.productCode || '').trim();
       const nc = dataIndex === 'nationalCode' ? String(value || '').trim() : String(record.nationalCode || '').trim();
       const conflict = findUniqueFieldConflict(pc, undefined, nc, recordKey);
@@ -2708,6 +2714,7 @@ const ModuleChildPage: React.FC = () => {
 
   // 取消行内编辑
   const handleInlineEditCancel = useCallback(() => {
+    inlineEditSavingRef.current = true;
     setEditingCell(null);
   }, []);
 
@@ -2730,8 +2737,7 @@ const ModuleChildPage: React.FC = () => {
       if (target.closest('.inline-edit-cell')) return;
       // 点击在 antd Select/Dropdown 下拉弹出层内，忽略（让 onChange 先触发）
       if (target.closest('.ant-select-dropdown') || target.closest('.ant-dropdown') || target.closest('.ant-popover')) return;
-      // 延迟保存，确保 Select onChange 的状态更新已生效
-      setTimeout(() => handleInlineEditSave(), 50);
+      handleInlineEditSave();
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
@@ -2757,8 +2763,8 @@ const ModuleChildPage: React.FC = () => {
             <Input
               ref={inlineInputRef as any}
               type="number"
-              value={editingCell?.value ?? ''}
-              onChange={(e) => setEditingCell(prev => prev ? { ...prev, value: e.target.value } : null)}
+              defaultValue={editingCell?.value ?? ''}
+              onChange={(e) => { inlineEditValueRef.current = e.target.value; }}
               onKeyDown={handleInlineEditKeyDown}
               onBlur={handleInlineEditSave}
               style={{ width: '100%', border: 'none', borderBottom: `2px solid ${PRIMARY}`, borderRadius: 0, background: 'transparent' }}
@@ -2767,8 +2773,8 @@ const ModuleChildPage: React.FC = () => {
           ) : col.type === 'tag' && (col.dataIndex === 'status' || col.dataIndex === 'productStatus') ? (
             <Select
               ref={inlineInputRef as any}
-              value={editingCell?.value}
-              onChange={(v) => { setEditingCell(prev => prev ? { ...prev, value: v } : null); }}
+              defaultValue={editingCell?.value}
+              onChange={(v) => { inlineEditValueRef.current = v; }}
               onBlur={handleInlineEditSave}
               autoFocus
               style={{ width: '100%' }}
@@ -2783,8 +2789,8 @@ const ModuleChildPage: React.FC = () => {
           ) : col.dataIndex === 'productType' ? (
             <Select
               ref={inlineInputRef as any}
-              value={editingCell?.value}
-              onChange={(v) => { setEditingCell(prev => prev ? { ...prev, value: v } : null); }}
+              defaultValue={editingCell?.value}
+              onChange={(v) => { inlineEditValueRef.current = v; }}
               onBlur={handleInlineEditSave}
               autoFocus
               style={{ width: '100%' }}
@@ -2798,8 +2804,8 @@ const ModuleChildPage: React.FC = () => {
           ) : col.dataIndex === 'level' ? (
             <InputNumber
               ref={inlineInputRef as any}
-              value={editingCell?.value}
-              onChange={(v) => { setEditingCell(prev => prev ? { ...prev, value: v } : null); }}
+              defaultValue={editingCell?.value}
+              onChange={(v) => { inlineEditValueRef.current = v; }}
               onBlur={handleInlineEditSave}
               autoFocus
               style={{ width: '100%' }}
@@ -2810,8 +2816,8 @@ const ModuleChildPage: React.FC = () => {
           ) : col.dataIndex === 'supplierName' ? (
             <Select
               ref={inlineInputRef as any}
-              value={editingCell?.value}
-              onChange={(v) => { setEditingCell(prev => prev ? { ...prev, value: v } : null); }}
+              defaultValue={editingCell?.value}
+              onChange={(v) => { inlineEditValueRef.current = v; }}
               onBlur={handleInlineEditSave}
               autoFocus
               showSearch
@@ -2833,8 +2839,8 @@ const ModuleChildPage: React.FC = () => {
           ) : col.type === 'boolean' ? (
             <Select
               ref={inlineInputRef as any}
-              value={editingCell?.value}
-              onChange={(v) => { setEditingCell(prev => prev ? { ...prev, value: v } : null); }}
+              defaultValue={editingCell?.value}
+              onChange={(v) => { inlineEditValueRef.current = v; }}
               onBlur={handleInlineEditSave}
               autoFocus
               style={{ width: '100%' }}
@@ -2847,8 +2853,8 @@ const ModuleChildPage: React.FC = () => {
           ) : (
             <Input
               ref={inlineInputRef as any}
-              value={editingCell?.value ?? ''}
-              onChange={(e) => setEditingCell(prev => prev ? { ...prev, value: e.target.value } : null)}
+              defaultValue={editingCell?.value ?? ''}
+              onChange={(e) => { inlineEditValueRef.current = e.target.value; }}
               onKeyDown={handleInlineEditKeyDown}
               onBlur={handleInlineEditSave}
               style={{ width: '100%', border: 'none', borderBottom: `2px solid ${PRIMARY}`, borderRadius: 0, background: 'transparent' }}

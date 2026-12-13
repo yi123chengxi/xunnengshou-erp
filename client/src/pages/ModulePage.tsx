@@ -32,6 +32,10 @@ const iconMap: Record<string, React.ReactNode> = {
   settings: <SettingOutlined />,
 };
 
+const preloadModuleChildPage = (): void => {
+  void import('./ModuleChildPage').catch(() => { /* 真正进入页面时仍可重试加载 */ });
+};
+
 const mockStats: Record<string, { total: number; today: number; growth: number }> = {
   'basic-data': { total: 1258, today: 12, growth: 5.6 },
   customer: { total: 3260, today: 8, growth: 12.3 },
@@ -105,6 +109,20 @@ const ModulePage: React.FC = () => {
   const navigate = useNavigate();
 
   const currentModule = modules.find(m => m.key === moduleKey);
+  // 商品族页面代码量较大：停留在基础数据入口页时利用空闲时间预下载，
+  // 点击“成品/半成品/原材料”后只处理数据，不再等待路由代码包。
+  React.useEffect(() => {
+    if (moduleKey !== 'basic-data') return;
+    const requestIdle = (window as any).requestIdleCallback;
+    const cancelIdle = (window as any).cancelIdleCallback;
+    const timer = requestIdle
+      ? requestIdle(preloadModuleChildPage, { timeout: 2500 })
+      : window.setTimeout(preloadModuleChildPage, 800);
+    return () => {
+      if (requestIdle && cancelIdle) cancelIdle(timer);
+      else window.clearTimeout(timer);
+    };
+  }, [moduleKey]);
 
   if (!currentModule) {
     return (
@@ -262,6 +280,7 @@ const ModulePage: React.FC = () => {
                   el.style.borderColor = PRIMARY;
                   el.style.boxShadow = '0 4px 16px rgba(30,74,126,0.1)';
                   el.style.background = '#fff';
+                  if (moduleKey === 'basic-data') preloadModuleChildPage();
                 }}
                 onMouseLeave={(e) => {
                   const el = e.currentTarget as HTMLElement;
