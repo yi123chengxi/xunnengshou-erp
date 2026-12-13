@@ -976,6 +976,7 @@ const PurchaserLayout: React.FC = () => {
     || location.pathname.includes('/ecommerce/manage')
     || location.pathname.includes('/brandauth/manage')
     || location.pathname.includes('/ecommerce/warehouse-stats')
+    || location.pathname.includes('/suppliers/list')
     || location.pathname.includes('/finance/bank-account');
 
   return (

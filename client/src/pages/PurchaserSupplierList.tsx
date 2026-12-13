@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { API_BASE } from '../utils/apiBase';
 import {
@@ -169,6 +169,8 @@ const PurchaserSupplierList: React.FC = () => {
   const storageKey = STORAGE_KEY_PREFIX + getDataOwner();
 
   const [dataSource, setDataSource] = useState<SupplierEntry[]>([]);
+  const [tableScrollY, setTableScrollY] = useState(360);
+  const supplierTableHostRef = useRef<HTMLDivElement | null>(null);
   const [searchText, setSearchText] = useState('');
   // 分字段搜索（拆分原单一关键字框）：联系人/联系电话/银行账户/法人代表/省/市/区/供应商编号
   const [searchContact, setSearchContact] = useState('');
@@ -1217,6 +1219,38 @@ const PurchaserSupplierList: React.FC = () => {
     return result;
   }, [supplierList, statusFilter, appliedSearch]);
 
+  // 供应商列表占满内容区剩余高度：只让表格表体纵向滚动，页面外层不出现纵向滚动条。
+  const measureSupplierTable = useCallback(() => {
+    const host = supplierTableHostRef.current;
+    if (!host) return;
+    const header = host.querySelector('.ant-table-header') as HTMLElement | null;
+    const pagination = host.querySelector('.ant-pagination') as HTMLElement | null;
+    const headerH = header?.offsetHeight || 48;
+    const paginationH = pagination?.offsetHeight || 44;
+    const next = Math.max(160, Math.floor(host.clientHeight - headerH - paginationH - 8));
+    setTableScrollY(prev => Math.abs(prev - next) > 1 ? next : prev);
+  }, []);
+
+  useLayoutEffect(() => {
+    measureSupplierTable();
+    const host = supplierTableHostRef.current;
+    const observer = typeof ResizeObserver !== 'undefined' && host
+      ? new ResizeObserver(() => measureSupplierTable())
+      : null;
+    if (observer && host) observer.observe(host);
+    const onResize = () => measureSupplierTable();
+    window.addEventListener('resize', onResize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', onResize);
+    };
+  }, [measureSupplierTable]);
+
+  useEffect(() => {
+    const timer = setTimeout(measureSupplierTable, 50);
+    return () => clearTimeout(timer);
+  }, [filteredData.length, tableScrollY, measureSupplierTable]);
+
   // 查看详情
   const handleViewDetail = (record: SupplierEntry) => {
     setDetailSupplier(record);
@@ -1913,14 +1947,22 @@ const PurchaserSupplierList: React.FC = () => {
   ];
 
   return (
-    <div style={{ padding: '0' }}>
+    <div style={{
+      padding: 0,
+      height: '100%',
+      minHeight: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      overflow: 'hidden',
+    }}>
       {/* 页面头部 */}
       <div style={{
         background: `linear-gradient(135deg, ${PRIMARY} 0%, #2d6bc4 100%)`,
         color: '#fff',
         padding: '20px 28px',
         borderRadius: 12,
-        marginBottom: 20,
+        marginBottom: 12,
+        flexShrink: 0,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
@@ -1963,7 +2005,7 @@ const PurchaserSupplierList: React.FC = () => {
       </div>
 
       {/* 统计卡片（单行紧凑布局，行高约为原一半）：供应商总数 + 采购金额/已付金额/欠款总额（供应商列表对应字段总和） */}
-      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+      <Row gutter={[12, 12]} style={{ marginBottom: 12, flexShrink: 0 }}>
         <Col xs={12} sm={6} lg={6}>
           <Card size="small" hoverable bodyStyle={{ padding: '4px 12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1999,7 +2041,7 @@ const PurchaserSupplierList: React.FC = () => {
       </Row>
 
       {/* 搜索与筛选 */}
-      <Card style={{ marginBottom: 16 }} bodyStyle={{ padding: '12px 24px' }}>
+      <Card style={{ marginBottom: 12, flexShrink: 0 }} bodyStyle={{ padding: '12px 24px' }}>
         <Row gutter={[16, 12]} align="middle">
           <Col xs={12} sm={3} md={2}>
             <Input
@@ -2063,23 +2105,29 @@ const PurchaserSupplierList: React.FC = () => {
       </Card>
 
       {/* 数据表格 */}
-      <Card bodyStyle={{ padding: '0 24px 24px' }}>
-        <Table
-          columns={columns}
-          dataSource={filteredData}
-          rowKey="id"
-          bordered
-          scroll={{ x: 1200 }}
-          size="middle"
-          pagination={{
-            showSizeChanger: true,
-            showQuickJumper: true,
-            showTotal: (total, range) => `第 ${range[0]}-${range[1]} 条，共 ${total} 条`,
-            pageSizeOptions: ['10', '20', '50'],
-            defaultPageSize: 20,
-          }}
-          locale={{ emptyText: '暂无已合作的供应商，请先在"合作申请"页面完成合作' }}
-        />
+      <Card
+        style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
+        bodyStyle={{ padding: '0 24px 8px', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+      >
+        <div ref={supplierTableHostRef} style={{ flex: 1, minHeight: 0 }}>
+          <Table
+            className="purchaser-supplier-table"
+            columns={columns}
+            dataSource={filteredData}
+            rowKey="id"
+            bordered
+            scroll={{ x: 1200, y: tableScrollY }}
+            size="middle"
+            pagination={{
+              showSizeChanger: true,
+              showQuickJumper: true,
+              showTotal: (total, range) => `第 ${range[0]}-${range[1]} 条，共 ${total} 条`,
+              pageSizeOptions: ['10', '20', '50'],
+              defaultPageSize: 20,
+            }}
+            locale={{ emptyText: '暂无已合作的供应商，请先在"合作申请"页面完成合作' }}
+          />
+        </div>
       </Card>
 
       {/* 详情弹窗 */}
