@@ -15,7 +15,8 @@ import {
 import { touchMetaCache } from './sync.routes';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { listMolds } from '../database/mold-store';
-import { listBoundPurchasers, listSupplierDirectory, listCoopAppsFor } from '../database/cooperation-store';
+import { buildSnapshot } from './cooperation.routes';
+import { listBoundPurchasers, listCoopAppsFor } from '../database/cooperation-store';
 import { verifyJWT, verifyCredentials, issueToken, isCredentialAccountDisabled, JWTPayload } from './auth.routes';
 import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
@@ -2462,8 +2463,11 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
 // 全部按 ownerOf(user.username) 做租户隔离；均为只读，不引入任何写路径，避免小程序误写权威真表。
 
 /** GET /api/wx/purchaser-suppliers?q= —— 采购商供应商列表（与 Web PurchaserSupplierList 同口径）
- *  数据源为 supplier_directory 真表；但真表混入了商品列表的供应商（无合作状态的历史行），
- *  故在服务端复用网页端加载时的三项自愈，确保小程序看到的与网页「供应商-供应商列表」一致：
+ *  数据源直接复用网页端 /cooperation/snapshot 的 buildSnapshot(owner).suppliers，与网页端严格同源：
+ *  0) 关系视图主导 + 旧真表按账号/编号去重补充，并过滤 hiddenForBuyer/_relationHidden 软隐藏行
+ *     —— 旧真表里被软隐藏的终止残留行（如已终止/终止中的历史合作）网页端不显示，小程序此前
+ *     直读真表会把它们一并下发，这正是「两端列表信息不一致 / 多出几家」的根因；
+ *  在此基础上再复用网页端加载时的三项自愈，确保口径进一步收敛：
  *  1) 状态白名单：只放行 approved/pending/terminating/terminated，空状态行直接排除；
  *  2) 剪掉自引用行（supplierUsername === owner）与三无行（账号/编号/名称全空）；
  *  3) 同源去重：按账号 > 公司编号 > 名称分组，保留凭证全/状态新的主条目并吸收空字段。
@@ -2502,8 +2506,12 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       return Number(hit?.dueAmount) || 0;
     };
 
-    const rows = await listSupplierDirectory(owner);
-    const parsed = rows.map(r => { try { return JSON.parse(r.record_json || '{}'); } catch { return null; } }).filter((x: any) => x && typeof x === 'object');
+    // 与网页端 /cooperation/snapshot 的 suppliers 完全同源：关系视图主导 + 旧真表按账号/编号去重补充
+    // + hiddenForBuyer/_relationHidden 软隐藏过滤。切数据源前直接读 supplier_directory 真表，
+    // 会把已被软隐藏的终止残留行（网页端看不到）一并下发，表现为两端列表信息不一致。
+    const snapshot = await buildSnapshot(owner);
+    const parsed = (Array.isArray(snapshot?.suppliers) ? snapshot.suppliers : [])
+      .filter((x: any) => x && typeof x === 'object');
 
     // 1) 状态白名单 + 自引用/三无剪枝（与 Web supplierList 同口径）
     const STATUS_SET = new Set(['approved', 'pending', 'terminating', 'terminated']);

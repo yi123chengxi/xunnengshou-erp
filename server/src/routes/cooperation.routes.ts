@@ -355,8 +355,14 @@ async function ensureRelationsBackfilled(owner: string): Promise<void> {
   }
 }
 
-/** 组装 actor 的权威快照（读前先迁移） */
-async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPurchasers: any[]; applications: any[] }> {
+/**
+ * 组装 actor 的权威快照（读前先迁移）
+ * 导出供小程序供应商列表等入口复用：这是网页端 /snapshot 的唯一口径——
+ * 关系视图主导 + 旧真表按账号/编号去重补充 + hiddenForBuyer/_relationHidden 软隐藏过滤。
+ * 任何"供应商列表"类读取都必须走这里，否则会直接读到旧真表里已被软隐藏的终止残留行
+ * （网页端看不到、小程序却显示，表现为两端列表信息不一致）。
+ */
+export async function buildSnapshot(owner: string): Promise<{ suppliers: any[]; boundPurchasers: any[]; applications: any[] }> {
   await migrateSuppliers(owner);
   await migrateBound(owner);
   await migrateApps();
