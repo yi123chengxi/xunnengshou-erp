@@ -681,6 +681,31 @@ export async function supplierPaySummary(owner: string) {
     name: row?.supplierName || row?.supplier || row?.supplierCompany,
   }) || identityBySupplierId.get(textOf(row?.supplierId)) || '';
 
+  // 付款台账历史行只存供应商名称（无账号/编号）：平台存在同名独立账号时，
+  // 名称行会被全局名称解析判歧义而归进 n:名称 实体，与目录的 u:账号 实体分裂，
+  // 该供应商的已付货款明细与合计永远查不到这笔（实测 FK20261213001 即此）。
+  // 用「本所有者目录」做二次归属：目录内名称唯一命中一个带凭证实体才归属，
+  // 命中多个或零个则保持原归类，绝不跨主体错并。
+  const directoryIdentityByName = new Map<string, string>();
+  suppliers.forEach((supplier) => {
+    if (!supplier.supplierUsernames.size && !supplier.supplierNos.size) return;
+    supplier.supplierNames.forEach((name) => {
+      const prev = directoryIdentityByName.get(name);
+      if (prev === undefined) directoryIdentityByName.set(name, supplier.identity);
+      else if (prev !== supplier.identity) directoryIdentityByName.set(name, '');
+    });
+  });
+  const directoryCredByName = (row: any): { username: string; no: string } => {
+    if (textOf(row?.supplierUsername) || textOf(row?.supplierNo) || textOf(row?.supplierId)) return { username: '', no: '' };
+    const identity = directoryIdentityByName.get(textOf(row?.supplierName || row?.supplier));
+    const dir = identity ? suppliers.get(identity) : null;
+    if (!dir) return { username: '', no: '' };
+    return {
+      username: Array.from(dir.supplierUsernames)[0] || '',
+      no: Array.from(dir.supplierNos)[0] || '',
+    };
+  };
+
   const purchase = new Map<string, number>();
   const paid = new Map<string, { amount: number; count: number }>();
   const occupied = new Map<string, number>();
@@ -705,10 +730,11 @@ export async function supplierPaySummary(owner: string) {
     }
   });
   (sources.supplierPayments || []).forEach((row: any) => {
+    const cred = directoryCredByName(row);
     const supplier = ensureSupplier({
       id: row?.supplierId,
-      username: row?.supplierUsername,
-      no: row?.supplierNo,
+      username: row?.supplierUsername || cred.username,
+      no: row?.supplierNo || cred.no,
       name: row?.supplierName || row?.supplier,
     });
     const value = paid.get(supplier.identity) || { amount: 0, count: 0 };

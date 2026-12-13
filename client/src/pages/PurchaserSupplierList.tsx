@@ -771,6 +771,8 @@ const PurchaserSupplierList: React.FC = () => {
     } catch { /* ignore */ }
     const res = await recordSupplierPayment({
       owner: getDataOwner(), supplierName: payTarget.supplierName, amountYuan: payAmount,
+      // 供应商凭证随台账留存：同名独立账号存在时只存名称会在服务端归不进目录主体
+      supplierUsername: payTarget.supplierUsername || '', supplierNo: payTarget.supplierNo || '',
       bankAccount: payBankName, bankAccountKey: payBank, screenshot: payShot, operator,
     });
     if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
@@ -839,8 +841,9 @@ const PurchaserSupplierList: React.FC = () => {
       recvBankAccount: applyPayTarget.bankAccountNo || '',
       source: 'supplier',
       supplierName: applyPayTarget.supplierName,
-      // 供应商账号随单落库：支付成功后据此把待登记收款投递到供应商侧（公司名重名/改名也能对上）
+      // 供应商账号/编号随单落库：支付成功后据此写台账凭证与投递待登记（公司名重名/改名也能对上）
       supplierUsername: applyPayTarget.supplierUsername || '',
+      supplierNo: applyPayTarget.supplierNo || '',
       debitSubject: applyDebit || '应付账款',
       creditSubject: applyCredit || '银行存款',
       status: 'pending_review',

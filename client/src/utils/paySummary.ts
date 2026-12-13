@@ -236,6 +236,10 @@ export interface SupplierPaymentInput {
   owner: string; supplierName: string; amountYuan: number; bankAccount: string;
   /** 选中银行账户的唯一 key：同户名多账户是常态，只按户名 find-first 会把出账明细落到别的账户 */
   bankAccountKey?: string;
+  /** 供应商账号/编号随台账留存：平台存在同名独立账号时，只存名称的行在服务端会因名称歧义
+   *  归不进目录主体，已付货款明细查不到；带凭证后任何一端都能精确归属 */
+  supplierUsername?: string;
+  supplierNo?: string;
   screenshot?: string; operator?: string;
 }
 export const recordSupplierPayment = async (
@@ -271,6 +275,8 @@ export const recordSupplierPayment = async (
     const rec = {
       key: `pay-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
       supplierName: trimName(input.supplierName),
+      supplierUsername: trimName(input.supplierUsername),
+      supplierNo: trimName(input.supplierNo),
       amountCents: cents,
       amount: toYuan(cents),
       bankAccount: shownBank,
