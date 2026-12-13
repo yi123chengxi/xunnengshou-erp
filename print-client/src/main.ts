@@ -8,7 +8,7 @@
  *   4. 静默打印（URL 或 PDF）
  *   5. 系统托盘 + 断线自动重连
  */
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog, screen, Notification } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -132,6 +132,8 @@ const jobLogs: JobLog[] = [];
 const cancelledJobs = new Set<string>();
 const shownErpNotifications = new Map<string, number>();
 const erpToastWindows = new Map<string, BrowserWindow>();
+// 提醒窗 id → 原始事件：点击卡片跳转业务页时需要回读 url 等 data 字段
+const erpToastPayloads = new Map<string, any>();
 
 // 服务端推送的租户打印机快照（含归属电脑名，共享打印用）
 let sharedSnapshot: any[] = [];
@@ -234,6 +236,7 @@ padding:18px 46px 16px 18px;color:#1f2937}
 background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;font-weight:700}
 .close:hover{background:#ff4d4f;color:#fff}
 .hint{font-size:11px;color:#8c8c8c;margin-top:8px}
+.toast{cursor:pointer}
 </style>
 </head>
 <body>
@@ -242,10 +245,13 @@ background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;
   <div class="app">讯能手 ERP 打印客户端</div>
   <div class="title">${escapeNotificationHtml(title)}</div>
   <div class="body">${escapeNotificationHtml(body)}</div>
-  <div class="hint">请手动关闭，本提醒关闭后不再出现</div>
+  <div class="hint">点击卡片打开处理页；点 × 关闭，关闭后不再重复提醒</div>
   <div class="bar"></div>
 </div>
-<script>document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close'});</script>
+<script>
+document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close'});
+document.querySelector('.toast').addEventListener('click',(e)=>{if(e.target&&e.target.id==='close')return;location.href='erp-toast://open';});
+</script>
 </body>
 </html>`;
 }
@@ -267,6 +273,27 @@ function layoutErpToastWindows(): void {
   });
 }
 
+/**
+ * 自绘提醒窗不可用时的兜底：改走 Windows 原生通知（系统右下角 + 操作中心）。
+ * 原生通知会被系统专注助手/通知开关静默拦截，故只作兜底，主通道仍是自绘置顶窗。
+ */
+function showNativeNotificationFallback(event: any): void {
+  try {
+    if (Notification.isSupported()) {
+      const native = new Notification({
+        title: String(event.title || ''),
+        body: String(event.body || ''),
+      });
+      native.on('click', () => openErpNotificationTarget(event));
+      native.show();
+      return;
+    }
+  } catch (err: any) {
+    writeLog('WARN', `原生系统通知兜底失败: ${err?.message || err}`);
+  }
+  writeLog('WARN', `提醒无可用系统通道，已仅落日志: ${String(event.title || '')}`);
+}
+
 function showSystemNotificationWindow(event: any): void {
   const id = String(event.id);
   const existing = erpToastWindows.get(id);
@@ -275,35 +302,52 @@ function showSystemNotificationWindow(event: any): void {
     layoutErpToastWindows();
     return;
   }
-  const win = new BrowserWindow({
-    width: 390,
-    height: 178,
-    show: false,
-    frame: false,
-    transparent: true,
-    resizable: false,
-    minimizable: false,
-    maximizable: false,
-    closable: true,
-    skipTaskbar: true,
-    alwaysOnTop: true,
-    hasShadow: true,
-    focusable: true,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-    },
-  });
+  let win: BrowserWindow;
+  try {
+    win = new BrowserWindow({
+      width: 390,
+      height: 178,
+      show: false,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      closable: true,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      hasShadow: true,
+      focusable: true,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+  } catch (err: any) {
+    writeLog('ERROR', `系统级通知窗口创建失败: ${err?.message || err}`);
+    showNativeNotificationFallback(event);
+    return;
+  }
+  erpToastPayloads.set(id, event);
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (navigationEvent, targetUrl) => {
     navigationEvent.preventDefault();
-    if (targetUrl === 'erp-toast://close') win.close();
+    if (targetUrl === 'erp-toast://close') {
+      win.close();
+      return;
+    }
+    if (targetUrl === 'erp-toast://open') {
+      const payload = erpToastPayloads.get(id);
+      win.close();
+      if (payload) openErpNotificationTarget(payload);
+    }
   });
   win.on('closed', () => {
     erpToastWindows.delete(id);
+    erpToastPayloads.delete(id);
     layoutErpToastWindows();
   });
   erpToastWindows.set(id, win);
@@ -313,9 +357,11 @@ function showSystemNotificationWindow(event: any): void {
     layoutErpToastWindows();
     win.showInactive();
     win.setAlwaysOnTop(true, 'screen-saver');
+    writeLog('NOTIFY', `提醒窗已显示（独立于主窗口，主窗口隐藏时同样弹出）: ${String(event.title || '')}`);
   }).catch((err: any) => {
     writeLog('ERROR', `系统级通知窗口加载失败: ${err?.message || err}`);
     try { win.close(); } catch { /* ignore */ }
+    showNativeNotificationFallback(event);
   });
 }
 
@@ -934,6 +980,21 @@ function setupChineseMenu() {
           },
         },
         {
+          // 自测入口：不依赖服务端推送即可验证「独立于主窗口的右下角系统级提醒」，
+          // 主窗口隐藏/最小化后点本项应仍在屏幕右下角弹出
+          label: '测试系统提醒弹窗（独立于主窗口）',
+          click: () => {
+            showErpNotification({
+              notification: {
+                id: `selftest-${Date.now()}`,
+                title: '【提醒测试】系统级弹窗',
+                body: '本提醒为独立窗口：主窗口隐藏或最小化时也会在屏幕右下角弹出；点击卡片可打开处理页。',
+                data: {},
+              },
+            });
+          },
+        },
+        {
           label: '关于讯能手打印客户端',
           click: () => {
             dialog.showMessageBox({
@@ -959,6 +1020,21 @@ app.whenReady().then(() => {
   createTray();
   setupIPC();
   setupAutoUpdate();
+  // 自测通道：启动参数 --selftest-toast 会在 3 秒后隐藏主窗口并弹一条测试提醒，
+  // 用于实机验证「主窗口隐藏后提醒仍出现在屏幕右下角」；正常启动不带该参数，行为不变
+  if (process.argv.includes('--selftest-toast')) {
+    setTimeout(() => {
+      mainWindow?.hide();
+      showErpNotification({
+        notification: {
+          id: `selftest-${Date.now()}`,
+          title: '【提醒测试】系统级弹窗',
+          body: '主窗口已隐藏：本提醒仍出现在屏幕右下角；点击卡片可打开处理页，点 × 关闭。',
+          data: {},
+        },
+      });
+    }, 3000);
+  }
 });
 
 app.on('window-all-closed', () => {
