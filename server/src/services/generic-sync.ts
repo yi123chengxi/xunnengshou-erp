@@ -500,6 +500,30 @@ async function filterTombstoneResurrections(
         continue;
       }
     }
+    // 报销单一旦服务端确认已支付，旧浏览器/旧页面不得再用 approved 等旧快照覆盖。
+    // 这是支付“银行已成功、报销仍待支付/又被回滚”问题的第二道防线。
+    if (datasetKey.startsWith('reimbursement_') && current && !current.deleted) {
+      const currentRecord = parseRow(current);
+      const currentStatus = String(currentRecord?.status || '');
+      const incomingStatus = String(write.record?.status || '');
+      const currentTs = rowTimestampOf(currentRecord);
+      const incomingTs = rowTimestampOf(write.record);
+      if (currentStatus === 'paid' && incomingStatus !== 'paid') {
+        rejected.push({
+          key: write.recKey,
+          reason: '该报销单已支付，旧版本不能用待支付状态覆盖',
+        });
+        continue;
+      }
+      if (currentStatus === 'paid' && incomingStatus === 'paid'
+        && currentTs > 0 && incomingTs > 0 && incomingTs < currentTs) {
+        rejected.push({
+          key: write.recKey,
+          reason: '该报销单已有更新的支付记录，旧版本不能覆盖',
+        });
+        continue;
+      }
+    }
     if (current?.deleted) {
       const rowTs = rowTimestampOf(write.record);
       if (!rowTs || rowTs <= Number(current.updated_at)) {

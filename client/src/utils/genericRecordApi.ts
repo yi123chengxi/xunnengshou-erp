@@ -718,6 +718,7 @@ export interface GenericRecordPatchResult {
   written: number;
   deleted: number;
   rejected: Array<{ key: string; reason: string }>;
+  reason?: string;
 }
 
 /**
@@ -748,14 +749,28 @@ export async function syncGenericRecordChanges(
   }
 
   try {
+    // 页面平时已经有服务端快照；首次调用时补一次基线，避免不知道行版本而覆盖
+    // 其他电脑刚写入的付款、审核状态。
+    let baseline = recent.get(key);
+    if (!baseline) baseline = await ensureBaseline(key);
+    const rowVersions: Record<string, number> = { ...(patch.rowVersions || {}) };
+    upserts.forEach(row => {
+      const id = recordKeyOf(row);
+      if (id && rowVersions[id] === undefined) rowVersions[id] = Number(baseline?.recordVersions[id]) || 0;
+    });
+    const positions: Record<string, number> = { ...(baseline?.sortOrders || {}) };
+    upserts.forEach((row, index) => {
+      const id = recordKeyOf(row);
+      if (id && positions[id] === undefined) positions[id] = index;
+    });
     const response = await postSync(
       key,
       newOperationId(),
       upserts,
       deletes,
-      {},
-      patch.rowVersions || {},
-      Number(patch.baseVersion) || 0,
+      positions,
+      rowVersions,
+      Number(patch.baseVersion) || Number(baseline?.serverVersion) || 0,
     );
     const rejected = Array.isArray(response?.rejected)
       ? response.rejected.map((row: any) => ({
@@ -818,8 +833,11 @@ export async function syncGenericRecordChanges(
       deleted: Number(response?.deleted) || acceptedDeletes.length,
       rejected,
     };
-  } catch {
-    return empty;
+  } catch (error: any) {
+    return {
+      ...empty,
+      reason: String(error?.message || error || '记录保存失败'),
+    };
   }
 }
 

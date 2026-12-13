@@ -15,15 +15,19 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { safeSetItem } from '../utils/storageQuota';
 import { declareShrink } from '../utils/shrinkRegistry';
-import { flushDatasetUpload, fetchServerDataset, pullDatasetsForPath } from '../utils/serverSync';
+import { flushDatasetUpload } from '../utils/serverSync';
+import { hydrateGenericRecord, syncGenericRecordChanges } from '../utils/genericRecordApi';
+import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
+import { absoluteImageUrl, prepareImageDataUrl, uploadImage } from '../utils/imageSpace';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
-import { getSessionOwner, mergeStrandedTenantDataset } from '../utils/dataOwner';
-import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
+import { getSessionOwner } from '../utils/dataOwner';
+import { isAccountingMode, pushBankTransaction, voidBankTransactions, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { reimByCreatedDesc, reimByCreatedAsc } from '../utils/reimbursementSort';
+import { reconcilePaidReimbursementsFromBank, reimbursementPaymentSourceKey } from '../utils/reimbursementPayment';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -63,6 +67,16 @@ const STATUS_MAP: Record<string, { color: string; text: string }> = {
 // 不能退化成「自己的用户名」——那会让同一个企业的报销单分散在各账号独立键里，
 // 表现为「主账号/负责人/其他子账号都看不到别人申请的单」。
 const getDataOwner = (): string => getSessionOwner();
+
+const parseArray = <T,>(raw: string | null | undefined): T[] => {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
 
 // 本人垫付收款账户：每个子账号独立账户库（存储键按当前登录账号区分）
 const getRecvAccountKey = (): string => `receiving_accounts_${localStorage.getItem('username') || getDataOwner() || 'admin'}`;
@@ -180,8 +194,17 @@ interface PaymentBatch {
 /** 报销管理页面：申请→审核→支付全流程 */
 const ReimbursementPage: React.FC = () => {
   const [records, setRecords] = useState<ReimbursementRecord[]>([]);
+  const [recordsLoading, setRecordsLoading] = useState(true);
   const [analyticsServerRecords, setAnalyticsServerRecords] = useState<ReimbursementRecord[]>([]);
   const [payments, setPayments] = useState<PaymentBatch[]>([]);
+  const recordsRef = useRef<ReimbursementRecord[]>([]);
+  const paymentsRef = useRef<PaymentBatch[]>([]);
+  const hydrateInFlightRef = useRef<Promise<void> | null>(null);
+  const hydrateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const paymentBusyRef = useRef(false);
+  const hydrationDoneRef = useRef(false);
+  const legacyImageAttemptedRef = useRef<Set<string>>(new Set());
+  const legacyImageMigrationRef = useRef(false);
   const [activeTab, setActiveTab] = useState('my');
   const [searchInput, setSearchInput] = useState('');
   const [searchApplied, setSearchApplied] = useState('');
@@ -266,73 +289,105 @@ const ReimbursementPage: React.FC = () => {
   const storageKey = `reimbursement_${getDataOwner()}`;
   const paymentKey = `reimbursement_payments_${getDataOwner()}`;
 
-  // 本地空基自愈：弱网落地失败/配额清理/错桶残留可能让本地主桶短暂为空，而服务端
-  // 永不缩水并集仍持有全部行——空基时主动回源按行并集补回（本地独有行也回传愈合），
-  // 消除「刷新瞬间清空、过一会又自动恢复」的闪烁
-  const reconcileFromServer = useCallback((key: string, setter: (rows: any[]) => void) => {
-    void fetchServerDataset(key).then(rec => {
-      if (!rec || !rec.json) return;
-      let serverRows: any[] = [];
-      try { serverRows = JSON.parse(rec.json); } catch { return; }
-      if (!Array.isArray(serverRows) || serverRows.length === 0) return;
-      let localRows: any[] = [];
-      try { localRows = JSON.parse(localStorage.getItem(key) || '[]'); } catch { localRows = []; }
-      if (!Array.isArray(localRows)) localRows = [];
-      const ids = new Set(localRows.map((r: any) => String(r?.key || r?.id || '')));
-      const missing = serverRows.filter(r => !ids.has(String(r?.key || r?.id || '')));
-      if (missing.length === 0) return;
-      const merged = [...localRows, ...missing];
-      const json = JSON.stringify(merged);
-      safeSetItem(key, json);
-      safeSetItem(`${key}_ts`, String(rec.updatedAt || Date.now()));
-      setter(merged);
-      flushDatasetUpload(key, json);
-    }).catch(() => { /* 回源失败不影响本地读取 */ });
-  }, []);
+  useEffect(() => { recordsRef.current = records; }, [records]);
+  useEffect(() => { paymentsRef.current = payments; }, [payments]);
 
-  const load = useCallback(() => {
-    // 历史错桶归并：早期子账号被当成主账号时，报销单会写进 reimbursement_<子账号>，
-    // 企业里其他人永远拉不到那个键。这里把本企业成员的错桶数据并回主桶（幂等，只跑一次），
-    // 否则负责人依旧看不到这些历史申请。
-    try {
-      const deps = { safeSetItem, declareShrink, flush: flushDatasetUpload };
-      if (mergeStrandedTenantDataset(`reimbursement_${getDataOwner()}`, 'reimbursement_', deps)) {
-        message.info('已把此前分散在子账号名下的报销单并入本企业，其他账号现在也能看到了');
-      }
-      mergeStrandedTenantDataset(`reimbursement_payments_${getDataOwner()}`, 'reimbursement_payments_', deps);
-    } catch { /* 归并失败不影响正常读取 */ }
-    let recs: any[] = [];
-    try { recs = JSON.parse(localStorage.getItem(`reimbursement_${getDataOwner()}`) || '[]'); } catch { recs = []; }
-    if (!Array.isArray(recs)) recs = [];
-    setRecords(recs);
-    let pays: any[] = [];
-    try { pays = JSON.parse(localStorage.getItem(`reimbursement_payments_${getDataOwner()}`) || '[]'); } catch { pays = []; }
-    if (!Array.isArray(pays)) pays = [];
-    setPayments(pays);
-    if (recs.length === 0) reconcileFromServer(`reimbursement_${getDataOwner()}`, setRecords);
-    if (pays.length === 0) reconcileFromServer(`reimbursement_payments_${getDataOwner()}`, setPayments);
-    // 加载负责人设置
+  const loadLocalCache = useCallback(async () => {
+    const [recordJson, paymentJson] = await Promise.all([
+      readFreshDataset(storageKey),
+      readFreshDataset(paymentKey),
+    ]);
+    if (recordJson !== null) {
+      const rows = parseArray<ReimbursementRecord>(recordJson);
+      recordsRef.current = rows;
+      setRecords(rows);
+    }
+    if (paymentJson !== null) {
+      const rows = parseArray<PaymentBatch>(paymentJson);
+      paymentsRef.current = rows;
+      setPayments(rows);
+    }
     try {
       const mgrs = JSON.parse(localStorage.getItem(`reimbursement_managers_${getDataOwner()}`) || '{}');
       setTabManagers({ review: mgrs.review || [], payment: mgrs.payment || [] });
     } catch { /* ignore */ }
-  }, []);
-  useEffect(() => { load(); }, [load]);
+  }, [storageKey, paymentKey]);
 
-  // 跨端/跨标签同步落地、窗口重新可见时重载：页面长期挂载只用旧快照的话，
-  // 下一次操作会把其他标签/浏览器刚新增的报销单整表覆盖掉（表现为新增后过一会自动消失）
+  /**
+   * 页面只把服务端记录快照放进 React/IndexedDB；localStorage 仅作能装下时的缓存。
+   * 这样即使整表含历史图片超过 5MB，也不会再把页面清空或弹“本地存储空间不足”。
+   */
+  const hydrateFromServer = useCallback(async (showLoading = false, force = true): Promise<void> => {
+    if (paymentBusyRef.current) return;
+    if (hydrateInFlightRef.current) return hydrateInFlightRef.current;
+    if (showLoading) setRecordsLoading(true);
+    const task = (async () => {
+      try {
+        const [recordSnapshot, paymentSnapshot] = await Promise.all([
+          hydrateGenericRecord(storageKey, force),
+          hydrateGenericRecord(paymentKey, force),
+        ]);
+        let nextRecords = Array.isArray(recordSnapshot.list) ? recordSnapshot.list as ReimbursementRecord[] : [];
+        const nextPayments = Array.isArray(paymentSnapshot.list) ? paymentSnapshot.list as PaymentBatch[] : [];
+
+        // 历史修复：银行流水已经存在，但报销状态仍是 approved/pending_payment。
+        // 只按来源键、支出方向和完全一致金额匹配，避免误把其他款项当成本报销。
+        if (nextRecords.some(r => ['approved', 'pending_payment'].includes(String(r.status || '')))) {
+          try {
+            const bankKey = `pageData_finance_bank-account_${getDataOwner()}`;
+            const bankSnapshot = await hydrateGenericRecord(bankKey, false);
+            const repaired = reconcilePaidReimbursementsFromBank(nextRecords, bankSnapshot.list);
+            if (repaired.upserts.length > 0) {
+              const saved = await syncGenericRecordChanges(storageKey, { upserts: repaired.upserts });
+              if (saved.ok) {
+                nextRecords = repaired.records;
+                message.info(`已根据银行流水恢复 ${saved.written} 笔报销的已支付状态`);
+              }
+            }
+          } catch { /* 支付对账失败不影响正常查看 */ }
+        }
+
+        recordsRef.current = nextRecords;
+        paymentsRef.current = nextPayments;
+        setRecords(nextRecords);
+        setPayments(nextPayments);
+        hydrationDoneRef.current = true;
+      } catch {
+        // 断网时仍从 IndexedDB/localStorage 新鲜副本展示，不清空当前表格。
+        await loadLocalCache();
+        message.warning('报销数据暂时无法连接服务器，当前显示本机缓存');
+      } finally {
+        setRecordsLoading(false);
+      }
+    })().finally(() => {
+      if (hydrateInFlightRef.current === task) hydrateInFlightRef.current = null;
+    });
+    hydrateInFlightRef.current = task;
+    return task;
+  }, [storageKey, paymentKey, loadLocalCache]);
+
+  const scheduleHydrate = useCallback(() => {
+    if (paymentBusyRef.current) return;
+    if (hydrateTimerRef.current) clearTimeout(hydrateTimerRef.current);
+    hydrateTimerRef.current = setTimeout(() => {
+      hydrateTimerRef.current = null;
+      void hydrateFromServer(false, false);
+    }, 350);
+  }, [hydrateFromServer]);
+
   useEffect(() => {
-    const reload = () => load();
-    const onVisible = () => { if (document.visibilityState === 'visible') load(); };
-    window.addEventListener('sync-data-updated', reload);
-    window.addEventListener('focus', reload);
+    void loadLocalCache().then(() => hydrateFromServer(true, true));
+    const onVisible = () => { if (document.visibilityState === 'visible') scheduleHydrate(); };
+    window.addEventListener('sync-data-updated', scheduleHydrate);
+    window.addEventListener('focus', scheduleHydrate);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      window.removeEventListener('sync-data-updated', reload);
-      window.removeEventListener('focus', reload);
+      if (hydrateTimerRef.current) clearTimeout(hydrateTimerRef.current);
+      window.removeEventListener('sync-data-updated', scheduleHydrate);
+      window.removeEventListener('focus', scheduleHydrate);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [load]);
+  }, [loadLocalCache, hydrateFromServer, scheduleHydrate]);
   useEffect(() => {
     if (activeTab !== 'analytics') return;
     void fetchAnalyticsSources<{ reimbursements: ReimbursementRecord[] }>(['reimbursements'])
@@ -359,42 +414,147 @@ const ReimbursementPage: React.FC = () => {
     return () => { clearTimeout(t1); clearTimeout(t2); window.removeEventListener('resize', onResize); };
   }, [calcTableScrollY]);
 
-  const saveRecords = useCallback((list: ReimbursementRecord[], deletedKeys?: string[]) => {
-    // 内存列表可能落后于落盘值（其他标签/浏览器刚写入）：按 key 合并，避免整表回写抹掉别端新增的单据；
-    // 本次显式删除的 key 不再合并回来
-    let next = list;
-    try {
-      const disk = JSON.parse(localStorage.getItem(`reimbursement_${getDataOwner()}`) || '[]');
-      if (Array.isArray(disk)) {
-        const keep = new Set(list.map(r => r.key));
-        const deleted = new Set(deletedKeys || []);
-        const onlyDisk = disk.filter((r: any) => r && r.key && !keep.has(r.key) && !deleted.has(String(r.key)));
-        if (onlyDisk.length > 0) next = [...list, ...onlyDisk];
+  /** 只提交本次变化的报销行；不再序列化并整表覆盖浏览器缓存。 */
+  const saveRecords = useCallback(async (list: ReimbursementRecord[], deletedKeys?: string[]): Promise<boolean> => {
+    const previous = new Map(recordsRef.current.map(row => [String(row.key), row]));
+    const nextIds = new Set(list.map(row => String(row.key)));
+    const upserts = list.filter(row => {
+      const old = previous.get(String(row.key));
+      return !old || JSON.stringify(old) !== JSON.stringify(row);
+    });
+    const deletes = Array.from(new Set([
+      ...(deletedKeys || []),
+      ...recordsRef.current.map(row => String(row.key)).filter(key => key && !nextIds.has(key)),
+    ]));
+    if (upserts.length === 0 && deletes.length === 0) {
+      recordsRef.current = list;
+      setRecords(list);
+      return true;
+    }
+    const result = await syncGenericRecordChanges(storageKey, { upserts, deletes });
+    if (!result.ok) {
+      message.error(`报销保存失败：${result.reason || '服务器未确认'}`);
+      return false;
+    }
+    recordsRef.current = list;
+    setRecords(list);
+    return true;
+  }, [storageKey]);
+
+  const savePayments = useCallback(async (list: PaymentBatch[], deletedKeys?: string[]): Promise<boolean> => {
+    const previous = new Map(paymentsRef.current.map(row => [String(row.key), row]));
+    const nextIds = new Set(list.map(row => String(row.key)));
+    const upserts = list.filter(row => {
+      const old = previous.get(String(row.key));
+      return !old || JSON.stringify(old) !== JSON.stringify(row);
+    });
+    const deletes = Array.from(new Set([
+      ...(deletedKeys || []),
+      ...paymentsRef.current.map(row => String(row.key)).filter(key => key && !nextIds.has(key)),
+    ]));
+    if (upserts.length === 0 && deletes.length === 0) {
+      paymentsRef.current = list;
+      setPayments(list);
+      return true;
+    }
+    const result = await syncGenericRecordChanges(paymentKey, { upserts, deletes });
+    if (!result.ok) {
+      message.error(`支付批次保存失败：${result.reason || '服务器未确认'}`);
+      return false;
+    }
+    paymentsRef.current = list;
+    setPayments(list);
+    return true;
+  }, [paymentKey]);
+
+  /**
+   * 新图片先上传图片空间，记录内只存 URL；旧 base64 图片也会在提交时自动转换。
+   * 上传失败时拒绝提交，避免把数 MB 的图片再次写进报销记录和本地缓存。
+   */
+  const persistImagesToCloud = useCallback(async (
+    images: string[],
+    recordKey: string,
+    recordName: string,
+    field: string,
+  ): Promise<string[]> => {
+    const out: string[] = [];
+    for (let index = 0; index < images.length; index += 1) {
+      const image = String(images[index] || '');
+      if (!image) continue;
+      if (!/^data:image\//i.test(image)) {
+        out.push(image);
+        continue;
       }
-    } catch { /* ignore */ }
-    setRecords(next);
-    const json = JSON.stringify(next);
-    safeSetItem(`reimbursement_${getDataOwner()}`, json);
-    // 立即上传：800ms 防抖窗口内切页/关标签会让这次新增没到服务端，
-    // 随后 60 秒轮询把服务端旧版本拉回并覆盖本地（失败进入待上传队列自动补传）
-    flushDatasetUpload(`reimbursement_${getDataOwner()}`, json);
+      const prepared = await prepareImageDataUrl(image);
+      const asset = await uploadImage({
+        ...prepared,
+        name: `${recordName || recordKey}-${field}-${index + 1}`,
+        tags: ['报销'],
+        public: false,
+        ref: {
+          module: 'finance',
+          moduleLabel: '财务管理-报销',
+          childKey: 'reimbursement',
+          childLabel: '报销管理',
+          recordKey,
+          recordName,
+          field: `${field}[${index + 1}]`,
+        },
+      });
+      out.push(asset.url);
+    }
+    return out;
   }, []);
 
-  const savePayments = useCallback((list: PaymentBatch[]) => {
-    let next = list;
+  /**
+   * 把历史报销单里的 base64 图片逐批搬到图片空间，记录只保留 URL。
+   * 每次最多处理 6 条，失败的本会话不重复轰炸；下次刷新继续迁移。
+   */
+  const migrateLegacyImages = useCallback(async () => {
+    if (legacyImageMigrationRef.current || paymentBusyRef.current) return;
+    const candidates = recordsRef.current
+      .filter(record => {
+        if (!record?.key || legacyImageAttemptedRef.current.has(record.key)) return false;
+        return [...(record.receipts || []), ...(record.payScreenshots || [])]
+          .some(image => /^data:image\//i.test(String(image || '')));
+      })
+      .slice(0, 6);
+    if (candidates.length === 0) return;
+
+    legacyImageMigrationRef.current = true;
+    candidates.forEach(record => legacyImageAttemptedRef.current.add(record.key));
+    const patches: ReimbursementRecord[] = [];
     try {
-      const disk = JSON.parse(localStorage.getItem(`reimbursement_payments_${getDataOwner()}`) || '[]');
-      if (Array.isArray(disk)) {
-        const keep = new Set(list.map(p => p.key));
-        const onlyDisk = disk.filter((p: any) => p && p.key && !keep.has(p.key));
-        if (onlyDisk.length > 0) next = [...list, ...onlyDisk];
+      for (const record of candidates) {
+        try {
+          const [receipts, payScreenshots] = await Promise.all([
+            persistImagesToCloud(record.receipts || [], record.key, record.title, 'receipts'),
+            persistImagesToCloud(record.payScreenshots || [], record.key, record.title, 'payScreenshots'),
+          ]);
+          patches.push({ ...record, receipts, payScreenshots, updatedAt: new Date().toISOString() });
+        } catch { /* 单条失败下次刷新重试 */ }
       }
-    } catch { /* ignore */ }
-    setPayments(next);
-    const json = JSON.stringify(next);
-    safeSetItem(`reimbursement_payments_${getDataOwner()}`, json);
-    flushDatasetUpload(`reimbursement_payments_${getDataOwner()}`, json);
-  }, []);
+      if (patches.length === 0) return;
+      const saved = await syncGenericRecordChanges(storageKey, { upserts: patches });
+      if (!saved.ok) {
+        patches.forEach(record => legacyImageAttemptedRef.current.delete(record.key));
+        return;
+      }
+      const patchMap = new Map(patches.map(record => [record.key, record]));
+      const next = recordsRef.current.map(record => patchMap.get(record.key) || record);
+      recordsRef.current = next;
+      setRecords(next);
+      message.info(`已把 ${patches.length} 笔报销的历史图片迁移到图片空间`);
+    } finally {
+      legacyImageMigrationRef.current = false;
+    }
+  }, [persistImagesToCloud, storageKey]);
+
+  useEffect(() => {
+    if (recordsLoading || !hydrationDoneRef.current) return;
+    const timer = setTimeout(() => { void migrateLegacyImages(); }, 1200);
+    return () => clearTimeout(timer);
+  }, [records, recordsLoading, migrateLegacyImages]);
 
   const loadBankAccounts = useCallback(() => {
     try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]')); } catch { setBankAccounts([]); }
@@ -834,17 +994,30 @@ const ReimbursementPage: React.FC = () => {
     setApplyVisible(true);
   };
 
-  const handleApplySave = () => {
+  const handleApplySave = async () => {
     if (!formTitle.trim()) { message.warning('请输入报销标题'); return; }
     if (!formCategory) { message.warning('请选择费用分类'); return; }
     if (!formAmount || formAmount <= 0) { message.warning('请输入大于0的报销金额'); return; }
     const now = new Date().toISOString();
+    const recordKey = editRecord?.key || `reim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let receiptUrls: string[] = [];
+    try {
+      receiptUrls = await persistImagesToCloud(
+        formReceipts,
+        recordKey,
+        formTitle.trim(),
+        'receipts',
+      );
+    } catch {
+      message.error('发票/收据上传失败，本次申请未保存，请检查网络后重试');
+      return;
+    }
     // 收款账户快照：写入当时选中的账户信息，供其他浏览器/账户库缺失时展示
     const recv = receivingAccounts.find((x: any) => x.key === formReceivingAccount)
       || allRecvAccounts.find((x: any) => x.key === formReceivingAccount);
     const keepSnapshot = !!editRecord && editRecord.receivingAccount === formReceivingAccount;
     const rec: ReimbursementRecord = {
-      key: editRecord?.key || `reim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      key: recordKey,
       reimbursementNo: editRecord?.reimbursementNo || generateReimbursementNo(records),
       title: formTitle.trim(),
       category: formCategory,
@@ -855,7 +1028,7 @@ const ReimbursementPage: React.FC = () => {
       department: getCurrentGroup(),
       applyDate: dayjs().format('YYYY-MM-DD'),
       status: 'pending_review',
-      receipts: [...formReceipts],
+      receipts: receiptUrls,
       receivingAccount: formReceivingAccount || undefined,
       receivingAccountName: recv?.name || (keepSnapshot ? editRecord?.receivingAccountName : undefined),
       receivingAccountNo: recv?.account || (keepSnapshot ? editRecord?.receivingAccountNo : undefined),
@@ -864,20 +1037,23 @@ const ReimbursementPage: React.FC = () => {
       createdAt: editRecord?.createdAt || now,
       updatedAt: now,
     };
-    saveRecords(editRecord ? records.map(r => r.key === rec.key ? rec : r) : [rec, ...records]);
+    const saved = await saveRecords(editRecord ? records.map(r => r.key === rec.key ? rec : r) : [rec, ...records]);
+    if (!saved) return;
     setApplyVisible(false);
     message.success(editRecord ? (editRecord.status === 'rejected' ? '已重新提交申请，等待审核' : '已保存修改') : '报销申请已提交');
   };
 
-  const handleCancelApply = (r: ReimbursementRecord) => {
-    saveRecords(records.map(x => x.key === r.key ? { ...x, status: 'cancelled', updatedAt: new Date().toISOString() } : x));
+  const handleCancelApply = async (r: ReimbursementRecord) => {
+    const saved = await saveRecords(records.map(x => x.key === r.key ? { ...x, status: 'cancelled', updatedAt: new Date().toISOString() } : x));
+    if (!saved) return;
     message.success('已取消申请');
   };
 
-  const handleDeleteApply = (r: ReimbursementRecord) => {
+  const handleDeleteApply = async (r: ReimbursementRecord) => {
     // 报销键已纳入服务端「永不缩水」：必须显式申报被删行，否则服务端会并集保留、删完又回来
     declareShrink(`reimbursement_${getDataOwner()}`, [String(r.key)]);
-    saveRecords(records.filter(x => x.key !== r.key), [String(r.key)]);
+    const saved = await saveRecords(records.filter(x => x.key !== r.key), [String(r.key)]);
+    if (!saved) return;
     message.success('已删除申请');
   };
 
@@ -892,12 +1068,12 @@ const ReimbursementPage: React.FC = () => {
     setReviewVisible(true);
   };
 
-  const handleReviewConfirm = () => {
+  const handleReviewConfirm = async () => {
     if (!reviewRecord) return;
     if (reviewAction === 'approve' && !isAccountingMode(getDataOwner()) && !reviewMainCategory) { message.warning('请选择主分类'); return; }
     const now = new Date().toISOString();
     const newStatus = reviewAction === 'approve' ? 'approved' : 'rejected';
-    saveRecords(records.map(r => r.key === reviewRecord.key ? {
+    const saved = await saveRecords(records.map(r => r.key === reviewRecord.key ? {
       ...r,
       status: newStatus,
       financeReviewer: getDisplayName(),
@@ -908,12 +1084,20 @@ const ReimbursementPage: React.FC = () => {
       creditSubject: reviewAction === 'approve' ? (reviewCredit || '银行存款') : (reviewRecord as any).creditSubject,
       updatedAt: now,
     } : r));
+    if (!saved) return;
     // 审核通过后自动生成记账凭证
+    let voucherSaved = true;
     if (reviewAction === 'approve') {
-      writeApprovalVoucher(reviewRecord, reviewMainCategory);
+      voucherSaved = await writeApprovalVoucher(reviewRecord, reviewMainCategory);
     }
     setReviewVisible(false);
-    message.success(reviewAction === 'approve' ? '已通过该报销申请，已自动生成记账凭证' : '已拒绝该报销申请');
+    if (reviewAction === 'approve') {
+      message.success(voucherSaved
+        ? '已通过该报销申请，已自动生成记账凭证'
+        : '已通过该报销申请，但记账凭证暂未确认，请稍后刷新或重试');
+    } else {
+      message.success('已拒绝该报销申请');
+    }
   };
 
   // ==================== 支付操作（单笔） ====================
@@ -926,55 +1110,88 @@ const ReimbursementPage: React.FC = () => {
 
   const handlePayConfirm = async () => {
     if (!payRecord) return;
+    if (paymentBusyRef.current) return;
     if (!payBankKey) { message.warning('请选择支付银行账户'); return; }
     if (payScreenshots.length === 0) { message.warning('请上传支付截图凭证'); return; }
     const bank = bankAccounts.find((b: any) => b.key === payBankKey);
     if (!bank) { message.error('未找到所选银行账户'); return; }
     const now = new Date().toISOString();
     const payDate = dayjs().format('YYYY-MM-DD');
-    const bankOk = await writeBankTransaction(
-      bank,
-      payRecord.amount,
-      payDate,
-      `报销支付-${payRecord.title}`,
-      getDisplayName(),
-      `reimbursement-payment:${payRecord.key}`,
-    );
-    if (!bankOk) {
-      message.error('银行明细写入未确认，本次支付未完成');
-      return;
+    const sourceKey = reimbursementPaymentSourceKey(payRecord.key);
+    paymentBusyRef.current = true;
+    try {
+      let cloudScreenshots: string[] = [];
+      try {
+        cloudScreenshots = await persistImagesToCloud(
+          payScreenshots,
+          payRecord.key,
+          payRecord.title,
+          'payScreenshots',
+        );
+      } catch {
+        message.error('支付截图上传失败，银行流水尚未写入，请重试');
+        return;
+      }
+
+      const bankOk = await writeBankTransaction(
+        bank,
+        payRecord.amount,
+        payDate,
+        `报销支付-${payRecord.title}`,
+        getDisplayName(),
+        sourceKey,
+      );
+      if (!bankOk) {
+        message.error('银行明细写入未确认，本次支付未完成');
+        return;
+      }
+
+      // 关键顺序：银行流水成功后，必须等服务端确认报销单已变成 paid；
+      // 若状态未落库，立刻作废刚写入的同来源银行流水，避免“银行已付、报销仍待支付”。
+      const paidList = records.map(r => r.key === payRecord.key ? {
+        ...r,
+        status: 'paid',
+        payDate,
+        payBankAccount: bank.name || bank.shortName || '',
+        payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
+        payBankKey: String(bank.key || ''),
+        payScreenshots: cloudScreenshots,
+        payOperator: getDisplayName(),
+        payRemark: payRemark.trim(),
+        updatedAt: now,
+      } : r);
+      const statusSaved = await saveRecords(paidList);
+      if (!statusSaved) {
+        const reversed = await voidBankTransactions(getDataOwner(), { sourceKey });
+        message.error(reversed.ok
+          ? '报销状态保存失败，刚写入的银行流水已自动作废，请刷新后重试'
+          : '报销状态保存失败，且银行流水未能自动作废，请立即联系管理员核对');
+        return;
+      }
+
+      const bookkeepingOk = await updateDailyBookkeeping(payRecord, bank, payDate);
+      if (isAccountingMode(getDataOwner())) {
+        writeAutoEntries(getDataOwner(), {
+          sourceKey: `reim-pay-${payRecord.key}`,
+          debitSubject: (payRecord as any).debitSubject || (payRecord as any).mainCategory || '管理费用',
+          creditSubject: (payRecord as any).creditSubject || '银行存款',
+          amount: payRecord.amount,
+          summary: `报销-${payRecord.title}${payRemark.trim() ? `（${payRemark.trim()}）` : ''}（支付）`,
+          date: payDate,
+          bookkeeper: getDisplayName(),
+          auditor: payRecord.financeReviewer || getDisplayName(),
+          cashier: getDisplayName(),
+        });
+      }
+      setPayVisible(false);
+      if (bookkeepingOk) {
+        message.success('支付完成，报销状态、银行流水和记账已同步');
+      } else {
+        message.warning('支付和银行流水已完成，但日常记账暂未确认，请刷新后检查凭证');
+      }
+    } finally {
+      paymentBusyRef.current = false;
     }
-    // 更新报销记录
-    saveRecords(records.map(r => r.key === payRecord.key ? {
-      ...r,
-      status: 'paid',
-      payDate,
-      payBankAccount: bank.name || bank.shortName || '',
-      payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
-      payBankKey: String(bank.key || ''),
-      payScreenshots: [...payScreenshots],
-      payOperator: getDisplayName(),
-      payRemark: payRemark.trim(),
-      updatedAt: now,
-    } : r));
-    // 更新记账凭证
-    updateDailyBookkeeping(payRecord, bank, payDate);
-    // 会计账薄版本：支付后自动生成借贷两条会计分录（摘要含付款说明）
-    if (isAccountingMode(getDataOwner())) {
-      writeAutoEntries(getDataOwner(), {
-        sourceKey: `reim-pay-${payRecord.key}`,
-        debitSubject: (payRecord as any).debitSubject || (payRecord as any).mainCategory || '管理费用',
-        creditSubject: (payRecord as any).creditSubject || '银行存款',
-        amount: payRecord.amount,
-        summary: `报销-${payRecord.title}${payRemark.trim() ? `（${payRemark.trim()}）` : ''}（支付）`,
-        date: payDate,
-        bookkeeper: getDisplayName(),
-        auditor: payRecord.financeReviewer || getDisplayName(),
-        cashier: getDisplayName(),
-      });
-    }
-    setPayVisible(false);
-    message.success('支付完成，已同步记账和银行账户');
   };
 
   // ==================== 合并支付 ====================
@@ -1011,6 +1228,7 @@ const ReimbursementPage: React.FC = () => {
 
   const handleBatchPayConfirm = async () => {
     const selectedRecs = batchRecords.filter(r => batchSelectedKeys.includes(r.key));
+    if (paymentBusyRef.current) return;
     if (selectedRecs.length === 0) { message.warning('请至少选择一笔报销'); return; }
     if (!batchBankKey) { message.warning('请选择支付银行账户'); return; }
     if (batchScreenshots.length === 0) { message.warning('请上传支付截图凭证'); return; }
@@ -1020,71 +1238,102 @@ const ReimbursementPage: React.FC = () => {
     const payDate = dayjs().format('YYYY-MM-DD');
     const totalAmount = selectedRecs.reduce((s, r) => s + r.amount, 0);
     const batchKey = `batch-${Date.now()}`;
-    // 创建支付批次
-    const batch: PaymentBatch = {
-      key: batchKey,
-      applicant: batchApplicant,
-      applicantName: selectedRecs[0].applicantName,
-      totalAmount,
-      recordKeys: selectedRecs.map(r => r.key),
-      bankAccount: bank.name || bank.shortName || '',
-      bankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
-      screenshots: [...batchScreenshots],
-      payDate,
-      operator: getDisplayName(),
-      remark: batchRemark.trim(),
-    };
-    // 写入银行账户明细（合并为一笔）
-    const bankOk = await writeBankTransaction(
-      bank,
-      totalAmount,
-      payDate,
-      `报销合并支付-${selectedRecs.length}笔-${selectedRecs[0].applicantName}`,
-      getDisplayName(),
-      `reimbursement-batch:${batchKey}`,
-    );
-    if (!bankOk) {
-      message.error('银行明细写入未确认，本次合并支付未完成');
-      return;
-    }
-    savePayments([batch, ...payments]);
-    // 更新所有选中报销记录
-    saveRecords(records.map(r => {
-      if (!batchSelectedKeys.includes(r.key)) return r;
-      return {
-        ...r,
-        status: 'paid' as string,
+    const sourceKey = `reimbursement-batch:${batchKey}`;
+    paymentBusyRef.current = true;
+    try {
+      let cloudScreenshots: string[] = [];
+      try {
+        cloudScreenshots = await persistImagesToCloud(
+          batchScreenshots,
+          batchKey,
+          selectedRecs[0].applicantName,
+          'payScreenshots',
+        );
+      } catch {
+        message.error('支付截图上传失败，银行流水尚未写入，请重试');
+        return;
+      }
+      const batch: PaymentBatch = {
+        key: batchKey,
+        applicant: batchApplicant,
+        applicantName: selectedRecs[0].applicantName,
+        totalAmount,
+        recordKeys: selectedRecs.map(r => r.key),
+        bankAccount: bank.name || bank.shortName || '',
+        bankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
+        screenshots: cloudScreenshots,
         payDate,
-        payBankAccount: bank.name || bank.shortName || '',
-        payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
-        payBankKey: String(bank.key || ''),
-        payScreenshots: [...batchScreenshots],
-        payBatchKey: batchKey,
-        payOperator: batch.operator,
-        payRemark: batchRemark.trim() || `合并支付 ${selectedRecs.length} 笔`,
-        updatedAt: now,
+        operator: getDisplayName(),
+        remark: batchRemark.trim(),
       };
-    }));
-    // 为每笔报销更新记账凭证
-    selectedRecs.forEach(r => updateDailyBookkeeping(r, bank, payDate));
-    // 会计账薄版本：合并支付后为每笔报销分别自动生成借贷两条会计分录
-    if (isAccountingMode(getDataOwner())) {
-      selectedRecs.forEach(r => {
-        writeAutoEntries(getDataOwner(), {
-          sourceKey: `reim-pay-${r.key}`,
-          debitSubject: (r as any).debitSubject || (r as any).mainCategory || '管理费用',
-          creditSubject: (r as any).creditSubject || '银行存款',
-          amount: r.amount,
-          summary: `报销-${r.title}${batchRemark.trim() ? `（${batchRemark.trim()}）` : ''}（合并支付）`,
-          date: payDate,
-          bookkeeper: getDisplayName(),
-          auditor: r.financeReviewer || getDisplayName(),
-          cashier: getDisplayName(),
-        });
+      const bankOk = await writeBankTransaction(
+        bank,
+        totalAmount,
+        payDate,
+        `报销合并支付-${selectedRecs.length}笔-${selectedRecs[0].applicantName}`,
+        getDisplayName(),
+        sourceKey,
+      );
+      if (!bankOk) {
+        message.error('银行明细写入未确认，本次合并支付未完成');
+        return;
+      }
+      const paidList = records.map(r => {
+        if (!batchSelectedKeys.includes(r.key)) return r;
+        return {
+          ...r,
+          status: 'paid' as string,
+          payDate,
+          payBankAccount: bank.name || bank.shortName || '',
+          payBankName: `${bank.bankName || ''}${bank.branchName ? `(${bank.branchName})` : ''}`,
+          payBankKey: String(bank.key || ''),
+          payScreenshots: cloudScreenshots,
+          payBatchKey: batchKey,
+          payOperator: batch.operator,
+          payRemark: batchRemark.trim() || `合并支付 ${selectedRecs.length} 笔`,
+          updatedAt: now,
+        };
       });
+      const statusSaved = await saveRecords(paidList);
+      if (!statusSaved) {
+        const reversed = await voidBankTransactions(getDataOwner(), { sourceKey });
+        message.error(reversed.ok
+          ? '报销状态保存失败，合并支付银行流水已自动作废，请刷新后重试'
+          : '报销状态保存失败，且合并支付银行流水未能自动作废，请立即联系管理员核对');
+        return;
+      }
+      const batchSaved = await savePayments([batch, ...payments]);
+      if (!batchSaved) {
+        message.warning('报销和银行流水已完成，但支付批次记录保存失败；不影响已支付状态');
+      }
+      const bookkeepingResults = await Promise.all(
+        selectedRecs.map(r => updateDailyBookkeeping(r, bank, payDate)),
+      );
+      if (isAccountingMode(getDataOwner())) {
+        selectedRecs.forEach(r => {
+          writeAutoEntries(getDataOwner(), {
+            sourceKey: `reim-pay-${r.key}`,
+            debitSubject: (r as any).debitSubject || (r as any).mainCategory || '管理费用',
+            creditSubject: (r as any).creditSubject || '银行存款',
+            amount: r.amount,
+            summary: `报销-${r.title}${batchRemark.trim() ? `（${batchRemark.trim()}）` : ''}（合并支付）`,
+            date: payDate,
+            bookkeeper: getDisplayName(),
+            auditor: r.financeReviewer || getDisplayName(),
+            cashier: getDisplayName(),
+          });
+        });
+      }
+      setBatchPayVisible(false);
+      const bookkeepingFailed = bookkeepingResults.filter(ok => !ok).length;
+      if (bookkeepingFailed > 0) {
+        message.warning(`合并支付已完成，但 ${bookkeepingFailed} 笔日常记账暂未确认，请刷新后检查`);
+      } else {
+        message.success(`已合并支付 ${selectedRecs.length} 笔共 ¥${totalAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`);
+      }
+    } finally {
+      paymentBusyRef.current = false;
     }
-    setBatchPayVisible(false);
-    message.success(`已合并支付 ${selectedRecs.length} 笔共 ¥${totalAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`);
   };
 
   // ==================== 写入银行账户 ====================
@@ -1110,14 +1359,14 @@ const ReimbursementPage: React.FC = () => {
   // ==================== 写入日常记账 ====================
 
   /** 审核通过时自动生成记账凭证（待支付状态，尚无银行账户信息） */
-  const writeApprovalVoucher = (rec: ReimbursementRecord, mainCategory?: string) => {
+  const writeApprovalVoucher = async (rec: ReimbursementRecord, mainCategory?: string): Promise<boolean> => {
     // 日常记账自动生成的报销单不再回写日常记账（避免重复）
-    if (rec.source === 'daily_book') return;
+    if (rec.source === 'daily_book') return true;
     try {
       const bkKey = `daily_bookkeeping_${getDataOwner()}`;
-      const bks: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
+      const bks = parseArray<any>(await readFreshDataset(bkKey));
       // 防止重复生成
-      if (bks.some((b: any) => b.key === `bk-reim-${rec.key}`)) return;
+      if (bks.some((b: any) => b.key === `bk-reim-${rec.key}`)) return true;
       const category = mainCategory ? `${mainCategory}-${rec.category}` : rec.category || '报销';
       // 生成凭证编号
       const d = dayjs().format('YYYY-MM-DD');
@@ -1143,18 +1392,19 @@ const ReimbursementPage: React.FC = () => {
         image: rec.receipts?.[0] || '',
         createdAt: new Date().toISOString(),
       };
-      bks.unshift(bkRec);
-      safeSetItem(bkKey, JSON.stringify(bks));
-    } catch { /* ignore */ }
+      return (await syncGenericRecordChanges(bkKey, { upserts: [bkRec] })).ok;
+    } catch {
+      return false;
+    }
   };
 
-  /** 支付时更新已有记账凭证的银行账户和截图信息，返回凭证编号供银行明细备注使用 */
-  const updateDailyBookkeeping = (rec: ReimbursementRecord, bank: any, payDate: string): string => {
+  /** 支付时只补写对应的一条日常记账凭证，避免整表读改写触发浏览器配额。 */
+  const updateDailyBookkeeping = async (rec: ReimbursementRecord, bank: any, payDate: string): Promise<boolean> => {
     // 垫付来源报销：支付时将付款银行回写到来源日常记账记录
     if (rec.source === 'daily_book') {
       try {
         const bkKey = `daily_bookkeeping_${getDataOwner()}`;
-        const bks: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
+        const bks = parseArray<any>(await readFreshDataset(bkKey));
         const idx = bks.findIndex((b: any) => b.key === rec.sourceBookKey);
         if (idx >= 0) {
           bks[idx] = {
@@ -1165,16 +1415,18 @@ const ReimbursementPage: React.FC = () => {
             cashier: getDisplayName(),
             bankTxnSourceKey: `reimbursement-payment:${rec.key}`,
           };
-          safeSetItem(bkKey, JSON.stringify(bks));
-          return bks[idx].voucherNo || '';
+          return (await syncGenericRecordChanges(bkKey, { upserts: [bks[idx]] })).ok;
         }
-      } catch { /* ignore */ }
-      return '';
+        return false;
+      } catch {
+        return false;
+      }
     }
     try {
       const bkKey = `daily_bookkeeping_${getDataOwner()}`;
-      const bks: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
+      const bks = parseArray<any>(await readFreshDataset(bkKey));
       const idx = bks.findIndex((b: any) => b.key === `bk-reim-${rec.key}`);
+      let patched: any;
       if (idx >= 0) {
         // 更新已有凭证（如缺少凭证编号则补生成）
         if (!bks[idx].voucherNo) {
@@ -1182,7 +1434,7 @@ const ReimbursementPage: React.FC = () => {
           const todayCount = bks.filter((b: any) => (b.voucherNo || '').startsWith(prefix)).length;
           bks[idx].voucherNo = `${prefix}-${String(todayCount + 1).padStart(3, '0')}`;
         }
-        bks[idx] = {
+        patched = {
           ...bks[idx],
           bookDate: payDate,
           category: rec.mainCategory ? `${rec.mainCategory}-${rec.category}` : bks[idx].category,
@@ -1199,7 +1451,7 @@ const ReimbursementPage: React.FC = () => {
         // 兆底：如果审核时未生成凭证，则新建
         const prefix = `PZ-${payDate.replace(/-/g, '')}`;
         const todayCount = bks.filter((b: any) => (b.voucherNo || '').startsWith(prefix)).length;
-        bks.unshift({
+        patched = {
           key: `bk-reim-${rec.key}`,
           voucherNo: `${prefix}-${String(todayCount + 1).padStart(3, '0')}`,
           bookDate: payDate,
@@ -1219,12 +1471,14 @@ const ReimbursementPage: React.FC = () => {
           bankTxnSourceKey: `reimbursement-payment:${rec.key}`,
           image: rec.payScreenshots?.[0] || '',
           createdAt: new Date().toISOString(),
-        });
+        };
       }
-      safeSetItem(bkKey, JSON.stringify(bks));
-      return (idx >= 0 ? bks[idx].voucherNo : bks[0].voucherNo) || '';
-    } catch { /* ignore */ }
-    return '';
+      return patched
+        ? (await syncGenericRecordChanges(bkKey, { upserts: [patched] })).ok
+        : false;
+    } catch {
+      return false;
+    }
   };
 
   // ==================== 列定义 ====================
@@ -1232,7 +1486,7 @@ const ReimbursementPage: React.FC = () => {
     imgs && imgs.length > 0 ? (
       <Space size={4} wrap>
         {imgs.map((img, idx) => (
-          <Image key={idx} src={img} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
+          <Image key={idx} src={absoluteImageUrl(img)} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
         ))}
       </Space>
     ) : <span style={{ color: '#ccc' }}>—</span>
@@ -1554,10 +1808,10 @@ const ReimbursementPage: React.FC = () => {
             const hideLoading = message.loading('正在同步最新数据…', 0);
             void (async () => {
               try {
-                await Promise.race([pullDatasetsForPath(window.location.pathname), new Promise<void>(resolve => setTimeout(resolve, 4000))]);
-              } catch { /* ignore */ }
-              load();
-              hideLoading();
+                await hydrateFromServer(false, true);
+              } finally {
+                hideLoading();
+              }
             })();
             setSearchApplied(searchInput);
             setDateRangeApplied(dateRange && dateRange[0] && dateRange[1] ? [dateRange[0].format('YYYY-MM-DD'), dateRange[1].format('YYYY-MM-DD')] : null);
@@ -1591,6 +1845,7 @@ const ReimbursementPage: React.FC = () => {
               label: <span><FileTextOutlined /> 我的申请</span>,
               children: (
                 <Table
+                  loading={recordsLoading}
                   bordered
                   size="small"
                   rowKey="key"
@@ -1614,6 +1869,7 @@ const ReimbursementPage: React.FC = () => {
                   </div>
                   {isTabManager('review') ? (
                     <Table
+                      loading={recordsLoading}
                       bordered
                       size="small"
                       rowKey="key"
@@ -1721,6 +1977,7 @@ const ReimbursementPage: React.FC = () => {
                     </Space>
                   </div>
                   <Table
+                    loading={recordsLoading}
                     bordered
                     size="small"
                     rowKey="key"
@@ -1995,7 +2252,7 @@ const ReimbursementPage: React.FC = () => {
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             {formReceipts.map((img, idx) => (
               <div key={idx} style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={img} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
+                <Image src={absoluteImageUrl(img)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
                 <Button size="small" danger type="text" icon={<DeleteOutlined />}
                   onClick={() => setFormReceipts(prev => prev.filter((_, i) => i !== idx))}
                   style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
@@ -2136,7 +2393,7 @@ const ReimbursementPage: React.FC = () => {
                 <Text type="secondary">发票/收据：</Text>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
                   {reviewRecord.receipts.map((img, idx) => (
-                    <Image key={idx} src={img} width={60} height={60} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                    <Image key={idx} src={absoluteImageUrl(img)} width={60} height={60} style={{ objectFit: 'cover', borderRadius: 4 }} />
                   ))}
                 </div>
               </div>
@@ -2217,7 +2474,7 @@ const ReimbursementPage: React.FC = () => {
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             {payScreenshots.map((img, idx) => (
               <div key={idx} style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={img} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
+                <Image src={absoluteImageUrl(img)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
                 <Button size="small" danger type="text" icon={<DeleteOutlined />}
                   onClick={() => setPayScreenshots(prev => prev.filter((_, i) => i !== idx))}
                   style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
@@ -2277,6 +2534,7 @@ const ReimbursementPage: React.FC = () => {
         <div style={{ marginBottom: 12 }}>
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85' }}>选择报销项（可取消勾选）</div>
           <Table
+            loading={recordsLoading}
             bordered
             size="small"
             rowKey="key"
@@ -2310,7 +2568,7 @@ const ReimbursementPage: React.FC = () => {
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             {batchScreenshots.map((img, idx) => (
               <div key={idx} style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={img} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
+                <Image src={absoluteImageUrl(img)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 6 }} />
                 <Button size="small" danger type="text" icon={<DeleteOutlined />}
                   onClick={() => setBatchScreenshots(prev => prev.filter((_, i) => i !== idx))}
                   style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
@@ -2375,8 +2633,8 @@ const ReimbursementPage: React.FC = () => {
                 <tr><th>费用说明</th><td colspan="3">${escapeHtml(r.description || '—')}</td></tr>
                 ${r.payRemark ? `<tr><th>支付备注</th><td colspan="3">${escapeHtml(r.payRemark)}</td></tr>` : ''}
               </table>
-              ${r.receipts?.length ? '<div style="margin-top:12px"><strong>发票/收据：</strong><br/>' + r.receipts.map((img: string) => `<img src="${safeImageUrl(img)}"/>`).join('') + '</div>' : ''}
-              ${r.payScreenshots?.length ? '<div style="margin-top:12px"><strong>支付截图：</strong><br/>' + r.payScreenshots.map((img: string) => `<img src="${safeImageUrl(img)}"/>`).join('') + '</div>' : ''}
+              ${r.receipts?.length ? '<div style="margin-top:12px"><strong>发票/收据：</strong><br/>' + r.receipts.map((img: string) => `<img src="${safeImageUrl(absoluteImageUrl(img))}"/>`).join('') + '</div>' : ''}
+              ${r.payScreenshots?.length ? '<div style="margin-top:12px"><strong>支付截图：</strong><br/>' + r.payScreenshots.map((img: string) => `<img src="${safeImageUrl(absoluteImageUrl(img))}"/>`).join('') + '</div>' : ''}
               <div class="footer">
                 <div><div class="stamp">制单人：${escapeHtml(getDisplayName())}</div></div>
                 <div><div class="stamp">审核人：${escapeHtml(r.financeReviewer || '—')}</div></div>

@@ -1825,6 +1825,54 @@ test('23b. 付款申请迁移真表后，旧审核状态不能复活已支付记
   );
 });
 
+test('23d. 报销支付完成后，旧浏览器不能用待支付状态覆盖已支付记录', async () => {
+  const owner = F;
+  const token = await login(owner);
+  const key = `reimbursement_${owner}`;
+  const recordKey = `reim-stale-${Date.now()}`;
+  const oldUpdatedAt = new Date(Date.now() - 60_000).toISOString();
+  const approvedRow = {
+    key: recordKey,
+    reimbursementNo: `BX-${Date.now()}`,
+    title: '旧浏览器报销状态测试',
+    amount: 122.5,
+    status: 'approved',
+    updatedAt: oldUpdatedAt,
+  };
+
+  await store.forceUpsertDataset(key, JSON.stringify([approvedRow]), owner, Date.now() - 1000);
+  const migrated = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=50`, token);
+  assert.equal(migrated.status, 200, JSON.stringify(migrated.json));
+  const rowVersion = Number(migrated.json.data.recordVersions?.[recordKey]) || 0;
+  assert.ok(rowVersion > 0, '报销迁移后必须返回行版本');
+
+  const paid = await POST('/api/records/sync', {
+    key,
+    operationId: `reimbursement-paid-${Date.now()}`,
+    upserts: [{
+      ...approvedRow,
+      status: 'paid',
+      payDate: '2026-12-13',
+      payOperator: '出纳',
+      updatedAt: new Date().toISOString(),
+    }],
+    rowVersions: { [recordKey]: rowVersion },
+    positions: { [recordKey]: 0 },
+  }, token);
+  assert.equal(paid.status, 200, JSON.stringify(paid.json));
+
+  const staleDirect = await POST('/api/records/sync', {
+    key,
+    operationId: `reimbursement-stale-direct-${Date.now()}`,
+    upserts: [approvedRow],
+    positions: { [recordKey]: 0 },
+  }, token);
+  assert.equal(staleDirect.status, 409, '旧页面不能把 paid 覆盖回 approved');
+
+  const staleLegacy = await putDataset(key, [approvedRow], token);
+  assert.equal(staleLegacy.status, 409, '旧整表接口也不能把已支付报销单回退');
+});
+
 test('23c. 生产单据与仓库统计迁移真表，加工订单跨租户写入要求合作关系', async () => {
   const productionKey = `pageData_production_production-order_${A}`;
   await store.forceUpsertDataset(
