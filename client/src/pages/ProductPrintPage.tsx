@@ -19,6 +19,7 @@ import { useNavigate } from 'react-router-dom';
 import { getDataOwner } from '../utils/brandAuth';
 import { safeColor, safeFontFamily, safeImageUrl } from '../utils/printSafe';
 import { saveDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
+import { productImgSync } from '../utils/productImage';
 import { basicDataPages } from '../config/pageConfig';
 import { getCurrentUserDisplayName } from '../utils/billLog';
 import request from '../utils/request';
@@ -390,9 +391,9 @@ const ProductPrintPage: React.FC = () => {
       '打印时间': printTime, '打印日期': printDate,
       '商品名称': p.name || p.shortName || '', '商品简称': p.shortName || p.name || '',
       '商品编码': p.productCode || '', '条形码': p.barcode || '', '出库单号': p.outboundNo || '', '联系电话': p.receiverPhone || p.phone || '', '颜色': p.color || '',
-      '规格': p.spec || '', '款式编码': p.styleCode || '', '品牌': p.brand || '', '商品图片': p.image || (p.key ? localStorage.getItem(`prodImg_${owner}_${p.key}`) || '' : ''),
+      '规格': p.spec || '', '款式编码': p.styleCode || '', '品牌': p.brand || '', '商品图片': p.key ? productImgSync(owner, p.key, p.image) : (p.image || ''),
       // 成品列表图片列标题为“图片”，与“商品图片”同义，两个键都须命中同一取图逻辑
-      '图片': p.image || (p.key ? localStorage.getItem(`prodImg_${owner}_${p.key}`) || '' : ''),
+      '图片': p.key ? productImgSync(owner, p.key, p.image) : (p.image || ''),
       '单位': p.unit || '', '基础售价': String(p.basePrice ?? ''), '库存': String(p.actualStock ?? 0),
     };
     if (map[field] !== undefined) return map[field];
@@ -1006,7 +1007,7 @@ const ProductPrintPage: React.FC = () => {
 
             {/* 商品详细信息：横向展示在上（带表格边框） */}
             <div style={{ border: '1px solid #e3e8ee', background: '#fafafa', padding: 12, marginBottom: 10, display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
-              {(selProduct?.image || (selProduct?.key ? localStorage.getItem(`prodImg_${owner}_${selProduct.key}`) || '' : '')) ? <Image src={selProduct?.image || (selProduct?.key ? localStorage.getItem(`prodImg_${owner}_${selProduct.key}`) || '' : '')} width={184} height={184} style={{ objectFit: 'cover', border: '1px solid #e3e8ee', background: '#fff' }} />
+              {(selProduct?.key ? productImgSync(owner, selProduct.key, selProduct.image) : (selProduct?.image || '')) ? <Image src={selProduct?.key ? productImgSync(owner, selProduct.key, selProduct.image) : (selProduct?.image || '')} width={184} height={184} style={{ objectFit: 'cover', border: '1px solid #e3e8ee', background: '#fff' }} />
                 : <div style={{ width: 184, height: 184, background: '#fff', border: '1px solid #e3e8ee', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bfbfbf', fontSize: 12 }}>暂无图片</div>}
               {(() => {
                 const infoFields = [

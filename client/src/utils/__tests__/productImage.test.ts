@@ -5,7 +5,7 @@
  * 把「根本显示不出图」的商品判成「有图」自动上架，卡片挂破图、列表图片列空白。
  * 现在读取侧统一要求：地址既是可显示形态，又没被探测判死，否则一律当无图。
  */
-import { absoluteImageUrl, isRenderableImageValue } from '../imageSpace';
+import { absoluteImageUrl, bindImageUrls, isRenderableImageValue } from '../imageSpace';
 import {
   productImgKeyOf, productImgSync, isImageUnloadable, markImageUnloadable,
   probeImageLoadable, probeImagesLoadable,
@@ -52,6 +52,13 @@ describe('productImgSync 记录地址不可用时的回落', () => {
     const owner = 'acct_sync_3';
     localStorage.setItem(productImgKeyOf(owner, 'p1'), THUMB);
     expect(productImgSync(owner, 'p1', 'https://cdn.other.com/a.jpg')).toBe('https://cdn.other.com/a.jpg');
+  });
+
+  it('图片地址绑定表优先于本机缩略图，避免只显示低清缓存', () => {
+    const owner = 'acct_sync_bound';
+    localStorage.setItem(productImgKeyOf(owner, 'p1'), THUMB);
+    bindImageUrls(owner, { p1: '/uploads/images/acct/p1.jpg' });
+    expect(productImgSync(owner, 'p1')).toBe(absoluteImageUrl('/uploads/images/acct/p1.jpg'));
   });
 
   it('地址已被探测判死时改用缩略图键，不再返回同一个死地址', () => {

@@ -124,6 +124,12 @@ export const productImgSync = (owner: string, productKey: string, recordImage?: 
     if (cloud && !isImageUnloadable(cloud)) return cloud;
   }
   if (!productKey) return '';
+  // 云端绑定表是小字符串，优先于本机缩略图；换电脑或本机缓存被清理后仍能显示。
+  try {
+    const bound = loadImageUrlMap(owner)[productKey];
+    const url = bound ? absoluteImageUrl(bound) : '';
+    if (url && !isImageUnloadable(url)) return url;
+  } catch { /* ignore */ }
   try { return localStorage.getItem(productImgKeyOf(owner, productKey)) || ''; } catch { return ''; }
 };
 
