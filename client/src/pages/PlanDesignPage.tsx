@@ -29,6 +29,7 @@ import MoldPickerModal from '../components/MoldPickerModal';
 import {
   attachImageToRecord, absoluteImageUrl, loadImageUrlMap, bindImageUrls, unbindImageUrl, registerImageRef,
 } from '../utils/imageSpace';
+import { recompressDataUrl } from '../utils/imageCompress';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -258,26 +259,129 @@ const uploadImageToCloud = async (
   }
 };
 
-// 保存图片到 IndexedDB + localStorage 双写（IndexedDB 容量大，localStorage 供市场页 imgOf 同步读取）
-const saveImageToKeys = async (keys: string[], dataUrl: string): Promise<{ saved: number; failed: number }> => {
+// localStorage 只保存很小的列表缩略图；完整图片只进 IndexedDB 和图片空间。
+const LOCAL_PRODUCT_THUMB_MAX_EDGE = 240;
+const LOCAL_PRODUCT_THUMB_QUALITY = 0.6;
+const LOCAL_PRODUCT_THUMB_MAX_CHARS = 32000;
+
+const makeLocalProductThumb = async (dataUrl: string): Promise<string> => {
+  if (!dataUrl.startsWith('data:image')) return '';
+  if (dataUrl.length <= LOCAL_PRODUCT_THUMB_MAX_CHARS) return dataUrl;
+  try {
+    const thumb = await recompressDataUrl(
+      dataUrl,
+      LOCAL_PRODUCT_THUMB_MAX_EDGE,
+      LOCAL_PRODUCT_THUMB_QUALITY,
+      LOCAL_PRODUCT_THUMB_MAX_CHARS,
+    );
+    return thumb && thumb.length < dataUrl.length ? thumb : '';
+  } catch {
+    return '';
+  }
+};
+
+const writeLocalProductThumbs = async (owner: string, keys: string[], dataUrl: string): Promise<number> => {
+  const thumb = await makeLocalProductThumb(dataUrl);
+  if (!thumb || keys.length === 0) return 0;
+  let written = 0;
+  for (const key of keys) {
+    const storageKey = `prodImg_${owner}_${key}`;
+    try {
+      localStorage.setItem(storageKey, thumb);
+      written++;
+    } catch {
+      // 空间已被历史大图占满时，先压缩一批历史副本再重试一次。
+      await compactLegacyProductImageCache(owner, 8);
+      try {
+        localStorage.setItem(storageKey, thumb);
+        written++;
+      } catch { /* 缩略图写不进不影响 IndexedDB/云端 */ }
+    }
+  }
+  return written;
+};
+
+/**
+ * 历史版本把完整 Base64 图片写进了 prodImg_ 缓存。
+ * 这里先把完整图补存到 IndexedDB，再原位替换成小缩略图；不会删除图片真源。
+ */
+const compactLegacyProductImageCache = async (owner: string, maxEntries = 200): Promise<number> => {
+  if (!owner) return 0;
+  const prefix = `prodImg_${owner}_`;
+  const candidates: Array<{ storageKey: string; recordKey: string; raw: string }> = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const storageKey = localStorage.key(i);
+      if (!storageKey || !storageKey.startsWith(prefix)) continue;
+      const raw = localStorage.getItem(storageKey) || '';
+      if (!raw.startsWith('data:image') || raw.length <= LOCAL_PRODUCT_THUMB_MAX_CHARS) continue;
+      candidates.push({ storageKey, recordKey: storageKey.slice(prefix.length), raw });
+    }
+  } catch {
+    return 0;
+  }
+  candidates.sort((a, b) => b.raw.length - a.raw.length);
+  let compacted = 0;
+  for (const item of candidates.slice(0, Math.max(0, maxEntries))) {
+    try {
+      const full = await imgDB.get(item.recordKey);
+      if (!full) {
+        const saved = await imgDB.set(item.recordKey, item.raw);
+        if (!saved) continue;
+      }
+      const thumb = await makeLocalProductThumb(item.raw);
+      if (!thumb || thumb.length >= item.raw.length) continue;
+      localStorage.setItem(item.storageKey, thumb);
+      compacted++;
+      const bound = loadImageUrlMap(owner);
+      if (!bound[item.recordKey]) {
+        void uploadImageToCloud([item.recordKey], item.raw, {
+          recordName: item.recordKey,
+          field: 'image',
+        });
+      }
+    } catch { /* 单张失败下次继续 */ }
+  }
+  return compacted;
+};
+
+// 保存图片到 IndexedDB + 图片空间，localStorage 只写小缩略图供既有列表同步读取。
+const saveImageToKeys = async (
+  keys: string[],
+  dataUrl: string,
+): Promise<{ saved: number; failed: number; cloudUrl: string }> => {
   if (!dataUrl || dataUrl.length < 50) {
-    return { saved: 0, failed: keys.length };
+    return { saved: 0, failed: keys.length, cloudUrl: '' };
   }
   const owner = getDataOwner();
+  // 弹窗打开时若已经是云端地址，保存动作只复用该地址，不把 URL 当图片二进制写进 IndexedDB。
+  if (!dataUrl.startsWith('data:image')) {
+    const entries: Record<string, string> = {};
+    keys.forEach(key => { entries[key] = dataUrl; });
+    bindImageUrls(owner, entries);
+    return { saved: keys.length, failed: 0, cloudUrl: dataUrl };
+  }
   let saved = 0;
   let failed = 0;
+  const savedKeys: string[] = [];
   for (const key of keys) {
     const ok = await imgDB.set(key, dataUrl);
     if (ok) {
-      try { localStorage.setItem(`prodImg_${owner}_${key}`, dataUrl); } catch { /* quota exceeded — IndexedDB 兆底 */ }
       saved++;
+      savedKeys.push(key);
     } else {
       failed++;
     }
   }
-  // 上传图片空间并绑定云端地址，其他电脑据此取图
-  if (saved > 0) await uploadImageToCloud(keys, dataUrl);
-  return { saved, failed };
+  let cloudUrl = '';
+  if (saved > 0) {
+    // 云端 URL 是跨电脑预览的首选；缩略图只负责兼容本机同步读取方。
+    [cloudUrl] = await Promise.all([
+      uploadImageToCloud(keys, dataUrl),
+      writeLocalProductThumbs(owner, savedKeys, dataUrl),
+    ]);
+  }
+  return { saved, failed, cloudUrl };
 };
 
 // 删除多个 key 的图片（同时解除云端地址绑定）
@@ -286,6 +390,7 @@ const removeImageFromKeys = async (keys: string[]): Promise<void> => {
   for (const key of keys) {
     await imgDB.remove(key);
     unbindImageUrl(owner, key);
+    try { localStorage.removeItem(`prodImg_${owner}_${key}`); } catch { /* ignore */ }
   }
 };
 
@@ -556,6 +661,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const [variantImgUploadFromGallery, setVariantImgUploadFromGallery] = useState(false); // 是否从画廊（颜色级别）打开
   const [variantImgUploadSuffix, setVariantImgUploadSuffix] = useState(''); // 六面图后缀：'', '_side', '_back', '_front2', '_top', '_bottom'
   const [prodImgCache, setProdImgCache] = useState<Record<string, string>>({}); // 图片缓存（从 IndexedDB 加载）
+  const legacyImgCompactRef = useRef(false);
   // 摄像头拍照目标: 'addColor' | 'variant'
   const [cameraTarget, setCameraTarget] = useState<'addColor' | 'variant'>('addColor');
   // 读取文件为 dataURL（Promise 包装，避免异步竞态）
@@ -568,7 +674,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     });
   }, []);
 
-  // 压缩图片到合理大小（避免超出 localStorage 限制）
+  // 压缩完整图片后写入 IndexedDB/图片空间；localStorage 仅另存小缩略图。
   const compressImage = useCallback((dataUrl: string, maxSize = 800, quality = 0.7): Promise<string> => {
     return new Promise((resolve) => {
       const img = new window.Image();
@@ -2013,14 +2119,16 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const BomImageCell = ({ k }: { k: string }) => {
     const [src, setSrc] = useState<string>(() => prodImgCache[k] || '');
     useEffect(() => {
-      if (src) return;
       let cancelled = false;
+      // 预览优先用云端 URL，避免把完整 Base64 常驻页面内存；断网时回落 IndexedDB。
+      const url = loadImageUrlMap(getDataOwner())[k];
+      if (url) {
+        setSrc(absoluteImageUrl(url));
+        return () => { cancelled = true; };
+      }
+      if (src) return () => { cancelled = true; };
       imgDB.get(k).then(v => {
-        if (cancelled) return;
-        if (v) { setSrc(v); return; }
-        // 本机无图（换电脑）时用图片空间绑定表里的云端地址
-        const url = loadImageUrlMap(getDataOwner())[k];
-        if (url) setSrc(absoluteImageUrl(url));
+        if (!cancelled && v) setSrc(v);
       });
       return () => { cancelled = true; };
     }, [k]);
@@ -2221,8 +2329,8 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       // 换电脑后本机图片库为空，靠绑定表里的云端地址还原图片
       const urlMap = loadImageUrlMap(getDataOwner());
       const put = (k: string, local: string) => {
-        if (local) cache[k] = local;
-        else if (urlMap[k]) cache[k] = absoluteImageUrl(urlMap[k]);
+        if (urlMap[k]) cache[k] = absoluteImageUrl(urlMap[k]);
+        else if (local) cache[k] = local;
       };
       for (const v of variants) {
         // 正面图
@@ -2243,6 +2351,16 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     load();
     return () => { cancelled = true; };
   }, [selectedProduct, variantImgUploadRefresh]);
+
+  // 首次进入本品研发页时，把历史完整 Base64 缓存原地替换成小缩略图，释放 localStorage。
+  useEffect(() => {
+    if (legacyImgCompactRef.current) return;
+    legacyImgCompactRef.current = true;
+    const timer = setTimeout(() => {
+      void compactLegacyProductImageCache(getDataOwner());
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, []);
 
   // 成本统计
   // 获取半成品的有效成本价（优先从子BOM动态计算，确保编辑子BOM后价格实时更新）
@@ -2711,10 +2829,11 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                                 const targetColor = target.color || '';
                                 const sameColor = (selectedProduct.variants || []).filter((vv: any) => (vv.color || '') === targetColor);
                                 const keys = sameColor.map((vv: any) => vv.key);
-                                const { saved, failed } = await saveImageToKeys(keys, dataUrl);
+                                const { saved, failed, cloudUrl } = await saveImageToKeys(keys, dataUrl);
+                                const previewSrc = cloudUrl ? absoluteImageUrl(cloudUrl) : dataUrl;
                                 setProdImgCache(prev => {
                                   const next = { ...prev };
-                                  keys.forEach((k: string) => { if (saved > 0) next[k] = dataUrl; });
+                                  keys.forEach((k: string) => { if (saved > 0) next[k] = previewSrc; });
                                   return next;
                                 });
                                 setVariantImgUploadRefresh(prev => prev + 1);
@@ -4100,11 +4219,12 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
               const color = currentVariant?.color || '';
               const sameColor = (selectedProduct.variants || []).filter((v: any) => (v.color || '') === color);
               const keys = sameColor.map((v: any) => v.key);
-              const { saved, failed } = await saveImageToKeys(keys, variantImgUploadCurrent);
+              const { saved, failed, cloudUrl } = await saveImageToKeys(keys, variantImgUploadCurrent);
               if (saved === 0) { message.error('图片保存失败'); return; }
+              const previewSrc = cloudUrl ? absoluteImageUrl(cloudUrl) : variantImgUploadCurrent;
               setProdImgCache(prev => {
                 const next = { ...prev };
-                keys.forEach((k: string) => { next[k] = variantImgUploadCurrent; });
+                keys.forEach((k: string) => { next[k] = previewSrc; });
                 return next;
               });
               if (failed > 0) {
@@ -4115,14 +4235,12 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
             } else {
               // 单个规格模式（含六面图后缀）
               const actualKey = variantImgUploadKey + variantImgUploadSuffix;
-              const ok = await imgDB.set(actualKey, variantImgUploadCurrent);
-              if (!ok) { message.error('图片保存失败'); return; }
-              try { localStorage.setItem(`prodImg_${getDataOwner()}_${actualKey}`, variantImgUploadCurrent); } catch { /* quota exceeded — IndexedDB 兆底 */ }
-              setProdImgCache(prev => ({ ...prev, [actualKey]: variantImgUploadCurrent }));
-              // 上传图片空间并按图片键绑定云端地址，换电脑后仍能显示
-              await uploadImageToCloud([actualKey], variantImgUploadCurrent, {
-                recordName: variantImgUploadKey, field: `image${variantImgUploadSuffix}`,
-              });
+              const { saved, cloudUrl } = await saveImageToKeys([actualKey], variantImgUploadCurrent);
+              if (saved === 0) { message.error('图片保存失败'); return; }
+              setProdImgCache(prev => ({
+                ...prev,
+                [actualKey]: cloudUrl ? absoluteImageUrl(cloudUrl) : variantImgUploadCurrent,
+              }));
               message.success('图片已保存');
             }
           } else {
@@ -4139,8 +4257,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
               message.info(`已清除 ${color} 所有规格的图片`);
             } else {
               const actualKey = variantImgUploadKey + variantImgUploadSuffix;
-              await imgDB.remove(actualKey);
-              unbindImageUrl(getDataOwner(), actualKey);
+              await removeImageFromKeys([actualKey]);
               setProdImgCache(prev => {
                 const next = { ...prev };
                 delete next[actualKey];
