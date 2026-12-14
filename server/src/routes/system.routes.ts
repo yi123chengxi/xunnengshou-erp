@@ -16,7 +16,8 @@ import path from 'path';
 import pool from '../database/init';
 import { STORE_DRIVER } from '../database/store';
 
-import { verifyJWT } from './auth.routes';
+import { verifyJWT, requireDev } from './auth.routes';
+import { runSupplierCodeMigration } from '../services/supplierCodeMigration';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
 router.use(verifyJWT);
@@ -122,6 +123,24 @@ router.get('/infra-stats', async (_req: Request, res: Response) => {
     }
   } catch { db = null; }
   res.json({ code: 0, data: { app, db, generatedAt: new Date().toISOString() } });
+});
+
+/**
+ * 历史采购数据补写供应商编码（一次性、可重复运行、幂等）。
+ * 系统级跨全部采购商 owner，仅限开发者后台（role==='dev'）触发：
+ *   body { dryRun: boolean, owner?: string } —— dryRun 缺省为 true（只出报告不写库），
+ *   显式传 dryRun:false 才正式补写；先 dry-run 看报告、再执行、再 dry-run 复核。
+ */
+router.post('/migrate-supplier-codes', requireDev, async (req: Request, res: Response) => {
+  try {
+    const dryRun = req.body?.dryRun !== false && req.body?.dryRun !== 'false' && req.body?.dryRun !== 0;
+    const owner = String(req.body?.owner || '').trim();
+    const report = await runSupplierCodeMigration({ dryRun, owner: owner || undefined });
+    res.json({ code: 0, data: report });
+  } catch (error: any) {
+    console.error('[system] migrate-supplier-codes error:', error?.message || error);
+    res.status(500).json({ code: 1, message: '供应商编码迁移执行失败' });
+  }
 });
 
 export default router;
