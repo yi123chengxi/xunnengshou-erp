@@ -16,7 +16,7 @@ import path from 'path';
 import pool from '../database/init';
 import { STORE_DRIVER } from '../database/store';
 
-import { verifyJWT, requireDev } from './auth.routes';
+import { verifyJWT } from './auth.routes';
 import { runSupplierCodeMigration } from '../services/supplierCodeMigration';
 const router = Router();
 // 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
@@ -127,15 +127,28 @@ router.get('/infra-stats', async (_req: Request, res: Response) => {
 
 /**
  * 历史采购数据补写供应商编码（一次性、可重复运行、幂等）。
- * 系统级跨全部采购商 owner，仅限开发者后台（role==='dev'）触发：
  *   body { dryRun: boolean, owner?: string } —— dryRun 缺省为 true（只出报告不写库），
  *   显式传 dryRun:false 才正式补写；先 dry-run 看报告、再执行、再 dry-run 复核。
+ * 权限：开发者后台（role==='dev'）可跨租户（owner 可选）；租户主账号仅限本租户
+ * （owner 强制为本人归属、忽略 body.owner），子账号一律 403。
  */
-router.post('/migrate-supplier-codes', requireDev, async (req: Request, res: Response) => {
+router.post('/migrate-supplier-codes', async (req: Request, res: Response) => {
+  const user = (req as any).user as { username?: string; owner?: string; role?: string } | undefined;
+  const isDev = user?.role === 'dev';
+  const selfOwner = String(user?.owner || user?.username || '').trim();
+  if (!isDev) {
+    // 非 dev 仅主账号可触发，且只能补写本租户数据（子账号 owner!==username 拦截）
+    if (!selfOwner || (user?.owner && user.username !== user.owner)) {
+      res.status(403).json({ code: 403, message: '仅主账号或开发者后台可执行供应商编码补写' });
+      return;
+    }
+  }
+  const requested = String(req.body?.owner || '').trim();
+  const owner = isDev ? (requested || undefined) : selfOwner;
   try {
     const dryRun = req.body?.dryRun !== false && req.body?.dryRun !== 'false' && req.body?.dryRun !== 0;
-    const owner = String(req.body?.owner || '').trim();
-    const report = await runSupplierCodeMigration({ dryRun, owner: owner || undefined });
+    const report = await runSupplierCodeMigration({ dryRun, owner });
+    console.log(`[system] migrate-supplier-codes by ${user?.username} dev=${isDev} owner=${owner || '*'} dryRun=${dryRun}`);
     res.json({ code: 0, data: report });
   } catch (error: any) {
     console.error('[system] migrate-supplier-codes error:', error?.message || error);
