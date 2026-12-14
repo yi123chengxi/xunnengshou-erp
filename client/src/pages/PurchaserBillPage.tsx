@@ -78,6 +78,17 @@ const billCreatedMs = (b: any): number => {
   return 0;
 };
 
+const formatBillCreatedAt = (record: any): string => {
+  const raw = String(record?.createdAt || record?.createTime || '').trim();
+  if (raw) {
+    const parsed = dayjs(raw);
+    if (parsed.isValid()) return parsed.format('YYYY-MM-DD HH:mm:ss');
+    return raw.replace(/\//g, '-');
+  }
+  const fallback = billCreatedMs(record);
+  return fallback > 0 ? dayjs(fallback).format('YYYY-MM-DD HH:mm:ss') : '—';
+};
+
 // 默认5行空明细
 const emptyRows = (): BillItem[] => Array.from({ length: 5 }, () => ({ styleCode: '', productCode: '', color: '', spec: '', quantity: 0, unitPrice: 0, amount: 0, productType: '', unit: '' }));
 
@@ -239,6 +250,7 @@ const PurchaserBillPage: React.FC = () => {
     { key: 'outboundNo', label: '出库单号' },
     { key: 'auxDocNo', label: '辅助单据号' },
     { key: 'date', label: '日期' },
+    { key: 'createdAt', label: '创建时间' },
     { key: 'styleCode', label: '款式编号' },
     { key: 'productCode', label: '商品编码' },
     { key: 'qty', label: '数量' },
@@ -1508,7 +1520,10 @@ const PurchaserBillPage: React.FC = () => {
   const handleBillExport = useCallback((mode: 'product' | 'style') => {
     const rows: BillItemExportRow[] = [];
     const master = loadProductMasterMap(getDataOwner()); // 颜色/规格/名称回退源
-    filteredBills.forEach(b => {
+    // 导出默认只包含有效账单；作废账单仍在页面保留，但不再进入导出和金额汇总。
+    const exportableBills = filteredBills.filter(b => !(b as any).voided);
+    const excludedVoidedCount = filteredBills.length - exportableBills.length;
+    exportableBills.forEach(b => {
       (b.items || []).forEach(it => {
         const qty = Number(it.quantity) || 0;
         const price = Number(it.unitPrice) || 0;
@@ -1536,7 +1551,7 @@ const PurchaserBillPage: React.FC = () => {
     });
     const n = downloadBillExportCsv(rows, mode, '采购账单', loadExportFieldCfg('purchaserBill_' + getDataOwner(), mode));
     if (!n) { message.warning('当前筛选下无可导出的明细数据'); return; }
-    message.success(`已导出 ${n} 行（${mode === 'product' ? '按商品编码逐行' : '按款式编码汇总，单价为平均价'}）`);
+    message.success(`已导出 ${n} 行（${mode === 'product' ? '按商品编码逐行' : '按款式编码汇总，单价为平均价'}）${excludedVoidedCount > 0 ? `，已排除 ${excludedVoidedCount} 条作废账单` : ''}`);
   }, [filteredBills]);
 
   /** 发起对账（单条/批量）：生成对账请求写入共享存储，供应商平台对账管理显示 */
@@ -1717,6 +1732,8 @@ const PurchaserBillPage: React.FC = () => {
     outboundNo: { title: '出库单号', dataIndex: 'outboundNo', key: 'outboundNo', width: 150, align: 'center' as const, render: (t: string, r: BillRecord) => (<Space size={4}>{(r as any).docType === 'return' && <Tag color="red" style={{ marginRight: 0 }}>退货</Tag>}{(r as any).voided && <Tag style={{ marginRight: 0, color: '#999' }}>已作废</Tag>}<Text strong>{t}</Text><Button type="link" size="small" style={{ padding: 0, height: 'auto' }} icon={<EyeOutlined />} onClick={() => openDetail(r)}>详</Button></Space>) },
     auxDocNo: { title: '辅助单据号', dataIndex: 'auxDocNo', key: 'auxDocNo', width: 140, align: 'center' as const, render: (t: string) => t || '-' },
     date: { title: '日期', dataIndex: 'date', key: 'date', width: 110, align: 'center' as const },
+    createdAt: { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 170, align: 'center' as const,
+      render: (_: any, r: BillRecord) => <Text type="secondary" style={{ fontSize: 12 }}>{formatBillCreatedAt(r)}</Text> },
     styleCode: { title: '款式编号', key: 'styleCode', width: 140, align: 'center' as const, render: (_: any, r: BillRecord) => {
       // 按款式编码汇总数量：8002*数量（存量明细缺 styleCode 时回退商品编码前缀）
       const qtyMap = new Map<string, number>();

@@ -7275,7 +7275,10 @@ const ModuleChildPage: React.FC = () => {
   const handleBillDetailExport = useCallback((mode: 'product' | 'style') => {
     const rows: BillItemExportRow[] = [];
     const master = loadProductMasterMap(getDataOwner()); // 颜色/规格/名称回退源
-    filteredData.forEach((r: any) => {
+    // 与采购账单同口径：作废账单仍在列表可查，但默认不参与导出。
+    const exportableRows = filteredData.filter((r: any) => !r?.voided);
+    const excludedVoidedCount = filteredData.length - exportableRows.length;
+    exportableRows.forEach((r: any) => {
       (Array.isArray(r.items) ? r.items : []).forEach((it: any) => {
         const qty = Number(it.quantity) || 0;
         const price = Number(it.price) || 0;
@@ -7305,7 +7308,7 @@ const ModuleChildPage: React.FC = () => {
     });
     const n = downloadBillExportCsv(rows, mode, '账单明细', loadExportFieldCfg('supplierBill_' + getDataOwner(), mode));
     if (!n) { message.warning('当前筛选下无可导出的明细数据'); return; }
-    message.success(`已导出 ${n} 行（${mode === 'product' ? '按商品编码逐行' : '按款式编码汇总，单价为平均价'}）`);
+    message.success(`已导出 ${n} 行（${mode === 'product' ? '按商品编码逐行' : '按款式编码汇总，单价为平均价'}）${excludedVoidedCount > 0 ? `，已排除 ${excludedVoidedCount} 条作废账单` : ''}`);
   }, [filteredData]);
 
   // Ctrl+C 复制框选列数据
@@ -13631,6 +13634,17 @@ const handleBatchAttrsConfirm = () => {
             )}
           </div>
         );
+      }
+      // 账单明细：创建时间优先取记录 createdAt，历史数据兼容订单 createTime。
+      if (pageConfig?.title === '账单明细' && col.dataIndex === 'createdAt') {
+        baseCol.render = (_val: any, record: any) => {
+          const raw = String(record?.createdAt || record?.createTime || '').trim();
+          if (!raw) return <Text type="secondary">—</Text>;
+          const parsed = dayjs(raw);
+          return <Text type="secondary" style={{ fontSize: 12 }}>
+            {parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm:ss') : raw.replace(/\//g, '-')}
+          </Text>;
+        };
       }
       // 产品列表（全部商品/成品/半成品/原材料）：主仓位列点击弹窗选择仓位绑定
       if (isProductList && col.dataIndex === 'mainLocation') {
