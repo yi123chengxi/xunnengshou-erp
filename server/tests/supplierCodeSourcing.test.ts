@@ -140,3 +140,29 @@ test('目录尚无编码时不启用编码层：带编码的行退回名称口�
   assert.equal(byName.paidAmount, 827);
   assert.equal(byName.paidCount, 2);
 });
+
+test('展示行优先：同名一条展示行+一条遗留行时，历史无编码账单归展示行主体', async () => {
+  const owner4 = 'codesourcing4';
+  await store.forceUpsertDataset('registeredUsers', JSON.stringify([
+    { username: OWNER, companyName: '采购方甲', companyNo: 'BUY1001' },
+    { username: 'codesourcing2', companyName: '采购方乙', companyNo: 'BUY1002' },
+    { username: 'codesourcing3', companyName: '采购方丙', companyNo: 'BUY1003' },
+    { username: owner4, companyName: '采购方丁', companyNo: 'BUY1004' },
+  ]), owner4, Date.now());
+  // 同名两条无凭证编码锚定行：一条列表可见（pending）、一条遗留非展示（无状态）
+  await upsertSupplierDirectoryRow(owner4, 'sp-listed', JSON.stringify({
+    id: 'sp-listed', supplierName: '重名供商', supplierCode: 'SUP-LISTED01', cooperationStatus: 'pending',
+  }), Date.now());
+  await upsertSupplierDirectoryRow(owner4, 'sp-legacy', JSON.stringify({
+    id: 'sp-legacy', supplierName: '重名供商', supplierCode: 'SUP-LEGACY01',
+  }), Date.now());
+  await replaceBusinessRecordsFromLegacyRows(`purchaser_bills_${owner4}`, [
+    { key: 'lb1', supplier: '重名供商', totalAmount: 300, date: '2026-11-01' },
+  ]);
+  const res = await supplierPaySummary(owner4);
+  const rows = (res.summary || []) as any[];
+  const listed = rows.find(row => row.identity === 'c:SUP-LISTED01');
+  assert.equal(Number(listed?.purchaseAmount || 0), 300, '历史账单应归列表可见的展示行主体');
+  const legacy = rows.find(row => row.identity === 'c:SUP-LEGACY01');
+  assert.equal(Number(legacy?.purchaseAmount || 0), 0, '遗留非展示行不得接收历史账单');
+});

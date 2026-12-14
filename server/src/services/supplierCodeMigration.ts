@@ -13,6 +13,8 @@
  * 铁律（与需求一致）：
  * - 按每个采购商 owner 独立处理，禁止跨租户 / 跨采购商匹配；
  * - 名称归一化 = 去零宽字符 + NFKC + trim；只允许「一个名称唯一命中一个非空编码」；
+ * - 同名多码时展示行优先：恰好一条目录行状态属于 approved/pending/terminating/terminated
+ *   （供应商列表可见）则归该展示行；展示行 0 条或 ≥2 条仍判歧义跳过，绝不猜；
  * - 同名命中 0 个 -> 跳过（no-match）；命中 >=2 个 -> 跳过并记录歧义（ambiguous）；
  * - 记录已有编码：相同不改、为空补写、不同不覆盖只记冲突（conflict）；
  * - 只补 supplierCode，绝不改金额 / 名称 / 对账结果 / 状态 / 日期 / 图片等业务字段；
@@ -94,7 +96,7 @@ export interface SupplierCodeMigrationReport {
 }
 
 interface EntityCodeRecord { key: string; code: string; kind: string; owner: string; name: string; ts: number; }
-interface DirEntry { recKey: string; record: any; name: string; code: string; }
+interface DirEntry { recKey: string; record: any; name: string; code: string; listed: boolean; }
 
 function newFamilyStat(): FamilyStat {
   return { scanned: 0, fillable: 0, filled: 0, unchanged: 0, noMatch: 0, ambiguous: 0, conflict: 0 };
@@ -140,23 +142,38 @@ async function loadEntityCodes(): Promise<{ rows: EntityCodeRecord[]; used: Set<
 
 type Resolved = { kind: 'unique'; code: string } | { kind: 'none' } | { kind: 'ambiguous'; codes: string[] };
 
-function buildNameCodeMap(entries: Array<{ name: string; code: string }>): Map<string, Set<string>> {
-  const map = new Map<string, Set<string>>();
+/** 列表页展示态：仅这四种状态的目录行会出现在供应商列表（与 analytics 的 listed 口径一致） */
+const LISTED_STATUSES = ['approved', 'pending', 'terminating', 'terminated'];
+function isListedRecord(record: any): boolean {
+  return LISTED_STATUSES.includes(String(record?.cooperationStatus || record?.status || '').trim());
+}
+
+interface NameCodeBucket { all: Set<string>; listed: Set<string>; }
+
+function buildNameCodeMap(entries: Array<{ name: string; code: string; listed: boolean }>): Map<string, NameCodeBucket> {
+  const map = new Map<string, NameCodeBucket>();
   entries.forEach((e) => {
     if (!e.name || !e.code) return;
-    const set = map.get(e.name) || new Set<string>();
-    set.add(e.code);
-    map.set(e.name, set);
+    const bucket = map.get(e.name) || { all: new Set<string>(), listed: new Set<string>() };
+    bucket.all.add(e.code);
+    if (e.listed) bucket.listed.add(e.code);
+    map.set(e.name, bucket);
   });
   return map;
 }
 
-function resolveCode(map: Map<string, Set<string>>, name: string): Resolved {
+/**
+ * 名称→编码解析（展示行优先）：同名多码时若恰好一条是列表页展示行，归该展示行——
+ * 历史账单的钱必须落到用户看得见的行上，遗留/归档等非展示行同名不参与归属；
+ * 展示行 0 条或 ≥2 条仍判歧义不猜。
+ */
+function resolveCode(map: Map<string, NameCodeBucket>, name: string): Resolved {
   if (!name) return { kind: 'none' };
-  const set = map.get(name);
-  if (!set || set.size === 0) return { kind: 'none' };
-  if (set.size === 1) return { kind: 'unique', code: Array.from(set)[0] };
-  return { kind: 'ambiguous', codes: Array.from(set) };
+  const bucket = map.get(name);
+  if (!bucket || bucket.all.size === 0) return { kind: 'none' };
+  if (bucket.listed.size === 1) return { kind: 'unique', code: Array.from(bucket.listed)[0] };
+  if (bucket.all.size === 1) return { kind: 'unique', code: Array.from(bucket.all)[0] };
+  return { kind: 'ambiguous', codes: Array.from(bucket.all) };
 }
 
 type Classification = 'fill' | 'unchanged' | 'conflict' | 'noMatch' | 'ambiguous';
@@ -203,7 +220,7 @@ export async function runSupplierCodeMigration(options: RunOptions = {}): Promis
   let owners = await listSupplierDirectoryOwners();
   if (filterOwner) owners = owners.filter((o) => o === filterOwner);
 
-  const ownerMaps = new Map<string, Map<string, Set<string>>>();
+  const ownerMaps = new Map<string, Map<string, NameCodeBucket>>();
   const ownerStats = new Map<string, OwnerStat>();
   const ambiguousSeen = new Set<string>();
 
@@ -292,9 +309,9 @@ export async function runSupplierCodeMigration(options: RunOptions = {}): Promis
         }
         record = nextRecord;
       }
-      entries.push({ recKey: dr.rec_key, record, name, code });
+      entries.push({ recKey: dr.rec_key, record, name, code, listed: isListedRecord(record) });
     }
-    ownerMaps.set(owner, buildNameCodeMap(entries.map((e) => ({ name: e.name, code: e.code }))));
+    ownerMaps.set(owner, buildNameCodeMap(entries));
   }
 
   // 服务端补发的新码写回全局登记簿（union 合并，客户端 entity_codes 同步面会拉到）

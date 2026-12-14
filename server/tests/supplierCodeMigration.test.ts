@@ -13,7 +13,7 @@ import { runSupplierCodeMigration, normalizeSupplierName, generateSupplierCode }
  * - 无匹配/歧义/冲突一律跳过，只补编码不改其它字段，幂等可重跑，按 owner 隔离。
  */
 
-const OWNERS = ['mig1', 'mig2', 'mig3', 'mig4', 'migA', 'migB'];
+const OWNERS = ['mig1', 'mig2', 'mig3', 'mig4', 'mig5', 'migA', 'migB'];
 
 async function seedUsers(): Promise<void> {
   await store.forceUpsertDataset('registeredUsers', JSON.stringify(
@@ -39,6 +39,9 @@ test('编码格式与名称归一化：SUP- + 8 位、去零宽 + NFKC + trim', 
 test('Phase0 补发目录编码 + Phase1 唯一补写账单/付款，幂等重跑零补写', async () => {
   await seedUsers();
   const owner = 'mig1';
+  // 通用记录 upsert 为行级合并且 operationId 幂等去重：跨进程重跑时同 id 种子会被跳过、
+  // 旧行残留的 supplierCode 抹不掉，键与 operationId 须每次运行唯一
+  const payKey = `p1-${Date.now()}`;
   // 目录：一条已带码、一条缺码（缺码名称唯一）
   await upsertSupplierDirectoryRow(owner, 'sp-coded', JSON.stringify({
     id: 'sp-coded', supplierName: '已编码鞋业', supplierCode: 'SUP-EXIST001',
@@ -54,8 +57,8 @@ test('Phase0 补发目录编码 + Phase1 唯一补写账单/付款，幂等重�
   // 付款：名称命中已编码目录
   await syncGenericRecords({
     key: `supplier_payments_${owner}`,
-    operationId: 'seed-mig1-pays',
-    upserts: [{ key: 'p1', supplierName: '已编码鞋业', amountCents: 3000, payDate: '2026-12-03 10:00:00' }],
+    operationId: `seed-mig1-pays-${Date.now()}`,
+    upserts: [{ key: payKey, supplierName: '已编码鞋业', amountCents: 3000, payDate: '2026-12-03 10:00:00' }],
   });
 
   // dry-run：应有可补写、且 Phase0 报告 1 条待补发，但不落库
@@ -87,7 +90,7 @@ test('Phase0 补发目录编码 + Phase1 唯一补写账单/付款，幂等重�
   assert.equal(b2.supplierCode, 'SUP-EXIST001');
   assert.equal(b1.totalAmount, 100, '金额不得被改动');
   const pays = await genericRecordSnapshot(`supplier_payments_${owner}`, { limit: 100 });
-  assert.equal(pays.list.find((p) => p.key === 'p1').supplierCode, 'SUP-EXIST001');
+  assert.equal(pays.list.find((p) => p.key === payKey).supplierCode, 'SUP-EXIST001');
 
   // 幂等：再跑 dry-run 应为 0 可补写
   const dry2 = await runSupplierCodeMigration({ owner, dryRun: true });
@@ -109,6 +112,25 @@ test('同名歧义跳过：两条同名目录各自补码后名称命中 2 个�
   await runSupplierCodeMigration({ owner, dryRun: false });
   const bills = await allBusinessRecordList('purchases', owner);
   assert.equal(String(bills.find((b) => b.key === 'db1').supplierCode || ''), '', '歧义账单不得被补码');
+});
+
+test('展示行优先：同名一条展示行+一条遗留行时归展示行；两条展示行仍歧义', async () => {
+  const owner = 'mig5';
+  await upsertSupplierDirectoryRow(owner, 'l-on', JSON.stringify({ id: 'l-on', supplierName: '同名鞋业', supplierCode: 'SUP-LISTED1', cooperationStatus: 'pending' }), Date.now());
+  await upsertSupplierDirectoryRow(owner, 'l-off', JSON.stringify({ id: 'l-off', supplierName: '同名鞋业', supplierCode: 'SUP-LEGACY1' }), Date.now());
+  await upsertSupplierDirectoryRow(owner, 't-on', JSON.stringify({ id: 't-on', supplierName: '双展示鞋业', supplierCode: 'SUP-TWOLST1', cooperationStatus: 'approved' }), Date.now());
+  await upsertSupplierDirectoryRow(owner, 't-off', JSON.stringify({ id: 't-off', supplierName: '双展示鞋业', supplierCode: 'SUP-TWOLST2', cooperationStatus: 'pending' }), Date.now());
+  await replaceBusinessRecordsFromLegacyRows(`purchaser_bills_${owner}`, [
+    { key: 'lb1', supplier: '同名鞋业', totalAmount: 10, date: '2026-12-01' },
+    { key: 'lb2', supplier: '双展示鞋业', totalAmount: 20, date: '2026-12-02' },
+  ]);
+  const dry = await runSupplierCodeMigration({ owner, dryRun: true });
+  assert.equal(dry.byFamily.purchaserBills.fillable, 1, '仅展示行唯一的那张账单可补');
+  assert.equal(dry.byFamily.purchaserBills.ambiguous, 1, '两条展示行同名仍歧义');
+  await runSupplierCodeMigration({ owner, dryRun: false });
+  const bills = await allBusinessRecordList('purchases', owner);
+  assert.equal(bills.find((b) => b.key === 'lb1').supplierCode, 'SUP-LISTED1', '历史账单应落到列表可见的展示行编码');
+  assert.equal(String(bills.find((b) => b.key === 'lb2').supplierCode || ''), '', '双展示行同名不得猜');
 });
 
 test('冲突不覆盖：账单已有编码与目录唯一命中不同，记冲突且保留原值', async () => {

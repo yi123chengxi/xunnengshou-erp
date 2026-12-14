@@ -677,8 +677,11 @@ export async function supplierPaySummary(owner: string) {
   };
 
   // 编码锚定目录条目（无平台凭证、仅有编码）的「归一化名称 -> 身份」映射：
-  // 历史账单/付款行未带编码时按名称唯一命中这类条目即可正确归属；同名多条记 '' 表示歧义不归属。
-  const codeAnchoredIdentityByName = new Map<string, string>();
+  // 历史账单/付款行未带编码时按名称唯一命中这类条目即可正确归属。
+  // 展示行优先：同名多条编码锚定条目时，仅当恰好一条是列表页展示行
+  // （状态 approved/pending/terminating/terminated）才归属——钱要落在用户看得见的行上；
+  // 展示行 0 条或 ≥2 条记 '' 表示歧义不归属（遗留/归档等非展示行同名不参与）。
+  const codeAnchoredCandidates = new Map<string, Array<{ identity: string; listed: boolean }>>();
   directoryRows.forEach((row: any) => {
     const code = textOf(row.supplierCode);
     const hasCred = !!(textOf(row.supplierUsername) || textOf(row.supplierNo));
@@ -696,11 +699,21 @@ export async function supplierPaySummary(owner: string) {
     if (sup.identity.startsWith('c:')) {
       const nm = normSupplierName(row.supplierName || row.name);
       if (nm) {
-        const prev = codeAnchoredIdentityByName.get(nm);
-        if (prev === undefined) codeAnchoredIdentityByName.set(nm, sup.identity);
-        else if (prev !== sup.identity) codeAnchoredIdentityByName.set(nm, '');
+        const list = codeAnchoredCandidates.get(nm) || [];
+        list.push({
+          identity: sup.identity,
+          listed: ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)),
+        });
+        codeAnchoredCandidates.set(nm, list);
       }
     }
+  });
+  const codeAnchoredIdentityByName = new Map<string, string>();
+  codeAnchoredCandidates.forEach((list, nm) => {
+    const listedIds = Array.from(new Set(list.filter(x => x.listed).map(x => x.identity)));
+    if (listedIds.length === 1) { codeAnchoredIdentityByName.set(nm, listedIds[0]); return; }
+    const allIds = Array.from(new Set(list.map(x => x.identity)));
+    codeAnchoredIdentityByName.set(nm, allIds.length === 1 ? allIds[0] : '');
   });
   const identityBySupplierId = new Map<string, string>();
   suppliers.forEach((supplier) => {
