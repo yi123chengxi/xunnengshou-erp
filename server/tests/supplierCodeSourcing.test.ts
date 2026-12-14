@@ -92,6 +92,38 @@ test('编码不在本目录的行不归任何目录主体：付款独立可见�
   assert.equal(Number(byName?.purchaseAmount || 0), 7);
 });
 
+test('历史未带编码的账单/付款按名称唯一命中编码锚定目录条目归属', async () => {
+  const owner3 = 'codesourcing3';
+  await store.forceUpsertDataset('registeredUsers', JSON.stringify([
+    { username: OWNER, companyName: '采购方甲', companyNo: 'BUY1001' },
+    { username: 'codesourcing2', companyName: '采购方乙', companyNo: 'BUY1002' },
+    { username: owner3, companyName: '采购方丙', companyNo: 'BUY1003' },
+  ]), owner3, Date.now());
+  // 目录：唯一一条无凭证仅有编码的条目
+  await upsertSupplierDirectoryRow(owner3, 'sp-h', JSON.stringify({
+    id: 'sp-h', supplierName: '历史鞋业', supplierCode: 'SUP-HIST0001', cooperationStatus: 'pending',
+  }), Date.now());
+  // 历史账单/付款均未带编码（迁移补写前的存量形态）
+  await replaceBusinessRecordsFromLegacyRows(`purchaser_bills_${owner3}`, [
+    { key: 'hb1', supplier: '历史鞋业', totalAmount: 500, date: '2026-11-01' },
+  ]);
+  await syncGenericRecords({
+    key: `supplier_payments_${owner3}`,
+    operationId: 'seed-code-hist-pays',
+    upserts: [{ key: 'hp1', supplierName: '历史鞋业', amountCents: 10000, payDate: '2026-11-02 10:00:00' }],
+  });
+  const res = await supplierPaySummary(owner3);
+  const rows = (res.summary || []) as any[];
+  const anchored = rows.find(row => row.identity === 'c:SUP-HIST0001');
+  assert.ok(anchored, '编码锚定主体应存在');
+  assert.equal(anchored.purchaseAmount, 500, '未带编码的历史账单应按名称归入编码锚定主体');
+  assert.equal(anchored.paidAmount, 100, '未带编码的历史付款应按名称归入编码锚定主体');
+  // 不得再落到 n:名称 幽灵主体
+  const phantom = rows.find(row => row.identity === 'n:历史鞋业');
+  assert.equal(Number(phantom?.purchaseAmount || 0), 0);
+  assert.equal(Number(phantom?.paidAmount || 0), 0);
+});
+
 test('目录尚无编码时不启用编码层：带编码的行退回名称口径，汇总不得算成 0', async () => {
   const owner2 = 'codesourcing2';
   await seedBillsAndPayments(owner2);

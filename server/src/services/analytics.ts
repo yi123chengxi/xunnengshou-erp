@@ -618,6 +618,14 @@ export async function customerCreditSummary(owner: string) {
   };
 }
 
+/** 供应商名称归一化：去零宽字符 + NFKC + trim，供目录名称与账单/付款名称同口径匹配。 */
+function normSupplierName(value: any): string {
+  return String(value == null ? '' : value)
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '')
+    .normalize('NFKC')
+    .trim();
+}
+
 export async function supplierPaySummary(owner: string) {
   const index = await buildServerPartyIndex();
   const [directoryRows, sources] = await Promise.all([
@@ -668,6 +676,9 @@ export async function supplierPaySummary(owner: string) {
     return supplier;
   };
 
+  // 编码锚定目录条目（无平台凭证、仅有编码）的「归一化名称 -> 身份」映射：
+  // 历史账单/付款行未带编码时按名称唯一命中这类条目即可正确归属；同名多条记 '' 表示歧义不归属。
+  const codeAnchoredIdentityByName = new Map<string, string>();
   directoryRows.forEach((row: any) => {
     const code = textOf(row.supplierCode);
     const hasCred = !!(textOf(row.supplierUsername) || textOf(row.supplierNo));
@@ -675,13 +686,21 @@ export async function supplierPaySummary(owner: string) {
     // 否则两条同名条目会折叠进同一个 n:名称 实体，编码也就失去了区分意义；
     // 已建立合作的条目仍用账号身份（后续该条获得凭证时，编码→身份映射自然跟着指到新身份，历史行不会分裂）
     const forcedIdentity = (!hasCred && code) ? `c:${code}` : '';
-    ensureSupplier({
+    const sup = ensureSupplier({
       id: row.id || row.key,
       username: row.supplierUsername,
       no: row.supplierNo,
       code,
       name: row.supplierName || row.name,
     }, ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)), forcedIdentity);
+    if (sup.identity.startsWith('c:')) {
+      const nm = normSupplierName(row.supplierName || row.name);
+      if (nm) {
+        const prev = codeAnchoredIdentityByName.get(nm);
+        if (prev === undefined) codeAnchoredIdentityByName.set(nm, sup.identity);
+        else if (prev !== sup.identity) codeAnchoredIdentityByName.set(nm, '');
+      }
+    }
   });
   const identityBySupplierId = new Map<string, string>();
   suppliers.forEach((supplier) => {
@@ -759,6 +778,9 @@ export async function supplierPaySummary(owner: string) {
     if (codeHit.kind === 'hit') { addPurchase(codeHit.identity, num(bill?.totalAmount)); return; }
     // 编码不在本所有者目录：这张账单不属于本方任何供应商，绝不按名称并入同名供应商
     if (codeHit.kind === 'miss') return;
+    // 历史账单未带编码：按名称唯一命中编码锚定目录条目归属（同名歧义不归属，仍退回原口径）
+    const anchored = codeAnchoredIdentityByName.get(normSupplierName(bill?.supplier || bill?.supplierName)) || '';
+    if (anchored) { addPurchase(anchored, num(bill?.totalAmount)); return; }
     const identity = supplierIdentityOf(bill);
     if (identity) {
       ensureSupplier({
@@ -774,18 +796,23 @@ export async function supplierPaySummary(owner: string) {
   (sources.supplierPayments || []).forEach((row: any) => {
     const codeHit = supplierCodeHit(row);
     const cred = codeHit.kind === 'none' ? directoryCredByName(row) : { username: '', no: '' };
+    const anchoredPay = codeHit.kind === 'none'
+      ? (codeAnchoredIdentityByName.get(normSupplierName(row?.supplierName || row?.supplier)) || '')
+      : '';
     const supplier = codeHit.kind === 'hit'
       ? suppliers.get(codeHit.identity)!
       : (codeHit.kind === 'miss'
         // 台账行的编码不在本目录 → 独立实体（保留金额可见，不串到同名供应商头上）
         ? ensureSupplier({ name: row?.supplierName || row?.supplier, code: codeHit.code }, false, `c:${codeHit.code}`)
-        : ensureSupplier({
-          id: row?.supplierId,
-          username: row?.supplierUsername || cred.username,
-          no: row?.supplierNo || cred.no,
-          code: row?.supplierCode,
-          name: row?.supplierName || row?.supplier,
-        }));
+        : (anchoredPay && suppliers.has(anchoredPay)
+          ? suppliers.get(anchoredPay)!
+          : ensureSupplier({
+            id: row?.supplierId,
+            username: row?.supplierUsername || cred.username,
+            no: row?.supplierNo || cred.no,
+            code: row?.supplierCode,
+            name: row?.supplierName || row?.supplier,
+          })));
     const value = paid.get(supplier.identity) || { amount: 0, count: 0 };
     value.amount = money(value.amount + paymentYuan(row));
     value.count += 1;
