@@ -98,7 +98,9 @@ const ShopManagementPage: React.FC = () => {
     if (analyticsMatch) return analyticsMatch.component;
     return ShopListPage;
   }, [effectiveActiveKey, visibleAnalytics]);
-  const fillContent = effectiveActiveKey === 'list' || effectiveActiveKey === 'business-license';
+  const fillContent = effectiveActiveKey === 'list'
+    || effectiveActiveKey === 'business-license'
+    || effectiveActiveKey === 'withdrawal';
 
   // 构建菜单项（店铺管理 + 业绩分析分组；子页全被禁止时隐藏整个分组）
   const menuItems = useMemo(() => [

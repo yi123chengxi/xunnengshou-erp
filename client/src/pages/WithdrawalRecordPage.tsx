@@ -146,6 +146,13 @@ const fmt = (v: number | undefined | null) => {
   return '¥' + v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
+const rechargeCreatedAtText = (record: RechargeRecord): string => {
+  const stored = String(record.createdAt || '').trim();
+  if (stored) return stored;
+  const matched = /^rech-(\d{13})$/.exec(String(record.key || ''));
+  return matched ? dayjs(Number(matched[1])).format('YYYY-MM-DD HH:mm:ss') : '—';
+};
+
 /** 安全解析 localStorage 里的列表值：非法 JSON 或非数组一律当作空表 */
 const readList = <T = any>(raw: string | null): T[] => {
   try { const v = JSON.parse(raw || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
@@ -201,6 +208,32 @@ const WithdrawalRecordPage: React.FC = () => {
 
   // 子标签页
   const [activeTab, setActiveTab] = useState<'withdrawal' | 'recharge'>('withdrawal');
+  const [tableScrollY, setTableScrollY] = useState(360);
+  const activeTableHostRef = React.useRef<HTMLDivElement | null>(null);
+  const measureActiveTable = useCallback(() => {
+    const host = activeTableHostRef.current;
+    if (!host) return;
+    const header = host.querySelector('.ant-table-header') as HTMLElement | null;
+    const pagination = host.querySelector('.ant-pagination') as HTMLElement | null;
+    const available = host.clientHeight - (header?.offsetHeight || 48) - (pagination?.offsetHeight || 44) - 8;
+    const next = Math.max(140, Math.floor(available));
+    setTableScrollY(prev => Math.abs(prev - next) > 1 ? next : prev);
+  }, []);
+
+  React.useLayoutEffect(() => {
+    measureActiveTable();
+    const host = activeTableHostRef.current;
+    const observer = typeof ResizeObserver !== 'undefined' && host
+      ? new ResizeObserver(() => measureActiveTable())
+      : null;
+    if (observer && host) observer.observe(host);
+    const onResize = () => measureActiveTable();
+    window.addEventListener('resize', onResize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', onResize);
+    };
+  }, [activeTab, measureActiveTable]);
 
   // ===================== 发起提现任务 =====================
   const [withdrawTaskVisible, setWithdrawTaskVisible] = useState(false);
@@ -214,12 +247,33 @@ const WithdrawalRecordPage: React.FC = () => {
   const rechargeKey = `recharge_record_${owner}`;
   const [rechargeRecords, setRechargeRecords] = useState<RechargeRecord[]>([]);
   const [rechFieldOrder, setRechFieldOrder] = useState<string[]>(() => {
-    try { const s = localStorage.getItem(`rechFieldOrder_${owner}`); if (s) { const arr = JSON.parse(s); if (Array.isArray(arr) && arr.length) { if (!arr.includes('paidAt')) arr.push('paidAt'); return arr; } } } catch {}
-    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'status', 'paidAt'];
+    try {
+      const s = localStorage.getItem(`rechFieldOrder_${owner}`);
+      if (s) {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr) && arr.length) {
+          if (!arr.includes('paidAt')) arr.push('paidAt');
+          if (!arr.includes('createdAt')) {
+            const paidAtIndex = arr.indexOf('paidAt');
+            arr.splice(paidAtIndex >= 0 ? paidAtIndex : arr.length, 0, 'createdAt');
+          }
+          return arr;
+        }
+      }
+    } catch {}
+    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'status', 'createdAt', 'paidAt'];
   });
   const [rechFieldVis, setRechFieldVis] = useState<Record<string, boolean>>(() => {
-    try { const s = localStorage.getItem(`rechFieldVis_${owner}`); if (s) { const d = JSON.parse(s); if (d.paidAt === undefined) d.paidAt = true; return d; } } catch {}
-    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','status','paidAt'].forEach(k => d[k] = true); return d;
+    try {
+      const s = localStorage.getItem(`rechFieldVis_${owner}`);
+      if (s) {
+        const d = JSON.parse(s);
+        if (d.paidAt === undefined) d.paidAt = true;
+        if (d.createdAt === undefined) d.createdAt = true;
+        return d;
+      }
+    } catch {}
+    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','status','createdAt','paidAt'].forEach(k => d[k] = true); return d;
   });
   const [rechFieldConfigVisible, setRechFieldConfigVisible] = useState(false);
   // 充值记录搜索状态
@@ -318,6 +372,7 @@ const WithdrawalRecordPage: React.FC = () => {
     { key: 'applicant', label: '申请人', width: 80 }, { key: 'operator', label: '操作人', width: 80 },
     { key: 'financePerson', label: '财务负责人', width: 100 },
     { key: 'status', label: '状态', width: 90 },
+    { key: 'createdAt', label: '创建时间', width: 170 },
     { key: 'paidAt', label: '充值日期', width: 140 },
   ];
   // 动态计算 scroll.x，确保表头与数据列对齐
@@ -1363,9 +1418,9 @@ const WithdrawalRecordPage: React.FC = () => {
   ];
 
   return (
-    <div style={{ padding: 0 }}>
+    <div style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* 顶部子标签页 */}
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '12px 24px' }}>
+      <Card style={{ marginBottom: 12, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '12px 24px' }}>
         <Space>
           <Button type={activeTab === 'withdrawal' ? 'primary' : 'default'} icon={<DollarOutlined />}
             style={activeTab === 'withdrawal' ? { color: '#fff' } : {}}
@@ -1378,7 +1433,7 @@ const WithdrawalRecordPage: React.FC = () => {
 
       {/* ============ 提现记录 ============ */}
       {activeTab === 'withdrawal' && (<>
-      <Card size="small" style={{ marginBottom: 12, borderRadius: 8 }} bodyStyle={{ padding: '10px 16px' }}>
+      <Card size="small" style={{ marginBottom: 12, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '10px 16px' }}>
         <Row gutter={[12, 10]} align="middle">
           <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="店铺名称" allowClear value={wdSearch.shopName} onChange={e => setWdSearch(p => ({ ...p, shopName: e.target.value }))} onPressEnter={handleWdSearchApply} /></Col>
           <Col xs={12} sm={6} md={4} lg={3}>
@@ -1422,17 +1477,22 @@ const WithdrawalRecordPage: React.FC = () => {
       </Card>
 
       {/* 表格 */}
-      <Card bodyStyle={{ padding: 0 }} style={{ borderRadius: 8 }}>
-        <Table<WithdrawalRecord>
-          columns={wrapColumns(columns)}
-          dataSource={filteredRecords}
-          rowKey="key"
-          bordered
-          scroll={{ x: 1000, y: 'calc(100vh - 340px)' }}
-          pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条` }}
-          size="middle"
-          locale={{ emptyText: '暂无提现记录，请点击"新增记录"' }}
-        />
+      <Card
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+      >
+        <div ref={activeTableHostRef} style={{ flex: 1, minHeight: 0 }}>
+          <Table<WithdrawalRecord>
+            columns={wrapColumns(columns)}
+            dataSource={filteredRecords}
+            rowKey="key"
+            bordered
+            scroll={{ x: 1000, y: tableScrollY }}
+            pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条` }}
+            size="middle"
+            locale={{ emptyText: '暂无提现记录，请点击"新增记录"' }}
+          />
+        </div>
       </Card>
 
       {/* 新增弹窗 */}
@@ -1620,7 +1680,7 @@ const WithdrawalRecordPage: React.FC = () => {
 
       {/* ============ 充值记录 ============ */}
       {activeTab === 'recharge' && (<>
-      <Card size="small" style={{ marginBottom: 12, borderRadius: 8 }} bodyStyle={{ padding: '12px 16px' }}>
+      <Card size="small" style={{ marginBottom: 12, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '12px 16px' }}>
         <Row gutter={[12, 10]} align="middle">
           <Col xs={24} sm={8} md={6} lg={4}><Input placeholder="店铺名称" allowClear value={rechSearch.shopName} onChange={e => setRechSearch(p => ({ ...p, shopName: e.target.value }))} onPressEnter={handleRechSearchApply} /></Col>
           <Col xs={12} sm={6} md={4} lg={3}>
@@ -1667,10 +1727,14 @@ const WithdrawalRecordPage: React.FC = () => {
           </Col>
         </Row>
       </Card>
-      <Card style={{ borderRadius: 8 }} bodyStyle={{ padding: 0 }}>
+      <Card
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+      >
+        <div ref={activeTableHostRef} style={{ flex: 1, minHeight: 0 }}>
         <Table<RechargeRecord> bordered size="middle" rowKey="key"
           dataSource={filteredRechRecords}
-          scroll={{ x: rechScrollX, y: 'calc(100vh - 320px)' }}
+          scroll={{ x: rechScrollX, y: tableScrollY }}
           pagination={{ pageSize: 20, showTotal: t => `共 ${t} 条` }}
           locale={{ emptyText: '暂无充值记录' }}
           columns={wrapRechCols([
@@ -1721,6 +1785,8 @@ const WithdrawalRecordPage: React.FC = () => {
                   if (v === 'cancelled') return <Tag color="default">已取消</Tag>;
                   return <Tag color="warning">待审核</Tag>;
                 }},
+                createdAt: { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 170, align: 'center' as const,
+                  render: (_v: string, r: RechargeRecord) => <Text type="secondary" style={{ fontSize: 12 }}>{rechargeCreatedAtText(r)}</Text> },
                 paidAt: { title: '充值日期', dataIndex: 'paidAt', key: 'paidAt', width: 140, align: 'center' as const, render: (v: string) => v ? <Text type="secondary" style={{ fontSize: 12 }}>{v}</Text> : '—' },
               };
               return map[k];
@@ -1749,6 +1815,7 @@ const WithdrawalRecordPage: React.FC = () => {
               },
             },
           ] as any)} />
+        </div>
       </Card>
       </>)}
 
