@@ -8,6 +8,7 @@ import InventoryEmbed from './InventoryEmbed'
 import OrdersEmbed from './OrdersEmbed'
 import ReimburseForm from './ReimburseForm'
 import AttendanceView from './AttendanceView'
+import ShiftSettingsView from './ShiftSettingsView'
 import LeaveView from './LeaveView'
 import ListView from './ListView'
 import BookkeepingView from './BookkeepingView'
@@ -138,6 +139,8 @@ const ModuleView = ({
       case 'check': return <InventoryCheckView tick={tick} />
       case 'scan': return <ScanLauncher onScanned={code => { setScanQ(code); setChild('inventory') }} />
       case 'attendance': return <AttendanceView tick={tick} />
+      // 班次设置：与 Web ShiftPage 同库 hr_shifts_<owner>，整表保存并实时通知网页端
+      case 'shift': return <ShiftSettingsView tick={tick} />
       case 'leave': return <LeaveView tick={tick} />
       // 以下子菜单与 Web 同页面同源数据，服务端 /wx/lists/:page 映射展示结构
       case 'bookkeeping': return <BookkeepingView tick={tick} />

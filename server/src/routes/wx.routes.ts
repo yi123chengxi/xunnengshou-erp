@@ -2900,6 +2900,104 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
   }
 });
 
+// ============ 班次设置（与 Web ShiftPage 同库同口径：hr_shifts_<owner>） ============
+
+/** 网页端 ShiftPage 的 DEFAULT_SHIFT：无任何数据时下发的标准班（不落库，用户保存后才写） */
+const DEFAULT_SHIFT_SETTING: any = {
+  key: 'default', name: '标准班', shiftType: 'fixed',
+  startTime: '08:00', endTime: '17:30', lateThreshold: 10, isCrossDay: false,
+  breakStart: '12:00', breakEnd: '13:30', isDefault: true,
+  assignedGroups: [], assignedUsers: [], restDays: [], holidays: [],
+  clockInLocation: '', clockInAddress: '', punchRadius: 300, requirePhoto: false,
+  overtimeEnabled: false, standardHours: 8, overtimeThreshold: 0,
+  workdayOvertimeRate: 0, restDayOvertimeRate: 0, holidayOvertimeRate: 0, requiredHours: 8,
+};
+
+/** 班次字段规范化：与 Web ShiftPage loadShifts/handleSave 逐字段同口径，缺字段补默认值 */
+function normalizeShiftSetting(s: any): any {
+  const shiftType = ['fixed', 'scheduled', 'free'].includes(String(s?.shiftType || '')) ? String(s.shiftType) : 'fixed';
+  return {
+    key: String(s?.key || ''),
+    name: String(s?.name || '').trim() || '未命名班次',
+    shiftType,
+    parentId: String(s?.parentId || ''),
+    startTime: String(s?.startTime || (shiftType === 'free' ? '00:00' : '')),
+    endTime: String(s?.endTime || (shiftType === 'free' ? '23:59' : '')),
+    lateThreshold: Number(s?.lateThreshold) || 10,
+    isCrossDay: !!s?.isCrossDay,
+    breakStart: String(s?.breakStart || ''),
+    breakEnd: String(s?.breakEnd || ''),
+    isDefault: !!s?.isDefault,
+    assignedGroups: Array.isArray(s?.assignedGroups) ? s.assignedGroups.map((x: any) => String(x)) : [],
+    assignedUsers: Array.isArray(s?.assignedUsers) ? s.assignedUsers.map((x: any) => String(x)) : [],
+    restDays: Array.isArray(s?.restDays) ? s.restDays.map((x: any) => Number(x)) : [],
+    holidays: Array.isArray(s?.holidays) ? s.holidays.map((x: any) => String(x)) : [],
+    clockInLocation: String(s?.clockInLocation || ''),
+    clockInAddress: String(s?.clockInAddress || ''),
+    punchLat: s?.punchLat != null && s?.punchLat !== '' ? Number(s.punchLat) : undefined,
+    punchLng: s?.punchLng != null && s?.punchLng !== '' ? Number(s.punchLng) : undefined,
+    punchRadius: Number(s?.punchRadius) || 300,
+    requirePhoto: !!s?.requirePhoto,
+    overtimeEnabled: !!s?.overtimeEnabled,
+    standardHours: Number(s?.standardHours) || 8,
+    overtimeThreshold: Number(s?.overtimeThreshold) || 0,
+    workdayOvertimeRate: Number(s?.workdayOvertimeRate) || 0,
+    restDayOvertimeRate: Number(s?.restDayOvertimeRate) || 0,
+    holidayOvertimeRate: Number(s?.holidayOvertimeRate) || 0,
+    requiredHours: s?.requiredHours != null && s?.requiredHours !== '' ? Number(s.requiredHours) : 8,
+  };
+}
+
+/**
+ * GET /api/wx/shifts —— 班次设置列表（与 Web ShiftPage 同库 hr_shifts_<owner>）。
+ * 一并下发可分配分组/人员（网页端「打卡人员」选择项），使手机端新增/编辑班次时可同源选择。
+ * 空库时下发网页端同款默认班次（不落库），保证首次打开即有可编辑的标准班。
+ */
+router.get('/shifts', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const raw = await readRows(`hr_shifts_${owner}`);
+    const list = raw.length ? raw.map(normalizeShiftSetting) : [{ ...DEFAULT_SHIFT_SETTING }];
+    const groupRows = await readRows(`account_groups_${owner}`);
+    const groups = groupRows.map((g: any) => typeof g === 'string' ? { name: g } : { name: String(g?.name || '') })
+      .filter((g: any) => g.name);
+    const accountRows = await readRows(`accounts_${owner}`);
+    const employees = accountRows.map((a: any) => ({
+      username: String(a?.username || ''),
+      displayName: String(a?.displayName || a?.person || a?.username || ''),
+      group: String(a?.group || ''),
+    })).filter((e: any) => e.username);
+    res.json({ code: 200, data: { list, groups, employees } });
+  } catch (err: any) {
+    console.error('[wx] shifts get error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/**
+ * POST /api/wx/shifts —— 整表保存班次（与 Web ShiftPage 的 localStorage 整表写盘同源）。
+ * 小程序改动后经 notifyWebReload 通知同租户网页端立即拉取，避免网页端要等轮询才看到新班次。
+ */
+router.post('/shifts', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    if (!Array.isArray(req.body?.list)) {
+      res.status(400).json({ code: 400, message: '班次列表格式不合法' });
+      return;
+    }
+    const list = req.body.list.map(normalizeShiftSetting);
+    const dsKey = `hr_shifts_${owner}`;
+    await writeRows(dsKey, list, owner);
+    notifyWebReload([dsKey], owner);
+    res.json({ code: 200, data: { saved: true, list } });
+  } catch (err: any) {
+    console.error('[wx] shifts post error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
 // ============ 上下班打卡（与 Web AttendancePage 同库同口径：hr_attendance_<owner>） ============
 
 const hmMin = (t: string): number => {

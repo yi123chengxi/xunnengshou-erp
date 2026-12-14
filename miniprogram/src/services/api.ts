@@ -357,6 +357,46 @@ export const getAttendance = () => request<{ record: AttendanceRecord | null; da
 export const postAttendance = (body: { type: 'in' | 'out'; lat?: number; lng?: number; photo?: string }) =>
   request<{ saved: boolean; record: AttendanceRecord }>('/wx/attendance', { method: 'POST', data: body })
 
+/** 班次设置条目（与 Web ShiftPage 的 Shift 同字段口径，服务端 GET /wx/shifts 下发已规范化） */
+export interface ShiftSetting {
+  key: string
+  name: string
+  shiftType: 'fixed' | 'scheduled' | 'free'
+  parentId?: string
+  startTime: string
+  endTime: string
+  lateThreshold: number
+  isCrossDay: boolean
+  breakStart: string
+  breakEnd: string
+  isDefault: boolean
+  assignedGroups: string[]
+  assignedUsers: string[]
+  restDays: number[]
+  holidays: string[]
+  clockInLocation: string
+  clockInAddress: string
+  punchLat?: number
+  punchLng?: number
+  punchRadius: number
+  requirePhoto: boolean
+  overtimeEnabled: boolean
+  standardHours: number
+  overtimeThreshold: number
+  workdayOvertimeRate: number
+  restDayOvertimeRate: number
+  holidayOvertimeRate: number
+  requiredHours: number
+}
+
+/** 班次设置：列表 + 可分配分组/人员（均为网页端班次设置页同口径） */
+export const getShifts = () =>
+  request<{ list: ShiftSetting[]; groups: { name: string }[]; employees: { username: string; displayName: string; group: string }[] }>('/wx/shifts')
+
+/** 整表保存班次（与 Web ShiftPage 整表写盘同源） */
+export const saveShifts = (list: ShiftSetting[]) =>
+  request<{ saved: boolean; list: ShiftSetting[] }>('/wx/shifts', { method: 'POST', data: { list } })
+
 export const getLeaves = (tab: 'mine' | 'pending' | 'all') =>
   request<{ list: any[] }>(`/wx/leaves?tab=${tab}`)
 

@@ -67,6 +67,7 @@ export const MODULES: MenuModule[] = [
     key: 'hr', title: '人事管理', icon: '🧑‍💼',
     children: [
       { key: 'attendance', title: '上下班打卡' },
+      { key: 'shift', title: '班次设置' },
       { key: 'leave', title: '请假管理' },
       { key: 'staff', title: '员工档案' },
     ],
@@ -119,7 +120,7 @@ export const CHILD_ICONS: Record<string, string> = {
   inventory: '📦', check: '📋', scan: scanCameraOrangeIcon,
   finished: '🛒', semi: '📤', mold: '🧰',
   progress: '📈', 'shop-management': '🏪', opportunity: '🛒', 'warehouse-stats': '📊', manage: '🏅',
-  attendance: '⏰', staff: '🧑‍💼', leave: '📝',
+  attendance: '⏰', shift: '🕘', staff: '🧑‍💼', leave: '📝',
   customers: '🤝', products: '🏷️',
   'bill-detail': '🧾', reconciliation: '⚖️',
   molds: '🧰',
