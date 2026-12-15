@@ -13,6 +13,7 @@ import { autoUpdater } from 'electron-updater';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import crypto from 'crypto';
 import WebSocket from 'ws';
 import { v4 as uuid } from 'uuid';
 
@@ -134,6 +135,89 @@ const shownErpNotifications = new Map<string, number>();
 const erpToastWindows = new Map<string, BrowserWindow>();
 // 提醒窗 id → 原始事件：点击卡片跳转业务页时需要回读 url 等 data 字段
 const erpToastPayloads = new Map<string, any>();
+let notificationCache: any[] = [];
+let notificationRefreshInflight: Promise<any[]> | null = null;
+
+async function callServerApi(endpoint: string, init: RequestInit = {}): Promise<any> {
+  if (!serverUrl || !jwtToken) throw new Error('尚未登录');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45_000);
+  try {
+    const response = await fetch(`${serverUrl.replace(/\/+$/, '')}${endpoint}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${jwtToken}`,
+        ...(init.headers || {}),
+      },
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok || body?.code !== 0) {
+      throw new Error(body?.message || `请求失败（${response.status}）`);
+    }
+    return body?.data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function closeToastForApiId(apiId: string): void {
+  const target = String(apiId || '');
+  if (!target) return;
+  for (const [toastId, payload] of erpToastPayloads) {
+    if (String(payload?.apiId || '') !== target) continue;
+    const win = erpToastWindows.get(toastId);
+    if (win && !win.isDestroyed()) win.close();
+  }
+}
+
+function closeAllToastWindows(): void {
+  for (const win of erpToastWindows.values()) {
+    if (win && !win.isDestroyed()) win.close();
+  }
+  erpToastWindows.clear();
+  erpToastPayloads.clear();
+}
+
+async function fetchNotifications(status = 'pending', keepApiId = ''): Promise<any[]> {
+  const data = await callServerApi(`/api/print/notifications?status=${encodeURIComponent(status)}`);
+  const next: any[] = Array.isArray(data?.list) ? data.list : [];
+  notificationCache = next;
+  if (status === 'pending') {
+    // 另一窗口已确认/忽略的提醒，旧弹窗也同步收掉，避免继续操作同一笔。
+    const pendingIds = new Set(next.map(item => String(item?.id || '')));
+    for (const [toastId, payload] of Array.from(erpToastPayloads.entries())) {
+      if (!payload?.apiId) continue;
+      if (keepApiId && String(payload.apiId) === keepApiId) continue;
+      if (pendingIds.has(String(payload.apiId))) continue;
+      const win = erpToastWindows.get(toastId);
+      if (win && !win.isDestroyed()) win.close();
+    }
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('notifications-updated', notificationCache);
+  }
+  return next;
+}
+
+async function refreshNotifications(status = 'pending', keepApiId = ''): Promise<any[]> {
+  if (notificationRefreshInflight) {
+    try { await notificationRefreshInflight; } catch { /* 下一轮重新拉取 */ }
+  }
+  const task = fetchNotifications(status, keepApiId).catch((err: any) => {
+    writeLog('WARN', `提醒列表刷新失败: ${err?.message || err}`);
+    return notificationCache;
+  }).finally(() => {
+    if (notificationRefreshInflight === task) notificationRefreshInflight = null;
+  });
+  notificationRefreshInflight = task;
+  try {
+    return await task;
+  } finally {
+    if (notificationRefreshInflight === task) notificationRefreshInflight = null;
+  }
+}
 
 // 服务端推送的租户打印机快照（含归属电脑名，共享打印用）
 let sharedSnapshot: any[] = [];
@@ -162,15 +246,20 @@ function removeJobLog(jobId: string) {
   }
 }
 
-function openErpNotificationTarget(notification: any): void {
+function openSafeServerUrl(rawUrl: unknown): boolean {
   try {
-    const target = new URL(String(notification?.data?.url || ''));
+    const target = new URL(String(rawUrl || ''));
     const base = new URL(serverUrl || DEFAULT_SERVER_URL);
     if ((target.protocol === 'https:' || target.protocol === 'http:') && target.host === base.host) {
       void shell.openExternal(target.toString());
-      return;
+      return true;
     }
-  } catch { /* 无效链接时只显示客户端窗口 */ }
+  } catch { /* 无效链接 */ }
+  return false;
+}
+
+function openErpNotificationTarget(notification: any): void {
+  if (openSafeServerUrl(notification?.data?.url)) return;
   mainWindow?.show();
   mainWindow?.focus();
 }
@@ -216,7 +305,10 @@ function escapeNotificationHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function notificationToastHtml(title: string, body: string): string {
+function notificationToastHtml(title: string, body: string, applicant?: string): string {
+  const applicantRow = applicant
+    ? `  <div class="applicant">申请人：${escapeNotificationHtml(applicant)}</div>\n`
+    : '';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -230,13 +322,17 @@ background:linear-gradient(135deg,#ffffff 0%,#f3f8ff 100%);box-shadow:0 12px 38p
 padding:18px 46px 16px 18px;color:#1f2937}
 .app{font-size:12px;color:#1677ff;font-weight:700;letter-spacing:.5px;margin-bottom:8px}
 .title{font-size:16px;font-weight:800;line-height:1.35;color:#153b66;margin-bottom:8px;word-break:break-all}
-.body{font-size:13px;line-height:1.55;color:#4b5563;word-break:break-all;max-height:74px;overflow:hidden}
+.body{font-size:13px;line-height:1.55;color:#4b5563;word-break:break-all;max-height:58px;overflow:hidden}
+.actions{display:flex;gap:8px;margin-top:12px}
+.btn{height:30px;padding:0 12px;border-radius:6px;border:1px solid #91caff;background:#e6f4ff;color:#0958d9;font-size:12px;cursor:pointer;font-weight:600}
+.btn.primary{background:#1677ff;border-color:#1677ff;color:#fff}
 .bar{position:absolute;left:0;bottom:0;height:4px;width:100%;background:linear-gradient(90deg,#1677ff,#36cfc9)}
 .close{position:absolute;right:10px;top:9px;width:28px;height:28px;border:0;border-radius:50%;
 background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;font-weight:700}
 .close:hover{background:#ff4d4f;color:#fff}
+.applicant{font-size:12px;color:#153b66;font-weight:700;margin-top:8px;word-break:break-all}
 .hint{font-size:11px;color:#8c8c8c;margin-top:8px}
-.toast{cursor:pointer}
+.toast{cursor:default}
 </style>
 </head>
 <body>
@@ -245,15 +341,173 @@ background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;
   <div class="app">讯能手 ERP 打印客户端</div>
   <div class="title">${escapeNotificationHtml(title)}</div>
   <div class="body">${escapeNotificationHtml(body)}</div>
-  <div class="hint">点击卡片打开处理页；点 × 关闭，关闭后不再重复提醒</div>
+${applicantRow}  <div class="actions">
+    <button class="btn primary" id="detail">查看并处理</button>
+    <button class="btn" id="open">浏览器打开</button>
+  </div>
   <div class="bar"></div>
 </div>
 <script>
 document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close'});
-document.querySelector('.toast').addEventListener('click',(e)=>{if(e.target&&e.target.id==='close')return;location.href='erp-toast://open';});
+document.getElementById('detail').addEventListener('click',()=>{location.href='erp-toast://detail';});
+document.getElementById('open').addEventListener('click',()=>{location.href='erp-toast://open';});
 </script>
 </body>
 </html>`;
+}
+
+function resolveNotificationImage(raw: string): string {
+  const value = String(raw || '').trim();
+  if (!value || /^data:image\//i.test(value) || /^https?:\/\//i.test(value)) return value;
+  try { return new URL(value, serverUrl || DEFAULT_SERVER_URL).toString(); } catch { return ''; }
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value ?? '')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function notificationDetailHtml(detail: any): string {
+  const notification = detail?.notification || {};
+  const form = detail?.form || {};
+  const fields = form.fields || {};
+  const isRecharge = form.kind === 'recharge';
+  const actionable = isRecharge && form.actionable === true;
+  const imageSrc = resolveNotificationImage(String(form.image || ''));
+  const row = (label: string, value: any) =>
+    `<div class="field"><span>${escapeNotificationHtml(label)}</span><b>${escapeNotificationHtml(value || '—')}</b></div>`;
+  const fieldsHtml = isRecharge ? [
+    row('店铺名称', fields.shopName),
+    row('店铺编码', fields.shopCode),
+    row('所属平台', fields.platform),
+    row('充值金额', `¥${Number(fields.amount || 0).toFixed(2)}`),
+    row('申请人', fields.applicant),
+    row('申请时间', fields.createdAt),
+    row('当前状态', fields.status === 'pending' ? '待支付' : fields.status === 'paid' ? '已支付' : fields.status === 'rejected' ? '已驳回' : fields.status),
+  ].join('') : (Array.isArray(form.summary) && form.summary.length
+    ? form.summary.map((item: any) => row(item.label, item.value)).join('')
+    : `<div class="body" style="color:#374151">${escapeNotificationHtml(notification.body || '')}</div>`);
+  const banksHtml = (form.banks || []).map((bank: any) => {
+    const label = `${bank.name || '银行账户'} ${bank.accountNoMasked || ''}${bank.bankName ? `（${bank.bankName}）` : ''} 余额 ¥${Number(bank.balance || 0).toFixed(2)}`;
+    return `<option value="${escapeNotificationHtml(bank.key)}">${escapeNotificationHtml(label)}</option>`;
+  }).join('');
+  const subjectsHtml = (form.subjects || []).map((subject: any) =>
+    `<option value="${escapeNotificationHtml(subject.value)}">${escapeNotificationHtml(subject.label || subject.value)}</option>`,
+  ).join('');
+  const accountingHtml = actionable && form.accounting ? `
+      <div class="field"><span>借方科目</span><select id="debit">${subjectsHtml}</select></div>
+      <div class="field"><span>贷方科目</span><select id="credit">${subjectsHtml}</select></div>` : '';
+  const browserAction = form.url ? '<button class="btn" id="open">浏览器打开业务页</button>' : '';
+  const dismissAction = notification.status === 'pending' ? '<button class="btn danger" id="dismiss">忽略提醒</button>' : '';
+  const actionsHtml = actionable ? `
+    <div class="form-box">
+      <div class="field"><span>付款银行账户</span><select id="bank">${banksHtml || '<option value="">暂无可用银行账户</option>'}</select></div>
+      ${accountingHtml}
+      <div class="actions">
+        <button class="btn primary" id="confirm" ${banksHtml ? '' : 'disabled'}>确认支付</button>
+        <button class="btn danger" id="dismiss">忽略</button>
+        ${browserAction}
+      </div>
+      <div class="msg" id="msg">${banksHtml ? '' : '暂无可用付款银行账户，请先到财务页面维护银行账户。'}</div>
+    </div>` : `
+    <div class="actions">
+      ${form.missing ? '' : browserAction}
+      ${dismissAction}
+    </div>`;
+  const imageHtml = imageSrc ? `
+    <div class="image-label">充值二维码 / 申请图片</div>
+    <img class="qr" id="receiptImage" src="${escapeNotificationHtml(imageSrc)}" alt="充值申请图片" title="点击放大查看">
+    <div class="image-hint">点击图片可放大查看</div>
+    <div class="lightbox" id="lightbox" hidden><img src="${escapeNotificationHtml(imageSrc)}" alt="充值申请图片放大"><button class="lightbox-close" id="lightboxClose">关闭预览</button></div>` : '';
+  const messageHtml = form.message
+    ? `<div class="msg">${escapeNotificationHtml(form.message)}</div>`
+    : '';
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: http: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;font-family:"Microsoft YaHei","Segoe UI",sans-serif;background:#f3f7fc;color:#1f2937}
+.wrap{height:100%;display:flex;flex-direction:column;border:2px solid #1677ff;border-radius:12px;overflow:hidden;background:#fff;position:relative}
+.head{padding:14px 46px 14px 18px;background:linear-gradient(135deg,#1677ff,#36cfc9);color:#fff}
+.app{font-size:12px;opacity:.9;margin-bottom:5px}.title{font-size:17px;font-weight:800}.body{font-size:13px;line-height:1.55;opacity:.95;margin-top:6px}
+.content{padding:14px 18px;overflow:auto;flex:1}.panel,.form-box{background:#f7faff;border:1px solid #d6e8ff;border-radius:10px;padding:12px;margin-bottom:12px}
+.field{display:flex;align-items:center;gap:12px;margin:7px 0}.field span{width:100px;color:#6b7280;font-size:12px;flex:none}.field b{font-size:13px;word-break:break-all}
+.field select{flex:1;height:34px;border:1px solid #bfd7f5;border-radius:6px;padding:0 8px;background:#fff;font-size:13px}
+.image-label{font-size:12px;color:#6b7280;margin:10px 0 6px}.qr{max-width:100%;max-height:320px;object-fit:contain;display:block;margin:0 auto;border-radius:8px;border:1px solid #e3e8ee;cursor:zoom-in;background:#fff}
+.image-hint{text-align:center;font-size:11px;color:#8c8c8c;margin-top:5px}
+.lightbox{position:fixed;inset:0;z-index:20;background:rgba(15,23,42,.88);display:flex;align-items:center;justify-content:center;padding:24px}
+.lightbox[hidden]{display:none}.lightbox img{max-width:100%;max-height:calc(100% - 54px);object-fit:contain;background:#fff;border-radius:8px}
+.lightbox-close{position:absolute;right:16px;top:14px;border:0;border-radius:6px;background:#fff;color:#1f2937;height:30px;padding:0 12px;cursor:pointer;font-weight:600}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.btn{height:34px;padding:0 14px;border-radius:6px;border:1px solid #91caff;background:#e6f4ff;color:#0958d9;font-size:13px;cursor:pointer;font-weight:600}
+.btn.primary{background:#1677ff;border-color:#1677ff;color:#fff}.btn.danger{background:#fff1f0;border-color:#ffa39e;color:#cf1322}
+.btn:disabled{opacity:.55;cursor:not-allowed}.msg{font-size:12px;color:#cf1322;margin-top:8px;min-height:18px}
+.close{position:absolute;right:12px;top:10px;width:30px;height:30px;border:0;border-radius:50%;background:rgba(255,255,255,.2);color:#fff;font-size:20px;cursor:pointer}
+</style></head><body><div class="wrap">
+<button class="close" id="close">×</button>
+<div class="head"><div class="app">讯能手 ERP 打印客户端 · 待处理表单</div><div class="title">${escapeNotificationHtml(notification.title || '')}</div><div class="body">${escapeNotificationHtml(notification.body || '')}</div></div>
+<div class="content"><div class="panel">${fieldsHtml}${imageHtml}${messageHtml}</div>${actionsHtml}</div>
+</div>
+<script>
+document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close';});
+const dismiss=document.getElementById('dismiss');if(dismiss)dismiss.addEventListener('click',()=>{location.href='erp-toast://dismiss';});
+const open=document.getElementById('open');if(open)open.addEventListener('click',()=>{location.href='erp-toast://open';});
+const receiptImage=document.getElementById('receiptImage');const lightbox=document.getElementById('lightbox');
+if(receiptImage&&lightbox){receiptImage.addEventListener('click',()=>{lightbox.hidden=false;});}
+const lightboxClose=document.getElementById('lightboxClose');if(lightboxClose&&lightbox){lightboxClose.addEventListener('click',()=>{lightbox.hidden=true;});}
+if(lightbox)lightbox.addEventListener('click',e=>{if(e.target===lightbox)lightbox.hidden=true;});
+const confirm=document.getElementById('confirm');
+if(confirm)confirm.addEventListener('click',()=>{
+  const bank=document.getElementById('bank');const msg=document.getElementById('msg');
+  if(!bank||!bank.value){if(msg)msg.textContent='请选择付款银行账户';return;}
+  confirm.disabled=true;if(msg)msg.textContent='正在确认支付，请稍候…';
+  const debit=document.getElementById('debit');const credit=document.getElementById('credit');const q=new URLSearchParams();
+  q.set('bank',bank.value);if(debit)q.set('debit',debit.value);if(credit)q.set('credit',credit.value);
+  location.href='erp-toast://confirm?'+q.toString();
+});
+if(${safeInlineJson(actionable && !!form.accounting)}){
+  const d=document.getElementById('debit'),c=document.getElementById('credit');
+  if(d)d.value=${safeInlineJson(form.defaultDebitSubject || '销售费用')};
+  if(c)c.value=${safeInlineJson(form.defaultCreditSubject || '银行存款')};
+}
+</script></body></html>`;
+}
+
+function notificationResultHtml(title: string, message: string, ok: boolean, allowRetry = false): string {
+  const actions = allowRetry
+    ? '<div class="actions"><button onclick="location.href=\'erp-toast://detail\'">返回重试</button><button class="secondary" onclick="location.href=\'erp-toast://close\'">关闭</button></div>'
+    : '<button onclick="location.href=\'erp-toast://close\'">关闭</button>';
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;font-family:"Microsoft YaHei","Segoe UI",sans-serif;background:#f3f7fc}
+.box{height:100%;border:2px solid ${ok ? '#52c41a' : '#ff4d4f'};border-radius:12px;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px;text-align:center}
+.icon{width:52px;height:52px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:${ok ? '#f6ffed' : '#fff1f0'};color:${ok ? '#389e0d' : '#cf1322'};font-size:28px;font-weight:800;margin-bottom:14px}
+.title{font-size:18px;font-weight:800;color:#1f2937;margin-bottom:8px}.msg{font-size:13px;color:#6b7280;line-height:1.6}
+.actions{display:flex;gap:8px;margin-top:18px}button{margin-top:18px;height:34px;padding:0 18px;border:0;border-radius:6px;background:#1677ff;color:#fff;cursor:pointer;font-weight:600}.actions button{margin-top:0}button.secondary{background:#e6f4ff;color:#0958d9}
+</style></head><body><div class="box"><div class="icon">${ok ? '✓' : '!'}</div><div class="title">${escapeNotificationHtml(title)}</div><div class="msg">${escapeNotificationHtml(message)}</div>${actions}</div></body></html>`;
+}
+
+/**
+ * 详情页可能携带较大的申请图片（base64）。用本地临时 HTML 加载，
+ * 避免把整张图片编码进 data: URL 后触发 Chromium URL 长度限制。
+ */
+async function loadNotificationHtml(win: BrowserWindow, html: string): Promise<void> {
+  const tempDir = path.join(app.getPath('temp'), 'xns-print-notify');
+  fs.mkdirSync(tempDir, { recursive: true });
+  const file = path.join(tempDir, `notification-${uuid()}.html`);
+  fs.writeFileSync(file, html, 'utf8');
+  try {
+    await win.loadFile(file);
+  } finally {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      setTimeout(() => { try { fs.unlinkSync(file); } catch { /* ignore */ } }, 3000);
+    }
+  }
 }
 
 function layoutErpToastWindows(): void {
@@ -296,6 +550,8 @@ function showNativeNotificationFallback(event: any): void {
 
 function showSystemNotificationWindow(event: any): void {
   const id = String(event.id);
+  const apiId = String(event.apiId || event.id || '');
+  const applicant = String(event?.data?.applicant || '').trim().slice(0, 60);
   const existing = erpToastWindows.get(id);
   if (existing && !existing.isDestroyed()) {
     existing.showInactive();
@@ -306,11 +562,11 @@ function showSystemNotificationWindow(event: any): void {
   try {
     win = new BrowserWindow({
       width: 390,
-      height: 178,
+      height: applicant ? 245 : 225,
       show: false,
       frame: false,
       transparent: true,
-      resizable: false,
+      resizable: true,
       minimizable: false,
       maximizable: false,
       closable: true,
@@ -335,15 +591,84 @@ function showSystemNotificationWindow(event: any): void {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (navigationEvent, targetUrl) => {
     navigationEvent.preventDefault();
-    if (targetUrl === 'erp-toast://close') {
-      win.close();
-      return;
-    }
-    if (targetUrl === 'erp-toast://open') {
-      const payload = erpToastPayloads.get(id);
-      win.close();
-      if (payload) openErpNotificationTarget(payload);
-    }
+    void (async () => {
+      try {
+        const target = new URL(targetUrl);
+        if (target.protocol !== 'erp-toast:') return;
+        if (target.hostname === 'close') {
+          win.close();
+          return;
+        }
+        if (target.hostname === 'open') {
+          const payload = erpToastPayloads.get(id);
+          win.close();
+          if (payload) openErpNotificationTarget(payload);
+          return;
+        }
+        if (target.hostname === 'detail') {
+          try {
+            const detail = await callServerApi(`/api/print/notifications/${encodeURIComponent(apiId)}/detail`);
+            const display = screen.getDisplayMatching(win.getBounds()).workArea;
+            const width = Math.min(680, display.width - 32);
+            const height = Math.min(760, display.height - 32);
+            win.setSize(width, height, true);
+            win.setResizable(true);
+            await loadNotificationHtml(win, notificationDetailHtml(detail));
+            layoutErpToastWindows();
+            win.setAlwaysOnTop(true, 'screen-saver');
+          } catch (err: any) {
+            await loadNotificationHtml(
+              win,
+              notificationResultHtml('表单加载失败', String(err?.message || err || '请稍后重试'), false, true),
+            );
+          }
+          return;
+        }
+        if (target.hostname === 'dismiss') {
+          try {
+            await callServerApi(`/api/print/notifications/${encodeURIComponent(apiId)}/dismiss`, { method: 'POST', body: '{}' });
+            win.close();
+            await refreshNotifications('pending');
+          } catch (err: any) {
+            await loadNotificationHtml(
+              win,
+              notificationResultHtml('操作失败', String(err?.message || err || '请稍后重试'), false, true),
+            );
+          }
+          return;
+        }
+        if (target.hostname === 'confirm') {
+          try {
+            const result = await callServerApi(`/api/print/notifications/${encodeURIComponent(apiId)}/confirm-recharge`, {
+              method: 'POST',
+              body: JSON.stringify({
+                bankAccountKey: target.searchParams.get('bank') || '',
+                debitSubject: target.searchParams.get('debit') || '',
+                creditSubject: target.searchParams.get('credit') || '',
+              }),
+            });
+            await loadNotificationHtml(
+              win,
+              notificationResultHtml(
+                '支付已确认',
+                result?.warning || '充值状态、银行流水和记账已同步，通知已归入已处理。',
+                true,
+              ),
+            );
+            // 刷新主界面的同时保留结果页，让财务看清处理结果后再自动关闭弹窗。
+            await refreshNotifications('pending', apiId);
+            setTimeout(() => { if (!win.isDestroyed()) win.close(); }, result?.warning ? 5000 : 2600);
+          } catch (err: any) {
+            await loadNotificationHtml(
+              win,
+              notificationResultHtml('确认支付失败', String(err?.message || err || '请稍后重试'), false, true),
+            );
+          }
+        }
+      } catch (err: any) {
+        writeLog('WARN', `提醒窗处理失败: ${err?.message || err}`);
+      }
+    })();
   });
   win.on('closed', () => {
     erpToastWindows.delete(id);
@@ -352,7 +677,7 @@ function showSystemNotificationWindow(event: any): void {
   });
   erpToastWindows.set(id, win);
   void win.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(
-    notificationToastHtml(String(event.title || ''), String(event.body || '')),
+    notificationToastHtml(String(event.title || ''), String(event.body || ''), applicant),
   )}`).then(() => {
     layoutErpToastWindows();
     win.showInactive();
@@ -368,24 +693,28 @@ function showSystemNotificationWindow(event: any): void {
 function showErpNotification(payload: any): void {
   const notification = payload?.notification;
   if (!notification || typeof notification !== 'object') return;
-  // 同一业务记录使用稳定键：即使服务端重新投递、客户端重连或同一单据多次更新，
-  // 只要此前已经弹出过，就不再重复提醒。无业务键时才使用服务端通知 ID。
+  // 同一业务记录+同一内容只提醒一次；内容变化（如驳回后重新申请、任务进入新月份）
+  // 使用新的去重键，避免同一店铺后续周期任务永远不再弹窗。
   const eventType = String(notification?.data?.type || '').trim();
   const recordKey = String(notification?.data?.recordKey || '').trim();
-  const id = eventType && recordKey
-    ? `erp-business-${eventType}-${recordKey}`
-    : String(notification.id || `erp-notify-${Date.now()}`);
   const title = String(notification.title || '').trim().slice(0, 120);
   const body = String(notification.body || '').trim().slice(0, 500);
   if (!title || !body) return;
+  const contentSig = crypto.createHash('sha256').update(`${title}\n${body}`).digest('hex').slice(0, 12);
+  const apiId = String(notification.id || '');
+  const id = eventType && recordKey
+    ? `erp-business-${eventType}-${recordKey}-${contentSig}`
+    : String(apiId || `erp-notify-${Date.now()}`);
   const now = Date.now();
   if (shownErpNotifications.has(id)) return;
   shownErpNotifications.set(id, now);
   persistNotificationHistory();
   writeLog('NOTIFY', `${title} - ${body}`);
 
-  const event = { ...notification, id, title, body, receivedAt: now };
+  if (apiId) closeToastForApiId(apiId);
+  const event = { ...notification, id, apiId: apiId || id, title, body, receivedAt: now };
   showSystemNotificationWindow(event);
+  void refreshNotifications('pending');
 }
 
 // ============ 自动更新 ============
@@ -428,6 +757,10 @@ function setupAutoUpdate() {
 
   // 每 4 小时定期检查一次
   setInterval(() => { if (isAuthenticated) checkForUpdate(); }, 4 * 60 * 60 * 1000);
+  // 页面打开期间定时刷新待处理提醒，避免只依赖 WebSocket 推送导致漏项。
+  setInterval(() => {
+    if (jwtToken && serverUrl) void refreshNotifications('pending');
+  }, 20_000);
 }
 
 // ============ 窗口创建 ============
@@ -437,9 +770,11 @@ const APP_ICON_DATAURL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAg
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 420,
-    height: 620,
-    resizable: false,
+    width: 920,
+    height: 720,
+    minWidth: 680,
+    minHeight: 560,
+    resizable: true,
     title: '讯能手打印客户端',
     icon: nativeImage.createFromDataURL(APP_ICON_DATAURL),
     webPreferences: {
@@ -487,9 +822,12 @@ function createTray() {
         // 登出当前账户并通知渲染进程显示登录页
         if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         if (ws) { ws.close(); ws = null; }
-        jwtToken = ''; username = ''; isAuthenticated = false;
+        jwtToken = ''; username = ''; serverUrl = ''; isAuthenticated = false;
+        notificationCache = [];
+        closeAllToastWindows();
         sendStatusChange('logged_out');
         if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('notifications-updated', []);
           mainWindow.webContents.send('switch-account');
           mainWindow.show();
         }
@@ -592,6 +930,7 @@ function connectWebSocket() {
         console.log('[ws] 认证成功:', msg.username);
         sendStatusChange('connected');
         reportPrinters();
+        void refreshNotifications('pending');
         break;
 
       case 'auth_fail':
@@ -873,8 +1212,61 @@ function setupIPC() {
     return { ok: true };
   });
 
+  ipcMain.handle('get-notifications', async (_event: any, status = 'pending') => {
+    try {
+      const list = await fetchNotifications(String(status || 'pending'));
+      return { ok: true, list };
+    } catch (err: any) {
+      return { ok: false, list: [], message: err?.message || '提醒加载失败' };
+    }
+  });
+
+  ipcMain.handle('get-notification-detail', async (_event: any, id: string) => {
+    try {
+      const data = await callServerApi(`/api/print/notifications/${encodeURIComponent(String(id || ''))}/detail`);
+      return { ok: true, data };
+    } catch (err: any) {
+      return { ok: false, message: err?.message || '提醒详情加载失败' };
+    }
+  });
+
+  ipcMain.handle('confirm-recharge-notification', async (_event: any, id: string, payload: any) => {
+    try {
+      const data = await callServerApi(`/api/print/notifications/${encodeURIComponent(String(id || ''))}/confirm-recharge`, {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      });
+      closeToastForApiId(String(id || ''));
+      await refreshNotifications('pending');
+      return { ok: true, data };
+    } catch (err: any) {
+      return { ok: false, message: err?.message || '确认支付失败' };
+    }
+  });
+
+  ipcMain.handle('dismiss-notification', async (_event: any, id: string) => {
+    try {
+      await callServerApi(`/api/print/notifications/${encodeURIComponent(String(id || ''))}/dismiss`, {
+        method: 'POST',
+        body: '{}',
+      });
+      closeToastForApiId(String(id || ''));
+      await refreshNotifications('pending');
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, message: err?.message || '提醒关闭失败' };
+    }
+  });
+
   ipcMain.handle('check-update', () => {
     checkForUpdate();
+    return { ok: true };
+  });
+
+  ipcMain.handle('open-notification-url', (_event: any, url: string) => {
+    if (!openSafeServerUrl(url)) {
+      return { ok: false, message: '业务页面地址无效，或不属于当前 ERP 服务器' };
+    }
     return { ok: true };
   });
 
@@ -895,7 +1287,13 @@ function setupIPC() {
     }
     jwtToken = '';
     username = '';
+    serverUrl = '';
     isAuthenticated = false;
+    notificationCache = [];
+    closeAllToastWindows();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('notifications-updated', []);
+    }
     sendStatusChange('logged_out');
     return { ok: true };
   });

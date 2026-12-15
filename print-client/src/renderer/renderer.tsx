@@ -27,6 +27,12 @@ declare global {
       checkUpdate(): Promise<{ ok: boolean }>;
       installUpdate(): Promise<{ ok: boolean; message?: string }>;
       setSharedPrinters(names: string[]): Promise<{ ok: boolean }>;
+      getNotifications(status?: string): Promise<{ ok: boolean; list?: any[]; message?: string }>;
+      getNotificationDetail(id: string): Promise<{ ok: boolean; data?: any; message?: string }>;
+      confirmRechargeNotification(id: string, payload: { bankAccountKey: string; debitSubject?: string; creditSubject?: string }): Promise<{ ok: boolean; data?: any; message?: string }>;
+      dismissNotification(id: string): Promise<{ ok: boolean; message?: string }>;
+      openNotificationUrl(url: string): Promise<{ ok: boolean; message?: string }>;
+      onNotificationsUpdated(cb: (list: any[]) => void): () => void;
     };
   }
 }
@@ -121,10 +127,408 @@ function LoginPage({ onLogin }: { onLogin: () => void }) {
   );
 }
 
+// ============ 待处理通知中心 ============
+const NOTICE_TYPE_LABELS: Record<string, string> = {
+  recharge: '充值审批',
+  'recharge-paid': '充值已支付',
+  'recharge-rejected': '充值被驳回',
+  'withdraw-task': '提现任务',
+  'inventory-task': '盘点任务',
+  'sales-task': '销售额任务',
+};
+
+const noticeTypeLabel = (type: unknown): string => NOTICE_TYPE_LABELS[String(type || '')] || '业务提醒';
+
+const noticeStatusLabel = (status: unknown): string => {
+  if (status === 'pending') return '待处理';
+  if (status === 'done') return '已处理';
+  if (status === 'dismissed') return '已忽略';
+  return '未知状态';
+};
+
+const formatNoticeTime = (value: unknown): string => {
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric > 0) return new Date(numeric).toLocaleString('zh-CN');
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString('zh-CN') : '—';
+};
+
+type NoticeMessage = { kind: 'success' | 'error' | 'info'; text: string } | null;
+
+function NotificationsPage() {
+  const [filter, setFilter] = useState<'pending' | 'all'>('pending');
+  const [list, setList] = useState<any[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [detail, setDetail] = useState<any>(null);
+  const [listLoading, setListLoading] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [message, setMessage] = useState<NoticeMessage>(null);
+  const [serverUrl, setServerUrl] = useState('');
+  const [bankKey, setBankKey] = useState('');
+  const [debitSubject, setDebitSubject] = useState('销售费用');
+  const [creditSubject, setCreditSubject] = useState('银行存款');
+  const [previewImage, setPreviewImage] = useState('');
+  const selectedIdRef = useRef('');
+  const detailSeqRef = useRef(0);
+  const listSeqRef = useRef(0);
+
+  const clearSelection = useCallback(() => {
+    detailSeqRef.current += 1;
+    selectedIdRef.current = '';
+    setSelectedId('');
+    setDetail(null);
+  }, []);
+
+  const openDetail = useCallback(async (id: string, options: { clearMessage?: boolean } = {}) => {
+    if (!id) return;
+    const seq = ++detailSeqRef.current;
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    if (options.clearMessage !== false) setMessage(null);
+    setDetailLoading(true);
+    try {
+      const result = await api.getNotificationDetail(id);
+      if (seq !== detailSeqRef.current) return;
+      if (!result.ok || !result.data) {
+        setDetail(null);
+        setMessage({ kind: 'error', text: result.message || '表单加载失败' });
+        return;
+      }
+      setDetail(result.data);
+      const form = result.data.form || {};
+      const banks = Array.isArray(form.banks) ? form.banks : [];
+      setBankKey(prev => banks.some((bank: any) => String(bank.key) === prev) ? prev : String(banks[0]?.key || ''));
+      setDebitSubject(String(form.defaultDebitSubject || '销售费用'));
+      setCreditSubject(String(form.defaultCreditSubject || '银行存款'));
+    } catch (err: any) {
+      if (seq !== detailSeqRef.current) return;
+      setDetail(null);
+      setMessage({ kind: 'error', text: err?.message || '表单加载失败，请检查网络后重试' });
+    } finally {
+      if (seq === detailSeqRef.current) setDetailLoading(false);
+    }
+  }, []);
+
+  const loadList = useCallback(async (nextFilter: 'pending' | 'all' = filter) => {
+    const seq = ++listSeqRef.current;
+    setListLoading(true);
+    try {
+      const result = await api.getNotifications(nextFilter);
+      if (seq !== listSeqRef.current) return;
+      if (!result.ok) {
+        setMessage({ kind: 'error', text: result.message || '提醒列表加载失败' });
+        return;
+      }
+      const next = Array.isArray(result.list) ? result.list : [];
+      setList(next);
+      if (selectedIdRef.current && !next.some(item => String(item.id) === selectedIdRef.current)) {
+        detailSeqRef.current += 1;
+        selectedIdRef.current = '';
+        setSelectedId('');
+        setDetail(null);
+      }
+    } catch (err: any) {
+      if (seq !== listSeqRef.current) return;
+      setMessage({ kind: 'error', text: err?.message || '提醒列表加载失败，请检查网络连接' });
+    } finally {
+      if (seq === listSeqRef.current) setListLoading(false);
+    }
+  }, [filter]);
+
+  useEffect(() => {
+    let active = true;
+    void loadList(filter);
+    api.getStatus()
+      .then(status => { if (active) setServerUrl(status.serverUrl || ''); })
+      .catch(() => { /* 图片地址会回落到正式服务器 */ });
+    const unsubscribe = api.onNotificationsUpdated(() => { void loadList(filter); });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [filter, loadList]);
+
+  useEffect(() => {
+    if (!selectedId && list.length > 0) {
+      void openDetail(String(list[0].id));
+    }
+  }, [list, selectedId, openDetail]);
+
+  const changeFilter = (next: 'pending' | 'all') => {
+    if (next === filter) return;
+    listSeqRef.current += 1;
+    clearSelection();
+    setList([]);
+    setMessage(null);
+    setFilter(next);
+  };
+
+  const confirmRecharge = async () => {
+    if (!selectedId) return;
+    if (!bankKey) {
+      setMessage({ kind: 'error', text: '请选择付款银行账户' });
+      return;
+    }
+    const targetId = selectedId;
+    setSubmitting(true);
+    setMessage({ kind: 'info', text: '正在确认支付，请稍候…' });
+    try {
+      const result = await api.confirmRechargeNotification(targetId, {
+        bankAccountKey: bankKey,
+        debitSubject,
+        creditSubject,
+      });
+      if (!result.ok) {
+        setMessage({ kind: 'error', text: result.message || '确认支付失败' });
+        return;
+      }
+      const warning = String(result.data?.warning || '');
+      setMessage({
+        kind: warning ? 'info' : 'success',
+        text: warning || (result.data?.alreadyPaid
+          ? '这笔充值已支付，相关提醒已更新为已处理'
+          : '支付已确认，充值状态、银行流水和记账已同步'),
+      });
+      if (filter === 'pending') {
+        setFilter('all');
+      } else {
+        await loadList('all');
+      }
+      await openDetail(targetId, { clearMessage: false });
+    } catch (err: any) {
+      setMessage({ kind: 'error', text: err?.message || '确认支付失败，请重试' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const dismiss = async (id: string) => {
+    if (!id) return;
+    setSubmitting(true);
+    try {
+      const result = await api.dismissNotification(id);
+      if (!result.ok) {
+        setMessage({ kind: 'error', text: result.message || '操作失败' });
+        return;
+      }
+      setMessage(null);
+      await loadList(filter);
+      if (filter === 'all') await openDetail(id, { clearMessage: false });
+    } catch (err: any) {
+      setMessage({ kind: 'error', text: err?.message || '操作失败，请重试' });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openBusinessPage = async () => {
+    const url = String(detail?.form?.url || '');
+    if (!url) {
+      setMessage({ kind: 'error', text: '这条提醒没有可打开的业务页面' });
+      return;
+    }
+    const result = await api.openNotificationUrl(url);
+    if (!result.ok) setMessage({ kind: 'error', text: result.message || '无法打开业务页面' });
+  };
+
+  const imageUrl = (() => {
+    const raw = String(detail?.form?.image || '');
+    if (!raw || /^data:/i.test(raw) || /^https?:\/\//i.test(raw)) return raw;
+    try { return new URL(raw, serverUrl || 'https://www.xns114.com').toString(); } catch { return raw; }
+  })();
+  const form = detail?.form || {};
+  const fields = form.fields || {};
+  const summary = Array.isArray(form.summary) ? form.summary : [];
+  const isRecharge = form.kind === 'recharge';
+  const actionable = detail && isRecharge && form.actionable === true;
+  const canDismiss = detail?.notification?.status === 'pending';
+  const noticeType = String(detail?.notification?.data?.type || form.kind || 'notice');
+
+  return (
+    <div className="notifications-page">
+      <div className="notifications-toolbar">
+        <div>
+          <div className="section-title" style={{ margin: 0 }}>业务提醒与待处理表单</div>
+          <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 3 }}>
+            与右下角系统弹窗共用同一份服务端待处理数据
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" className={`tab-btn ${filter === 'pending' ? 'active' : ''}`} onClick={() => changeFilter('pending')}>待处理</button>
+          <button type="button" className={`tab-btn ${filter === 'all' ? 'active' : ''}`} onClick={() => changeFilter('all')}>全部</button>
+          <button type="button" className="tab-btn" onClick={() => { void loadList(filter); }} disabled={listLoading}>{listLoading ? '刷新中' : '刷新'}</button>
+        </div>
+      </div>
+
+      <div className="notifications-layout">
+        <div className="notification-list">
+          {list.length === 0 ? (
+            <div className="empty-text">{listLoading ? '正在加载…' : (filter === 'all' ? '暂无提醒记录' : '暂无待处理提醒')}</div>
+          ) : list.map(item => (
+            <button
+              type="button"
+              key={item.id}
+              className={`notification-card ${selectedId === item.id ? 'active' : ''}`}
+              onClick={() => { void openDetail(String(item.id)); }}
+            >
+              <div className="notification-card-top">
+                <span className={`notice-type type-${String(item.data?.type || 'notice').replace(/[^a-z0-9_-]/gi, '')}`}>
+                  {noticeTypeLabel(item.data?.type)}
+                </span>
+                <span className={`notice-status status-${item.status}`}>{noticeStatusLabel(item.status)}</span>
+              </div>
+              <div className="notification-card-title">{item.title}</div>
+              <div className="notification-card-body">{item.body}</div>
+              <div className="notification-card-time">{formatNoticeTime(item.updatedAt || item.createdAt)}</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="notification-detail">
+          {detailLoading && !detail ? (
+            <div className="empty-text" style={{ paddingTop: 80 }}>正在加载表单…</div>
+          ) : !detail ? (
+            <div className="empty-text" style={{ paddingTop: 80 }}>请选择左侧一条提醒查看表单</div>
+          ) : (
+            <>
+              <div className="detail-head">
+                <div>
+                  <div className="detail-type">{noticeTypeLabel(noticeType)}</div>
+                  <div className="detail-title">{detail.notification?.title}</div>
+                  <div className="detail-body">{detail.notification?.body}</div>
+                </div>
+                <span className={`notice-status status-${detail.notification?.status}`}>
+                  {noticeStatusLabel(detail.notification?.status)}
+                </span>
+              </div>
+
+              {isRecharge && (
+                <div className="detail-form">
+                  <div className="form-grid">
+                    <label><span>店铺名称</span><b>{fields.shopName || '—'}</b></label>
+                    <label><span>店铺编码</span><b>{fields.shopCode || '—'}</b></label>
+                    <label><span>所属平台</span><b>{fields.platform || '—'}</b></label>
+                    <label><span>充值金额</span><b style={{ color: '#1677ff', fontSize: 18 }}>¥{Number(fields.amount || 0).toFixed(2)}</b></label>
+                    <label><span>申请人</span><b>{fields.applicant || '—'}</b></label>
+                    <label><span>申请时间</span><b>{fields.createdAt || '—'}</b></label>
+                    <label><span>当前状态</span><b>{fields.status === 'pending' ? '待支付' : fields.status === 'paid' ? '已支付' : fields.status === 'rejected' ? '已驳回' : (fields.status || '—')}</b></label>
+                  </div>
+                  {imageUrl && (
+                    <div className="receipt-preview">
+                      <div className="section-title">充值二维码 / 申请图片</div>
+                      <img src={imageUrl} alt="充值申请图片" title="点击放大查看" onClick={() => setPreviewImage(imageUrl)} />
+                      <div className="receipt-hint">点击图片可放大查看</div>
+                    </div>
+                  )}
+                  {actionable && (
+                    <div className="action-form">
+                      <label>
+                        <span>付款银行账户 *</span>
+                        <select value={bankKey} onChange={e => setBankKey(e.target.value)}>
+                          {(!form.banks || form.banks.length === 0) && <option value="">暂无可用银行账户</option>}
+                          {(form.banks || []).map((bank: any) => (
+                            <option key={bank.key} value={bank.key}>
+                              {bank.name} {bank.accountNoMasked}（{bank.bankName}）余额 ¥{Number(bank.balance || 0).toFixed(2)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {(!form.banks || form.banks.length === 0) && (
+                        <div className="notice-message error">暂无可用付款银行账户，请先到财务页面维护银行账户。</div>
+                      )}
+                      {form.accounting && (
+                        <div className="form-grid two">
+                          <label>
+                            <span>借方科目</span>
+                            <select value={debitSubject} onChange={e => setDebitSubject(e.target.value)}>
+                              {(form.subjects || []).map((subject: any) => (
+                                <option key={subject.value} value={subject.value}>{subject.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            <span>贷方科目</span>
+                            <select value={creditSubject} onChange={e => setCreditSubject(e.target.value)}>
+                              {(form.subjects || []).map((subject: any) => (
+                                <option key={subject.value} value={subject.value}>{subject.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                      )}
+                      <div className="detail-actions">
+                        <button type="button" className="primary-btn" disabled={submitting || !bankKey} onClick={() => { void confirmRecharge(); }}>
+                          {submitting ? '处理中…' : '确认支付'}
+                        </button>
+                        <button type="button" className="secondary-btn" disabled={submitting} onClick={() => { void dismiss(selectedId); }}>忽略</button>
+                      </div>
+                    </div>
+                  )}
+                  {!actionable && form.message && <div className="notice-message error">{form.message}</div>}
+                </div>
+              )}
+
+              {!isRecharge && (
+                <div className="detail-form">
+                  {summary.length > 0 ? (
+                    <div className="summary-list">
+                      {summary.map((item: any, index: number) => (
+                        <div className="summary-row" key={`${item.label}-${index}`}>
+                          <span>{item.label}</span>
+                          <b>{item.value || '—'}</b>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="detail-body" style={{ color: '#4b5563' }}>{detail.notification?.body}</div>
+                  )}
+                  {imageUrl && (
+                    <div className="receipt-preview">
+                      <div className="section-title">申请图片</div>
+                      <img src={imageUrl} alt="申请图片" title="点击放大查看" onClick={() => setPreviewImage(imageUrl)} />
+                    </div>
+                  )}
+                  {form.missing && <div className="notice-message error">{form.message || '对应业务单据不存在或已删除'}</div>}
+                </div>
+              )}
+
+              {message && <div className={`notice-message ${message.kind}`}>{message.text}</div>}
+
+              {(form.url || (canDismiss && !actionable)) && (
+                <div className="detail-actions detail-footer-actions">
+                  {form.url && (
+                    <button type="button" className="secondary-btn" disabled={submitting} onClick={() => { void openBusinessPage(); }}>
+                      打开业务页面
+                    </button>
+                  )}
+                  {canDismiss && !actionable && (
+                    <button type="button" className="secondary-btn" disabled={submitting} onClick={() => { void dismiss(selectedId); }}>
+                      {isRecharge ? '忽略提醒' : '标记已读'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {previewImage && (
+        <div className="image-modal" onClick={e => { if (e.target === e.currentTarget) setPreviewImage(''); }}>
+          <button type="button" className="image-modal-close" onClick={() => setPreviewImage('')}>关闭预览</button>
+          <img src={previewImage} alt="申请图片放大预览" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ============ 主界面 ============
 function MainPage() {
   const [status, setStatus] = useState('connecting');
   const [username, setUsername] = useState('');
+  const [page, setPage] = useState<'printers' | 'notifications'>('printers');
   const [printers, setPrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
   const [sharedPrinters, setSharedPrinters] = useState<any[]>([]);
   const [sharedNames, setSharedNames] = useState<string[]>([]);
@@ -200,7 +604,13 @@ function MainPage() {
   return (
     <div className="main-container">
       <div className="main-header">
-        <span className="title">{username} - 打印客户端</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
+          <span className="title">{username} - 打印客户端</span>
+          <div className="main-nav">
+            <button className={page === 'printers' ? 'active' : ''} onClick={() => setPage('printers')}>打印机与任务</button>
+            <button className={page === 'notifications' ? 'active' : ''} onClick={() => setPage('notifications')}>待处理事项</button>
+          </div>
+        </div>
         <span className="status">
           <span className={`status-dot ${status === 'connected' ? 'connected' : status === 'reconnecting' ? 'reconnecting' : 'disconnected'}`} />
           {statusLabel[status] || status}
@@ -235,7 +645,7 @@ function MainPage() {
         </div>
       )}
 
-      <div className="main-body">
+      {page === 'notifications' ? <NotificationsPage /> : <div className="main-body">
         <div className="section">
           <div className="section-title">本机打印机 ({printers.length}) · 点“共享”才加入同租户共享池</div>
           {printers.length === 0 ? (
@@ -317,7 +727,7 @@ function MainPage() {
             </div>
           )}
         </div>
-      </div>
+      </div>}
 
       <div className="main-footer">
         <button className="logout-btn" style={{ background: '#f0f5ff', color: '#1e4a7e', border: '1px solid #91caff' }} onClick={() => api.checkUpdate()}>检查更新</button>

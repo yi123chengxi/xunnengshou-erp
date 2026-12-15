@@ -23,6 +23,17 @@ import {
   notifyPrintClients,
 } from '../ws/print-ws';
 import { companyIndex, rootOfAccount } from './cooperation.routes';
+import {
+  getPrintNotification,
+  listPrintNotifications,
+  markPrintNotification,
+  storePrintNotification,
+} from '../services/printNotificationInbox';
+import {
+  backfillPendingRechargeNotifications,
+  confirmRechargeFromPrintClient,
+  getPrintNotificationDetail,
+} from '../services/printNotificationActions';
 
 const router = Router();
 
@@ -322,17 +333,24 @@ router.post('/notify', async (req: Request, res: Response) => {
     }
     const sourceData = req.body?.data && typeof req.body.data === 'object' ? req.body.data : {};
     const data: Record<string, unknown> = {};
-    ['type', 'recordKey', 'url', 'shopName', 'amount'].forEach((key) => {
+    ['type', 'recordKey', 'url', 'shopName', 'amount', 'applicant', 'applicantName'].forEach((key) => {
       const value = (sourceData as any)[key];
-      if (typeof value === 'string' || typeof value === 'number') data[key] = value;
+      if (typeof value === 'string') {
+        const maxLength = key === 'url' ? 2048 : key === 'recordKey' || key === 'type' ? 191 : 200;
+        data[key] = value.trim().slice(0, maxLength);
+      } else if (typeof value === 'number' && Number.isFinite(value)) {
+        data[key] = value;
+      }
     });
-    const notification = {
+    const inboxOwner = targetRoot || targetUsername;
+    const pendingNotification = {
       id: `print-notify-${uuidv4()}`,
       title,
       body,
       createdAt: Date.now(),
       data,
     };
+    const notification = await storePrintNotification(inboxOwner, targetUsername, pendingNotification);
     let sent = notifyPrintClients(targetUsername, notification);
     // 子账号电脑未在线时回退到同租户主账号的打印客户端，避免负责人账号口径不一致导致静默丢失。
     if (sent === 0 && targetRoot && targetRoot !== targetUsername) {
@@ -347,6 +365,84 @@ router.post('/notify', async (req: Request, res: Response) => {
 
 // 其余打印接口都需要 JWT 认证
 router.use(verifyJWT);
+
+async function notificationOwner(req: Request): Promise<{ owner: string; username: string }> {
+  const user = (req as any).user as JWTPayload;
+  const username = String(user?.username || '');
+  const idx = await companyIndex();
+  const owner = rootOfAccount(idx, username) || String((user as any)?.owner || username);
+  return { owner, username };
+}
+
+/** 当前账号可查看的打印客户端提醒与被通知表单。 */
+router.get('/notifications', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const requested = String(req.query.status || 'pending');
+    const status = (['pending', 'done', 'dismissed', 'all'].includes(requested) ? requested : 'pending') as any;
+    const publicBase = String(
+      process.env.SERVER_PUBLIC_URL || `${req.protocol}://${req.get('host') || ''}`,
+    ).replace(/\/+$/, '');
+    await backfillPendingRechargeNotifications(
+      owner,
+      username,
+      `${publicBase}/purchaser/finance/shop-management`,
+    );
+    const list = await listPrintNotifications(owner, username, status);
+    res.json({ code: 0, data: { list } });
+  } catch (error: any) {
+    res.status(500).json({ code: 500, message: error?.message || '提醒列表加载失败' });
+  }
+});
+
+router.get('/notifications/:id/detail', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const detail = await getPrintNotificationDetail(owner, username, String(req.params.id || ''));
+    if (!detail) {
+      res.status(404).json({ code: 404, message: '提醒不存在或无权查看' });
+      return;
+    }
+    res.json({ code: 0, data: detail });
+  } catch (error: any) {
+    const status = Number(error?.status) || 500;
+    res.status(status).json({ code: status, message: error?.message || '提醒详情加载失败' });
+  }
+});
+
+router.post('/notifications/:id/dismiss', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const existing = await getPrintNotification(owner, username, String(req.params.id || ''));
+    if (!existing) {
+      res.status(404).json({ code: 404, message: '提醒不存在或无权处理' });
+      return;
+    }
+    const updated = await markPrintNotification(owner, username, String(req.params.id || ''), 'dismissed');
+    if (!updated) {
+      res.status(404).json({ code: 404, message: '提醒不存在或无权处理' });
+      return;
+    }
+    res.json({ code: 0, data: updated });
+  } catch (error: any) {
+    res.status(500).json({ code: 500, message: error?.message || '提醒关闭失败' });
+  }
+});
+
+router.post('/notifications/:id/confirm-recharge', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const data = await confirmRechargeFromPrintClient(owner, username, String(req.params.id || ''), {
+      bankAccountKey: req.body?.bankAccountKey,
+      debitSubject: req.body?.debitSubject,
+      creditSubject: req.body?.creditSubject,
+    });
+    res.json({ code: 0, data });
+  } catch (error: any) {
+    const status = Number(error?.status) || 500;
+    res.status(status).json({ code: status, message: error?.message || '确认支付失败' });
+  }
+});
 
 /**
  * GET /api/print/job/:id

@@ -1,0 +1,158 @@
+import { store } from '../database/store';
+import { v4 as uuidv4 } from 'uuid';
+
+export type PrintNotificationStatus = 'pending' | 'done' | 'dismissed';
+
+export interface PrintNotificationRecord {
+  id: string;
+  owner: string;
+  recipient: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  updatedAt: number;
+  status: PrintNotificationStatus;
+  completedAt?: number;
+  completedBy?: string;
+  data: Record<string, any>;
+}
+
+const MAX_NOTIFICATIONS = 300;
+const inboxTails = new Map<string, Promise<void>>();
+const inboxKey = (owner: string) => `print_notification_inbox_${owner}`;
+
+async function withInboxLock<T>(owner: string, task: () => Promise<T>): Promise<T> {
+  const previous = inboxTails.get(owner) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  inboxTails.set(owner, tail);
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (inboxTails.get(owner) === tail) inboxTails.delete(owner);
+  }
+}
+
+async function readInbox(owner: string): Promise<PrintNotificationRecord[]> {
+  try {
+    const row = await store.getDataset(inboxKey(owner));
+    const parsed = row?.dataset_json ? JSON.parse(row.dataset_json) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeInbox(owner: string, rows: PrintNotificationRecord[]): Promise<void> {
+  await store.forceUpsertDataset(
+    inboxKey(owner),
+    JSON.stringify(rows.slice(0, MAX_NOTIFICATIONS)),
+    owner,
+    Date.now(),
+  );
+}
+
+export async function storePrintNotification(
+  owner: string,
+  recipient: string,
+  notification: any,
+): Promise<PrintNotificationRecord> {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const type = String(data.type || '').trim();
+  const recordKey = String(data.recordKey || '').trim();
+  const stableId = type && recordKey ? `${type}:${recordKey}` : String(notification.id || `notice:${uuidv4()}`);
+  const now = Date.now();
+  return withInboxLock(owner, async () => {
+    const rows = await readInbox(owner);
+    const existingIndex = rows.findIndex(row => row.id === stableId);
+    const existing = existingIndex >= 0 ? rows[existingIndex] : null;
+    const nextTitle = String(notification.title || '').slice(0, 120);
+    const nextBody = String(notification.body || '').slice(0, 500);
+    // 业务方可能周期性重发同一条提醒。内容未变化时保留已读/已处理状态，
+    // 否则用户刚在客户端标记已读，下一轮轮询又会把它改回待处理。
+    const contentChanged = !existing
+      || existing.title !== nextTitle
+      || existing.body !== nextBody;
+    const nextStatus: PrintNotificationStatus = existing && !contentChanged
+      ? existing.status
+      : 'pending';
+    const record: PrintNotificationRecord = {
+      id: stableId,
+      owner,
+      recipient,
+      title: nextTitle,
+      body: nextBody,
+      createdAt: existing?.createdAt || Number(notification.createdAt) || now,
+      updatedAt: now,
+      status: nextStatus,
+      completedAt: nextStatus === 'done' ? existing?.completedAt : undefined,
+      completedBy: nextStatus === 'done' ? existing?.completedBy : undefined,
+      data,
+    };
+    if (existingIndex >= 0) rows.splice(existingIndex, 1);
+    rows.unshift(record);
+    await writeInbox(owner, rows);
+    return record;
+  });
+}
+
+export async function listPrintNotifications(
+  owner: string,
+  actorUsername: string,
+  status?: PrintNotificationStatus | 'all',
+): Promise<PrintNotificationRecord[]> {
+  const rows = await readInbox(owner);
+  return rows
+    .filter(row => row.recipient === actorUsername || actorUsername === owner)
+    .filter(row => !status || status === 'all' || row.status === status)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function getPrintNotification(
+  owner: string,
+  actorUsername: string,
+  id: string,
+): Promise<PrintNotificationRecord | null> {
+  const rows = await readInbox(owner);
+  const row = rows.find(item => item.id === id) || null;
+  if (!row) return null;
+  if (row.recipient !== actorUsername && actorUsername !== owner) return null;
+  return row;
+}
+
+/** 内部迁移判重：不看当前查看人，只判断该业务提醒是否已经进入收件箱。 */
+export async function hasPrintNotification(owner: string, id: string): Promise<boolean> {
+  const rows = await readInbox(owner);
+  return rows.some(item => item.id === id);
+}
+
+export async function markPrintNotification(
+  owner: string,
+  actorUsername: string,
+  id: string,
+  status: PrintNotificationStatus,
+): Promise<PrintNotificationRecord | null> {
+  return withInboxLock(owner, async () => {
+    const rows = await readInbox(owner);
+    const idx = rows.findIndex(item => item.id === id);
+    if (idx < 0) return null;
+    const row = rows[idx];
+    if (row.recipient !== actorUsername && actorUsername !== owner) return null;
+    // 已处理是终态，客户端误点“忽略”或其他页面重试时不能把它降级。
+    if (row.status === 'done' && status !== 'done') return row;
+    if (row.status === status) return row;
+    const next: PrintNotificationRecord = {
+      ...row,
+      status,
+      updatedAt: Date.now(),
+      completedAt: status === 'done' ? Date.now() : undefined,
+      completedBy: status === 'done' ? actorUsername : undefined,
+    };
+    rows[idx] = next;
+    await writeInbox(owner, rows);
+    return next;
+  });
+}

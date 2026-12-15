@@ -153,6 +153,19 @@ const rechargeCreatedAtText = (record: RechargeRecord): string => {
   return matched ? dayjs(Number(matched[1])).format('YYYY-MM-DD HH:mm:ss') : '—';
 };
 
+/** 充值记录排序时间：优先创建时间，旧数据缺字段时从 rech-<毫秒时间戳> 的 key 还原。 */
+const rechargeCreatedAtMs = (record: RechargeRecord): number => {
+  const stored = String(record.createdAt || '').trim();
+  if (stored) {
+    const numeric = Number(stored);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    const parsed = dayjs(stored).valueOf();
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const matched = /^rech-(\d{13})$/.exec(String(record.key || ''));
+  return matched ? Number(matched[1]) || 0 : 0;
+};
+
 /** 安全解析 localStorage 里的列表值：非法 JSON 或非数组一律当作空表 */
 const readList = <T = any>(raw: string | null): T[] => {
   try { const v = JSON.parse(raw || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
@@ -350,7 +363,7 @@ const WithdrawalRecordPage: React.FC = () => {
         }
       }
       return true;
-    });
+    }).sort((a, b) => rechargeCreatedAtMs(b) - rechargeCreatedAtMs(a));
   }, [baseRechRecords, rechAppliedSearch]);
 
   // 所属平台选项（从店铺数据中提取）
@@ -699,7 +712,7 @@ const WithdrawalRecordPage: React.FC = () => {
           applyFinancePerson,
           '【充值审批】' + (shop?.shopName || ''),
           `${shop?.shopName || ''} ${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
-          { type: 'recharge', recordKey: applyEditKey, url: window.location.origin + '/purchaser/finance/shop-management' },
+          { type: 'recharge', recordKey: applyEditKey, applicant: getDisplayName(existingRec?.applicant || currentUser), url: window.location.origin + '/purchaser/finance/shop-management' },
         );
       }
       message.success(isRejected ? '已重新提交充值申请' : '充值记录已更新');
@@ -721,7 +734,7 @@ const WithdrawalRecordPage: React.FC = () => {
           applyFinancePerson,
           '【充值审批】' + (shop?.shopName || ''),
           `${shop?.shopName || ''} 申请充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
-          { type: 'recharge', recordKey: rec.key, url: window.location.origin + '/purchaser/finance/shop-management' },
+          { type: 'recharge', recordKey: rec.key, applicant: getDisplayName(currentUser), url: window.location.origin + '/purchaser/finance/shop-management' },
         );
       }
       message.success('充值申请已提交');

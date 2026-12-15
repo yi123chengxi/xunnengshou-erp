@@ -23,6 +23,12 @@ export interface PrintAPI {
   checkUpdate(): Promise<{ ok: boolean }>;
   installUpdate(): Promise<{ ok: boolean; message?: string }>;
   setSharedPrinters(names: string[]): Promise<{ ok: boolean }>;
+  getNotifications(status?: string): Promise<{ ok: boolean; list?: any[]; message?: string }>;
+  getNotificationDetail(id: string): Promise<{ ok: boolean; data?: any; message?: string }>;
+  confirmRechargeNotification(id: string, payload: { bankAccountKey: string; debitSubject?: string; creditSubject?: string }): Promise<{ ok: boolean; data?: any; message?: string }>;
+  dismissNotification(id: string): Promise<{ ok: boolean; message?: string }>;
+  openNotificationUrl(url: string): Promise<{ ok: boolean; message?: string }>;
+  onNotificationsUpdated(callback: (list: any[]) => void): () => void;
 }
 
 contextBridge.exposeInMainWorld('printAPI', {
@@ -80,4 +86,16 @@ contextBridge.exposeInMainWorld('printAPI', {
   checkUpdate: () => ipcRenderer.invoke('check-update'),
   installUpdate: () => ipcRenderer.invoke('install-update'),
   setSharedPrinters: (names: string[]) => ipcRenderer.invoke('set-shared-printers', names),
+
+  getNotifications: (status = 'pending') => ipcRenderer.invoke('get-notifications', status),
+  getNotificationDetail: (id: string) => ipcRenderer.invoke('get-notification-detail', id),
+  confirmRechargeNotification: (id: string, payload: any) => ipcRenderer.invoke('confirm-recharge-notification', id, payload),
+  dismissNotification: (id: string) => ipcRenderer.invoke('dismiss-notification', id),
+  openNotificationUrl: (url: string) => ipcRenderer.invoke('open-notification-url', url),
+
+  onNotificationsUpdated: (callback: (list: any[]) => void) => {
+    const handler = (_event: any, list: any[]) => callback(list);
+    ipcRenderer.on('notifications-updated', handler);
+    return () => ipcRenderer.removeListener('notifications-updated', handler);
+  },
 } satisfies PrintAPI);
