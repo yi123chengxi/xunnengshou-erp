@@ -25,7 +25,8 @@ import {
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { syncGenericRecordChanges } from '../utils/genericRecordApi';
-import { attachImageToRecord, resolveImageValue } from '../utils/imageSpace';
+import { absoluteImageUrl, attachImageToRecord, resolveImageValue } from '../utils/imageSpace';
+import { storeReceivingQrSnapshot } from '../utils/receivingAccountImage';
 import {
   fetchDailyBookkeepingLight, fetchDailyBookkeepingRecord,
   migrateLegacyDailyBookkeepingImages, readDailyBookkeepingViewCache,
@@ -150,6 +151,7 @@ interface ReceivingAccount {
   bankName?: string; // 银行名称（银行账户时）
   remark?: string;   // 备注
   image?: string;    // 收款码图片（base64）
+  imageId?: string;
 }
 
 // 数据所有者（子账号归集到主账号）
@@ -275,6 +277,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const [recvFormBank, setRecvFormBank] = useState('');
   const [recvFormRemark, setRecvFormRemark] = useState('');
   const [recvFormImage, setRecvFormImage] = useState('');  // 收款码图片
+  const [recvSaving, setRecvSaving] = useState(false);
 
   // 元素级 onPaste 兜底：paste 事件里的 clipboardData 不受安全上下文限制，
   // 是 http:// 部署下唯一能拿到截图的路径（界面上已提示"或Ctrl+V粘贴"）
@@ -754,33 +757,55 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       message.error('图片处理失败，请重新截图后再试');
     }
   }, []);
-  const handleSaveRecvAccount = () => {
+  const handleSaveRecvAccount = async () => {
+    if (recvSaving) return;
     if (!recvFormName.trim()) { message.warning('请输入账户名称'); return; }
     if (recvFormType === '收款码') {
       if (!recvFormImage) { message.warning('请上传收款码图片'); return; }
     } else {
       if (!recvFormAccount.trim()) { message.warning('请输入账号'); return; }
     }
-    const item: ReceivingAccount = {
-      key: recvEditItem?.key || `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: recvFormType,
-      name: recvFormName.trim(),
-      account: recvFormType === '收款码' ? (recvFormAccount.trim() || recvFormName.trim()) : recvFormAccount.trim(),
-      bankName: recvFormType === '银行账户' ? recvFormBank.trim() : undefined,
-      remark: recvFormRemark.trim() || undefined,
-      image: recvFormType === '收款码' ? recvFormImage : undefined,
-    };
-    let updated: ReceivingAccount[];
-    if (recvEditItem) {
-      updated = receivingAccounts.map(r => r.key === recvEditItem.key ? item : r);
-    } else {
-      updated = [...receivingAccounts, item];
+    setRecvSaving(true);
+    try {
+      const accountKey = recvEditItem?.key || `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let qr = { image: '', imageId: '' };
+      if (recvFormType === '收款码') {
+        qr = await storeReceivingQrSnapshot({
+          image: recvFormImage,
+          imageId: recvEditItem?.imageId,
+          accountKey,
+          accountName: recvFormName.trim(),
+          recordKey: accountKey,
+          recordName: recvFormName.trim(),
+        });
+        if (!qr.image) throw new Error('收款码图片保存失败');
+      }
+      const item: ReceivingAccount = {
+        key: accountKey,
+        type: recvFormType,
+        name: recvFormName.trim(),
+        account: recvFormType === '收款码' ? (recvFormAccount.trim() || recvFormName.trim()) : recvFormAccount.trim(),
+        bankName: recvFormType === '银行账户' ? recvFormBank.trim() : undefined,
+        remark: recvFormRemark.trim() || undefined,
+        image: recvFormType === '收款码' ? qr.image : undefined,
+        imageId: recvFormType === '收款码' ? qr.imageId || undefined : undefined,
+      };
+      let updated: ReceivingAccount[];
+      if (recvEditItem) {
+        updated = receivingAccounts.map(r => r.key === recvEditItem.key ? item : r);
+      } else {
+        updated = [...receivingAccounts, item];
+      }
+      setReceivingAccounts(updated);
+      safeSetItem(getRecvAccountKey(), JSON.stringify(updated));
+      setFormAdvanceRecv(item.key);
+      setRecvModalVisible(false);
+      message.success(recvEditItem ? '已更新收款账户' : '已新增收款账户');
+    } catch (err: any) {
+      message.error(err?.message || '收款码上传失败，请检查网络后重试');
+    } finally {
+      setRecvSaving(false);
     }
-    setReceivingAccounts(updated);
-    safeSetItem(getRecvAccountKey(), JSON.stringify(updated));
-    setFormAdvanceRecv(item.key);
-    setRecvModalVisible(false);
-    message.success(recvEditItem ? '已更新收款账户' : '已新增收款账户');
   };
   const handleDeleteRecvAccount = (item: ReceivingAccount) => {
     const updated = receivingAccounts.filter(r => r.key !== item.key);
@@ -2176,6 +2201,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         open={recvModalVisible}
         onCancel={() => setRecvModalVisible(false)}
         onOk={handleSaveRecvAccount}
+        confirmLoading={recvSaving}
         okText="保存"
         cancelText="取消"
         width={480}
@@ -2230,7 +2256,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
               {recvFormImage ? (
                 <div style={{ position: 'relative', display: 'inline-block' }}>
-                  <Image src={recvFormImage} width={150} height={150} style={{ objectFit: 'cover', borderRadius: 8 }} />
+                  <Image src={absoluteImageUrl(recvFormImage)} width={150} height={150} style={{ objectFit: 'cover', borderRadius: 8 }} />
                   <Button size="small" danger type="text" icon={<DeleteOutlined />}
                     onClick={() => setRecvFormImage('')}
                     style={{ position: 'absolute', top: -8, right: -8, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />

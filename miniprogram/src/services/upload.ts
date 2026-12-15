@@ -1,6 +1,11 @@
 import Taro from '@tarojs/taro'
 import { request } from './request'
 
+export interface UploadedImageAsset {
+  id: string
+  url: string
+}
+
 /** 本地临时路径转 dataUrl（weapp 走 FileSystemManager，H5 走 FileReader） */
 const pathToDataUrl = async (filePath: string): Promise<string> => {
   if (Taro.getEnv() === Taro.ENV_TYPE.WEAPP) {
@@ -18,14 +23,14 @@ const pathToDataUrl = async (filePath: string): Promise<string> => {
   })
 }
 
-/** 上传 dataUrl 到图片空间（POST /api/images），返回可直接引用的 URL */
-const uploadDataUrl = async (dataUrl: string): Promise<string> => {
-  const asset = await request<{ url: string }>('/images/', {
+/** 上传 dataUrl 到图片空间（POST /api/images），返回图片 ID 与可直接引用的 URL */
+export const uploadImageDataUrl = async (dataUrl: string): Promise<UploadedImageAsset> => {
+  const asset = await request<{ id?: string; url?: string }>('/images/', {
     method: 'POST',
     data: { dataUrl, name: `wx-${Date.now()}` },
   })
   if (!asset?.url) throw new Error('上传失败')
-  return asset.url
+  return { id: String(asset.id || ''), url: String(asset.url) }
 }
 
 /** 单张压缩（quality 60，失败回退原图），节省上传与存储空间 */
@@ -42,14 +47,20 @@ const compressPath = async (path: string): Promise<string> => {
  * sourceType 缺省为「相册+拍照」（微信端会弹来源选择）；传 ['camera'] 即直接进相机。
  * 上传前统一压缩（quality 60）以节省空间。
  */
-export const chooseAndUploadImage = async (
+export const chooseAndUploadImageAsset = async (
   sourceType: ('album' | 'camera')[] = ['album', 'camera'],
-): Promise<string> => {
+): Promise<UploadedImageAsset> => {
   const res = await Taro.chooseImage({ count: 1, sizeType: ['compressed'], sourceType })
   const filePath = (res.tempFilePaths || [])[0]
   if (!filePath) throw new Error('未选择图片')
   const finalPath = await compressPath(filePath)
-  return uploadDataUrl(await pathToDataUrl(finalPath))
+  return uploadImageDataUrl(await pathToDataUrl(finalPath))
+}
+
+export const chooseAndUploadImage = async (
+  sourceType: ('album' | 'camera')[] = ['album', 'camera'],
+): Promise<string> => {
+  return (await chooseAndUploadImageAsset(sourceType)).url
 }
 
 /**
@@ -64,7 +75,7 @@ export const chooseAndUploadImages = async (
   const urls: string[] = []
   for (const path of res.tempFilePaths || []) {
     const finalPath = await compressPath(path)
-    urls.push(await uploadDataUrl(await pathToDataUrl(finalPath)))
+    urls.push((await uploadImageDataUrl(await pathToDataUrl(finalPath))).url)
   }
   return urls
 }

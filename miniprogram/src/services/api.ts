@@ -135,6 +135,7 @@ export interface ReceivingAccount {
   account: string
   bankName?: string
   image?: string
+  imageId?: string
 }
 
 /** 报销单收款账户快照字段（与网页 ReimbursementRecord 同口径） */
@@ -144,14 +145,22 @@ export interface ReimbursementAccountFields {
   receivingAccountNo?: string
   receivingAccountType?: string
   receivingAccountBank?: string
+  receivingAccountImage?: string
+  receivingAccountImageId?: string
 }
 
 export const getReceivingAccounts = () =>
   request<{ list: ReceivingAccount[] }>('/wx/receiving-accounts')
 
 export const createReceivingAccount = (body: {
-  type: ReceivingAccount['type']; name: string; account: string; bankName?: string; image?: string
+  type: ReceivingAccount['type']; name: string; account: string; bankName?: string; image?: string; imageId?: string
 }) => request<{ saved: boolean; record: ReceivingAccount }>('/wx/receiving-accounts', { method: 'POST', data: body })
+
+export const updateReceivingAccountImage = (key: string, body: { image: string; imageId?: string }) =>
+  request<{ saved: boolean; record: ReceivingAccount }>(
+    `/wx/receiving-accounts/${encodeURIComponent(key)}`,
+    { method: 'PUT', data: body },
+  )
 
 export const createReimbursement = (body: {
   title: string; category: string; amount: number; description?: string; receipts?: string[]

@@ -30,6 +30,7 @@ import {
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { fetchAnalyticsSources, fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { canViewAllWarehouseData, scopeWarehouseRowsToUser } from '../utils/warehousePermission';
+import { absoluteImageUrl, isRenderableImageValue } from '../utils/imageSpace';
 
 // 表格贴底样式注入
 const STICKY_BOTTOM_STYLE = `
@@ -235,6 +236,13 @@ const StatCard: React.FC<{ title: string; value: number; suffix?: string; color:
     </div>
   </Card>
 );
+
+/** 仓库统计里的图片可能是手机端上传后的 /uploads/images 相对地址；
+ *  浏览器不能直接访问该静态前缀，统一改写为服务器图片通道后再显示。 */
+const warehouseImageSrc = (value: unknown): string => {
+  const raw = String(value ?? '').trim();
+  return raw && isRenderableImageValue(raw) ? absoluteImageUrl(raw) : '';
+};
 
 // ============ 备货单统计 ============
 const emptyStock = (): StockRecord => ({
@@ -657,7 +665,10 @@ const StockTab: React.FC = () => {
     { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 70, align: 'center', render: v => <span style={{ fontWeight: 600 }}>{v || 0}</span> },
     { title: '质检员', dataIndex: 'qcInspector', key: 'qcInspector', width: 90, align: 'center', render: v => v ? <Tag color="blue">{v}</Tag> : '—' },
     { title: '材质', dataIndex: 'material', key: 'material', width: 90, align: 'center', render: v => v ? <Tag color="cyan">{v}</Tag> : '—' },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 60, align: 'center', render: v => v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—' },
+    { title: '图片', dataIndex: 'image', key: 'image', width: 60, align: 'center', render: v => {
+      const src = warehouseImageSrc(v);
+      return src ? <AntdImage src={src} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—';
+    } },
     { title: '工价', dataIndex: 'priceRate', key: 'priceRate', width: 70, align: 'right', render: v => v ? `¥${v}` : '—' },
     { title: '质检工资', dataIndex: 'qcWage', key: 'qcWage', width: 100, align: 'right', render: v => v ? <span style={{ fontWeight: 600, color: '#52c41a' }}>¥{v.toFixed(2)}</span> : '—' },
     { title: '打包员', dataIndex: 'packer', key: 'packer', width: 90, align: 'center', render: v => v ? <Tag color="purple">{v}</Tag> : '—' },
@@ -894,7 +905,10 @@ const StockTab: React.FC = () => {
             { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 60, align: 'center', render: v => <span style={{ fontWeight: 600 }}>{v || 0}</span> },
             { title: '质检员', dataIndex: 'qcInspector', key: 'qcInspector', width: 70, align: 'center', render: v => v ? <Tag color="blue">{v}</Tag> : '—' },
             { title: '材质', dataIndex: 'material', key: 'material', width: 70, align: 'center', render: v => v ? <Tag color="cyan">{v}</Tag> : '—' },
-            { title: '图片', dataIndex: 'image', key: 'image', width: 50, align: 'center', render: v => v ? <AntdImage src={v} width={32} height={32} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—' },
+            { title: '图片', dataIndex: 'image', key: 'image', width: 50, align: 'center', render: v => {
+              const src = warehouseImageSrc(v);
+              return src ? <AntdImage src={src} width={32} height={32} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—';
+            } },
             { title: '创建人', dataIndex: 'creator', key: 'creator', width: 70, align: 'center', render: v => v || '—' },
             {
               title: '操作', key: 'action', width: 90, align: 'center',
@@ -1319,7 +1333,10 @@ const UrgentTab: React.FC = () => {
     { title: '质检员', dataIndex: 'inspector', key: 'inspector', width: 90, align: 'center', render: v => v ? <Tag color="blue">{v}</Tag> : '—' },
     { title: '质检员编号', dataIndex: 'inspectorId', key: 'inspectorId', width: 110, align: 'center', render: v => v || '—' },
     { title: '材质', dataIndex: 'material', key: 'material', width: 90, align: 'center', render: v => v ? <Tag color="cyan">{v}</Tag> : '—' },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 60, align: 'center', render: v => v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover' }} /> : '—' },
+    { title: '图片', dataIndex: 'image', key: 'image', width: 60, align: 'center', render: v => {
+      const src = warehouseImageSrc(v);
+      return src ? <AntdImage src={src} width={36} height={36} style={{ objectFit: 'cover' }} /> : '—';
+    } },
     { title: '工价', dataIndex: 'priceRate', key: 'priceRate', width: 70, align: 'right', render: v => v ? `¥${v}` : '—' },
     { title: '质检工资', dataIndex: 'wage', key: 'wage', width: 100, align: 'right', render: v => v ? <span style={{ fontWeight: 600, color: '#52c41a' }}>¥{v.toFixed(2)}</span> : '—' },
     { title: '打包员', dataIndex: 'packer', key: 'packer', width: 90, align: 'center', render: v => v ? <Tag color="purple">{v}</Tag> : '—' },

@@ -20,6 +20,9 @@ import { hydrateGenericRecord, syncGenericRecordChanges } from '../utils/generic
 import { readFreshDataset } from '../utils/dataStore';
 import { compressImageFile } from '../utils/imageCompress';
 import { absoluteImageUrl, prepareImageDataUrl, uploadImage } from '../utils/imageSpace';
+import { isReceivingQrDataUrl, isReceivingQrImageValue, storeReceivingQrSnapshot } from '../utils/receivingAccountImage';
+import type { ReceivingQrSnapshot } from '../utils/receivingAccountImage';
+import { fetchReimbursementReceivingImage } from '../utils/reimbursementReceivingImage';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { getSessionOwner } from '../utils/dataOwner';
 import { isAccountingMode, pushBankTransaction, voidBankTransactions, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
@@ -157,6 +160,8 @@ interface ReimbursementRecord {
   receivingAccountNo?: string;
   receivingAccountType?: string;
   receivingAccountBank?: string;
+  receivingAccountImage?: string;
+  receivingAccountImageId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -191,6 +196,94 @@ interface PaymentBatch {
   remark: string;
 }
 
+/**
+ * 收款码展示/补查：
+ * - 优先显示报销单快照或本地账户库图片；
+ * - 新/旧 Base64 图片自动搬到图片空间；
+ * - 历史单据没有快照时，从服务端按申请人账户库补查一次。
+ */
+const ReceivingCodeImage: React.FC<{
+  record: ReimbursementRecord;
+  sourceImage?: string;
+  sourceImageId?: string;
+  accountName?: string;
+  size?: number;
+  onResolved: (
+    record: ReimbursementRecord,
+    snapshot: ReceivingQrSnapshot,
+    meta?: { type?: string; name?: string; account?: string; bankName?: string },
+  ) => void;
+}> = ({ record, sourceImage = '', sourceImageId = '', accountName = '', size = 52, onResolved }) => {
+  const [failed, setFailed] = useState(false);
+  const [fetching, setFetching] = useState(!sourceImage);
+  const resolvedRef = useRef(false);
+  const runKeyRef = useRef('');
+
+  useEffect(() => {
+    const runKey = `${record.key}|${sourceImage}|${sourceImageId}`;
+    if (runKeyRef.current === runKey) return;
+    runKeyRef.current = runKey;
+    if (resolvedRef.current && sourceImage) return;
+    let alive = true;
+    const run = async () => {
+      let image = String(sourceImage || '').trim();
+      let imageId = String(sourceImageId || '').trim();
+      let meta: { type?: string; name?: string; account?: string; bankName?: string } | undefined;
+      try {
+        if (!image) {
+          const remote = await fetchReimbursementReceivingImage(record.key);
+          if (!remote?.image) {
+            if (alive) { setFailed(true); setFetching(false); }
+            return;
+          }
+          if (remote.type && remote.type !== '收款码') {
+            if (alive) { setFailed(true); setFetching(false); }
+            return;
+          }
+          meta = { type: remote.type, name: remote.name, account: remote.account, bankName: remote.bankName };
+          image = remote.image;
+          imageId = remote.imageId || '';
+        }
+        const stored = await storeReceivingQrSnapshot({
+          image,
+          imageId,
+          accountKey: record.receivingAccount,
+          accountName: accountName || record.receivingAccountName || record.applicantName,
+          recordKey: record.key,
+          recordName: record.title,
+        });
+        if (!stored.image) {
+          if (alive) { setFailed(true); setFetching(false); }
+          return;
+        }
+        if (alive && stored.image && !resolvedRef.current) {
+          resolvedRef.current = true;
+          onResolved(record, stored, meta);
+        }
+        if (alive) setFetching(false);
+      } catch {
+        if (alive) { setFailed(!sourceImage); setFetching(false); }
+      }
+    };
+    void run();
+    return () => { alive = false; };
+  }, [record.key, record.title, record.receivingAccount, record.receivingAccountName, record.applicantName, sourceImage, sourceImageId, accountName, onResolved]);
+
+  if (sourceImage) {
+    return (
+      <Image
+        src={absoluteImageUrl(sourceImage)}
+        width={size}
+        height={size}
+        style={{ objectFit: 'cover', borderRadius: 6, marginTop: 4, border: '1px solid #eee' }}
+        preview={{ mask: '查看' }}
+      />
+    );
+  }
+  if (fetching) return <span style={{ display: 'block', fontSize: 11, color: '#999', marginTop: 3 }}>收款码加载中…</span>;
+  return failed ? <span style={{ display: 'block', fontSize: 11, color: '#faad14', marginTop: 3 }}>收款码图片暂不可用</span> : null;
+};
+
 /** 报销管理页面：申请→审核→支付全流程 */
 const ReimbursementPage: React.FC = () => {
   const [records, setRecords] = useState<ReimbursementRecord[]>([]);
@@ -223,6 +316,9 @@ const ReimbursementPage: React.FC = () => {
   const [recvFormAccount, setRecvFormAccount] = useState('');
   const [recvFormBank, setRecvFormBank] = useState('');
   const [recvFormImage, setRecvFormImage] = useState('');
+  const [recvSaving, setRecvSaving] = useState(false);
+  // 历史报销单没有收款码快照时，按单据 key 缓存服务端/本地补查到的图片
+  const [resolvedRecvImages, setResolvedRecvImages] = useState<Record<string, { image: string; imageId?: string }>>({});
   const receivingAccountOptions = useMemo(() => receivingAccounts.map((r: any) => ({
     // 账号后紧跟账户类型（支付宝/银行账户/收款码），避免同名不同类账户混淆；银行名仍殿后
     label: `${r.type === '支付宝' ? '🟢' : r.type === '银行账户' ? '🏦' : '📱'} ${r.name} ${r.account} (${r.type})${r.bankName ? ` (${r.bankName})` : ''}`,
@@ -531,7 +627,9 @@ const ReimbursementPage: React.FC = () => {
             persistImagesToCloud(record.receipts || [], record.key, record.title, 'receipts'),
             persistImagesToCloud(record.payScreenshots || [], record.key, record.title, 'payScreenshots'),
           ]);
-          patches.push({ ...record, receipts, payScreenshots, updatedAt: new Date().toISOString() });
+          // 上传期间其他补图任务可能已更新同一条记录；以最新内存行做底，避免互相覆盖快照字段。
+          const latest = recordsRef.current.find(item => item.key === record.key) || record;
+          patches.push({ ...latest, receipts, payScreenshots, updatedAt: new Date().toISOString() });
         } catch { /* 单条失败下次刷新重试 */ }
       }
       if (patches.length === 0) return;
@@ -569,29 +667,50 @@ const ReimbursementPage: React.FC = () => {
     setRecvFormType('支付宝'); setRecvFormName(''); setRecvFormAccount(''); setRecvFormBank(''); setRecvFormImage('');
     setRecvModalVisible(true);
   }, []);
-  const handleSaveRecvAccount = useCallback(() => {
+  const handleSaveRecvAccount = useCallback(async () => {
+    if (recvSaving) return;
     if (!recvFormName.trim()) { message.warning('请输入账户名称'); return; }
     if (recvFormType === '收款码' && !recvFormImage) { message.warning('请上传收款码图片'); return; }
     if (recvFormType !== '收款码' && !recvFormAccount.trim()) { message.warning('请输入账号'); return; }
-    const item: any = {
-      key: `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: recvFormType,
-      name: recvFormName.trim(),
-      account: recvFormType === '收款码' ? (recvFormAccount.trim() || recvFormName.trim()) : recvFormAccount.trim(),
-      bankName: recvFormType === '银行账户' ? recvFormBank.trim() : undefined,
-      image: recvFormType === '收款码' ? recvFormImage : undefined,
-    };
-    const updated = [...receivingAccounts, item];
-    setReceivingAccounts(updated);
-    setAllRecvAccounts(prev => [...prev, item]);
-    safeSetItem(getRecvAccountKey(), JSON.stringify(updated));
-    // 立即上传（与报销单同口径）：只靠 800ms 防抖上传钩子，用户新增后立刻刷新/切页时，
-    // 这条新账户还没到服务端，随后拉取可能用服务端旧副本覆盖本地——表现为「新增的收款账户丢失」
-    flushDatasetUpload(getRecvAccountKey(), JSON.stringify(updated));
-    setFormReceivingAccount(item.key);
-    setRecvModalVisible(false);
-    message.success('已新增收款账户并自动选中');
-  }, [recvFormName, recvFormType, recvFormAccount, recvFormBank, recvFormImage, receivingAccounts]);
+    setRecvSaving(true);
+    try {
+      const accountKey = `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let qr = { image: '', imageId: '' };
+      if (recvFormType === '收款码') {
+        qr = await storeReceivingQrSnapshot({
+          image: recvFormImage,
+          accountKey,
+          accountName: recvFormName.trim(),
+          recordKey: accountKey,
+          recordName: recvFormName.trim(),
+        });
+        if (!qr.image) throw new Error('收款码图片保存失败');
+      }
+      const item: any = {
+        key: accountKey,
+        type: recvFormType,
+        name: recvFormName.trim(),
+        account: recvFormType === '收款码' ? (recvFormAccount.trim() || recvFormName.trim()) : recvFormAccount.trim(),
+        bankName: recvFormType === '银行账户' ? recvFormBank.trim() : undefined,
+        image: recvFormType === '收款码' ? qr.image : undefined,
+        imageId: recvFormType === '收款码' ? qr.imageId || undefined : undefined,
+      };
+      const updated = [...receivingAccounts, item];
+      setReceivingAccounts(updated);
+      setAllRecvAccounts(prev => [...prev, item]);
+      safeSetItem(getRecvAccountKey(), JSON.stringify(updated));
+      // 立即上传（与报销单同口径）：只靠 800ms 防抖上传钩子，用户新增后立刻刷新/切页时，
+      // 这条新账户还没到服务端，随后拉取可能用服务端旧副本覆盖本地——表现为「新增的收款账户丢失」
+      flushDatasetUpload(getRecvAccountKey(), JSON.stringify(updated));
+      setFormReceivingAccount(item.key);
+      setRecvModalVisible(false);
+      message.success('已新增收款账户并自动选中');
+    } catch (err: any) {
+      message.error(err?.message || '收款码上传失败，请检查网络后重试');
+    } finally {
+      setRecvSaving(false);
+    }
+  }, [recvSaving, recvFormName, recvFormType, recvFormAccount, recvFormBank, recvFormImage, receivingAccounts]);
   // 收款码粘贴：按钮走 Clipboard API；http 部署下读取被浏览器禁用时，
   // 提示改用下方区域的 Ctrl+V（paste 事件路径不受安全上下文限制）
   const handleRecvPasteImage = useCallback(async () => {
@@ -707,24 +826,104 @@ const ReimbursementPage: React.FC = () => {
     if (!key) return null;
     return receivingAccounts.find((x: any) => x.key === key) || allRecvAccounts.find((x: any) => x.key === key) || null;
   }, [receivingAccounts, allRecvAccounts]);
+
+  /** 当前登录账号自己的旧收款码图片迁移成服务器 URL 后，同步回本地账户库，避免重复上传。 */
+  const upgradeLocalReceivingAccountImage = useCallback((accountKey: string, snapshot: ReceivingQrSnapshot) => {
+    if (!accountKey || !snapshot.image) return;
+    const key = getRecvAccountKey();
+    let list: any[] = [];
+    try { list = JSON.parse(localStorage.getItem(key) || '[]'); } catch { list = []; }
+    if (!Array.isArray(list)) return;
+    const idx = list.findIndex((item: any) => String(item?.key || '') === String(accountKey));
+    if (idx < 0) return;
+    const current = list[idx];
+    if (current.image === snapshot.image && String(current.imageId || '') === String(snapshot.imageId || '')) return;
+    list[idx] = { ...current, image: snapshot.image, imageId: snapshot.imageId || current.imageId };
+    setReceivingAccounts(list);
+    setAllRecvAccounts(loadAllReceivingAccounts());
+    safeSetItem(key, JSON.stringify(list));
+    flushDatasetUpload(key, JSON.stringify(list));
+  }, []);
+
+  /** 收款码补查/迁移成功后，把服务器图片 URL 和图片 ID 写回报销单快照。 */
+  const handleResolvedReceivingImage = useCallback(async (
+    record: ReimbursementRecord,
+    snapshot: ReceivingQrSnapshot,
+    meta?: { type?: string; name?: string; account?: string; bankName?: string },
+  ) => {
+    if (!record?.key || !snapshot.image) return;
+    setResolvedRecvImages(prev => ({ ...prev, [record.key]: snapshot }));
+    if (record.receivingAccount) upgradeLocalReceivingAccountImage(record.receivingAccount, snapshot);
+    const latest = recordsRef.current.find(item => item.key === record.key) || record;
+    const patched: ReimbursementRecord = {
+      ...latest,
+      receivingAccountImage: snapshot.image,
+      receivingAccountImageId: snapshot.imageId || latest.receivingAccountImageId,
+      receivingAccountName: latest.receivingAccountName || meta?.name || undefined,
+      receivingAccountNo: latest.receivingAccountNo || meta?.account || undefined,
+      receivingAccountType: latest.receivingAccountType || meta?.type || '收款码',
+      receivingAccountBank: latest.receivingAccountBank || meta?.bankName || undefined,
+    };
+    try {
+      const saved = await syncGenericRecordChanges(storageKey, { upserts: [patched] });
+      if (saved.ok) {
+        recordsRef.current = recordsRef.current.map(item => item.key === patched.key ? patched : item);
+        setRecords(prev => prev.map(item => item.key === patched.key ? patched : item));
+        setPayRecord(prev => prev?.key === patched.key ? patched : prev);
+        setBatchRecords(prev => prev.map(item => item.key === patched.key ? patched : item));
+      }
+    } catch { /* 图片已可显示；快照下次打开继续补写 */ }
+  }, [upgradeLocalReceivingAccountImage, storageKey]);
+
   // 收款账户信息渲染（含收款码图片）
-  const recvAccountRender = (r: ReimbursementRecord) => {
-    // 账户库缺失（跨浏览器未同步/账户已删）时回退到单据内快照
-    const acc = resolveRecvAccount(r) || (r.receivingAccountName ? {
+  const recvAccountRender = (r: ReimbursementRecord, large = false) => {
+    const localAcc = resolveRecvAccount(r);
+    const resolved = resolvedRecvImages[r.key];
+    // 单据快照优先：账户库之后被修改/删除也不影响这张报销单原来的收款方式
+    const acc = localAcc || (r.receivingAccountName ? {
       name: r.receivingAccountName,
       account: r.receivingAccountNo || '',
       type: r.receivingAccountType || '',
       bankName: r.receivingAccountBank || '',
-      image: '',
     } : null);
     if (!acc) return <span style={{ color: '#999' }}>—</span>;
-    const icon = acc.type === '支付宝' ? '🟢' : acc.type === '银行账户' ? '🏦' : '📱';
+    const name = r.receivingAccountName || acc.name || '';
+    const accountNo = r.receivingAccountNo || acc.account || '';
+    const type = r.receivingAccountType || acc.type || '';
+    const bankName = r.receivingAccountBank || acc.bankName || '';
+    const snapshotCandidate = String(r.receivingAccountImage || resolved?.image || '').trim();
+    const snapshotImage = isReceivingQrImageValue(snapshotCandidate) ? snapshotCandidate : '';
+    const localCandidate = type === '收款码' ? String(localAcc?.image || '').trim() : '';
+    const localImage = isReceivingQrImageValue(localCandidate) ? localCandidate : '';
+    const image = snapshotImage || localImage;
+    const imageId = String(r.receivingAccountImageId || resolved?.imageId || localAcc?.imageId || '').trim();
+    const shouldMigrate = type === '收款码' && !!image && (
+      isReceivingQrDataUrl(image) || !snapshotImage
+    );
+    const icon = type === '支付宝' ? '🟢' : type === '银行账户' ? '🏦' : '📱';
+    const imageSize = large ? 150 : 52;
     return (
       <div style={{ fontSize: 12 }}>
-        <div>{icon} {acc.name}{acc.type ? ` (${acc.type})` : ''}</div>
-        <div style={{ fontSize: 11, color: '#888', wordBreak: 'break-all' }}>{acc.account}{acc.bankName ? ` (${acc.bankName})` : ''}</div>
-        {acc.type === '收款码' && acc.image && (
-          <Image src={acc.image} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4, marginTop: 2 }} />
+        <div>{icon} {name}{type ? ` (${type})` : ''}</div>
+        <div style={{ fontSize: 11, color: '#888', wordBreak: 'break-all' }}>{accountNo}{bankName ? ` (${bankName})` : ''}</div>
+        {type === '收款码' && (shouldMigrate || !snapshotImage) && (
+          <ReceivingCodeImage
+            record={r}
+            sourceImage={image}
+            sourceImageId={imageId}
+            accountName={name}
+            size={imageSize}
+            onResolved={handleResolvedReceivingImage}
+          />
+        )}
+        {type === '收款码' && snapshotImage && !shouldMigrate && (
+          <Image
+            src={absoluteImageUrl(snapshotImage)}
+            width={imageSize}
+            height={imageSize}
+            style={{ objectFit: 'cover', borderRadius: 6, marginTop: 4, border: '1px solid #eee' }}
+            preview={{ mask: '查看' }}
+          />
         )}
       </div>
     );
@@ -1016,6 +1215,35 @@ const ReimbursementPage: React.FC = () => {
     const recv = receivingAccounts.find((x: any) => x.key === formReceivingAccount)
       || allRecvAccounts.find((x: any) => x.key === formReceivingAccount);
     const keepSnapshot = !!editRecord && editRecord.receivingAccount === formReceivingAccount;
+    const recvType = recv?.type || (keepSnapshot ? editRecord?.receivingAccountType : '') || '';
+    const recvName = recv?.name || (keepSnapshot ? editRecord?.receivingAccountName : '') || '';
+    let recvImage = String(recv?.image || (keepSnapshot ? editRecord?.receivingAccountImage : '') || '').trim();
+    let recvImageId = String(recv?.imageId || (keepSnapshot ? editRecord?.receivingAccountImageId : '') || '').trim();
+    if (recvType === '收款码') {
+      if (!recvImage) {
+        message.warning('当前收款码账户没有收款码图片，请重新上传后再提交');
+        return;
+      }
+      try {
+        const stored = await storeReceivingQrSnapshot({
+          image: recvImage,
+          imageId: recvImageId,
+          accountKey: recv?.key || formReceivingAccount,
+          accountName: recvName,
+          recordKey,
+          recordName: formTitle.trim(),
+        });
+        if (!stored.image) throw new Error('收款码图片保存失败');
+        recvImage = stored.image;
+        recvImageId = stored.imageId;
+        if (recv && receivingAccounts.some((item: any) => item.key === recv.key)) {
+          upgradeLocalReceivingAccountImage(recv.key, stored);
+        }
+      } catch {
+        message.error('收款码上传图片空间失败，本次申请未保存，请检查网络后重试');
+        return;
+      }
+    }
     const rec: ReimbursementRecord = {
       key: recordKey,
       reimbursementNo: editRecord?.reimbursementNo || generateReimbursementNo(records),
@@ -1032,8 +1260,10 @@ const ReimbursementPage: React.FC = () => {
       receivingAccount: formReceivingAccount || undefined,
       receivingAccountName: recv?.name || (keepSnapshot ? editRecord?.receivingAccountName : undefined),
       receivingAccountNo: recv?.account || (keepSnapshot ? editRecord?.receivingAccountNo : undefined),
-      receivingAccountType: recv?.type || (keepSnapshot ? editRecord?.receivingAccountType : undefined),
+      receivingAccountType: recvType || undefined,
       receivingAccountBank: recv?.bankName || (keepSnapshot ? editRecord?.receivingAccountBank : undefined),
+      receivingAccountImage: recvType === '收款码' ? (recvImage || undefined) : undefined,
+      receivingAccountImageId: recvType === '收款码' ? (recvImageId || undefined) : undefined,
       createdAt: editRecord?.createdAt || now,
       updatedAt: now,
     };
@@ -1150,6 +1380,12 @@ const ReimbursementPage: React.FC = () => {
       // 若状态未落库，立刻作废刚写入的同来源银行流水，避免“银行已付、报销仍待支付”。
       const paidList = records.map(r => r.key === payRecord.key ? {
         ...r,
+        receivingAccountName: payRecord.receivingAccountName || r.receivingAccountName,
+        receivingAccountNo: payRecord.receivingAccountNo || r.receivingAccountNo,
+        receivingAccountType: payRecord.receivingAccountType || r.receivingAccountType,
+        receivingAccountBank: payRecord.receivingAccountBank || r.receivingAccountBank,
+        receivingAccountImage: payRecord.receivingAccountImage || r.receivingAccountImage,
+        receivingAccountImageId: payRecord.receivingAccountImageId || r.receivingAccountImageId,
         status: 'paid',
         payDate,
         payBankAccount: bank.name || bank.shortName || '',
@@ -1280,8 +1516,12 @@ const ReimbursementPage: React.FC = () => {
       }
       const paidList = records.map(r => {
         if (!batchSelectedKeys.includes(r.key)) return r;
+        const resolvedImage = resolvedRecvImages[r.key];
         return {
           ...r,
+          receivingAccountImage: r.receivingAccountImage || resolvedImage?.image || undefined,
+          receivingAccountImageId: r.receivingAccountImageId || resolvedImage?.imageId || undefined,
+          receivingAccountType: r.receivingAccountType || (resolvedImage ? '收款码' : r.receivingAccountType),
           status: 'paid' as string,
           payDate,
           payBankAccount: bank.name || bank.shortName || '',
@@ -1526,15 +1766,7 @@ const ReimbursementPage: React.FC = () => {
     { title: '支付账户', dataIndex: 'payBankAccount', key: 'payBankAccount', width: 160, render: (v: string, r: ReimbursementRecord) => (
       v ? <div style={{ wordBreak: 'break-all' }}><div style={{ fontWeight: 500, fontSize: 12 }}>{v}</div><div style={{ fontSize: 11, color: '#888' }}>{r.payBankName}</div></div> : '—'
     ) },
-    { title: '收款账户', dataIndex: 'receivingAccount', key: 'receivingAccount', width: 150, align: 'center', render: (v: string, r: ReimbursementRecord) => {
-      if (!v && !r.receivingAccountName) return '—';
-      const acc = receivingAccounts.find((x: any) => x.key === v)
-        || allRecvAccounts.find((x: any) => x.key === v)
-        || (r.receivingAccountName ? { name: r.receivingAccountName, account: r.receivingAccountNo || '', type: r.receivingAccountType || '' } : null);
-      if (!acc) return <span style={{ color: '#999' }}>账户已删除</span>;
-      const icon = acc.type === '支付宝' ? '🟢' : acc.type === '银行账户' ? '🏦' : '📱';
-      return <span style={{ fontSize: 12 }}>{icon} {acc.name}{acc.type ? ` (${acc.type})` : ''}<div style={{ fontSize: 11, color: '#888' }}>{acc.account}</div></span>;
-    } },
+    { title: '收款账户', dataIndex: 'receivingAccount', key: 'receivingAccount', width: 150, align: 'center', render: (_v: string, r: ReimbursementRecord) => recvAccountRender(r) },
     { title: '来源', key: 'source', width: 80, align: 'center', render: (_v, r: ReimbursementRecord) => (
       r.source === 'daily_book' ? <Tag color="purple">日常记账</Tag> : <Tag>手动申请</Tag>
     ) },
@@ -2278,6 +2510,7 @@ const ReimbursementPage: React.FC = () => {
         open={recvModalVisible}
         onCancel={() => setRecvModalVisible(false)}
         onOk={handleSaveRecvAccount}
+        confirmLoading={recvSaving}
         okText="保存"
         cancelText="取消"
         width={480}
@@ -2455,7 +2688,7 @@ const ReimbursementPage: React.FC = () => {
               <Col span={12}><Text type="secondary">分类：</Text><Text>{payRecord.category}</Text></Col>
             </Row>
             <Row gutter={16} style={{ marginTop: 8 }}>
-              <Col span={24}><Text type="secondary">收款账户：</Text>{recvAccountRender(payRecord)}</Col>
+              <Col span={24}><Text type="secondary">收款账户：</Text>{recvAccountRender(payRecord, true)}</Col>
             </Row>
           </div>
         )}

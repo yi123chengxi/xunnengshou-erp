@@ -1109,6 +1109,7 @@ router.get('/receiving-accounts', verifyJWT, async (req: Request, res: Response)
       account: String(r.account || ''),
       bankName: String(r.bankName || ''),
       image: String(r.image || ''),
+      imageId: String(r.imageId || ''),
     }));
     res.json({ code: 200, data: { list } });
   } catch (err: any) {
@@ -1127,12 +1128,21 @@ router.post('/receiving-accounts', verifyJWT, async (req: Request, res: Response
     const account = String(req.body.account || '').trim();
     const bankName = String(req.body.bankName || '').trim();
     const image = String(req.body.image || '').trim();
+    const imageId = String(req.body.imageId || '').trim();
     if (!['支付宝', '银行账户', '收款码'].includes(type)) {
       res.status(400).json({ code: 400, message: '账户类型只能是支付宝/银行账户/收款码' });
       return;
     }
     if (!name || !account) {
       res.status(400).json({ code: 400, message: '账户名称和账号为必填' });
+      return;
+    }
+    if (type === '收款码' && !image) {
+      res.status(400).json({ code: 400, message: '收款码账户必须上传收款码图片' });
+      return;
+    }
+    if (image && !/^(data:image\/|\/uploads\/images\/|\/api\/images\/|https?:\/\/)/i.test(image)) {
+      res.status(400).json({ code: 400, message: '收款码图片地址格式不正确' });
       return;
     }
     const key = `receiving_accounts_${user.username}`;
@@ -1142,6 +1152,7 @@ router.post('/receiving-accounts', verifyJWT, async (req: Request, res: Response
       type, name, account,
       ...(type === '银行账户' ? { bankName } : {}),
       ...(type === '收款码' && image ? { image } : {}),
+      ...(type === '收款码' && imageId ? { imageId: imageId.slice(0, 191) } : {}),
     };
     await writeRows(key, [rec, ...rows], owner);
     notifyWebReload([key], owner);
@@ -1151,6 +1162,43 @@ router.post('/receiving-accounts', verifyJWT, async (req: Request, res: Response
     res.status(500).json({ code: 500, message: '服务器内部错误' });
   }
 });
+
+/** PATCH|PUT /api/wx/receiving-accounts/:key —— 旧 Base64 收款码迁移后回写图片 URL/ID
+ *  微信小程序 wx.request 的 method 枚举不含 PATCH，故同一处理器另挂 PUT 供小程序调用 */
+const updateReceivingAccountImageHandler = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const key = `receiving_accounts_${user.username}`;
+    const rows = await readRows(key);
+    const idx = rows.findIndex((r: any) => String(r?.key || '') === String(req.params.key || ''));
+    if (idx < 0) {
+      res.status(404).json({ code: 404, message: '收款账户不存在' });
+      return;
+    }
+    if (String(rows[idx].type || '') !== '收款码') {
+      res.status(400).json({ code: 400, message: '只有收款码账户可以更新收款码图片' });
+      return;
+    }
+    const image = String(req.body?.image || '').trim();
+    const imageId = String(req.body?.imageId || '').trim().slice(0, 191);
+    if (!image || !/^(data:image\/|\/uploads\/images\/|\/api\/images\/|https?:\/\/)/i.test(image)) {
+      res.status(400).json({ code: 400, message: '收款码图片地址格式不正确' });
+      return;
+    }
+    const nextRows = rows.map((r: any, i: number) => i === idx
+      ? { ...r, image, ...(imageId ? { imageId } : {}) }
+      : r);
+    await writeRows(key, nextRows, owner);
+    notifyWebReload([key], owner);
+    res.json({ code: 200, data: { saved: true, record: nextRows[idx] } });
+  } catch (err: any) {
+    console.error('[wx] receiving-accounts patch error:', err.message);
+    res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+};
+router.patch('/receiving-accounts/:key', verifyJWT, updateReceivingAccountImageHandler);
+router.put('/receiving-accounts/:key', verifyJWT, updateReceivingAccountImageHandler);
 
 /** POST /api/wx/reimbursements {title, category, amount, description?, receipts?, receivingAccount?} */
 router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) => {
@@ -1162,11 +1210,24 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
     const amount = Number(req.body.amount);
     // 收款账户：key 用于网页端按账户库解析；快照字段保证跨浏览器/账户库被删时仍能展示（与 Web handleApplySave 同口径）
     const receivingAccount = String(req.body.receivingAccount || '').trim();
+    const accountRows = receivingAccount ? await readRows(`receiving_accounts_${user.username}`) : [];
+    const selectedAccount = receivingAccount
+      ? accountRows.find((acc: any) => String(acc?.key || '') === receivingAccount)
+      : null;
+    const requestedImage = String(req.body.receivingAccountImage || '').trim();
+    const rawReceivingAccountImage = requestedImage || String(selectedAccount?.image || '').trim();
+    const receivingAccountImage = rawReceivingAccountImage.length <= 12 * 1024 * 1024 ? rawReceivingAccountImage : '';
+    const receivingAccountImageId = (
+      String(req.body.receivingAccountImageId || '').trim()
+      || String(selectedAccount?.imageId || '').trim()
+    ).slice(0, 191);
     const receivingAccountSnapshot = {
-      receivingAccountName: String(req.body.receivingAccountName || '').trim(),
-      receivingAccountNo: String(req.body.receivingAccountNo || '').trim(),
-      receivingAccountType: String(req.body.receivingAccountType || '').trim(),
-      receivingAccountBank: String(req.body.receivingAccountBank || '').trim(),
+      receivingAccountName: String(req.body.receivingAccountName || selectedAccount?.name || '').trim(),
+      receivingAccountNo: String(req.body.receivingAccountNo || selectedAccount?.account || '').trim(),
+      receivingAccountType: String(req.body.receivingAccountType || selectedAccount?.type || '').trim(),
+      receivingAccountBank: String(req.body.receivingAccountBank || selectedAccount?.bankName || '').trim(),
+      receivingAccountImage,
+      receivingAccountImageId,
     };
     if (!title || !category || !(amount > 0)) {
       res.status(400).json({ code: 400, message: '标题/费用分类/金额(>0)为必填' });
@@ -1197,6 +1258,52 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
   } catch (err: any) {
     console.error('[wx] reimburse create error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });
+  }
+});
+
+/**
+ * GET /api/wx/reimbursements/:key/receiving-image
+ * 历史报销单未保存收款码图片快照时，按申请人 + 收款账户编号补查一次图片。
+ * 仅允许当前租户访问，且必须先命中本租户报销单 key。
+ */
+router.get('/reimbursements/:key/receiving-image', verifyJWT, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as JWTPayload;
+    const owner = await ownerOf(user.username);
+    const rows = await readRows(`reimbursement_${owner}`);
+    const record = rows.find((r: any) => String(r?.key || '') === String(req.params.key || ''));
+    if (!record) {
+      res.status(404).json({ code: 404, message: '报销单不存在或无权查看' });
+      return;
+    }
+    let image = String(record.receivingAccountImage || '').trim();
+    let imageId = String(record.receivingAccountImageId || '').trim();
+    let account: any = null;
+    if ((!image || !imageId) && record.receivingAccount && record.applicant) {
+      const applicantOwner = await ownerOf(String(record.applicant));
+      if (applicantOwner === owner) {
+        const applicantAccounts = await readRows(`receiving_accounts_${record.applicant}`);
+        account = applicantAccounts.find((acc: any) =>
+          String(acc?.key || '') === String(record.receivingAccount || '')
+          && String(acc?.type || '') === '收款码') || null;
+      }
+    }
+    if (!image && account?.image) image = String(account.image).trim();
+    if (!imageId && account?.imageId) imageId = String(account.imageId).trim();
+    res.json({
+      code: 200,
+      data: {
+        image,
+        imageId,
+        type: String(record.receivingAccountType || account?.type || '').trim(),
+        name: String(record.receivingAccountName || account?.name || '').trim(),
+        account: String(record.receivingAccountNo || account?.account || '').trim(),
+        bankName: String(record.receivingAccountBank || account?.bankName || '').trim(),
+      },
+    });
+  } catch (err: any) {
+    console.error('[wx] reimbursement receiving image error:', err.message);
+    res.status(500).json({ code: 500, message: '收款码图片查询失败' });
   }
 });
 

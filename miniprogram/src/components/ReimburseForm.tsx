@@ -2,8 +2,11 @@ import { useEffect, useState } from 'react'
 import { View, Text, Input, Textarea, Button, Image, Picker } from '@tarojs/components'
 import Taro from '@tarojs/taro'
 import {
-  createReimbursement, getReceivingAccounts, createReceivingAccount, ReceivingAccount,
+  createReimbursement, getReceivingAccounts, createReceivingAccount,
+  updateReceivingAccountImage, ReceivingAccount,
 } from '../services/api'
+import { chooseAndUploadImageAsset, uploadImageDataUrl } from '../services/upload'
+import SmartImage from './SmartImage'
 
 // —— 行内样式常量（weapp 中类选择器会压过行内样式；.input/.textarea 类灰底无边框且字号大，全部去类改纯行内）——
 const FORM_ROW = { display: 'flex', alignItems: 'center', marginTop: 12 } as const
@@ -34,6 +37,9 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
   const [addName, setAddName] = useState('')
   const [addAccount, setAddAccount] = useState('')
   const [addBank, setAddBank] = useState('')
+  const [addImage, setAddImage] = useState('')
+  const [addImageId, setAddImageId] = useState('')
+  const [uploadingImage, setUploadingImage] = useState(false)
   const [savingAccount, setSavingAccount] = useState(false)
 
   const selected = accounts.find(a => a.key === recvKey)
@@ -50,6 +56,10 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
       Taro.showToast({ title: '请填写账户名称和账号', icon: 'none' })
       return
     }
+    if (addTypeIdx === 2 && !addImage) {
+      Taro.showToast({ title: '请上传收款码图片', icon: 'none' })
+      return
+    }
     if (savingAccount) return
     setSavingAccount(true)
     try {
@@ -59,16 +69,36 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
         name: addName.trim(),
         account: addAccount.trim(),
         bankName: type === '银行账户' ? addBank.trim() : undefined,
+        image: type === '收款码' ? addImage : undefined,
+        imageId: type === '收款码' ? addImageId || undefined : undefined,
       })
       setAccounts(prev => [...prev, res.record])
       setRecvKey(res.record.key)
       setAddOpen(false)
       setAddName(''); setAddAccount(''); setAddBank(''); setAddTypeIdx(0)
+      setAddImage(''); setAddImageId('')
       Taro.showToast({ title: '已新增并选中', icon: 'success' })
     } catch (e: any) {
       Taro.showToast({ title: e.message || '账户保存失败', icon: 'none' })
     } finally {
       setSavingAccount(false)
+    }
+  }
+
+  const pickReceivingQrImage = async () => {
+    if (uploadingImage) return
+    setUploadingImage(true)
+    try {
+      const asset = await chooseAndUploadImageAsset(['album', 'camera'])
+      setAddImage(asset.url)
+      setAddImageId(asset.id)
+    } catch (e: any) {
+      const msg = String((e && (e.errMsg || e.message)) || '')
+      if (!/cancel|取消/i.test(msg)) {
+        Taro.showToast({ title: e.message || '收款码上传失败', icon: 'none' })
+      }
+    } finally {
+      setUploadingImage(false)
     }
   }
 
@@ -100,16 +130,36 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
     if (busy) return
     setBusy(true)
     try {
+      let selectedForSubmit = selected
+      if (selected?.type === '收款码') {
+        if (!selected.image) {
+          Taro.showToast({ title: '该收款码账户缺少图片，请重新新增带图片的收款码账户', icon: 'none' })
+          return
+        }
+        // 兼容历史 Base64 收款码：提交前先搬到图片空间，并把 URL/ID 写回账户库与报销快照。
+        if (/^data:image\//i.test(selected.image)) {
+          const asset = await uploadImageDataUrl(selected.image)
+          selectedForSubmit = { ...selected, image: asset.url, imageId: asset.id }
+          try {
+            await updateReceivingAccountImage(selected.key, { image: asset.url, imageId: asset.id })
+            setAccounts(prev => prev.map(acc => acc.key === selected.key
+              ? { ...acc, image: asset.url, imageId: asset.id }
+              : acc))
+          } catch { /* 快照仍会保存图片空间 URL，账户回写可下次重试 */ }
+        }
+      }
       // 收款账户 key + 快照，与网页端 ReimbursementRecord 落库口径一致
       await createReimbursement({
         title: title.trim(), category: category.trim(), amount: amt,
         description: description.trim(), receipts,
-        ...(selected ? {
-          receivingAccount: selected.key,
-          receivingAccountName: selected.name,
-          receivingAccountNo: selected.account,
-          receivingAccountType: selected.type,
-          receivingAccountBank: selected.bankName || '',
+        ...(selectedForSubmit ? {
+          receivingAccount: selectedForSubmit.key,
+          receivingAccountName: selectedForSubmit.name,
+          receivingAccountNo: selectedForSubmit.account,
+          receivingAccountType: selectedForSubmit.type,
+          receivingAccountBank: selectedForSubmit.bankName || '',
+          receivingAccountImage: selectedForSubmit.type === '收款码' ? (selectedForSubmit.image || '') : '',
+          receivingAccountImageId: selectedForSubmit.type === '收款码' ? (selectedForSubmit.imageId || '') : '',
         } : {}),
       })
       Taro.showToast({ title: '已提交，等待审核', icon: 'success' })
@@ -155,6 +205,16 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
           </View>
         </Picker>
       </View>
+      {selected?.type === '收款码' && selected.image && !addOpen && (
+        <View style={{ display: 'flex', alignItems: 'center', marginTop: 8, paddingLeft: 96 }}>
+          <SmartImage
+            src={selected.image}
+            mode="aspectFit"
+            style={{ width: 120, height: 120, border: '1px solid #d9e2ef', background: '#fff' }}
+          />
+          <Text style={{ marginLeft: 12, fontSize: 13, color: '#86909c' }}>申请人收款码</Text>
+        </View>
+      )}
       {(!selected || addOpen) && (
         <View style={{ marginTop: 8, padding: 12, border: '1px solid #d9e2ef', background: '#f7f9fc' }}>
           <View style={{ ...FORM_ROW, marginTop: 0 }}>
@@ -178,6 +238,30 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
             <View style={{ ...FORM_ROW }}>
               <Text style={{ ...FORM_LBL }}>开户行</Text>
               <Input style={{ ...FIELD_INPUT }} placeholder="选填" placeholderStyle="color:#b0bcca" value={addBank} onInput={e => setAddBank(e.detail.value)} />
+            </View>
+          )}
+          {addTypeIdx === 2 && (
+            <View style={{ ...FORM_ROW_TOP }}>
+              <Text style={{ ...FORM_LBL }}>收款码图片</Text>
+              <View style={{ flex: 1 }}>
+                {addImage ? (
+                  <View style={{ display: 'flex', alignItems: 'center' }}>
+                    <SmartImage
+                      src={addImage}
+                      mode="aspectFit"
+                      style={{ width: 120, height: 120, border: '1px solid #d9e2ef', background: '#fff' }}
+                    />
+                    <Text
+                      style={{ marginLeft: 12, fontSize: 13, color: '#ff4d4f' }}
+                      onClick={() => { setAddImage(''); setAddImageId('') }}
+                    >
+                      移除
+                    </Text>
+                  </View>
+                ) : (
+                  <Button size="mini" loading={uploadingImage} onClick={pickReceivingQrImage}>上传收款码图片</Button>
+                )}
+              </View>
             </View>
           )}
           <View style={{ display: 'flex', marginTop: 12 }}>
