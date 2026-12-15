@@ -26,7 +26,7 @@ import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyn
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import {
-  scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin,
+  scopeShopRecords, scopeShops, canEditShopData, isShopPersonMe, isShopScopeAdmin,
   resolvePersonToUsername, resolveShopPersonDisplayName,
 } from '../utils/shopScope';
 import {
@@ -237,7 +237,9 @@ const WithdrawalRecordPage: React.FC = () => {
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   // 提现记录搜索（双态：输入态绑控件、已应用态供过滤 memo 读取，点查询/回车才生效，与充值记录同构）
-  const WD_SEARCH_EMPTY = { shopName: '', bankAccountNo: '', operator: '', dateStart: '', dateEnd: '' };
+  // status 取 '' | 'pending_confirm' | 'confirmed'：作废（voided）由服务端软删（deleted=1）不会下发，
+  // 列表实际只存在两态，因此下拉只给两项，且与状态列的 r.confirmed 判定完全同源
+  const WD_SEARCH_EMPTY = { shopName: '', bankAccountNo: '', bankName: '', status: '', operator: '', dateStart: '', dateEnd: '' };
   const [wdSearch, setWdSearch] = useState({ ...WD_SEARCH_EMPTY });
   const [wdAppliedSearch, setWdAppliedSearch] = useState({ ...WD_SEARCH_EMPTY });
   // 查询要顺带回源服务端，实现下移到「数据加载」区（依赖 reload / syncFromServer）
@@ -365,12 +367,17 @@ const WithdrawalRecordPage: React.FC = () => {
   const baseRecords = scopedRecords;
   const baseRechRecords = scopedRechRecords;
 
-  // 提现/申请充值弹窗的店铺下拉：只列负责人是本人的店铺（比列表的查看权限更严，
-  // 因为这是“替店铺发起资金动作”的录入入口）；主账号豁免，否则管理员无法代录。
+  // 申请充值弹窗的店铺下拉：只列负责人是本人的店铺（比列表的查看权限更严，
+  // 因为这是店铺本人向财务发起资金申请的入口）；主账号豁免，否则管理员无法代录。
   // person 存的是显示名，必须走 isShopPersonMe 别名集合比对，不能直接等于 username。
   const myShops = useMemo(() => (
     isShopScopeAdmin() ? shops : shops.filter(s => isShopPersonMe(owner, s.person))
   ), [shops, owner, mgrPermSig]);
+
+  // 提现录入弹窗的店铺下拉：与「店铺列表」的查看权限完全同源（负责人名单勾选查看→全部店铺，
+  // 否则本人 + 本组组员的店铺），店铺列表里看不到的店铺不出现在下拉里。
+  // 收紧/放宽到列表口径不会造成越权：新增记录的录入人恒为本人，canEditShopData 对自己创建的记录恒可编辑/删除。
+  const wdEntryShops = useMemo(() => scopeShops(owner, shops), [owner, shops, mgrPermSig]);
 
   // 充值记录搜索过滤
   const filteredRechRecords = useMemo(() => {
@@ -1090,7 +1097,9 @@ const WithdrawalRecordPage: React.FC = () => {
   // ===================== 新增/删除 =====================
   const openCreate = () => {
     if (shops.length === 0) { message.warning('请先在“店铺列表”中添加店铺'); return; }
-    setFormShop(shops[0].key);
+    if (wdEntryShops.length === 0) { message.warning('你在“店铺列表”中没有可见店铺，请联系管理员配置负责人权限'); return; }
+    // 店铺留空不自动填充：默认选中的第一个店铺往往与本次提现无关，反而要手动改回来
+    setFormShop('');
     setFormAmount(0);
     setFormBankKey('');
     setFormAccountName('');
@@ -1458,17 +1467,22 @@ const WithdrawalRecordPage: React.FC = () => {
 
   // ===================== 过滤 =====================
   // 逐字段 AND 短路：店铺名称模糊；银行账户按「账户名称+开户银行+账号」合并串包含（Select 选中账号必命中，兼容口径错配）；
+  // 开户银行单独模糊（可按总行名命中所有分支）；状态按 confirmed 二态精确匹配（与状态列同源）；
   // 操作人按「登录名+显示名」合并串包含；时间范围按创建时间（回退提现日期）整天区间比较
   const filteredRecords = useMemo(() => {
     const qShop = wdAppliedSearch.shopName.trim().toLowerCase();
     const qBank = wdAppliedSearch.bankAccountNo.trim().toLowerCase();
+    const qBankName = wdAppliedSearch.bankName.trim().toLowerCase();
+    const qStatus = wdAppliedSearch.status;
     const qOp = wdAppliedSearch.operator.trim().toLowerCase();
     const ds = wdAppliedSearch.dateStart;
     const de = wdAppliedSearch.dateEnd;
-    if (!qShop && !qBank && !qOp && !ds && !de) return baseRecords;
+    if (!qShop && !qBank && !qBankName && !qStatus && !qOp && !ds && !de) return baseRecords;
     return baseRecords.filter(r => {
       if (qShop && !String(r.shopName || '').toLowerCase().includes(qShop)) return false;
       if (qBank && !`${r.accountName || ''} ${r.bankName || ''} ${r.bankAccountNo || ''}`.toLowerCase().includes(qBank)) return false;
+      if (qBankName && !String(r.bankName || '').toLowerCase().includes(qBankName)) return false;
+      if (qStatus && (r.confirmed ? 'confirmed' : 'pending_confirm') !== qStatus) return false;
       if (qOp && !`${r.inputBy || ''} ${getDisplayName(r.inputBy || '')}`.toLowerCase().includes(qOp)) return false;
       if (ds || de) {
         const t = dayjs(r.createdAt || r.withdrawalDate || '');
@@ -1628,6 +1642,12 @@ const WithdrawalRecordPage: React.FC = () => {
               options={bankAccountOptions} filterOption={filterBankAccountOption} />
           </Col>
           <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="操作人" allowClear value={wdSearch.operator} onChange={e => setWdSearch(p => ({ ...p, operator: e.target.value }))} onPressEnter={handleWdSearchApply} /></Col>
+          <Col xs={12} sm={6} md={4} lg={3}><Input placeholder="开户银行" allowClear value={wdSearch.bankName} onChange={e => setWdSearch(p => ({ ...p, bankName: e.target.value }))} onPressEnter={handleWdSearchApply} /></Col>
+          <Col xs={12} sm={6} md={4} lg={3}>
+            <Select placeholder="状态" allowClear style={{ width: '100%' }} value={wdSearch.status || undefined}
+              onChange={v => setWdSearch(p => ({ ...p, status: v || '' }))}
+              options={[{ value: 'pending_confirm', label: '待确认' }, { value: 'confirmed', label: '已生效' }]} />
+          </Col>
           <Col xs={12} sm={8} md={6} lg={4}>
             <DatePicker.RangePicker
               style={{ width: '100%' }}
@@ -1710,7 +1730,7 @@ const WithdrawalRecordPage: React.FC = () => {
                   }
                   value={formShop || undefined}
                   onChange={v => setFormShop(v)}
-                  options={myShops.map(s => ({ value: s.key, label: s.shopName }))}
+                  options={wdEntryShops.map(s => ({ value: s.key, label: s.shopName }))}
                 />
               </div>
             </Col>
