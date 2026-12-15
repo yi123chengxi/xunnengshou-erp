@@ -27,6 +27,7 @@ import {
   getPrintNotification,
   listPrintNotifications,
   markPrintNotification,
+  shouldFallbackPrintNotificationToRoot,
   storePrintNotification,
 } from '../services/printNotificationInbox';
 import {
@@ -352,8 +353,9 @@ router.post('/notify', async (req: Request, res: Response) => {
     };
     const notification = await storePrintNotification(inboxOwner, targetUsername, pendingNotification);
     let sent = notifyPrintClients(targetUsername, notification);
-    // 子账号电脑未在线时回退到同租户主账号的打印客户端，避免负责人账号口径不一致导致静默丢失。
-    if (sent === 0 && targetRoot && targetRoot !== targetUsername) {
+    // 提现任务只发给店铺负责人；负责人离线时不能改投主账号。
+    // 其他类型保留原回退逻辑，避免原有业务提醒静默丢失。
+    if (shouldFallbackPrintNotificationToRoot(data.type, sent, targetRoot, targetUsername)) {
       sent = notifyPrintClients(targetRoot, notification);
     }
     res.json({ code: 0, data: { sent, online: sent > 0 } });

@@ -6,6 +6,7 @@ import bcrypt from 'bcryptjs';
 
 import app from '../src/app';
 import { store } from '../src/database/store';
+import { shouldFallbackPrintNotificationToRoot } from '../src/services/printNotificationInbox';
 
 const PW = 'PrintTestPass123!';
 const OWNER = 'printowner1';
@@ -489,4 +490,43 @@ test('升级前已存在但没进收件箱的待支付充值，会在首次打�
   assert.equal(detail.status, 200, JSON.stringify(detail.json));
   assert.equal(detail.json.data.form.actionable, true);
   assert.equal(detail.json.data.form.fields.amount, 66);
+});
+
+test('提现任务只通知店铺负责人，主账号不接收也不可代看子账号的任务弹窗', async () => {
+  const shopKey = 'shop-wd-owner-only-1';
+  const notify = await POST('/api/print/notify', {
+    username: FINANCE,
+    title: '提现任务通知',
+    body: '店铺「负责人专属测试店」有新的提现任务，请及时处理',
+    data: {
+      type: 'withdraw-task',
+      recordKey: shopKey,
+      url: `${base}/purchaser/finance/shop-management`,
+    },
+  }, ownerToken);
+  assert.equal(notify.status, 200, JSON.stringify(notify.json));
+  assert.equal(notify.json.data.sent, 0, '负责人离线时不得回退投递主账号');
+
+  const noticeId = `withdraw-task:${shopKey}`;
+  const ownerList = await GET('/api/print/notifications?status=all', ownerToken);
+  const financeList = await GET('/api/print/notifications?status=all', financeToken);
+  assert.equal(ownerList.status, 200);
+  assert.equal(financeList.status, 200);
+  assert.equal(
+    ownerList.json.data.list.some((item: any) => item.id === noticeId),
+    false,
+    '主账号提醒列表不能显示发给店铺负责人的提现任务',
+  );
+  assert.equal(
+    financeList.json.data.list.some((item: any) => item.id === noticeId),
+    true,
+    '店铺负责人必须收到自己的提现任务提醒',
+  );
+  const ownerDetail = await GET(`/api/print/notifications/${encodeURIComponent(noticeId)}/detail`, ownerToken);
+  const ownerDismiss = await POST(`/api/print/notifications/${encodeURIComponent(noticeId)}/dismiss`, {}, ownerToken);
+  assert.equal(ownerDetail.status, 404, '主账号不能打开发给子账号的提现任务详情');
+  assert.equal(ownerDismiss.status, 404, '主账号不能处理发给子账号的提现任务');
+
+  assert.equal(shouldFallbackPrintNotificationToRoot('withdraw-task', 0, OWNER, FINANCE), false);
+  assert.equal(shouldFallbackPrintNotificationToRoot('recharge', 0, OWNER, FINANCE), true);
 });

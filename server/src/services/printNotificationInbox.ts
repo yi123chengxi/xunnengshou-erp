@@ -20,6 +20,30 @@ export interface PrintNotificationRecord {
 const MAX_NOTIFICATIONS = 300;
 const inboxTails = new Map<string, Promise<void>>();
 const inboxKey = (owner: string) => `print_notification_inbox_${owner}`;
+// 店铺提现等任务只允许指定负责人查看；主账号仅能看发给自己的那条，不接管其他负责人的提醒。
+const RECIPIENT_ONLY_TYPES = new Set(['withdraw-task']);
+
+export function shouldFallbackPrintNotificationToRoot(
+  dataType: unknown,
+  sent: number,
+  targetRoot: string,
+  targetUsername: string,
+): boolean {
+  return !RECIPIENT_ONLY_TYPES.has(String(dataType || '').trim())
+    && sent === 0
+    && !!targetRoot
+    && targetRoot !== targetUsername;
+}
+
+function canAccessNotification(
+  row: PrintNotificationRecord,
+  owner: string,
+  actorUsername: string,
+): boolean {
+  if (row.recipient === actorUsername) return true;
+  if (actorUsername !== owner) return false;
+  return !RECIPIENT_ONLY_TYPES.has(String(row.data?.type || ''));
+}
 
 async function withInboxLock<T>(owner: string, task: () => Promise<T>): Promise<T> {
   const previous = inboxTails.get(owner) || Promise.resolve();
@@ -106,7 +130,7 @@ export async function listPrintNotifications(
 ): Promise<PrintNotificationRecord[]> {
   const rows = await readInbox(owner);
   return rows
-    .filter(row => row.recipient === actorUsername || actorUsername === owner)
+    .filter(row => canAccessNotification(row, owner, actorUsername))
     .filter(row => !status || status === 'all' || row.status === status)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -119,7 +143,7 @@ export async function getPrintNotification(
   const rows = await readInbox(owner);
   const row = rows.find(item => item.id === id) || null;
   if (!row) return null;
-  if (row.recipient !== actorUsername && actorUsername !== owner) return null;
+  if (!canAccessNotification(row, owner, actorUsername)) return null;
   return row;
 }
 
@@ -140,7 +164,7 @@ export async function markPrintNotification(
     const idx = rows.findIndex(item => item.id === id);
     if (idx < 0) return null;
     const row = rows[idx];
-    if (row.recipient !== actorUsername && actorUsername !== owner) return null;
+    if (!canAccessNotification(row, owner, actorUsername)) return null;
     // 已处理是终态，客户端误点“忽略”或其他页面重试时不能把它降级。
     if (row.status === 'done' && status !== 'done') return row;
     if (row.status === status) return row;

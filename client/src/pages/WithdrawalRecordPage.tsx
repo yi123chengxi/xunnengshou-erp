@@ -24,7 +24,10 @@ import {
 import { closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
-import { scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin, resolvePersonToUsername } from '../utils/shopScope';
+import {
+  scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin,
+  resolvePersonToUsername, resolveShopPersonDisplayName,
+} from '../utils/shopScope';
 import {
   isAccountingMode, pushBankTransaction, voidBankTransactions,
   writeAutoEntries, removeAutoEntries, loadSubjectOptions,
@@ -297,6 +300,11 @@ const WithdrawalRecordPage: React.FC = () => {
   // ===================== 发起提现任务 =====================
   const [withdrawTaskVisible, setWithdrawTaskVisible] = useState(false);
   const [withdrawTaskSelected, setWithdrawTaskSelected] = useState<string[]>([]); // 选中的店铺key
+  const [withdrawTaskFilter, setWithdrawTaskFilter] = useState<{
+    shopName: string;
+    person: string;
+    status: 'all' | 'pending' | 'withdrawn';
+  }>({ shopName: '', person: '', status: 'all' });
   const taskStatusKey = `withdrawal_task_status_${owner}`;
   // 活跃的提现任务通知（店铺key → 店铺名称）
   const [activeTaskNotifs, setActiveTaskNotifs] = useState<Map<string, string>>(new Map());
@@ -669,12 +677,40 @@ const WithdrawalRecordPage: React.FC = () => {
     hasWithdrawRecordAroundLaunch(records, shopName, readWithdrawTaskLaunchAt(owner, shopKey)),
   [records, owner]);
 
+  const filteredWithdrawTaskShops = useMemo(() => {
+    const shopQuery = withdrawTaskFilter.shopName.trim().toLowerCase();
+    const personQuery = withdrawTaskFilter.person.trim().toLowerCase();
+    return shops.filter(shop => {
+      if (shopQuery && !String(shop.shopName || '').toLowerCase().includes(shopQuery)) return false;
+      if (personQuery) {
+        const displayName = resolveShopPersonDisplayName(owner, shop.person || '');
+        const haystack = `${displayName} ${shop.person || ''}`.toLowerCase();
+        if (!haystack.includes(personQuery)) return false;
+      }
+      if (withdrawTaskFilter.status !== 'all') {
+        const done = getShopWithdrawStatus(shop.key, shop.shopName);
+        if (withdrawTaskFilter.status === 'withdrawn' && !done) return false;
+        if (withdrawTaskFilter.status === 'pending' && done) return false;
+      }
+      return true;
+    });
+  }, [shops, withdrawTaskFilter, owner, getShopWithdrawStatus]);
+
+  const updateWithdrawTaskFilter = (patch: Partial<typeof withdrawTaskFilter>) => {
+    setWithdrawTaskFilter(prev => ({ ...prev, ...patch }));
+    // 筛选变化后清空勾选，防止把被隐藏的店铺误当成已选任务一起提交。
+    setWithdrawTaskSelected([]);
+  };
+
   // 发起提现任务
   const handleLaunchWithdrawTask = useCallback(() => {
     if (withdrawTaskSelected.length === 0) {
       message.warning('请至少选择一个店铺'); return;
     }
-    const selectedShops = shops.filter(s => withdrawTaskSelected.includes(s.key));
+    const selectedShops = filteredWithdrawTaskShops.filter(s => withdrawTaskSelected.includes(s.key));
+    if (selectedShops.length === 0) {
+      message.warning('请至少选择一个当前筛选结果中的店铺'); return;
+    }
     const newNotifs = new Map(activeTaskNotifs);
     // 为每个店铺发送通知
     selectedShops.forEach(shop => {
@@ -705,7 +741,7 @@ const WithdrawalRecordPage: React.FC = () => {
     message.success(`已向 ${selectedShops.length} 个店铺负责人发起提现任务`);
     setWithdrawTaskVisible(false);
     setWithdrawTaskSelected([]);
-  }, [shops, withdrawTaskSelected, taskStatusKey, activeTaskNotifs, owner]);
+  }, [filteredWithdrawTaskShops, withdrawTaskSelected, taskStatusKey, activeTaskNotifs, owner]);
 
   // 清空提现任务状态
   const handleClearWithdrawTask = useCallback(() => {
@@ -1553,6 +1589,7 @@ const WithdrawalRecordPage: React.FC = () => {
               <Button icon={<SendOutlined />} onClick={() => {
                 setWithdrawTaskVisible(true);
                 setWithdrawTaskSelected([]);
+                setWithdrawTaskFilter({ shopName: '', person: '', status: 'all' });
               }}>发起提现任务</Button>
             </Space>
           </Col>
@@ -2083,19 +2120,56 @@ const WithdrawalRecordPage: React.FC = () => {
       <Modal
         title={<span><SendOutlined style={{ marginRight: 8 }} />发起提现任务</span>}
         open={withdrawTaskVisible}
-        onCancel={() => { setWithdrawTaskVisible(false); setWithdrawTaskSelected([]); }}
+        onCancel={() => {
+          setWithdrawTaskVisible(false);
+          setWithdrawTaskSelected([]);
+          setWithdrawTaskFilter({ shopName: '', person: '', status: 'all' });
+        }}
         onOk={handleLaunchWithdrawTask}
         okText="发起任务" cancelText="取消"
         width={700}
         bodyStyle={{ padding: '16px 24px' }}
       >
+        <Row gutter={[8, 8]} style={{ marginBottom: 12 }}>
+          <Col flex="1">
+            <Input
+              allowClear
+              prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
+              placeholder="搜索店铺名称"
+              value={withdrawTaskFilter.shopName}
+              onChange={e => updateWithdrawTaskFilter({ shopName: e.target.value })}
+            />
+          </Col>
+          <Col flex="1">
+            <Input
+              allowClear
+              prefix={<TeamOutlined style={{ color: '#bfbfbf' }} />}
+              placeholder="搜索负责人"
+              value={withdrawTaskFilter.person}
+              onChange={e => updateWithdrawTaskFilter({ person: e.target.value })}
+            />
+          </Col>
+          <Col flex="0 0 140px">
+            <Select
+              style={{ width: '100%' }}
+              value={withdrawTaskFilter.status}
+              onChange={value => updateWithdrawTaskFilter({ status: value })}
+              options={[
+                { value: 'all', label: '全部提现情况' },
+                { value: 'pending', label: '未提现' },
+                { value: 'withdrawn', label: '已提现' },
+              ]}
+            />
+          </Col>
+        </Row>
         <Table<ShopInfo>
           rowKey="key"
           size="small"
           bordered
           pagination={false}
           scroll={{ y: 360 }}
-          dataSource={shops}
+          dataSource={filteredWithdrawTaskShops}
+          locale={{ emptyText: '没有符合条件的店铺' }}
           rowSelection={{
             selectedRowKeys: withdrawTaskSelected,
             onChange: (keys) => setWithdrawTaskSelected(keys as string[]),
@@ -2108,7 +2182,9 @@ const WithdrawalRecordPage: React.FC = () => {
             { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 180,
               render: (v: string) => <Text strong>{v}</Text> },
             { title: '负责人', dataIndex: 'person', key: 'person', width: 100, align: 'center' as const,
-              render: (v: string) => v ? <Text>{v}</Text> : <Text type="secondary">—</Text> },
+              render: (v: string) => v
+                ? <Text>{resolveShopPersonDisplayName(owner, v)}</Text>
+                : <Text type="secondary">—</Text> },
             { title: '提现情况', key: 'status', width: 120, align: 'center' as const,
               render: (_: any, r: ShopInfo) => {
                 const hasRecent = getShopWithdrawStatus(r.key, r.shopName);
