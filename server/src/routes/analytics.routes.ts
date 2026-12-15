@@ -18,12 +18,32 @@ import {
   supplierPaySummary,
   warehouseReport,
 } from '../services/analytics';
+import { productionMaterialSummary } from '../services/productionMaterialSummary';
 
 const router = Router();
 router.use(verifyJWT);
 router.use((_req, res, next) => {
   res.setHeader('Cache-Control', 'private, no-store, max-age=0');
   next();
+});
+
+router.get('/production-material-summary', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await ownerOf(req);
+    const orderKey = String(req.query.orderKey || '').trim();
+    if (!owner || !orderKey) {
+      res.status(400).json({ code: 400, message: '缺少生产订单编号' });
+      return;
+    }
+    res.json({ code: 200, data: await productionMaterialSummary(owner, orderKey) });
+  } catch (error: any) {
+    const status = Number(error?.status) || 500;
+    console.error('[production-material-summary] error:', error?.message || error);
+    res.status(status).json({
+      code: status,
+      message: status === 500 ? '物料清单生成失败' : error.message,
+    });
+  }
 });
 
 async function ownerOf(req: Request): Promise<{ username: string; owner: string }> {

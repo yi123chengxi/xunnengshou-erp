@@ -111,7 +111,8 @@ import { getDataOwner } from '../utils/brandAuth';
 import { escapeHtml } from '../utils/printSafe';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { safeSearchText } from '../utils/safeText';
-import { saveDataset, loadDataset, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
+import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
+import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
 import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
@@ -3940,6 +3941,8 @@ const ModuleChildPage: React.FC = () => {
   const [poBomTitle, setPoBomTitle] = useState('');
   const [poBomPlanQty, setPoBomPlanQty] = useState(0);
   const [poBomSemi, setPoBomSemi] = useState<any[]>([]);
+  const [poBomLoading, setPoBomLoading] = useState(false);
+  const [poBomWarnings, setPoBomWarnings] = useState<string[]>([]);
   // 生产订单：物料清单/加工清单生成状态列刷新版本号（生成清单后递增触发表格重渲染）
   const [poListGenVersion, setPoListGenVersion] = useState(0);
   // 加工订单：发布到市场弹窗（勾选半成品订单发布到商机市场寻求发包合作）
@@ -4226,64 +4229,104 @@ const ModuleChildPage: React.FC = () => {
   };
 
   // 生产订单：打开物料清单弹窗（递归汇总计划明细各商品的BOM半成品/原材料/工艺）
-  const handleOpenPoBom = useCallback(() => {
+  const handleOpenPoBom = useCallback(async () => {
     if (selectedRowKeys.length !== 1) { message.warning('请勾选1个生产订单后再生成物料清单'); return; }
     const rec: any = dataSource.find(r => selectedRowKeys.includes(r.key));
     if (!rec) { message.warning('未找到选中的生产订单'); return; }
     const owner = getDataOwner();
-    let products: any[] = [];
-    try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-    const getBom = (pKey: string): any => {
-      try { const raw = localStorage.getItem(`bom_${pKey}_${owner}`); if (raw) return JSON.parse(raw); } catch { /* ignore */ }
-      return { semiProducts: [], rawMaterials: [], processes: [] };
-    };
-    const { semiAgg, rawAgg, procAgg } = buildPoBomAggs(rec, products, getBom);
-    const planQty = Number(rec.planQuantity) || (Array.isArray(rec.planItems) ? rec.planItems : []).reduce((s: number, it: any) => s + (Number(it.productionQty) || Number(it.quantity) || 0), 0) || 0;
-    // 成本价查询（每次点击“生成物料清单”时执行）：原材料取产品档案最新成本价；
-    // 半成品递归子BOM动态计算（子半成品递归、原材料取档案成本价、工艺取单价），BOM为空时回退档案成本价/条目快照价
-    const resolvePrice = (key: string, fallback: number, kind: 'semi' | 'raw' | 'proc', seen: Set<string>): number => {
-      const prod = products.find((p: any) => p.key === key);
-      if (kind === 'semi') {
-        if (seen.has(key)) return Number(prod?.costPrice) || fallback;
-        seen.add(key);
-        const bom = getBom(key);
-        let cost = 0;
-        (bom.semiProducts || []).forEach((s: any) => { cost += resolvePrice(s.key, Number(s.price) || 0, 'semi', seen) * (Number(s.qty) || 1); });
-        (bom.rawMaterials || []).forEach((m: any) => { cost += resolvePrice(m.key, Number(m.price) || 0, 'raw', seen) * (Number(m.qty) || 1); });
-        (bom.processes || []).forEach((pc: any) => { cost += (Number(pc.price) || 0) * (Number(pc.qty) || 1); });
-        seen.delete(key);
-        if (cost > 0) return Math.round(cost * 10000) / 10000;
-        const cp = Number(prod?.costPrice) || 0;
-        return cp > 0 ? cp : fallback;
+    setPoBomLoading(true);
+    setPoBomWarnings([]);
+    let serverError: any = null;
+    try {
+      // 首选服务端权威数据，不再等待或依赖浏览器商品/BOM缓存。
+      const summary = await fetchProductionMaterialSummary(String(rec.key || rec.id || ''));
+      setPoBomTitle(String(summary.orderTitle || rec.id || ''));
+      setPoBomPlanQty(Number(summary.planQty) || 0);
+      setPoBomSemi(Array.isArray(summary.semiProducts) ? summary.semiProducts : []);
+      setPoBomRaw(Array.isArray(summary.rawMaterials) ? summary.rawMaterials : []);
+      setPoBomProc(Array.isArray(summary.processes) ? summary.processes : []);
+      setPoBomWarnings(Array.isArray(summary.warnings) ? summary.warnings : []);
+      setPoBomVisible(true);
+      if (summary.warnings?.length) message.warning(summary.warnings[0]);
+      return;
+    } catch (error: any) {
+      serverError = error;
+    }
+
+    // 服务端不可用时，仅回退 IndexedDB 最新副本；localStorage 不再作为生成依据。
+    try {
+      const productKey = `pageData_basic-data_product-list_${owner}`;
+      const productStored = await loadDataset(productKey);
+      let products: any[] = [];
+      try { products = JSON.parse(productStored?.json || '[]'); } catch { products = []; }
+      if (!Array.isArray(products) || products.length === 0) {
+        throw new Error('本机没有可用的商品列表副本');
       }
-      if (kind === 'raw') {
-        const cp = Number(prod?.costPrice) || 0;
-        const base = cp > 0 ? cp : fallback;
-        // 原材料子BOM追加工艺成本：仅计入当前清单对象，不修改档案成本价
-        let procCost = 0;
-        try { const rb = getBom(key); procCost = (rb.processes || []).reduce((s: number, p: any) => s + (Number(p.price) || 0) * (Number(p.qty) || 1), 0); } catch { /* ignore */ }
-        return Math.round((base + procCost) * 10000) / 10000;
-      }
-      return fallback;
-    };
-    const toRows = (agg: Map<string, any>, kind: 'semi' | 'raw' | 'proc') => Array.from(agg.values()).map(r => {
-      const price = resolvePrice(r.key, r.price, kind, new Set());
-      const totalQty = Math.round((r.totalQty ?? r.perPair * planQty) * 100000) / 100000;
-      return {
-        ...r,
-        price,
-        // 计划生产数量：计划明细中需要该物料的规格数量之和；无匹配规格时回退订单计划数量
-        planQty: r.specQty ?? planQty,
-        totalQty,
-        subtotal: Math.round(totalQty * price * 100) / 100,
+      const allKeys = await listDatasetKeys();
+      const bomKeys = allKeys.filter(key => key.startsWith('bom_') && key.endsWith(`_${owner}`));
+      const bomMap = new Map<string, any>();
+      await Promise.all(bomKeys.map(async key => {
+        try {
+          const stored = await loadDataset(key);
+          if (!stored?.json) return;
+          const productKeyPart = key.slice(4, key.length - (`_${owner}`).length);
+          bomMap.set(productKeyPart, JSON.parse(stored.json));
+        } catch { /* 单个 BOM 损坏不阻断其他数据 */ }
+      }));
+      const getBom = (pKey: string): any =>
+        bomMap.get(pKey) || { semiProducts: [], rawMaterials: [], processes: [] };
+      const { semiAgg, rawAgg, procAgg } = buildPoBomAggs(rec, products, getBom);
+      const planQty = Number(rec.planQuantity) || (Array.isArray(rec.planItems) ? rec.planItems : [])
+        .reduce((s: number, it: any) => s + (Number(it.productionQty) || Number(it.quantity) || 0), 0) || 0;
+      const resolvePrice = (key: string, fallback: number, kind: 'semi' | 'raw' | 'proc', seen: Set<string>): number => {
+        const prod = products.find((p: any) => p.key === key);
+        if (kind === 'semi') {
+          if (seen.has(key)) return Number(prod?.costPrice) || fallback;
+          seen.add(key);
+          const bom = getBom(key);
+          let cost = 0;
+          (bom.semiProducts || []).forEach((s: any) => { cost += resolvePrice(s.key, Number(s.price) || 0, 'semi', seen) * (Number(s.qty) || 1); });
+          (bom.rawMaterials || []).forEach((m: any) => { cost += resolvePrice(m.key, Number(m.price) || 0, 'raw', seen) * (Number(m.qty) || 1); });
+          (bom.processes || []).forEach((pc: any) => { cost += (Number(pc.price) || 0) * (Number(pc.qty) || 1); });
+          seen.delete(key);
+          if (cost > 0) return Math.round(cost * 10000) / 10000;
+          const cp = Number(prod?.costPrice) || 0;
+          return cp > 0 ? cp : fallback;
+        }
+        if (kind === 'raw') {
+          const cp = Number(prod?.costPrice) || 0;
+          const base = cp > 0 ? cp : fallback;
+          const rb = getBom(key);
+          const procCost = (rb.processes || []).reduce((s: number, p: any) => s + (Number(p.price) || 0) * (Number(p.qty) || 1), 0);
+          return Math.round((base + procCost) * 10000) / 10000;
+        }
+        return fallback;
       };
-    });
-    setPoBomTitle(String(rec.id || ''));
-    setPoBomPlanQty(planQty);
-    setPoBomSemi(toRows(semiAgg, 'semi'));
-    setPoBomRaw(toRows(rawAgg, 'raw'));
-    setPoBomProc(toRows(procAgg, 'proc'));
-    setPoBomVisible(true);
+      const toRows = (agg: Map<string, any>, kind: 'semi' | 'raw' | 'proc') => Array.from(agg.values()).map(r => {
+        const price = resolvePrice(r.key, r.price, kind, new Set());
+        const totalQty = Math.round((r.totalQty ?? r.perPair * planQty) * 100000) / 100000;
+        return { ...r, price, planQty: r.specQty ?? planQty, totalQty, subtotal: Math.round(totalQty * price * 100) / 100 };
+      });
+      const warnings: string[] = [];
+      const productCodes = new Set(products.map((p: any) => String(p.productCode || '').trim()).filter(Boolean));
+      (Array.isArray(rec.planItems) ? rec.planItems : []).forEach((item: any) => {
+        const code = String(item?.productCode || '').trim();
+        if (code && !productCodes.has(code)) warnings.push(`计划商品 ${code} 未找到对应规格`);
+      });
+      warnings.unshift('服务器暂不可用，已使用本机 IndexedDB 最新副本生成');
+      setPoBomTitle(String(rec.id || ''));
+      setPoBomPlanQty(planQty);
+      setPoBomSemi(toRows(semiAgg, 'semi'));
+      setPoBomRaw(toRows(rawAgg, 'raw'));
+      setPoBomProc(toRows(procAgg, 'proc'));
+      setPoBomWarnings(warnings);
+      setPoBomVisible(true);
+      message.warning(warnings[0]);
+    } catch (fallbackError: any) {
+      message.error(`物料清单生成失败：${serverError?.message || fallbackError?.message || '服务端和本机数据均不可用'}`);
+    } finally {
+      setPoBomLoading(false);
+    }
   }, [selectedRowKeys, dataSource, getDataOwner]);
 
   // 采购申请单：物料清单窗口状态（对应生产订单的原材料清单+图片+供应商，按供应商排序）
@@ -15000,7 +15043,7 @@ const handleBatchAttrsConfirm = () => {
       {/* 生产订单：生成物料清单按键（驳回右边） */}
       {pageConfig?.title === '生产订单' && (
         <Tooltip title="按选中生产订单的BOM生成物料清单（半成品/原材料/工艺）">
-          <Button icon={<BuildOutlined />} onClick={handleOpenPoBom}>生成物料清单</Button>
+          <Button icon={<BuildOutlined />} loading={poBomLoading} onClick={handleOpenPoBom}>生成物料清单</Button>
         </Tooltip>
       )}
       {/* 生产订单：按款式拆分按键（生成物料清单右边） */}
@@ -23792,6 +23835,15 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
         zIndex={1000}
         destroyOnClose
       >
+        {poBomWarnings.length > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={poBomWarnings[0]}
+            description={poBomWarnings.length > 1 ? `另有 ${poBomWarnings.length - 1} 条数据提示，请检查商品编码和 BOM 配置` : undefined}
+          />
+        )}
         {renderPoBomSection(poBomSemi, '半成品清单', 'cyan', '🟢', handleGenProcessingOrders)}
         {renderPoBomSection(poBomRaw, '原材料清单', 'orange', '🟠', handleGenPurchaseRequisitions)}
         {renderPoBomSection(poBomProc, '工序清单', 'gold', '🟡', undefined, true)}
