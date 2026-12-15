@@ -32,6 +32,7 @@ import {
   migrateLegacyDailyBookkeepingImages, readDailyBookkeepingViewCache,
   writeDailyBookkeepingViewCache, mergeDailyBookkeepingMirror,
 } from '../utils/dailyBookkeepingApi';
+import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -240,6 +241,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   const [formPayAccount, setFormPayAccount] = useState('');
   const [formRecvAccount, setFormRecvAccount] = useState('');
   const [formCreatedAt, setFormCreatedAt] = useState('');  // 创建时间：新增时打开弹窗即固定，编辑时沿用原值
+  const [formSaving, setFormSaving] = useState(false);
+  const formSavingRef = useRef(false);  // 同步重入闸：setState 是异步的，同一串连点里读不到最新 saving
   const [extraBookLines, setExtraBookLines] = useState<ExtraBookLine[]>([]);
   const detailLineTypeRef = useRef<'' | '收入' | '支出' | '内部转账' | '冲红'>('');
   // 自定义分类（持久化 daily_book_categories_<owner>）
@@ -837,12 +840,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     );
   };
 
-  // 生成凭证编号：PZ-YYYYMMDD-XXX
+  // 生成凭证编号：PZ-YYYYMMDD-XXX（当日已发最大尾号 +1，见 dailyVoucherNo：按条数计会在删除/作废/多行明细时撞号）
   const generateVoucherNo = useCallback((existingRecords: BookRecord[], date?: string): string => {
-    const d = date || dayjs().format('YYYY-MM-DD');
-    const prefix = `PZ-${d.replace(/-/g, '')}`;
-    const todayCount = existingRecords.filter(r => (r.voucherNo || '').startsWith(prefix)).length;
-    return `${prefix}-${String(todayCount + 1).padStart(3, '0')}`;
+    return nextDailyVoucherNo(existingRecords, date || dayjs().format('YYYY-MM-DD'));
   }, []);
 
   // 已期末结转月份（简易账薄期末结转快照键 ledger_period_amounts_）：该月记录作废按键移除、且禁止新增记账
@@ -1293,7 +1293,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     );
   };
 
-  const handleSave = async () => {
+  const doSave = async () => {
     if (isDetailedCreate) {
       await handleSaveMulti();
       return;
@@ -1467,6 +1467,21 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       message.success('已新增记账，并自动生成报销申请单');
     } else {
       message.success(editRecord ? '已保存修改' : '已新增记账');
+    }
+  };
+
+  // 保存要串行跑完「附件上传 → 银行流水入账 → 记账写库 → 重读服务器」多次网络往返，
+  // 按钮无防护时连点两次会跑完两遍同样的链路：两次取号用的是同一份陈旧 records 快照，
+  // 于是写出两条内容一致、凭证号也一致的记账（银行流水同样被重复入账）。
+  const handleSave = async () => {
+    if (formSavingRef.current) return;
+    formSavingRef.current = true;
+    setFormSaving(true);
+    try {
+      await doSave();
+    } finally {
+      formSavingRef.current = false;
+      setFormSaving(false);
     }
   };
 
@@ -1734,6 +1749,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         onOk={handleSave}
         okText="保存"
         cancelText="取消"
+        confirmLoading={formSaving}
+        okButtonProps={{ disabled: formSaving }}
         width={editRecord ? 560 : 980}
         styles={{
           body: {

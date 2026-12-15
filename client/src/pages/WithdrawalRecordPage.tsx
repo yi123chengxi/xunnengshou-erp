@@ -34,6 +34,7 @@ import {
 } from '../utils/accountingBridge';
 import { getSessionOwner } from '../utils/dataOwner';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { attachImageToRecord, absoluteImageUrl, unregisterImageRef, deleteImage } from '../utils/imageSpace';
 import {
   listAllWithdrawals,
@@ -1133,11 +1134,8 @@ const WithdrawalRecordPage: React.FC = () => {
   };
 
   // ===================== 日常记账联动（确认到账→收入记账；撤回→作废） =====================
-  const genBookVoucherNo = (books: any[], date: string): string => {
-    const prefix = `PZ-${date.replace(/-/g, '')}`;
-    const seqs = books.map(b => String(b.voucherNo || '')).filter(v => v.startsWith(prefix)).map(v => parseInt(v.slice(-3), 10) || 0);
-    return `${prefix}-${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
-  };
+  // 凭证号统一走 dailyVoucherNo：按当日已发最大尾号顺延，且不限定尾号位数
+  const genBookVoucherNo = (books: any[], date: string): string => nextDailyVoucherNo(books, date);
   const writeWithdrawalBookkeeping = (record: WithdrawalRecord) => {
     try {
       const bkKey = `daily_bookkeeping_${owner}`;

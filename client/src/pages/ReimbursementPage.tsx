@@ -27,6 +27,7 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import { getSessionOwner } from '../utils/dataOwner';
 import { isAccountingMode, pushBankTransaction, voidBankTransactions, writeAutoEntries, loadSubjectOptions, subjectFilterOption } from '../utils/accountingBridge';
 import { escapeHtml, safeImageUrl } from '../utils/printSafe';
+import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { reimByCreatedDesc, reimByCreatedAsc } from '../utils/reimbursementSort';
@@ -1608,11 +1609,8 @@ const ReimbursementPage: React.FC = () => {
       // 防止重复生成
       if (bks.some((b: any) => b.key === `bk-reim-${rec.key}`)) return true;
       const category = mainCategory ? `${mainCategory}-${rec.category}` : rec.category || '报销';
-      // 生成凭证编号
-      const d = dayjs().format('YYYY-MM-DD');
-      const prefix = `PZ-${d.replace(/-/g, '')}`;
-      const todayCount = bks.filter((b: any) => (b.voucherNo || '').startsWith(prefix)).length;
-      const voucherNo = `${prefix}-${String(todayCount + 1).padStart(3, '0')}`;
+      // 生成凭证编号（当日已发最大尾号 +1，按条数计会在删除/作废后撞号）
+      const voucherNo = nextDailyVoucherNo(bks, dayjs().format('YYYY-MM-DD'));
       const bkRec = {
         key: `bk-reim-${rec.key}`,
         voucherNo,
@@ -1670,9 +1668,7 @@ const ReimbursementPage: React.FC = () => {
       if (idx >= 0) {
         // 更新已有凭证（如缺少凭证编号则补生成）
         if (!bks[idx].voucherNo) {
-          const prefix = `PZ-${payDate.replace(/-/g, '')}`;
-          const todayCount = bks.filter((b: any) => (b.voucherNo || '').startsWith(prefix)).length;
-          bks[idx].voucherNo = `${prefix}-${String(todayCount + 1).padStart(3, '0')}`;
+          bks[idx].voucherNo = nextDailyVoucherNo(bks, payDate);
         }
         patched = {
           ...bks[idx],
@@ -1689,11 +1685,9 @@ const ReimbursementPage: React.FC = () => {
         };
       } else {
         // 兆底：如果审核时未生成凭证，则新建
-        const prefix = `PZ-${payDate.replace(/-/g, '')}`;
-        const todayCount = bks.filter((b: any) => (b.voucherNo || '').startsWith(prefix)).length;
         patched = {
           key: `bk-reim-${rec.key}`,
-          voucherNo: `${prefix}-${String(todayCount + 1).padStart(3, '0')}`,
+          voucherNo: nextDailyVoucherNo(bks, payDate),
           bookDate: payDate,
           bookType: '支出',
           category: rec.mainCategory ? `${rec.mainCategory}-${rec.category}` : rec.category || '报销',

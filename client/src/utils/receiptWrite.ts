@@ -6,6 +6,7 @@
 // - 会计分录依赖 writeAutoEntries 的 sourceKey 幂等（同键先删旧再写新）
 // - 硬约束：本模块任何路径都不写账单明细/对账键（分段金额不入账单）
 import { isAccountingMode, writeAutoEntries, pushBankTransaction } from './accountingBridge';
+import { nextDailyVoucherNo } from './dailyVoucherNo';
 import { resolveCompanyCred } from './nameSync';
 import { resolveCustomerCode, uniqueSupplierCodeByName } from './entityCode';
 import {
@@ -97,12 +98,8 @@ const readJson = (key: string, fallback: any): any => {
 };
 const writeJson = (key: string, val: any): void => { try { localStorage.setItem(key, JSON.stringify(val)); } catch { /* ignore */ } };
 
-/** 日常记账凭证号：PZ-YYYYMMDD-XXX 当日递增 */
-const dailyVoucherNo = (books: any[], date: string): string => {
-  const prefix = `PZ-${date.replace(/-/g, '')}`;
-  const seqs = books.map((b: any) => String(b.voucherNo || '')).filter((v: string) => v.startsWith(prefix)).map((v: string) => parseInt(v.slice(-3), 10) || 0);
-  return `${prefix}-${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
-};
+/** 日常记账凭证号：PZ-YYYYMMDD-XXX 当日递增（统一走 dailyVoucherNo，按当日已发最大尾号顺延） */
+const dailyVoucherNo = (books: any[], date: string): string => nextDailyVoucherNo(books, date);
 
 /** 日常记账登记（幂等键=记录 key，写入前过滤同键旧记录） */
 const writeDailyRecord = (owner: string, rec: { key: string; bookType: '收入' | '支出'; category: string; amount: number; counterparty: string; remark: string; person: string; image?: string }): void => {

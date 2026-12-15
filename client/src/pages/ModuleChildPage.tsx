@@ -109,6 +109,7 @@ import PendingProductionStatsPage from './production/PendingProductionStatsPage'
 import { safeSetItem, canCacheDataset, cacheDataset, tryCacheDataset, invalidateDatasetCache } from '../utils/storageQuota';
 import { getDataOwner } from '../utils/brandAuth';
 import { escapeHtml } from '../utils/printSafe';
+import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { safeSearchText } from '../utils/safeText';
 import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
@@ -9744,8 +9745,8 @@ const ModuleChildPage: React.FC = () => {
         const srcKey = `fa-audit-${record.id || orderId}`;
         const cleaned = bkData.filter((x: any) => x.autoSourceKey !== srcKey);
         const today = new Date().toISOString().slice(0, 10);
-        const prefix = `PZ-${today.replace(/-/g, '')}`;
-        const voucherNo = `${prefix}-${String(cleaned.filter((x: any) => (x.voucherNo || '').startsWith(prefix)).length + 1).padStart(3, '0')}`;
+        // 凭证号：当日已发最大尾号 +1（按条数计在删除/作废后会重发已被占用的编号）
+        const voucherNo = nextDailyVoucherNo(cleaned, today);
         // 收款账户：只使用订单财审明确选择的账户，禁止回退到列表第一个账户。
         let recvName = String(record.payAccount || '');
         let recvBank = '';
