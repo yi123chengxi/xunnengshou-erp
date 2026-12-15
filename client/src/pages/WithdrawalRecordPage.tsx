@@ -15,7 +15,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { ensureDatasetFromServer, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { ensureDatasetFromServer, flushDatasetUploadAsync, pullDatasetsForKeys } from '../utils/serverSync';
 import {
   sendPrintClientNotification,
   isNotificationBlocked,
@@ -23,6 +23,7 @@ import {
 } from '../utils/pushNotification';
 import { closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
+import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import {
   scopeShopRecords, canEditShopData, isShopPersonMe, isShopScopeAdmin,
@@ -239,9 +240,7 @@ const WithdrawalRecordPage: React.FC = () => {
   const WD_SEARCH_EMPTY = { shopName: '', bankAccountNo: '', operator: '', dateStart: '', dateEnd: '' };
   const [wdSearch, setWdSearch] = useState({ ...WD_SEARCH_EMPTY });
   const [wdAppliedSearch, setWdAppliedSearch] = useState({ ...WD_SEARCH_EMPTY });
-  const handleWdSearchApply = useCallback(() => {
-    setWdAppliedSearch({ ...wdSearch });
-  }, [wdSearch]);
+  // 查询要顺带回源服务端，实现下移到「数据加载」区（依赖 reload / syncFromServer）
   const handleWdSearchReset = useCallback(() => {
     setWdSearch({ ...WD_SEARCH_EMPTY });
     setWdAppliedSearch({ ...WD_SEARCH_EMPTY });
@@ -351,9 +350,7 @@ const WithdrawalRecordPage: React.FC = () => {
   const [rechAppliedSearch, setRechAppliedSearch] = useState({
     shopName: '', platform: '', bankAccountNo: '', applicant: '', operator: '', financePerson: '', paidAtStart: '', paidAtEnd: '', amountRange: '',
   });
-  const handleRechSearchApply = useCallback(() => {
-    setRechAppliedSearch({ ...rechSearch });
-  }, [rechSearch]);
+  // 同提现查询：点搜索要一并回源，实现下移到「数据加载」区
   const handleRechSearchReset = useCallback(() => {
     const empty = { shopName: '', platform: '', bankAccountNo: '', applicant: '', operator: '', financePerson: '', paidAtStart: '', paidAtEnd: '', amountRange: '' };
     setRechSearch(empty);
@@ -486,60 +483,130 @@ const WithdrawalRecordPage: React.FC = () => {
   const [rechCredit, setRechCredit] = useState<string>('银行存款');
 
   // ===================== 数据加载 =====================
-  const reload = useCallback(() => {
+  // 提现记录的服务端权威源是 /api/withdrawals 专用真表，本机写入只落 serverCacheKey，
+  // 早已不再写 withdrawal_record_<owner>（该遗留键现由错桶归并流程排空，多数租户读到空数组）。
+  // 旧实现在每轮 reload 开头都拿它铺一次底，于是「同步落地 / 窗口回焦」每触发一轮，表格就
+  // 先被换成陈旧甚至空白的一帧、等真表返回再填回来——这就是用户看到的“过会闪一下”。
+  // 现在：仅首屏铺本地快照，之后一律「数据集新鲜副本 + 提现真表」一次性覆盖，
+  // 内容没变时 applyIfChanged 保持原引用，一整轮回源连一次重渲染都不会产生。
+  const lastServerJsonRef = React.useRef('');
+  const reload = useCallback((opts: { initial?: boolean } = {}): Promise<void> => {
     const seq = ++reloadSeqRef.current;
-    // applyIfChanged：内容相同时保持原引用。同步轮询/窗口聚焦都会跑 reload，
-    // 若每次都返回新数组，下游依赖 records/shops 的 effect 会被无意义地反复触发。
-    applyIfChanged(setRecords, readList(localStorage.getItem(storageKey)));
-    applyIfChanged(setShops, readList(localStorage.getItem(shopKey)));
-    applyIfChanged(setBankAccounts, readList(localStorage.getItem(bankKey)));
-    applyIfChanged(setRechargeRecords, readList(localStorage.getItem(rechargeKey)));
+    if (opts.initial) {
+      // 首屏用上一轮落盘的缓存铺底（这才是真表的本地镜像，不是已排空的遗留键）
+      applyIfChanged(setRecords, readList(localStorage.getItem(serverCacheKey)));
+      applyIfChanged(setShops, readList(localStorage.getItem(shopKey)));
+      applyIfChanged(setBankAccounts, readList(localStorage.getItem(bankKey)));
+      applyIfChanged(setRechargeRecords, readList(localStorage.getItem(rechargeKey)));
+    }
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
-    // 门店、银行账户和充值记录仍走现有数据集缓存；提现记录先以本地副本兜底，再由专用真表覆盖。
-    const keys = [storageKey, shopKey, bankKey, rechargeKey];
-    void (async () => {
+    // 门店、银行账户和充值记录走数据集新鲜副本；提现记录只认专用真表。
+    const keys = [shopKey, bankKey, rechargeKey];
+    return (async () => {
       const raws = await Promise.all(keys.map(k => readFreshDataset(k).catch(() => null)));
       if (seq !== reloadSeqRef.current) return;
-      applyIfChanged(setRecords, readList(raws[0]));
-      applyIfChanged(setShops, readList(raws[1]));
-      applyIfChanged(setBankAccounts, readList(raws[2]));
-      applyIfChanged(setRechargeRecords, readList(raws[3]));
+      applyIfChanged(setShops, readList(raws[0]));
+      applyIfChanged(setBankAccounts, readList(raws[1]));
+      applyIfChanged(setRechargeRecords, readList(raws[2]));
       try {
         const serverList = await listAllWithdrawals();
         if (seq !== reloadSeqRef.current) return;
         const next = serverList.map(withdrawalFromDto);
+        const json = JSON.stringify(next);
+        // 与上一轮完全一致时连本地缓存都不重写：自动回源不得留下磁盘与同步副作用
+        if (json === lastServerJsonRef.current) return;
+        lastServerJsonRef.current = json;
         applyIfChanged(setRecords, next);
-        saveDataset(serverCacheKey, JSON.stringify(next));
+        saveDataset(serverCacheKey, json);
       } catch {
         // 旧服务端或暂时断网时保留本地缓存显示，不把整表回写到通用同步链路。
         try {
           const cachedRaw = await readFreshDataset(serverCacheKey);
-          if (seq === reloadSeqRef.current && cachedRaw) applyIfChanged(setRecords, readList(cachedRaw));
+          if (seq !== reloadSeqRef.current) return;
+          if (cachedRaw) { applyIfChanged(setRecords, readList(cachedRaw)); return; }
+          // 专用缓存也没有（首屏且断网）才退回遗留键，宁可显示旧数据也不给空表
+          applyIfChanged(setRecords, readList(localStorage.getItem(storageKey)));
         } catch { /* ignore */ }
       }
     })();
-  }, [storageKey, shopKey, bankKey, rechargeKey, serverCacheKey, owner]);
-  useEffect(() => { reload(); }, [reload]);
-  // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧提现记录整表回写，抹掉别端刚新增的记录
+  }, [storageKey, serverCacheKey, shopKey, bankKey, rechargeKey, owner]);
+  useEffect(() => { void reload({ initial: true }); }, [reload]);
+
+  // 自动触发（同步落地 / 窗口回焦 / 标签页转可见）合并成一次防抖静默回源：
+  // 一次同步往往连着派发好几个事件，不合并就会连打几轮请求；防抖后的回源只在
+  // 数据真的变了才重渲染，所以不会再把表格刷得一闪一闪。
+  const autoReloadTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleSilentReload = useCallback(() => {
+    if (autoReloadTimerRef.current) return;
+    autoReloadTimerRef.current = setTimeout(() => {
+      autoReloadTimerRef.current = null;
+      void reload();
+    }, 1500);
+  }, [reload]);
   useEffect(() => {
-    const onSync = () => reload();
-    const onVisible = () => { if (document.visibilityState === 'visible') reload(); };
-    window.addEventListener('sync-data-updated', onSync);
-    window.addEventListener('focus', onSync);
+    const onVisible = () => { if (document.visibilityState === 'visible') scheduleSilentReload(); };
+    window.addEventListener('sync-data-updated', scheduleSilentReload);
+    window.addEventListener('focus', scheduleSilentReload);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      window.removeEventListener('sync-data-updated', onSync);
-      window.removeEventListener('focus', onSync);
+      if (autoReloadTimerRef.current) clearTimeout(autoReloadTimerRef.current);
+      autoReloadTimerRef.current = null;
+      window.removeEventListener('sync-data-updated', scheduleSilentReload);
+      window.removeEventListener('focus', scheduleSilentReload);
       document.removeEventListener('visibilitychange', onVisible);
     };
+  }, [scheduleSilentReload]);
+
+  // 其他账号浏览器的新增/确认/删除/撤回走服务端 WebSocket 广播：/api/withdrawals 每次写入
+  // 都会 notifyDatasetUpdated('withdrawal_records_<owner>')，本页订阅后约半秒静默回源，
+  // 不必等轮询就出现在表格里（广播不达时由下面的低频兜底补齐）。
+  // 本页是 KeepAlive 保活页，切到别的标签页时不再回源，切回来由 visibilitychange 补一次。
+  useEffect(() => subscribeRemoteDataset([`withdrawal_records_${owner}`, rechargeKey], () => {
+    if (document.visibilityState === 'visible') void reload();
+  }), [owner, rechargeKey, reload]);
+
+  // 保活页面低频静默比对（与收/付款申请页同口径）：只在标签页可见时跑，无变化不重渲染
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void reload();
+    }, 60000);
+    return () => clearInterval(timer);
   }, [reload]);
 
   // 监听全局支付弹窗确认后的刷新事件
   useEffect(() => {
-    const handleRechargeUpdated = () => { reload(); };
+    const handleRechargeUpdated = () => { void reload(); };
     window.addEventListener('recharge-record-updated', handleRechargeUpdated);
     return () => window.removeEventListener('recharge-record-updated', handleRechargeUpdated);
   }, [reload]);
+
+  // ===================== 显式取数（查询 / 搜索 / 刷新） =====================
+  /** 强制回源：先把服务端数据集拉到本地（充值/店铺/银行账户/任务状态），再读提现专用真表覆盖列表 */
+  const syncFromServer = useCallback(async (opts: { withTip?: boolean } = {}) => {
+    const hide = opts.withTip ? message.loading('正在同步最新数据…', 0) : null;
+    // 弱网时提示最多挂 8 秒，后台回源继续，落地后自动覆盖显示，不让按钮看起来卡死
+    const timeout = new Promise<void>(resolve => { setTimeout(resolve, 8000); });
+    try {
+      await Promise.race([
+        (async () => {
+          try { await pullDatasetsForKeys(refreshKeys, { force: true }); } catch { /* 离线时保留本地显示 */ }
+          await reload();
+        })(),
+        timeout,
+      ]);
+    } finally {
+      if (hide) hide();
+    }
+  }, [reload, refreshKeys]);
+
+  const handleWdSearchApply = useCallback(() => {
+    setWdAppliedSearch({ ...wdSearch });
+    void syncFromServer();
+  }, [wdSearch, syncFromServer]);
+  const handleRechSearchApply = useCallback(() => {
+    setRechAppliedSearch({ ...rechSearch });
+    void syncFromServer();
+  }, [rechSearch, syncFromServer]);
 
   // 组件挂载时检查是否有待处理的充值通知跳转
   useEffect(() => {
@@ -646,7 +713,9 @@ const WithdrawalRecordPage: React.FC = () => {
     reloadSeqRef.current++;
     setRecords(list);
     // 只写本地专用缓存；不再写 withdrawal_record_<owner> 通用同步键。
-    saveDataset(serverCacheKey, JSON.stringify(list));
+    const json = JSON.stringify(list);
+    lastServerJsonRef.current = json;
+    saveDataset(serverCacheKey, json);
     broadcastLocalDataChange();
   };
 
@@ -1581,7 +1650,7 @@ const WithdrawalRecordPage: React.FC = () => {
               <Button type="primary" icon={<SearchOutlined />} onClick={handleWdSearchApply}>查询</Button>
               <Button icon={<ReloadOutlined />} onClick={handleWdSearchReset}>重置</Button>
               {totalAmount > 0 && <Tag color="green">合计 {fmt(totalAmount)}</Tag>}
-              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => { void syncFromServer({ withTip: true }); }}>刷新</Button>
               <Button icon={<ClearOutlined />} onClick={handleClearWithdrawTask}>清空</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增记录</Button>
               <Button icon={<SendOutlined />} onClick={() => {
@@ -1843,7 +1912,7 @@ const WithdrawalRecordPage: React.FC = () => {
             <Space>
               <Button type="primary" icon={<SearchOutlined />} onClick={handleRechSearchApply}>搜索</Button>
               <Button onClick={handleRechSearchReset}>重置</Button>
-              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => { void syncFromServer({ withTip: true }); }}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={() => { setApplyEditKey(null); setApplyShop(''); setApplyAmount(0); setApplyQrcode(''); setApplyFinancePerson(''); setApplyVisible(true); }}>申请充值</Button>
               <Button icon={<SettingOutlined />} onClick={() => setRechFieldConfigVisible(true)}>显示字段</Button>
             </Space>
