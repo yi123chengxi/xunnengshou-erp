@@ -38,7 +38,7 @@ import {
   recordSupplierPayment,
 } from '../utils/paySummary';
 import { writeProductList, loadProductListLatest } from '../utils/dataStore';
-import { reloadAfterPull, declareShrink } from '../utils/serverSync';
+import { reloadAfterPull, declareShrink, flushDatasetUploadAsync } from '../utils/serverSync';
 import { safeSetItem } from '../utils/storageQuota';
 import { fetchCustomerShared } from '../utils/customerApi';
 import {
@@ -65,6 +65,7 @@ import { pushPaidToSupplier } from '../utils/supplierReceiptInbox';
 import { copyText } from '../utils/clipboard';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { renameSupplierReferences, repairSupplierReferenceSnapshots } from '../utils/supplierReferenceRepair';
 
 const { Text, Title } = Typography;
 const { Option } = Select;
@@ -221,6 +222,8 @@ const PurchaserSupplierList: React.FC = () => {
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [editForm] = Form.useForm();
   const [editingSupplier, setEditingSupplier] = useState<SupplierEntry | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const referenceRepairRanRef = useRef(false);
 
   // 终止合作确认弹窗
   const [terminateModalVisible, setTerminateModalVisible] = useState(false);
@@ -433,10 +436,11 @@ const PurchaserSupplierList: React.FC = () => {
   const reloadData = useCallback(() => {
     try {
       ensureCredsMigrated();
+      const dataOwner = storageKey.slice(STORAGE_KEY_PREFIX.length);
       // 同源去重兜底：历史多写点+同步并集合并可能留下同供应商多 id 条目，加载时先合并
-      dedupePurchaserSuppliers(username);
+      dedupePurchaserSuppliers(dataOwner);
       // 自愈剪枝：自引用行与三无行（渲染即空白供应商行）先清掉，回写经钩子同步到服务端真表
-      pruneInvalidCooperationRows(username);
+      pruneInvalidCooperationRows(dataOwner);
       const data: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
       const apps: any[] = JSON.parse(localStorage.getItem(COOPERATION_APPLICATIONS_KEY) || '[]');
       let hasChange = false;
@@ -596,6 +600,22 @@ const PurchaserSupplierList: React.FC = () => {
     ),
     [reloadData],
   );
+
+  // 一次性自愈：历史上按编码关联但名称快照仍为旧名的账单/付款，加载后按当前编码补正。
+  useEffect(() => {
+    if (referenceRepairRanRef.current) return;
+    referenceRepairRanRef.current = true;
+    const owner = storageKey.slice(STORAGE_KEY_PREFIX.length);
+    const timer = window.setTimeout(() => {
+      void repairSupplierReferenceSnapshots(owner).then((result) => {
+        if (result.billsUpdated || result.paymentsUpdated || result.paymentRequestsUpdated) {
+          window.dispatchEvent(new Event('sync-data-updated'));
+          reloadData();
+        }
+      }).catch(() => undefined);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [storageKey, reloadData]);
 
   // 挂载时受理待处理的合作邀约：弹窗显示邀约公司信息（同意/拒绝）
   useEffect(() => {
@@ -1382,15 +1402,8 @@ const PurchaserSupplierList: React.FC = () => {
   const handleAddSupplier = () => {
     addForm.validateFields().then((values) => {
       const existing: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      // 同名拦截：本方供应商列表已存在同名供应商时不允许再新增。
-      // 同名是数据串号的根源：两条同名条目无法分辨账单/付款到底属于哪一条
       const wantName = String(values.supplierName || '').trim();
-      const sameName = findSameNameEntry(existing, wantName, (s) => String(s?.supplierName || ''));
-      if (sameName) {
-        const codeText = String(sameName.supplierCode || '').trim();
-        message.error(`供应商列表中已存在同名供应商「${wantName}」${codeText ? `（供应商编码 ${codeText}）` : ''}，不能重复新增`);
-        return;
-      }
+      // 同名不同主体允许并存：新增时立即生成唯一 supplierCode，后续账单/付款按编码归属。
       // 供应商编号查重：编号已在供应商列表中存在则不允许保存
       const sno = String(values.supplierNo || '').trim();
       if (sno) {
@@ -1471,17 +1484,43 @@ const PurchaserSupplierList: React.FC = () => {
     setEditModalVisible(true);
   };
 
-  const handleEditSubmit = () => {
-    editForm.validateFields().then((values) => {
-      if (!editingSupplier) return;
-      const allData: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      // 同名拦截（排除自身）：改成本列表已有的名称同样会造成两条同名条目无法分辨
+  const handleEditSubmit = async () => {
+    let values: any;
+    try { values = await editForm.validateFields(); } catch { return; }
+    if (!editingSupplier || editSaving) return;
+    setEditSaving(true);
+    try {
+      const dataOwner = storageKey.slice(STORAGE_KEY_PREFIX.length);
+      // 先修复同编码重复 id，再校验，避免隐藏旧行把正常编辑拦住。
+      dedupePurchaserSuppliers(dataOwner);
+      let allData: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      const coded = ensureEntityCodes(allData, {
+        kind: 'supplier', owner: dataOwner, prefix: SUPPLIER_CODE_PREFIX,
+        codeOf: (s) => String(s?.supplierCode || ''),
+        setCode: (s, code) => ({ ...s, supplierCode: code }),
+        nameOf: (s) => String(s?.supplierName || ''),
+      });
+      if (coded.changed) {
+        allData = coded.list;
+        safeSetItem(storageKey, JSON.stringify(allData));
+      }
       const editName = String(values.supplierName || '').trim();
-      const sameNameEdit = findSameNameEntry(allData, editName, (s) => String(s?.supplierName || ''), editingSupplier.id, (s) => String(s?.id || ''));
-      if (sameNameEdit) {
-        const codeText = String(sameNameEdit.supplierCode || '').trim();
-        message.error(`供应商列表中已存在同名供应商「${editName}」${codeText ? `（供应商编码 ${codeText}）` : ''}，不能重复保存`);
-        return;
+      const currentCode = String(allData.find(s => s.id === editingSupplier.id)?.supplierCode || editingSupplier.supplierCode || '').trim();
+      const sameNameOther = findSameNameEntry(
+        allData, editName, (s) => String(s?.supplierName || ''), editingSupplier.id, (s) => String(s?.id || ''),
+      );
+      // 同名允许并存的前提是编码不同；同编码重复行直接合并清理，不再拦截保存。
+      let duplicateIds: string[] = [];
+      if (sameNameOther) {
+        const otherCode = String(sameNameOther.supplierCode || '').trim();
+        if (currentCode && otherCode && currentCode === otherCode) {
+          duplicateIds = [String(sameNameOther.id)];
+          allData = allData.filter(s => String(s.id) !== String(sameNameOther.id));
+        } else if (!currentCode || !otherCode) {
+          message.error('供应商编码缺失，无法确认同名记录是否为同一供应商，请刷新后重试');
+          return;
+        }
+        // 不同编码是同名但不同主体，允许保存。
       }
       // 供应商编号查重：排除自身后编号已存在则不允许保存
       const snoEdit = String(values.supplierNo || '').trim();
@@ -1492,33 +1531,59 @@ const PurchaserSupplierList: React.FC = () => {
           return;
         }
       }
+      const original = allData.find(s => s.id === editingSupplier.id) || editingSupplier;
+      const oldName = String(original.supplierName || '').trim();
+      const oldNameUnique = !allData.some(s => s.id !== original.id && String(s.supplierName || '').trim() === oldName);
       const updated = allData.map((s) =>
-        s.id === editingSupplier.id
-          ? { ...s, ...values }
+        (s.id === editingSupplier.id || (!!currentCode && String(s.supplierCode || '').trim().toUpperCase() === currentCode.toUpperCase()))
+          ? { ...s, ...values, supplierCode: currentCode }
           : s
       );
-      localStorage.setItem(storageKey, JSON.stringify(updated));
+      const updatedJson = JSON.stringify(updated);
+      if (duplicateIds.length) declareShrink(storageKey, duplicateIds);
+      safeSetItem(storageKey, updatedJson);
+      await flushDatasetUploadAsync(storageKey, updatedJson).catch(() => false);
+
+      let renameResult = null;
+      if (oldName !== editName) {
+        renameResult = await renameSupplierReferences(dataOwner, {
+          code: currentCode,
+          username: original.supplierUsername,
+          no: original.supplierNo,
+          oldName,
+          newName: editName,
+          oldNameUnique,
+        });
+        window.dispatchEvent(new Event('sync-data-updated'));
+      }
       setEditModalVisible(false);
       editForm.resetFields();
       reloadData();
       // 填写了供应商编号 → 向对应供应商账号发起合作申请
       const res = sendCooperationByNo(editingSupplier.id, values.supplierNo);
+      const syncNote = renameResult && renameResult.billsUpdated > 0
+        ? `，已同步 ${renameResult.billsUpdated} 张采购账单`
+        : '';
       if (res === 'sent') {
         // 已解除合作的条目重新置为待合作
         if (editingSupplier.cooperationStatus === 'terminated') {
           const all2: SupplierEntry[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-          localStorage.setItem(storageKey, JSON.stringify(all2.map((s) => (s.id === editingSupplier.id ? { ...s, cooperationStatus: 'pending' as const, statusTs: Date.now() } : s))));
+          safeSetItem(storageKey, JSON.stringify(all2.map((s) => (s.id === editingSupplier.id ? { ...s, cooperationStatus: 'pending' as const, statusTs: Date.now() } : s))));
           reloadData();
         }
-        message.success('供应商信息已更新，合作申请已发送，等待供应商确认');
+        message.success(`供应商信息已更新${syncNote}，合作申请已发送，等待供应商确认`);
       } else if (res === 'notfound') {
-        message.warning('供应商信息已更新，但未找到编号对应的供应商账号，未发起合作申请');
+        message.warning(`供应商信息已更新${syncNote}，但未找到编号对应的供应商账号，未发起合作申请`);
       } else if (res === 'exists') {
-        message.success('供应商信息已更新（该供应商的合作申请已存在，等待确认）');
+        message.success(`供应商信息已更新${syncNote}（该供应商的合作申请已存在，等待确认）`);
       } else {
-        message.success('供应商信息已更新');
+        message.success(`供应商信息已更新${syncNote}`);
       }
-    });
+    } catch (err: any) {
+      message.error(err?.message || '供应商信息保存失败');
+    } finally {
+      setEditSaving(false);
+    }
   };
 
   // ========== 终止合作（采购商发起，需供应商同意）==========
@@ -2283,6 +2348,7 @@ const PurchaserSupplierList: React.FC = () => {
         onOk={handleEditSubmit}
         okText="保存"
         cancelText="取消"
+        confirmLoading={editSaving}
         width={600}
         destroyOnClose
       >

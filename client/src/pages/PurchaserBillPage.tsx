@@ -646,6 +646,20 @@ const PurchaserBillPage: React.FC = () => {
     return out;
   }, [supplierStorageKey, username, createVisible, editVisible, supplierPickVisible, returnVisible]);
 
+  // 展示名称按稳定的 supplierCode 回查当前供应商名称；历史快照未同步时也不会继续显示旧名。
+  const supplierNameByCode = useMemo(() => {
+    const map = new Map<string, string>();
+    try {
+      const list: any[] = JSON.parse(localStorage.getItem(supplierStorageKey) || '[]');
+      (Array.isArray(list) ? list : []).forEach((s: any) => {
+        const code = String(s?.supplierCode || '').trim().toUpperCase();
+        const name = String(s?.supplierName || '').trim();
+        if (code && name) map.set(code, name);
+      });
+    } catch { /* ignore */ }
+    return map;
+  }, [supplierStorageKey, bills, createVisible, editVisible, supplierPickVisible]);
+
   // 搜索栏供应商下拉选项（账单中出现过的 + 已合作供应商）
   const supplierSearchOptions = useMemo(() => {
     const set = new Set<string>();
@@ -1763,7 +1777,7 @@ const PurchaserBillPage: React.FC = () => {
     } },
     qty: { title: '数量', dataIndex: 'totalQty', key: 'qty', width: 80, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>{n}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>{n}</Text>; } },
     amount: { title: '采购金额', dataIndex: 'totalAmount', key: 'amount', width: 100, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; } },
-    supplier: { title: '供应商', dataIndex: 'supplier', key: 'supplier', width: 140, align: 'center' as const, render: (t: string) => t || '-' },
+    supplier: { title: '供应商', dataIndex: 'supplier', key: 'supplier', width: 140, align: 'center' as const, render: (t: string, r: any) => supplierNameByCode.get(String(r?.supplierCode || '').trim().toUpperCase()) || t || '-' },
     reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
     diffNote: { title: '差异说明', dataIndex: 'diffNote', key: 'diffNote', width: 120, align: 'center' as const, ellipsis: true, render: (t: string) => t || '-' },
     supplierReconciler: { title: '供应商对账人', dataIndex: 'supplierReconciler', key: 'supplierReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },

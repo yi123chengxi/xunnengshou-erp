@@ -87,12 +87,15 @@ interface CooperationApplication {
 
 const PurchaserCooperationManage: React.FC = () => {
   const username = localStorage.getItem('username') || '';
-  const storageKey = STORAGE_KEY_PREFIX + username;
+  const dataOwner = localStorage.getItem('isSubAccount') === 'true'
+    ? (localStorage.getItem('parentAccount') || username)
+    : username;
+  const storageKey = STORAGE_KEY_PREFIX + dataOwner;
 
   const [dataSource, setDataSource] = useState<SupplierEntry[]>(() => {
     try {
       // 同源去重兜底：与供应商列表页同一合并口径，避免同名供应商多条记录
-      dedupePurchaserSuppliers(username);
+      dedupePurchaserSuppliers(dataOwner);
       return JSON.parse(localStorage.getItem(storageKey) || '[]');
     } catch {
       return [];

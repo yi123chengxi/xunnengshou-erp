@@ -44,6 +44,9 @@ export const dedupePurchaserSuppliers = (owner: string): boolean => {
       if (n) nameCount.set(n, (nameCount.get(n) || 0) + 1);
     });
     const keyOf = (s: any): string | null => {
+      // 供应商编码是本系统稳定身份：同编码、不同历史 id 必须合并。
+      const code = String(s.supplierCode || '').trim().toUpperCase();
+      if (code) return 'code:' + code;
       if (s.supplierUsername) return 'u:' + s.supplierUsername;
       if (String(s.supplierNo || '').trim()) return 'n:' + String(s.supplierNo).trim().toUpperCase();
       const name = String(s.supplierName || '');
@@ -64,7 +67,7 @@ export const dedupePurchaserSuppliers = (owner: string): boolean => {
     const idRemap = new Map<string, string>();
     const tsOf = (s: any) => Number(s.statusTs || 0) || Date.parse(String(s.addedDate || '').replace(/-/g, '/')) || 0;
     const weightOf = (s: any) =>
-      (s.supplierUsername ? 4 : 0) + (s.supplierNo ? 2 : 0) +
+      (s.supplierCode ? 16 : 0) + (s.supplierUsername ? 4 : 0) + (s.supplierNo ? 2 : 0) +
       (['approved', 'terminating'].includes(s.cooperationStatus) ? 8 : 0);
     groups.forEach((g) => {
       if (g.length === 1) { mergedList.push(g[0]); return; }

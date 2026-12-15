@@ -115,6 +115,27 @@ describe('同源去重的显式删除申报', () => {
     expect(dedupePurchaserSuppliers(ME)).toBe(false);
     expect(takeRemovedIds(MY_KEY)).toBeUndefined();
   });
+
+  it('相同供应商编码、不同历史 id 的重复条目按编码合并', () => {
+    localStorage.setItem(MY_KEY, JSON.stringify([
+      { id: 'OLD-A', supplierName: '莹莹鸟', supplierCode: 'SUP-55FJAZX8', cooperationStatus: 'rejected' },
+      { id: 'NEW-B', supplierName: '莹莹鸟', supplierCode: 'SUP-55FJAZX8', supplierUsername: 'yingyingniao', cooperationStatus: 'approved' },
+    ]));
+    expect(dedupePurchaserSuppliers(ME)).toBe(true);
+    const list = JSON.parse(localStorage.getItem(MY_KEY) || '[]');
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: 'NEW-B', supplierCode: 'SUP-55FJAZX8', cooperationStatus: 'approved' });
+    expect(takeRemovedIds(MY_KEY)).toEqual(['OLD-A']);
+  });
+
+  it('同名但供应商编码不同是两个合法主体，不得合并', () => {
+    localStorage.setItem(MY_KEY, JSON.stringify([
+      { id: 'A', supplierName: '同名鞋业', supplierCode: 'SUP-AAAAAAAA', cooperationStatus: 'approved' },
+      { id: 'B', supplierName: '同名鞋业', supplierCode: 'SUP-BBBBBBBB', cooperationStatus: 'pending' },
+    ]));
+    expect(dedupePurchaserSuppliers(ME)).toBe(false);
+    expect(JSON.parse(localStorage.getItem(MY_KEY) || '[]')).toHaveLength(2);
+  });
 });
 
 describe('删除申报登记表语义', () => {
