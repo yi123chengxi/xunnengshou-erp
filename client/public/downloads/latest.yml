@@ -1,8 +1,8 @@
-version: 1.1.5
+version: 1.1.6
 files:
   - url: xunnengshou-print-client-setup.exe
-    sha512: YTMqpJvdfan4gT7sc+nJkjUcRN6XEHbNg4m8agKOtV6/QYXF2dmIJTru+KYMGHAqZl7nNexYz4KI8mfY+N/qnQ==
-    size: 87634343
+    sha512: XaCsEiEh+J9tMODBtMhJ4oKUxwtPwuM5N5s2a7ZjTDWpMMFkSvfEwRxwiwG6rfyr3S6KGtP7AwgBqmskjt4TEQ==
+    size: 87620595
 path: xunnengshou-print-client-setup.exe
-sha512: YTMqpJvdfan4gT7sc+nJkjUcRN6XEHbNg4m8agKOtV6/QYXF2dmIJTru+KYMGHAqZl7nNexYz4KI8mfY+N/qnQ==
-releaseDate: '2026-12-13T05:45:16.572Z'
+sha512: XaCsEiEh+J9tMODBtMhJ4oKUxwtPwuM5N5s2a7ZjTDWpMMFkSvfEwRxwiwG6rfyr3S6KGtP7AwgBqmskjt4TEQ==
+releaseDate: '2026-12-15T03:31:03.693Z'
