@@ -15,7 +15,7 @@ import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
-import { declareShrink, ensureDatasetFromServer, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { ensureDatasetFromServer, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import {
   sendPrintClientNotification,
   isNotificationBlocked,
@@ -31,6 +31,16 @@ import {
 } from '../utils/accountingBridge';
 import { getSessionOwner } from '../utils/dataOwner';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { attachImageToRecord, absoluteImageUrl, unregisterImageRef, deleteImage } from '../utils/imageSpace';
+import {
+  listAllWithdrawals,
+  createWithdrawal,
+  updateWithdrawal,
+  confirmWithdrawal,
+  revokeWithdrawal,
+  deleteWithdrawal,
+  WithdrawalRecordDto,
+} from '../utils/withdrawalApi';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -72,12 +82,19 @@ interface WithdrawalRecord {
   bankAccountNo: string;   // 银行账号
   bankAccountKey: string;  // 关联银行账户 key
   bankPerson?: string;     // 银行卡负责人（引用银行账户列表的负责人）
-  screenshot: string;      // base64 截图
+  screenshot: string;      // 图片空间地址（兼容旧字段名）
+  screenshotUrl?: string;  // 图片空间读取地址
+  screenshotThumbUrl?: string;
+  screenshotImageId?: string;
+  inputByName?: string;
   inputBy: string;
   createdAt: string;
   withdrawalDate: string;  // 提现日期
   confirmed: boolean;      // 是否已确认到账
   confirmedAt: string;     // 确认时间
+  confirmedBy?: string;
+  version?: number;
+  status?: string;
 }
 
 interface ShopInfo {
@@ -171,18 +188,44 @@ const readList = <T = any>(raw: string | null): T[] => {
   try { const v = JSON.parse(raw || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 };
 
+const withdrawalFromDto = (dto: WithdrawalRecordDto): WithdrawalRecord => ({
+  key: dto.key,
+  shopId: dto.shopId,
+  shopName: dto.shopName,
+  amount: Number(dto.amount) || 0,
+  accountName: dto.accountName,
+  bankName: dto.bankName,
+  bankAccountNo: dto.bankAccountNo,
+  bankAccountKey: dto.bankAccountKey,
+  bankPerson: dto.bankPerson || '',
+  screenshot: dto.screenshotUrl || dto.screenshot || '',
+  screenshotUrl: dto.screenshotUrl || dto.screenshot || '',
+  screenshotThumbUrl: dto.screenshotThumbUrl || dto.screenshotUrl || dto.screenshot || '',
+  screenshotImageId: dto.screenshotImageId || '',
+  inputBy: dto.inputBy || '',
+  inputByName: dto.inputByName || '',
+  createdAt: dto.createdAt || '',
+  withdrawalDate: dto.withdrawalDate || '',
+  confirmed: dto.confirmed === true,
+  confirmedAt: dto.confirmedAt || '',
+  confirmedBy: dto.confirmedBy || '',
+  version: Number(dto.version) || 1,
+  status: dto.status || '',
+});
+
 // ===================== 主组件 =====================
 const WithdrawalRecordPage: React.FC = () => {
   const owner = useDataOwner();
   const storageKey = `withdrawal_record_${owner}`;
+  const serverCacheKey = `withdrawal_records_cache_v2_${owner}`;
   const shopKey = `shop_info_${owner}`;
   const bankKey = `pageData_finance_bank-account_${owner}`;
   const refreshKeys = useMemo(() => [
-    storageKey, shopKey, bankKey,
+    shopKey, bankKey,
     `recharge_record_${owner}`,
     `withdrawal_task_status_${owner}`,
     `shopmgr_managers_${owner}`,
-  ], [storageKey, shopKey, bankKey, owner]);
+  ], [shopKey, bankKey, owner]);
 
   const [records, setRecords] = useState<WithdrawalRecord[]>([]);
   const reloadSeqRef = React.useRef(0);
@@ -217,6 +260,9 @@ const WithdrawalRecordPage: React.FC = () => {
   const [formBankAccountNo, setFormBankAccountNo] = useState<string>('');
   const [formBankPerson, setFormBankPerson] = useState<string>('');  // 银行卡负责人（自动引用银行账户负责人）
   const [formScreenshot, setFormScreenshot] = useState<string>('');
+  const [formScreenshotFile, setFormScreenshotFile] = useState<File | null>(null);
+  const [formScreenshotImageId, setFormScreenshotImageId] = useState<string>('');
+  const [withdrawalSaving, setWithdrawalSaving] = useState(false);
   const [formWithdrawalDate, setFormWithdrawalDate] = useState<string>(dayjs().format('YYYY-MM-DD'));
 
   // 子标签页
@@ -440,16 +486,30 @@ const WithdrawalRecordPage: React.FC = () => {
     applyIfChanged(setBankAccounts, readList(localStorage.getItem(bankKey)));
     applyIfChanged(setRechargeRecords, readList(localStorage.getItem(rechargeKey)));
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
-    // 提现截图可能让整表超过 localStorage 容量；按时间戳补读 IndexedDB，避免次日打开变空。
+    // 门店、银行账户和充值记录仍走现有数据集缓存；提现记录先以本地副本兜底，再由专用真表覆盖。
     const keys = [storageKey, shopKey, bankKey, rechargeKey];
-    void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then(raws => {
+    void (async () => {
+      const raws = await Promise.all(keys.map(k => readFreshDataset(k).catch(() => null)));
       if (seq !== reloadSeqRef.current) return;
       applyIfChanged(setRecords, readList(raws[0]));
       applyIfChanged(setShops, readList(raws[1]));
       applyIfChanged(setBankAccounts, readList(raws[2]));
       applyIfChanged(setRechargeRecords, readList(raws[3]));
-    }).catch(() => { /* 保留同步缓存显示 */ });
-  }, [storageKey, shopKey, bankKey, rechargeKey, owner]);
+      try {
+        const serverList = await listAllWithdrawals();
+        if (seq !== reloadSeqRef.current) return;
+        const next = serverList.map(withdrawalFromDto);
+        applyIfChanged(setRecords, next);
+        saveDataset(serverCacheKey, JSON.stringify(next));
+      } catch {
+        // 旧服务端或暂时断网时保留本地缓存显示，不把整表回写到通用同步链路。
+        try {
+          const cachedRaw = await readFreshDataset(serverCacheKey);
+          if (seq === reloadSeqRef.current && cachedRaw) applyIfChanged(setRecords, readList(cachedRaw));
+        } catch { /* ignore */ }
+      }
+    })();
+  }, [storageKey, shopKey, bankKey, rechargeKey, serverCacheKey, owner]);
   useEffect(() => { reload(); }, [reload]);
   // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧提现记录整表回写，抹掉别端刚新增的记录
   useEffect(() => {
@@ -520,9 +580,7 @@ const WithdrawalRecordPage: React.FC = () => {
   useEffect(() => {
     if (activeTaskNotifs.size === 0) return;
     const interval = setInterval(() => {
-      // 重新加载最新的提现记录
-      let latestRecords: WithdrawalRecord[] = [];
-      try { latestRecords = JSON.parse(localStorage.getItem(storageKey) || '[]'); } catch { latestRecords = []; }
+      const latestRecords = records;
       const resolved: string[] = [];
       activeTaskNotifs.forEach((shopName, shopKey) => {
         // 以发布任务时间为锚点：发布前 3 天内起的记录均视为已办理（不设上限，只要提现了就不再催）
@@ -566,7 +624,7 @@ const WithdrawalRecordPage: React.FC = () => {
       }
     }, 60000); // 每1分钟检查一次
     return () => clearInterval(interval);
-  }, [activeTaskNotifs, storageKey, shops, owner]);
+  }, [activeTaskNotifs, records, shops, owner]);
 
   // 组件卸载时清理定时器
   useEffect(() => {
@@ -575,17 +633,22 @@ const WithdrawalRecordPage: React.FC = () => {
     };
   }, []);
 
-  const saveRecords = (list: WithdrawalRecord[]) => {
+  const cacheServerRecords = (list: WithdrawalRecord[]) => {
     reloadSeqRef.current++;
-    const json = JSON.stringify(list);
-    safeSetItem(storageKey, json);
-    safeSetItem(`${storageKey}_ts`, String(Date.now()));
-    saveDataset(storageKey, json);
     setRecords(list);
-    void flushDatasetUploadAsync(storageKey, json).catch(() => false);
-    // 同文档保活页与布局层待办复检只认 sync-data-updated：本页写入不触发原生 storage 事件，
-    // 不主动广播则「录完提现后要等满 60 秒周期提醒卡片才撤下」，与「完成即撤」目标不符
+    // 只写本地专用缓存；不再写 withdrawal_record_<owner> 通用同步键。
+    saveDataset(serverCacheKey, JSON.stringify(list));
     broadcastLocalDataChange();
+  };
+
+  const replaceServerRecord = (dto: WithdrawalRecordDto) => {
+    const next = withdrawalFromDto(dto);
+    const exists = records.some(item => item.key === next.key);
+    const updated = exists
+      ? records.map(item => item.key === next.key ? next : item)
+      : [next, ...records];
+    cacheServerRecords(updated);
+    return updated;
   };
 
   const saveRechRecords = (list: RechargeRecord[]) => {
@@ -929,6 +992,8 @@ const WithdrawalRecordPage: React.FC = () => {
     setFormBankAccountNo('');
     setFormBankPerson('');
     setFormScreenshot('');
+    setFormScreenshotFile(null);
+    setFormScreenshotImageId('');
     setFormWithdrawalDate(dayjs().format('YYYY-MM-DD'));
     setIsEditing(false);
     setEditingKey('');
@@ -944,67 +1009,91 @@ const WithdrawalRecordPage: React.FC = () => {
     setFormBankName(record.bankName);
     setFormBankAccountNo(record.bankAccountNo);
     setFormBankPerson(record.bankPerson || bankAccounts.find(b => b.key === record.bankAccountKey)?.person || '');
-    setFormScreenshot(record.screenshot);
+    setFormScreenshot(record.screenshotUrl || record.screenshot || '');
+    setFormScreenshotFile(null);
+    setFormScreenshotImageId(record.screenshotImageId || '');
     setFormWithdrawalDate(record.withdrawalDate || dayjs(record.createdAt).format('YYYY-MM-DD'));
     setIsEditing(true);
     setEditingKey(record.key);
     setEditVisible(true);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!formShop) { message.warning('请选择店铺'); return; }
     if (!formAmount || formAmount <= 0) { message.warning('请输入提现金额'); return; }
     if (!formAccountName) { message.warning('请选择银行账户'); return; }
-
+    if (withdrawalSaving) return;
     const shop = shops.find(s => s.key === formShop);
-    if (isEditing) {
-      // 编辑模式
-      const updated = records.map(r => r.key === editingKey ? {
-        ...r,
-        shopId: formShop,
-        shopName: shop?.shopName || r.shopName,
-        amount: formAmount,
-        accountName: formAccountName,
-        bankName: formBankName,
-        bankAccountNo: formBankAccountNo,
-        bankAccountKey: formBankKey,
-        bankPerson: formBankPerson,
-        screenshot: formScreenshot,
-        withdrawalDate: formWithdrawalDate,
-      } : r);
-      saveRecords(updated);
-      setEditVisible(false);
-      message.success('提现记录已更新');
-    } else {
-      // 新增模式
-      const now = new Date().toLocaleString('zh-CN');
-      const record: WithdrawalRecord = {
-        key: `wd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    const recordKey = isEditing
+      ? editingKey
+      : `wd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const recordName = `${shop?.shopName || '店铺'}提现截图`;
+    const imageRef = {
+      module: 'withdrawal',
+      moduleLabel: '提现记录',
+      recordKey,
+      recordName,
+      field: 'screenshot',
+    };
+    let uploadedImageId = '';
+    setWithdrawalSaving(true);
+    try {
+      let screenshotImageId = formScreenshotImageId || '';
+      if (formScreenshotFile) {
+        const attached = await attachImageToRecord(formScreenshotFile, {
+          name: recordName,
+          tags: ['提现截图'],
+          ...imageRef,
+          public: false,
+        });
+        uploadedImageId = attached.imageId;
+        screenshotImageId = attached.imageId;
+      }
+      const payload = {
+        recordKey,
         shopId: formShop,
         shopName: shop?.shopName || '',
         amount: formAmount,
+        bankAccountId: formBankKey,
         accountName: formAccountName,
         bankName: formBankName,
         bankAccountNo: formBankAccountNo,
-        bankAccountKey: formBankKey,
         bankPerson: formBankPerson,
-        screenshot: formScreenshot,
-        inputBy: localStorage.getItem('username') || '',
-        createdAt: now,
+        screenshotImageId,
         withdrawalDate: formWithdrawalDate || dayjs().format('YYYY-MM-DD'),
-        confirmed: false,
-        confirmedAt: '',
       };
-      saveRecords([record, ...records]);
+      let saved: WithdrawalRecordDto;
+      if (isEditing) {
+        const original = records.find(item => item.key === editingKey);
+        saved = await updateWithdrawal(recordKey, { ...payload, expectedVersion: original?.version });
+      } else {
+        saved = await createWithdrawal(payload);
+      }
+      replaceServerRecord(saved);
       setEditVisible(false);
-      message.success('提现记录已添加');
+      setFormScreenshotFile(null);
+      setFormScreenshotImageId(saved.screenshotImageId || '');
+      message.success(isEditing ? '提现记录已更新' : '提现记录已添加');
+    } catch (err: any) {
+      if (uploadedImageId && uploadedImageId !== formScreenshotImageId) {
+        void unregisterImageRef(uploadedImageId, imageRef)
+          .then(() => deleteImage(uploadedImageId, false))
+          .catch(() => undefined);
+      }
+      message.error(err?.message || '提现记录保存失败');
+    } finally {
+      setWithdrawalSaving(false);
     }
   };
 
-  const handleDelete = (key: string) => {
-    declareShrink(storageKey, [key]);
-    saveRecords(records.filter(r => r.key !== key));
-    message.success('记录已删除');
+  const handleDelete = async (key: string) => {
+    try {
+      await deleteWithdrawal(key);
+      cacheServerRecords(records.filter(r => r.key !== key));
+      message.success('记录已删除');
+    } catch (err: any) {
+      message.error(err?.message || '删除提现记录失败');
+    }
   };
 
   // ===================== 日常记账联动（确认到账→收入记账；撤回→作废） =====================
@@ -1148,7 +1237,13 @@ const WithdrawalRecordPage: React.FC = () => {
     const bankAcc = bankAccounts.find(b => b.key === record.bankAccountKey)
       || bankAccounts.find(b => b.name === record.accountName);
     if (!bankAcc) { message.error('未找到对应银行账户，请确认银行账户是否存在'); return; }
-
+    try {
+      const saved = await confirmWithdrawal(record.key);
+      replaceServerRecord(saved);
+    } catch (err: any) {
+      message.error(err?.message || '提现记录确认到账失败');
+      return;
+    }
     const bankOk = await pushBankTransaction(
       owner,
       bankAcc.name || (bankAcc as any).shortName || '',
@@ -1161,16 +1256,14 @@ const WithdrawalRecordPage: React.FC = () => {
       `withdrawal-receipt:${record.key}`,
     );
     if (!bankOk) {
-      message.error('银行流水写入未确认，本次到账未确认');
+      try {
+        const reverted = await revokeWithdrawal(record.key);
+        replaceServerRecord(reverted);
+      } catch { /* 下一轮刷新核对状态 */ }
+      message.error('银行流水写入未确认，本次到账已回滚');
       return;
     }
     try {
-
-      // 标记提现记录为已确认
-      const updated = records.map(r =>
-        r.key === record.key ? { ...r, confirmed: true, confirmedAt: new Date().toLocaleString('zh-CN') } : r
-      );
-      saveRecords(updated);
       writeWithdrawalBookkeeping(record);
       // 会计账薄：写入两条自动分录（借：银行存款，贷：应收账款）
       if (acctMode) {
@@ -1183,8 +1276,8 @@ const WithdrawalRecordPage: React.FC = () => {
         });
       }
       message.success(`已确认到账 ${fmt(record.amount)}，银行流水已记录，日常记账已生成`);
-    } catch (err) {
-      message.error('确认到账失败：' + (err as Error).message);
+    } catch (err: any) {
+      message.error('到账与银行流水已保存，但记账联动失败：' + (err?.message || '未知错误'));
     }
   };
 
@@ -1193,6 +1286,8 @@ const WithdrawalRecordPage: React.FC = () => {
     if (!record.confirmed) { message.warning('该记录未确认，无需撤回'); return; }
     // 撤销银行流水
     try {
+      const saved = await revokeWithdrawal(record.key);
+      replaceServerRecord(saved);
       const bankAcc = bankAccounts.find(b => b.key === record.bankAccountKey)
         || bankAccounts.find(b => b.name === record.accountName);
       const sourceVoid = await voidBankTransactions(owner, {
@@ -1200,6 +1295,8 @@ const WithdrawalRecordPage: React.FC = () => {
         accountKey: bankAcc?.key || record.bankAccountKey,
       });
       if (!sourceVoid.ok) {
+        const rollback = await confirmWithdrawal(record.key).catch(() => null);
+        if (rollback) replaceServerRecord(rollback);
         message.error('银行流水撤回未确认');
         return;
       }
@@ -1212,25 +1309,31 @@ const WithdrawalRecordPage: React.FC = () => {
           remark: `提现到账 — ${record.shopName} ${fmt(record.amount)}`,
         });
         if (!legacyVoid.ok) {
+          const rollback = await confirmWithdrawal(record.key).catch(() => null);
+          if (rollback) replaceServerRecord(rollback);
           message.error('银行流水撤回未确认');
           return;
         }
       }
-      // 标记为未确认
-      const updated = records.map(r =>
-        r.key === record.key ? { ...r, confirmed: false, confirmedAt: '' } : r
-      );
-      saveRecords(updated);
       voidWithdrawalBookkeeping(record);
       // 会计账薄：删除对应自动分录
       if (acctMode) { removeAutoEntries(owner, `withdraw-${record.key}`); }
       message.success('已撤回，记录恢复为待确认状态，对应日常记账已作废');
-    } catch (err) {
-      message.error('撤回失败：' + (err as Error).message);
+    } catch (err: any) {
+      message.error('撤回失败：' + (err?.message || '未知错误'));
     }
   };
 
   // ===================== 截图上传 =====================
+  const rememberScreenshotFile = useCallback((file: File) => {
+    if (!file.type.startsWith('image/')) return;
+    setFormScreenshotFile(file);
+    setFormScreenshotImageId('');
+    const reader = new FileReader();
+    reader.onload = ev => setFormScreenshot(String(ev.target?.result || ''));
+    reader.readAsDataURL(file);
+  }, []);
+
   const handleScreenshotPaste = useCallback((e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -1238,48 +1341,15 @@ const WithdrawalRecordPage: React.FC = () => {
       if (items[i].type.startsWith('image/')) {
         const file = items[i].getAsFile();
         if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const dataUrl = ev.target?.result as string;
-          // 压缩图片
-          const img = new window.Image();
-          img.onload = () => {
-            const canvas = document.createElement('canvas');
-            const maxW = 800;
-            const scale = Math.min(1, maxW / img.width);
-            canvas.width = img.width * scale;
-            canvas.height = img.height * scale;
-            const ctx = canvas.getContext('2d');
-            ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-            setFormScreenshot(canvas.toDataURL('image/jpeg', 0.7));
-          };
-          img.src = dataUrl;
-        };
-        reader.readAsDataURL(file);
+        rememberScreenshotFile(file);
         e.preventDefault();
         break;
       }
     }
-  }, []);
+  }, [rememberScreenshotFile]);
 
   const handleScreenshotUpload = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const dataUrl = ev.target?.result as string;
-      const img = new window.Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxW = 800;
-        const scale = Math.min(1, maxW / img.width);
-        canvas.width = img.width * scale;
-        canvas.height = img.height * scale;
-        const ctx = canvas.getContext('2d');
-        ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setFormScreenshot(canvas.toDataURL('image/jpeg', 0.7));
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
+    rememberScreenshotFile(file);
     return false; // prevent default upload
   };
 
@@ -1388,7 +1458,7 @@ const WithdrawalRecordPage: React.FC = () => {
       } },
     { title: '提现截图', dataIndex: 'screenshot', key: 'screenshot', width: 100,
       render: (v: string) => v ? (
-        <Image src={v} width={60} height={40} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }}
+        <Image src={absoluteImageUrl(v)} width={60} height={40} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }}
           preview={{ mask: <span style={{ fontSize: 12 }}>查看</span> }} />
       ) : <Text type="secondary">—</Text> },
     { title: '操作人', dataIndex: 'inputBy', key: 'inputBy', width: 100,
@@ -1516,6 +1586,7 @@ const WithdrawalRecordPage: React.FC = () => {
         onCancel={() => setEditVisible(false)}
         okText="保存"
         cancelText="取消"
+        confirmLoading={withdrawalSaving}
         width={600}
         destroyOnClose
       >
@@ -1647,12 +1718,16 @@ const WithdrawalRecordPage: React.FC = () => {
             </Text>
             {formScreenshot ? (
               <div style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={formScreenshot} width={200} style={{ borderRadius: 6, border: '1px solid #eee' }} />
+                <Image src={absoluteImageUrl(formScreenshot)} width={200} style={{ borderRadius: 6, border: '1px solid #eee' }} />
                 <Button
                   type="text"
                   size="small"
                   danger
-                  onClick={() => setFormScreenshot('')}
+                  onClick={() => {
+                    setFormScreenshot('');
+                    setFormScreenshotFile(null);
+                    setFormScreenshotImageId('');
+                  }}
                   style={{ position: 'absolute', top: 4, right: 4, background: 'rgba(255,255,255,0.8)' }}
                 >
                   删除

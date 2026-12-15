@@ -47,6 +47,7 @@ import cooperationRoutes from './routes/cooperation.routes';
 import customerDataRoutes from './routes/customerData.routes';
 import warehouseRoutes from './routes/warehouse.routes';
 import businessRecordRoutes from './routes/businessRecords.routes';
+import withdrawalRoutes from './routes/withdrawal.routes';
 import { migrateLegacyMarketKey } from './services/market-listings';
 import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
@@ -105,6 +106,7 @@ app.use('/api/customer', rateLimit({ name: 'customer', windowMs: 60_000, max: 60
 app.use('/api/warehouse', rateLimit({ name: 'warehouse', windowMs: 60_000, max: 600, message: '仓库数据请求过于频繁，请稍后再试' }));
 app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900, message: '商品、订单或账单数据请求过于频繁，请稍后再试' }));
 app.use('/api/records', rateLimit({ name: 'records', windowMs: 60_000, max: 1800, message: '记录同步请求过于频繁，请稍后再试' }));
+app.use('/api/withdrawals', rateLimit({ name: 'withdrawals', windowMs: 60_000, max: 300, message: '提现记录操作过于频繁，请稍后再试' }));
 app.use('/api/analytics', rateLimit({ name: 'analytics', windowMs: 60_000, max: 600, message: '统计请求过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
@@ -149,6 +151,7 @@ app.use('/api/customer', customerDataRoutes);
 app.use('/api/warehouse', warehouseRoutes);
 app.use('/api/bizdata', businessRecordRoutes);
 app.use('/api/records', genericRecordRoutes);
+app.use('/api/withdrawals', withdrawalRoutes);
 
 // 健康检查
 app.get('/api/health', (_req, res) => {
