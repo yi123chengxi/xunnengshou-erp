@@ -257,6 +257,154 @@ function addRef(list: ImageRef[], ref: ImageRef): ImageRef[] {
   return next.slice(-MAX_REFS);
 }
 
+export interface ServerImageReferenceInput {
+  module: string;
+  moduleLabel?: string;
+  childKey?: string;
+  childLabel?: string;
+  recordKey: string;
+  recordName?: string;
+  field?: string;
+}
+
+function serverRefOf(input: ServerImageReferenceInput): ImageRef {
+  const module = String(input.module || '').slice(0, 48);
+  const childKey = String(input.childKey || '').slice(0, 48);
+  const recordKey = String(input.recordKey || '').slice(0, 96);
+  const field = String(input.field || 'image').slice(0, 32);
+  return {
+    key: `${module}/${childKey}/${recordKey}/${field}`,
+    module,
+    moduleLabel: String(input.moduleLabel || '').slice(0, 32),
+    childKey,
+    childLabel: String(input.childLabel || '').slice(0, 32),
+    recordKey,
+    recordName: String(input.recordName || '').slice(0, 120),
+    field,
+    at: Date.now(),
+  };
+}
+
+/** 图片空间既有相对 URL → 网页可直接用于 <img> 的同源读取地址。 */
+export function imageDeliveryUrl(rawUrl: string): string {
+  const value = String(rawUrl || '');
+  if (!value.startsWith('/uploads/images/')) return value;
+  return `/api/images/file/${value.slice('/uploads/images/'.length)}`.replace(/\.(jpg|jpeg|png|webp|gif)$/i, '');
+}
+
+/** 供专用业务表迁移/服务端写入时复用：按引用键查已有图片，保证重试幂等。 */
+export async function findImageAssetByReference(owner: string, input: ServerImageReferenceInput): Promise<ImageAsset | null> {
+  const ref = serverRefOf(input);
+  const list = await readIndex(owner);
+  return list.find(asset => Array.isArray(asset.refs) && asset.refs.some(item => item.key === ref.key)) || null;
+}
+
+export async function getImageAssetOnServer(owner: string, imageId: string): Promise<ImageAsset | null> {
+  if (!owner || !imageId) return null;
+  return (await readIndex(owner)).find(asset => asset.id === imageId) || null;
+}
+
+export async function getImageAssetMapOnServer(owner: string, imageIds: string[]): Promise<Map<string, ImageAsset>> {
+  const wanted = new Set((imageIds || []).map(String).filter(Boolean));
+  const result = new Map<string, ImageAsset>();
+  if (!owner || wanted.size === 0) return result;
+  const list = await readIndex(owner);
+  for (const asset of list) {
+    if (wanted.has(asset.id)) result.set(asset.id, asset);
+  }
+  return result;
+}
+
+/** 服务端内部创建私有图片空间资产（存量 Base64 截图迁移、回执转存）。 */
+export async function createImageAssetOnServer(input: {
+  owner: string;
+  uploader: string;
+  dataUrl: string;
+  name?: string;
+  width?: number;
+  height?: number;
+  tags?: string[];
+  ref?: ServerImageReferenceInput;
+}): Promise<ImageAsset> {
+  const owner = String(input.owner || '').trim();
+  if (!owner) throw new Error('图片归属账号不能为空');
+  const ref = input.ref ? serverRefOf(input.ref) : null;
+  if (ref) {
+    const existing = (await readIndex(owner)).find(asset => Array.isArray(asset.refs) && asset.refs.some(item => item.key === ref.key));
+    if (existing) return existing;
+  }
+  const id = newId();
+  const full = await saveBinary(owner, id, '', input.dataUrl);
+  if (!full) throw new Error('图片格式不支持或超过 8MB');
+  const now = Date.now();
+  const asset: ImageAsset = {
+    id,
+    name: sanitizeName(input.name, '提现截图'),
+    url: full.url,
+    thumbUrl: full.url,
+    mime: full.mime,
+    size: full.size,
+    width: Math.max(0, Number(input.width) || 0),
+    height: Math.max(0, Number(input.height) || 0),
+    tags: normalizeTags(input.tags || ['提现截图']),
+    owner,
+    uploader: String(input.uploader || 'system').slice(0, 191),
+    createdAt: now,
+    updatedAt: now,
+    refs: ref ? [ref] : [],
+    public: false,
+  };
+  await withOwnerLock(owner, async () => {
+    const list = await readIndex(owner);
+    if (ref) {
+      const existing = list.find(item => Array.isArray(item.refs) && item.refs.some(candidate => candidate.key === ref.key));
+      if (existing) return;
+    }
+    list.push(asset);
+    await writeIndex(owner, list);
+  });
+  notifyImageChanged(owner);
+  return asset;
+}
+
+/** 专用业务表登记图片空间引用；重复调用按 ref.key 幂等更新。 */
+export async function registerImageReferenceOnServer(owner: string, imageId: string, input: ServerImageReferenceInput): Promise<ImageAsset | null> {
+  if (!owner || !imageId) return null;
+  const ref = serverRefOf(input);
+  let updated: ImageAsset | null = null;
+  await withOwnerLock(owner, async () => {
+    const list = await readIndex(owner);
+    const asset = list.find(item => item.id === imageId);
+    if (!asset) return;
+    asset.refs = addRef(Array.isArray(asset.refs) ? asset.refs : [], ref);
+    asset.updatedAt = Date.now();
+    await writeIndex(owner, list);
+    updated = asset;
+  });
+  if (updated) notifyImageChanged(owner);
+  return updated;
+}
+
+/** 删除记录或替换截图时解除引用；图片二进制保留，由图片空间清理机制决定是否删除。 */
+export async function unregisterImageReferenceOnServer(owner: string, imageId: string, input: ServerImageReferenceInput): Promise<boolean> {
+  if (!owner || !imageId) return false;
+  const ref = serverRefOf(input);
+  let changed = false;
+  await withOwnerLock(owner, async () => {
+    const list = await readIndex(owner);
+    const asset = list.find(item => item.id === imageId);
+    if (!asset || !Array.isArray(asset.refs)) return;
+    const next = asset.refs.filter(item => item.key !== ref.key);
+    if (next.length === asset.refs.length) return;
+    asset.refs = next;
+    asset.updatedAt = Date.now();
+    await writeIndex(owner, list);
+    changed = true;
+  });
+  if (changed) notifyImageChanged(owner);
+  return changed;
+}
+
 /** 列表项精简：详情页才需要完整 refs，列表返回引用数量即可，降低传输体积 */
 function toListItem(a: ImageAsset) {
   return {
