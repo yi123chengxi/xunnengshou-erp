@@ -50,16 +50,62 @@ export const getWxBindings = () => request<{ list: WxAccountBrief[]; current: st
 /** 解绑指定公司账号 */
 export const unbindWx = (username: string) => request<{ unbound: string; list: WxAccountBrief[] }>('/wx/unbind', { method: 'POST', data: { username } })
 
-/** 首次使用：ERP 账号密码绑定当前微信 */
-export async function bindAccount(username: string, password: string): Promise<void> {
-  const bindToken = getBindToken()
-  const data = await request<{ bound: boolean; token: string; user: SessionUser }>('/wx/bind', {
-    method: 'POST',
-    data: { bindToken, username, password },
-  })
+/** 绑定结果：entered=已进入工作台；needSelect=该微信已绑多个账号，需先选公司 */
+export type BindOutcome = 'entered' | 'needSelect'
+
+/** 绑定成功后落地会话：写令牌/用户、回收绑定凭证 */
+function applyBindSession(data: { bound: boolean; token: string; user: SessionUser }): void {
   setToken(data.token)
   saveUser(data.user)
   setBindToken('')
+}
+
+/** 是否服务端判定「绑定凭证无效/过期」——此类错误用户无法自行恢复，须静默换凭证重试 */
+function isBindTokenError(err: any): boolean {
+  return /绑定凭证|凭证无效|凭证已过期/.test(String(err?.message || ''))
+}
+
+/** 静默重走微信登录刷新绑定凭证。
+ *  ready=拿到新凭证可继续绑定；entered/needSelect=该微信其实已绑账号
+ *  （wxLogin 内部已落地令牌或选择上下文），改走正常登录流程，不再继续绑定。 */
+async function refreshBindToken(): Promise<'ready' | BindOutcome> {
+  const outcome = await wxLogin()
+  if (outcome.bound) return 'entered'
+  if (outcome.needSelect) return 'needSelect'
+  return 'ready'
+}
+
+/** 首次使用：ERP 账号密码绑定当前微信。
+ *  bindToken 是 10 分钟有效的 JWT，用户填密码时可能已过期；遇凭证失效静默换新凭证重试一次，
+ *  避免把「绑定凭证无效或已过期」这类用户无法自行恢复的错误直接弹出来。 */
+export async function bindAccount(username: string, password: string): Promise<BindOutcome> {
+  const doBind = (bindToken: string) =>
+    request<{ bound: boolean; token: string; user: SessionUser }>('/wx/bind', {
+      method: 'POST',
+      data: { bindToken, username, password },
+    })
+
+  // 本地无凭证（上次中途放弃被清、或跨实例覆盖）先静默换一张，避免第一次请求必然 401
+  let bindToken = getBindToken()
+  if (!bindToken) {
+    const refreshed = await refreshBindToken()
+    if (refreshed !== 'ready') return refreshed
+    bindToken = getBindToken()
+  }
+
+  try {
+    applyBindSession(await doBind(bindToken))
+    return 'entered'
+  } catch (err: any) {
+    if (!isBindTokenError(err)) throw err
+    // 凭证过期/验签失败：静默重新 wx.login 换新凭证，重试一次（只重试一次，避免死循环）
+    const refreshed = await refreshBindToken()
+    if (refreshed !== 'ready') return refreshed
+    const fresh = getBindToken()
+    if (!fresh) throw err
+    applyBindSession(await doBind(fresh))
+    return 'entered'
+  }
 }
 
 /** H5 预览端登录：无 wx.login，走与网页同源的账号密码登录（JWT 与 /wx/* 同令牌体系）。

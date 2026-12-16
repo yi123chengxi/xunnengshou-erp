@@ -60,9 +60,15 @@ const Login = () => {
     }
     setBusy(true)
     try {
-      if (isH5) await passwordLogin(username.trim(), password)
-      else await bindAccount(username.trim(), password)
-      enter()
+      if (isH5) {
+        await passwordLogin(username.trim(), password)
+        enter()
+      } else {
+        // 凭证过期会由 bindAccount 内部静默刷新重试；若该微信已绑多个账号则转选公司页
+        const outcome = await bindAccount(username.trim(), password)
+        if (outcome === 'needSelect') Taro.navigateTo({ url: '/pages/company-select/index' })
+        else enter()
+      }
     } catch (e: any) {
       Taro.showToast({ title: e.message || (isH5 ? '登录失败' : '绑定失败'), icon: 'none' })
     } finally {
