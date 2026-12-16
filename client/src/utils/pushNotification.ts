@@ -219,6 +219,22 @@ export async function sendPrintClientNotification(
   }
 }
 
+/** 结束指定业务提醒（例如充值已支付后，关闭财务负责人端的待审批弹窗）。 */
+export async function dismissPrintClientNotification(notificationId: string): Promise<boolean> {
+  if (!notificationId) return false;
+  try {
+    const res = await fetch(`${API_BASE}/api/print/notifications/${encodeURIComponent(notificationId)}/dismiss`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}',
+    });
+    const json = await res.json().catch(() => null);
+    return res.ok && json?.code === 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 停用旧版浏览器 Web Push。
  * 业务提醒现统一投递到打印客户端；此函数只清理历史订阅，不再申请浏览器通知权限。

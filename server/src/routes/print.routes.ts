@@ -334,10 +334,13 @@ router.post('/notify', async (req: Request, res: Response) => {
     }
     const sourceData = req.body?.data && typeof req.body.data === 'object' ? req.body.data : {};
     const data: Record<string, unknown> = {};
-    ['type', 'recordKey', 'url', 'shopName', 'amount', 'applicant', 'applicantName'].forEach((key) => {
+    [
+      'type', 'recordKey', 'eventId', 'url', 'shopName', 'amount', 'applicant', 'applicantName',
+      'platform', 'deadlineAt', 'escalateAt',
+    ].forEach((key) => {
       const value = (sourceData as any)[key];
       if (typeof value === 'string') {
-        const maxLength = key === 'url' ? 2048 : key === 'recordKey' || key === 'type' ? 191 : 200;
+        const maxLength = key === 'url' ? 2048 : key === 'recordKey' || key === 'type' || key === 'eventId' ? 191 : 200;
         data[key] = value.trim().slice(0, maxLength);
       } else if (typeof value === 'number' && Number.isFinite(value)) {
         data[key] = value;
@@ -351,11 +354,12 @@ router.post('/notify', async (req: Request, res: Response) => {
       createdAt: Date.now(),
       data,
     };
-    const notification = await storePrintNotification(inboxOwner, targetUsername, pendingNotification);
-    let sent = notifyPrintClients(targetUsername, notification);
+    const stored = await storePrintNotification(inboxOwner, targetUsername, pendingNotification);
+    const notification = stored.notification;
+    let sent = stored.shouldBroadcast ? notifyPrintClients(targetUsername, notification) : 0;
     // 提现任务只发给店铺负责人；负责人离线时不能改投主账号。
-    // 其他类型保留原回退逻辑，避免原有业务提醒静默丢失。
-    if (shouldFallbackPrintNotificationToRoot(data.type, sent, targetRoot, targetUsername)) {
+    // 充值审批/支付结果同样只发指定人；其他类型保留原回退逻辑，避免原有业务提醒静默丢失。
+    if (stored.shouldBroadcast && shouldFallbackPrintNotificationToRoot(data.type, sent, targetRoot, targetUsername)) {
       sent = notifyPrintClients(targetRoot, notification);
     }
     res.json({ code: 0, data: { sent, online: sent > 0 } });

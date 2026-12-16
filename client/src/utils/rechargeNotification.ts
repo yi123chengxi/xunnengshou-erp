@@ -10,9 +10,93 @@
  * rejected/paid 用 localStorage 已显示标记防重（跨布局同键共享，不会双弹）。
  */
 import { notification } from 'antd';
-import { showNativeNotification, isNotificationBlocked } from './pushNotification';
+import {
+  showNativeNotification,
+  isNotificationBlocked,
+  sendPrintClientNotification,
+  dismissPrintClientNotification,
+} from './pushNotification';
 import { showTaskNotify } from './taskNotify';
-import { getCurrentUserAliases } from './shopScope';
+import { getCurrentUserAliases, resolveShopPersonDisplayName, resolveShopPersonUsername } from './shopScope';
+import { rechargeDeadlineAt, rechargeUrgentAfterMs } from './rechargeCountdown';
+
+const rechargeMoneyText = (amount: number): string => `¥${(Number(amount) || 0).toFixed(2)}`;
+
+/**
+ * 充值申请提醒：只投递给财务负责人本人。
+ * 申请人就是财务负责人、或目标已被停用/屏蔽提醒时，不发送，避免申请人端被自己的申请打扰。
+ */
+export async function sendRechargeApprovalNotification(params: {
+  owner: string;
+  financePerson: string;
+  currentUser: string;
+  applicant: string;
+  shopName: string;
+  amount: number;
+  recordKey: string;
+  action: '申请' | '重新申请' | '更新';
+  platform: string;
+  createdAtMs: number;
+  url: string;
+}): Promise<boolean> {
+  const target = resolveShopPersonUsername(params.owner, params.financePerson);
+  const actor = resolveShopPersonUsername(params.owner, params.currentUser);
+  if (!target || !actor || target === actor || isNotificationBlocked(target)) return false;
+  const shopName = params.shopName || '';
+  const money = rechargeMoneyText(params.amount);
+  const actionText = params.action === '申请' ? `申请充值 ${money}` : `${params.action}充值 ${money}`;
+  const urgentAfter = rechargeUrgentAfterMs(params.platform);
+  const createdAtMs = Number(params.createdAtMs) > 0 ? Number(params.createdAtMs) : Date.now();
+  return sendPrintClientNotification(
+    target,
+    `【充值审批】${shopName}`,
+    `${shopName} ${actionText}，请及时处理`,
+    {
+      type: 'recharge',
+      recordKey: params.recordKey,
+      applicant: resolveShopPersonDisplayName(params.owner, params.applicant),
+      platform: params.platform || '',
+      deadlineAt: rechargeDeadlineAt(createdAtMs, params.platform),
+      escalateAt: urgentAfter > 0 ? createdAtMs + urgentAfter : 0,
+      url: params.url,
+    },
+  );
+}
+
+/** 充值支付完成提醒：只发送给申请人；eventId 使用本次支付时间，保证同一笔支付只提醒一次。 */
+export async function sendRechargePaidNotification(params: {
+  owner: string;
+  applicant: string;
+  shopName: string;
+  amount: number;
+  recordKey: string;
+  paidAt: string;
+  url: string;
+}): Promise<boolean> {
+  const target = resolveShopPersonUsername(params.owner, params.applicant);
+  const closeApprovalPromise = dismissPrintClientNotification(`recharge:${params.recordKey}`);
+  if (!target || isNotificationBlocked(target)) {
+    await closeApprovalPromise;
+    return false;
+  }
+  const shopName = params.shopName || '';
+  const [sent] = await Promise.all([
+    sendPrintClientNotification(
+      target,
+      `【充值已支付】${shopName}`,
+      `${shopName} 充值 ${rechargeMoneyText(params.amount)} 已由财务确认支付`,
+      {
+        type: 'recharge-paid',
+        recordKey: params.recordKey,
+        eventId: params.paidAt,
+        url: params.url,
+      },
+    ),
+    // 支付成功后立即关闭财务负责人端的待审批倒计时，避免已支付仍弹红色催办。
+    closeApprovalPromise,
+  ]);
+  return sent;
+}
 
 /** 原生通知优先，HTTP/权限受限环境下降级 antd 页内通知（同 key 去重，防止双布局/周期重弹叠加） */
 export function showRechargeNotification(

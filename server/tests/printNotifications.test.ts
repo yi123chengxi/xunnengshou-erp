@@ -456,6 +456,8 @@ test('充值撤回后再次确认支付会复用原银行流水键，不产生�
 
 test('升级前已存在但没进收件箱的待支付充值，会在首次打开页面时补录', async () => {
   const rechargeKey = 'rech-legacy-1';
+  const expiredKey = 'rech-legacy-expired-1';
+  const createdAtMs = Date.now() - 5_000;
   await syncRecords(`pageData_finance_bank-account_${LEGACY}`, [{
     key: 'bank-legacy-1',
     name: '历史测试账户',
@@ -472,16 +474,31 @@ test('升级前已存在但没进收件箱的待支付充值，会在首次打�
     applicant: LEGACY,
     financePerson: LEGACY_FIN,
     status: 'pending',
-    createdAt: '2026-12-14 08:00:00',
+    platform: '拼多多',
+    createdAt: new Date(createdAtMs).toLocaleString('zh-CN'),
+    createdAtMs,
+  }, {
+    key: expiredKey,
+    shopName: '已超时店铺',
+    amount: 88,
+    applicant: LEGACY,
+    financePerson: LEGACY_FIN,
+    status: 'pending',
+    platform: '淘宝',
+    createdAtMs: Date.now() - 11 * 60 * 1000,
   }], legacyToken, `seed-legacy-recharge-${Date.now()}`);
 
   const list = await GET('/api/print/notifications?status=pending', legacyFinanceToken);
   assert.equal(list.status, 200, JSON.stringify(list.json));
+  const notice = list.json.data.list.find((item: any) =>
+    item.id === `recharge:${rechargeKey}` && item.data?.type === 'recharge');
+  assert.ok(notice, '历史待支付充值应在客户端页面出现');
+  assert.equal(notice.data.deadlineAt, createdAtMs + 5 * 60 * 1000);
+  assert.equal(notice.data.escalateAt, createdAtMs + 60 * 1000);
   assert.equal(
-    list.json.data.list.some((item: any) =>
-      item.id === `recharge:${rechargeKey}` && item.data?.type === 'recharge'),
-    true,
-    '历史待支付充值应在客户端页面出现',
+    list.json.data.list.some((item: any) => item.id === `recharge:${expiredKey}`),
+    false,
+    '超过支付倒计时的旧记录不应再补弹提醒',
   );
   const detail = await GET(
     `/api/print/notifications/${encodeURIComponent(`recharge:${rechargeKey}`)}/detail`,
@@ -528,5 +545,7 @@ test('提现任务只通知店铺负责人，主账号不接收也不可代看�
   assert.equal(ownerDismiss.status, 404, '主账号不能处理发给子账号的提现任务');
 
   assert.equal(shouldFallbackPrintNotificationToRoot('withdraw-task', 0, OWNER, FINANCE), false);
-  assert.equal(shouldFallbackPrintNotificationToRoot('recharge', 0, OWNER, FINANCE), true);
+  assert.equal(shouldFallbackPrintNotificationToRoot('recharge', 0, OWNER, FINANCE), false);
+  assert.equal(shouldFallbackPrintNotificationToRoot('recharge-paid', 0, OWNER, FINANCE), false);
+  assert.equal(shouldFallbackPrintNotificationToRoot('recharge-rejected', 0, OWNER, FINANCE), false);
 });

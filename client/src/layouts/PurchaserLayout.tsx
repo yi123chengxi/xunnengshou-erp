@@ -36,13 +36,15 @@ import EnterpriseCertModal, { CertBadge, fetchCertStatus, getChangeLockMessage }
 import type { CertInfo } from '../components/EnterpriseCertModal';
 import StorageCleanupModal from '../components/StorageCleanupModal';
 import WxBindManage from '../components/WxBindManage';
+import RechargePaymentCountdownAlert from '../components/RechargePaymentCountdownAlert';
 import { getUserQuota, getUsagePercent, formatStorageSize, getUsageBreakdown, sessionDataOwner } from '../utils/storageQuota';
 import { STORAGE_SUBSCRIBE_DISABLED } from '../utils/billingPolicy';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset } from '../utils/dataStore';
+import { flushDatasetUploadAsync } from '../utils/serverSync';
 import { showNativeNotification, sendPrintClientNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
-import { recoverRechargeNotifications } from '../utils/rechargeNotification';
+import { recoverRechargeNotifications, sendRechargePaidNotification } from '../utils/rechargeNotification';
 import { pushBankTransaction } from '../utils/accountingBridge';
 import { showTaskNotify, closeTaskNotify, pruneTaskNotifs, hasWithdrawRecordAroundLaunch, TASK_NOTIFY_RESHOW_EVENT, WITHDRAW_TASK_NOTIF_PREFIXES, INVENTORY_TASK_NOTIF_PREFIXES } from '../utils/taskNotify';
 import { getFinancePendingCounts, isFinancePendingStorageKey, FinancePending } from '../utils/financePending';
@@ -682,6 +684,8 @@ const PurchaserLayout: React.FC = () => {
   const [globalPayRecord, setGlobalPayRecord] = useState<any>(null);
   const [globalPayBankKey, setGlobalPayBankKey] = useState('');
   const [globalBankAccounts, setGlobalBankAccounts] = useState<any[]>([]);
+  const [globalPaySubmitting, setGlobalPaySubmitting] = useState(false);
+  const globalPaySubmittingRef = React.useRef(false);
 
   const getDataOwner = useCallback((): string => {
     const username = localStorage.getItem('username') || '';
@@ -692,6 +696,19 @@ const PurchaserLayout: React.FC = () => {
   const globalPayFmt = (v: number | undefined | null) => {
     if (v === undefined || v === null || isNaN(v)) return '—';
     return '¥' + v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+  const globalPayCreatedAtMs = (record: any): number => {
+    const explicit = Number(record?.createdAtMs);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    const stored = String(record?.createdAt || '').trim();
+    if (stored) {
+      const numeric = Number(stored);
+      if (Number.isFinite(numeric) && numeric > 0) return numeric;
+      const parsed = dayjs(stored).valueOf();
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const matched = /^rech-(\d{13})$/.exec(String(record?.key || ''));
+    return matched ? Number(matched[1]) || 0 : 0;
   };
 
   useEffect(() => {
@@ -836,62 +853,80 @@ const PurchaserLayout: React.FC = () => {
   }, [getDataOwner]);
 
   const handleGlobalConfirmPay = async () => {
-    if (!globalPayRecord) return;
+    if (!globalPayRecord || globalPaySubmittingRef.current) return;
+    if (globalPayRecord.status === 'paid') { message.info('该充值已支付'); return; }
     if (!globalPayBankKey) { message.warning('请选择付款银行账户'); return; }
+    const payingRecord = globalPayRecord;
     const owner = getDataOwner();
     const bank = globalBankAccounts.find((b: any) => b.key === globalPayBankKey);
     if (!bank) { message.error('银行账户数据中未找到该账户'); return; }
-    const bankOk = await pushBankTransaction(
-      owner,
-      bank.name || bank.shortName || '',
-      'out',
-      globalPayRecord.amount,
-      `充值支出 — ${globalPayRecord.shopName} ${globalPayFmt(globalPayRecord.amount)}`,
-      localStorage.getItem('username') || 'admin',
-      new Date().toLocaleString('zh-CN'),
-      String(bank.key || ''),
-      `recharge-payment:${globalPayRecord.key}`,
-    );
-    if (!bankOk) {
-      message.error('银行流水写入未确认，本次充值未完成');
-      return;
-    }
-    // 更新充值记录状态
+    globalPaySubmittingRef.current = true;
+    setGlobalPaySubmitting(true);
     try {
-      const rechKey = `recharge_record_${owner}`;
-      const records: any[] = JSON.parse(localStorage.getItem(rechKey) || '[]');
-      const updated = records.map((r: any) => r.key === globalPayRecord.key ? {
-        ...r, status: 'paid', operator: localStorage.getItem('username') || '',
-        accountName: bank?.name || '', bankName: bank ? `${bank.bankName}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : '',
-        bankAccountNo: bank?.bankAccountNo || '', paidAt: dayjs().format('YYYY-MM-DD HH:mm:ss'), updatedAt: new Date().toLocaleString('zh-CN'),
-      } : r);
-      const jsonStr = JSON.stringify(updated);
-      safeSetItem(rechKey, jsonStr);
-      safeSetItem(`${rechKey}_ts`, String(Date.now()));
-      saveDataset(rechKey, jsonStr);
-      // 触发充值记录页面刷新
-      window.dispatchEvent(new CustomEvent('recharge-record-updated'));
-      // 布局层待办/任务弹窗复检只认 sync-data-updated：支付落地后立即广播，
-      // 使该笔待审批卡片秒级撤下，不必等 10 秒充值轮询周期
-      window.dispatchEvent(new Event('sync-data-updated'));
-    } catch {}
-    setGlobalPayVisible(false);
-    notification.destroy(`rech-notify-${globalPayRecord.key}`);
-    // 通知申请人“已支付”：只发送到申请人登录的打印客户端，网页端不弹提醒。
-    if (globalPayRecord.applicant && !isNotificationBlocked(globalPayRecord.applicant)) {
-      void sendPrintClientNotification(
-        globalPayRecord.applicant,
-        '【充值已支付】' + (globalPayRecord.shopName || ''),
-        `${globalPayRecord.shopName} 充值 ${globalPayFmt(globalPayRecord.amount)} 已由财务确认支付`,
-        {
-          type: 'recharge-paid',
-          recordKey: globalPayRecord.key,
-          url: window.location.origin + '/purchaser/finance/shop-management',
-        }
+      const bankOk = await pushBankTransaction(
+        owner,
+        bank.name || bank.shortName || '',
+        'out',
+        payingRecord.amount,
+        `充值支出 — ${payingRecord.shopName} ${globalPayFmt(payingRecord.amount)}`,
+        localStorage.getItem('username') || 'admin',
+        new Date().toLocaleString('zh-CN'),
+        String(bank.key || ''),
+        `recharge-payment:${payingRecord.key}`,
       );
+      if (!bankOk) {
+        message.error('银行流水写入未确认，本次充值未完成');
+        return;
+      }
+      // 更新充值记录状态
+      const paidAt = dayjs().format('YYYY-MM-DD HH:mm:ss');
+      let uploaded = false;
+      let savedLocally = false;
+      try {
+        const rechKey = `recharge_record_${owner}`;
+        const records: any[] = JSON.parse(localStorage.getItem(rechKey) || '[]');
+        const updated = records.map((r: any) => r.key === payingRecord.key ? {
+          ...r, status: 'paid', operator: localStorage.getItem('username') || '',
+          accountName: bank?.name || '', bankName: bank ? `${bank.bankName}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : '',
+          bankAccountNo: bank?.bankAccountNo || '', bankAccountKey: String(bank?.key || ''),
+          paidAt, updatedAt: new Date().toLocaleString('zh-CN'),
+        } : r);
+        const jsonStr = JSON.stringify(updated);
+        safeSetItem(rechKey, jsonStr);
+        safeSetItem(`${rechKey}_ts`, String(Date.now()));
+        saveDataset(rechKey, jsonStr);
+        savedLocally = true;
+        uploaded = await flushDatasetUploadAsync(rechKey, jsonStr).catch(() => false);
+        // 触发充值记录页面刷新
+        window.dispatchEvent(new CustomEvent('recharge-record-updated'));
+        // 布局层待办/任务弹窗复检只认 sync-data-updated：支付落地后立即广播，
+        // 使该笔待审批卡片秒级撤下，不必等 10 秒充值轮询周期
+        window.dispatchEvent(new Event('sync-data-updated'));
+      } catch {}
+      setGlobalPayVisible(false);
+      notification.destroy(`rech-notify-${payingRecord.key}`);
+      if (!savedLocally) {
+        message.warning('充值已支付，但充值状态尚未保存到本机，请刷新后检查');
+      } else if (!uploaded) {
+        message.warning('充值已支付，但状态尚未同步到服务器，申请人暂时收不到提醒，请检查网络后刷新重试');
+      } else {
+        // 支付状态上传成功后再提醒申请人，避免客户端打开时查不到记录。
+        await sendRechargePaidNotification({
+          owner,
+          applicant: payingRecord.applicant,
+          shopName: payingRecord.shopName || '',
+          amount: payingRecord.amount,
+          recordKey: payingRecord.key,
+          paidAt,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        });
+      }
+      message.success(`已确认支付 ${globalPayFmt(payingRecord.amount)}，银行支出明细已记录`);
+      setGlobalPayRecord(null);
+    } finally {
+      globalPaySubmittingRef.current = false;
+      setGlobalPaySubmitting(false);
     }
-    message.success(`已确认支付 ${globalPayFmt(globalPayRecord.amount)}，银行支出明细已记录`);
-    setGlobalPayRecord(null);
   };
 
   const globalBankOptions = globalBankAccounts.map((b: any) => {
@@ -1556,6 +1591,14 @@ const PurchaserLayout: React.FC = () => {
                 </>
               )}
             </Descriptions>
+            {!isPaid && (
+              <div style={{ marginTop: 12 }}>
+                <RechargePaymentCountdownAlert
+                  createdAtMs={globalPayCreatedAtMs(globalPayRecord)}
+                  platform={globalPayRecord.platform}
+                />
+              </div>
+            )}
             {!isPaid && globalPayRecord.qrcode && (
               <div style={{ marginTop: 12, textAlign: 'center' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>充值二维码</Text>
@@ -1573,7 +1616,7 @@ const PurchaserLayout: React.FC = () => {
             <Row justify="end" style={{ marginTop: 16 }}>
               <Space>
                 <Button onClick={() => { setGlobalPayVisible(false); setGlobalPayRecord(null); }}>{isPaid ? '关闭' : '取消'}</Button>
-                {!isPaid && <Button type="primary" onClick={handleGlobalConfirmPay}>已支付</Button>}
+                {!isPaid && <Button type="primary" loading={globalPaySubmitting} onClick={() => { void handleGlobalConfirmPay(); }}>已支付</Button>}
               </Space>
             </Row>
           </div>

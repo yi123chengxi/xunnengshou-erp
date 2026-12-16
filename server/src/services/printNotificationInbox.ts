@@ -22,6 +22,14 @@ const inboxTails = new Map<string, Promise<void>>();
 const inboxKey = (owner: string) => `print_notification_inbox_${owner}`;
 // 店铺提现等任务只允许指定负责人查看；主账号仅能看发给自己的那条，不接管其他负责人的提醒。
 const RECIPIENT_ONLY_TYPES = new Set(['withdraw-task']);
+// 充值审批与支付结果必须严格投递给指定的人：财务负责人离线时不能回退给主账号（申请人），
+// 否则申请人在自己电脑上会收到本应发给财务的审批弹窗。
+const NO_ROOT_FALLBACK_TYPES = new Set([
+  ...RECIPIENT_ONLY_TYPES,
+  'recharge',
+  'recharge-paid',
+  'recharge-rejected',
+]);
 
 export function shouldFallbackPrintNotificationToRoot(
   dataType: unknown,
@@ -29,7 +37,7 @@ export function shouldFallbackPrintNotificationToRoot(
   targetRoot: string,
   targetUsername: string,
 ): boolean {
-  return !RECIPIENT_ONLY_TYPES.has(String(dataType || '').trim())
+  return !NO_ROOT_FALLBACK_TYPES.has(String(dataType || '').trim())
     && sent === 0
     && !!targetRoot
     && targetRoot !== targetUsername;
@@ -83,7 +91,7 @@ export async function storePrintNotification(
   owner: string,
   recipient: string,
   notification: any,
-): Promise<PrintNotificationRecord> {
+): Promise<{ notification: PrintNotificationRecord; shouldBroadcast: boolean }> {
   const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
   const type = String(data.type || '').trim();
   const recordKey = String(data.recordKey || '').trim();
@@ -95,11 +103,15 @@ export async function storePrintNotification(
     const existing = existingIndex >= 0 ? rows[existingIndex] : null;
     const nextTitle = String(notification.title || '').slice(0, 120);
     const nextBody = String(notification.body || '').slice(0, 500);
+    const nextEventId = String(data.eventId || '').trim();
+    const existingEventId = String(existing?.data?.eventId || '').trim();
     // 业务方可能周期性重发同一条提醒。内容未变化时保留已读/已处理状态，
     // 否则用户刚在客户端标记已读，下一轮轮询又会把它改回待处理。
     const contentChanged = !existing
       || existing.title !== nextTitle
-      || existing.body !== nextBody;
+      || existing.body !== nextBody
+      || existingEventId !== nextEventId;
+    const shouldBroadcast = !existing || contentChanged;
     const nextStatus: PrintNotificationStatus = existing && !contentChanged
       ? existing.status
       : 'pending';
@@ -119,7 +131,7 @@ export async function storePrintNotification(
     if (existingIndex >= 0) rows.splice(existingIndex, 1);
     rows.unshift(record);
     await writeInbox(owner, rows);
-    return record;
+    return { notification: record, shouldBroadcast };
   });
 }
 
@@ -151,6 +163,12 @@ export async function getPrintNotification(
 export async function hasPrintNotification(owner: string, id: string): Promise<boolean> {
   const rows = await readInbox(owner);
   return rows.some(item => item.id === id);
+}
+
+/** 内部维护读取：用于兼容升级前已进入收件箱但缺少倒计时字段的提醒。 */
+export async function getAnyPrintNotification(owner: string, id: string): Promise<PrintNotificationRecord | null> {
+  const rows = await readInbox(owner);
+  return rows.find(item => item.id === id) || null;
 }
 
 export async function markPrintNotification(

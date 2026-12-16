@@ -132,9 +132,27 @@ const jobLogs: JobLog[] = [];
 // 待取消的任务 ID 集合（前端发起取消时加入，handlePrintJob 检查后移除）
 const cancelledJobs = new Set<string>();
 const shownErpNotifications = new Map<string, number>();
+const urgentRechargeShown = new Set<string>();
 const erpToastWindows = new Map<string, BrowserWindow>();
 // 提醒窗 id → 原始事件：点击卡片跳转业务页时需要回读 url 等 data 字段
 const erpToastPayloads = new Map<string, any>();
+const toastDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const toastShakeIntervals = new Map<string, ReturnType<typeof setInterval>>();
+const shakingToastIds = new Set<string>();
+const rechargeDeadlineTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const rechargeEscalationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const rechargeDeadlineValues = new Map<string, number>();
+const rechargeEscalationValues = new Map<string, number>();
+const rechargeEscalationInFlight = new Set<string>();
+// 服务端审批通知 id → 用于到期关闭、升级红色弹窗的上下文
+const rechargeKnownNotices = new Map<string, {
+  apiId: string;
+  recordKey: string;
+  deadlineAt: number;
+  escalateAt: number;
+  own: boolean;
+  notification: any;
+}>();
 let notificationCache: any[] = [];
 let notificationRefreshInflight: Promise<any[]> | null = null;
 
@@ -176,8 +194,260 @@ function closeAllToastWindows(): void {
   for (const win of erpToastWindows.values()) {
     if (win && !win.isDestroyed()) win.close();
   }
+  for (const key of Array.from(rechargeDeadlineTimers.keys())) cancelRechargeLifecycle(key, true);
+  for (const timer of toastDeadlineTimers.values()) clearTimeout(timer);
+  toastDeadlineTimers.clear();
+  for (const timer of toastShakeIntervals.values()) clearInterval(timer);
+  toastShakeIntervals.clear();
+  shakingToastIds.clear();
+  rechargeKnownNotices.clear();
+  rechargeEscalationInFlight.clear();
+  urgentRechargeShown.clear();
   erpToastWindows.clear();
   erpToastPayloads.clear();
+}
+
+const RECHARGE_URGENT_LIMIT_MS = 5 * 60 * 1000;
+const RECHARGE_NORMAL_LIMIT_MS = 10 * 60 * 1000;
+const RECHARGE_URGENT_AFTER_MS = 60 * 1000;
+
+function isUrgentRechargePlatform(platform: unknown): boolean {
+  const value = String(platform || '').trim().toLowerCase();
+  return !!value && (value.includes('拼多多') || value.includes('抖音'));
+}
+
+function resolveRechargeDeadline(notification: any): number {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const explicit = Number(data.deadlineAt);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const createdAtMs = Number(data.createdAtMs);
+  if (Number.isFinite(createdAtMs) && createdAtMs > 0) {
+    return createdAtMs + (isUrgentRechargePlatform(data.platform)
+      ? RECHARGE_URGENT_LIMIT_MS
+      : RECHARGE_NORMAL_LIMIT_MS);
+  }
+  // 升级前的旧提醒没有 deadlineAt，以服务端入箱时间为保守起点，默认 10 分钟。
+  const noticeCreatedAt = Number(notification?.createdAt);
+  return Number.isFinite(noticeCreatedAt) && noticeCreatedAt > 0
+    ? noticeCreatedAt + RECHARGE_NORMAL_LIMIT_MS
+    : 0;
+}
+
+function resolveRechargeEscalateAt(notification: any): number {
+  const explicit = Number(notification?.data?.escalateAt);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  return 0;
+}
+
+function urgentNotificationId(recordKey: string, deadlineAt: number): string {
+  const deadlineSig = crypto.createHash('sha256').update(String(deadlineAt)).digest('hex').slice(0, 12);
+  return `erp-business-recharge-urgent-${recordKey}-${deadlineSig}`;
+}
+
+function closeRechargeToastWindows(recordKey: string): void {
+  if (!recordKey) return;
+  for (const [toastId, payload] of Array.from(erpToastPayloads.entries())) {
+    if (String(payload?.data?.type || '') !== 'recharge') continue;
+    if (String(payload?.data?.recordKey || '') !== recordKey) continue;
+    const win = erpToastWindows.get(toastId);
+    if (win && !win.isDestroyed()) win.close();
+  }
+}
+
+async function dismissRechargeApproval(apiId: string): Promise<void> {
+  if (!apiId) return;
+  try {
+    await callServerApi(`/api/print/notifications/${encodeURIComponent(apiId)}/dismiss`, {
+      method: 'POST',
+      body: '{}',
+    });
+  } catch {
+    // 已处理/已关闭的提醒会返回 404，属于预期情况，不重复打扰。
+  }
+}
+
+function deleteKnownRechargeNotices(recordKey: string): void {
+  for (const [apiId, info] of Array.from(rechargeKnownNotices.entries())) {
+    if (info.recordKey === recordKey) rechargeKnownNotices.delete(apiId);
+  }
+}
+
+function cancelRechargeLifecycle(recordKey: string, clearKnown = true): void {
+  if (!recordKey) return;
+  const deadlineTimer = rechargeDeadlineTimers.get(recordKey);
+  if (deadlineTimer) clearTimeout(deadlineTimer);
+  rechargeDeadlineTimers.delete(recordKey);
+  rechargeDeadlineValues.delete(recordKey);
+  const escalationTimer = rechargeEscalationTimers.get(recordKey);
+  if (escalationTimer) clearTimeout(escalationTimer);
+  rechargeEscalationTimers.delete(recordKey);
+  rechargeEscalationValues.delete(recordKey);
+  rechargeEscalationInFlight.delete(recordKey);
+  if (clearKnown) deleteKnownRechargeNotices(recordKey);
+}
+
+function handleRechargeDeadline(recordKey: string, deadlineAt: number): void {
+  if (!recordKey) return;
+  const known = Array.from(rechargeKnownNotices.values()).filter(info => info.recordKey === recordKey);
+  closeRechargeToastWindows(recordKey);
+  cancelRechargeLifecycle(recordKey, true);
+  known.forEach(info => {
+    if (info.own && info.apiId) void dismissRechargeApproval(info.apiId);
+  });
+  writeLog('NOTIFY', `充值倒计时结束，关闭提醒: ${recordKey} (${deadlineAt})`);
+}
+
+function ensureRechargeDeadline(recordKey: string, deadlineAt: number): void {
+  if (!recordKey || !(deadlineAt > 0)) return;
+  const oldValue = rechargeDeadlineValues.get(recordKey);
+  const oldTimer = rechargeDeadlineTimers.get(recordKey);
+  if (oldTimer && oldValue === deadlineAt) return;
+  if (oldTimer) clearTimeout(oldTimer);
+  rechargeDeadlineValues.set(recordKey, deadlineAt);
+  const delay = deadlineAt - Date.now();
+  if (delay <= 0) {
+    handleRechargeDeadline(recordKey, deadlineAt);
+    return;
+  }
+  const timer = setTimeout(() => {
+    rechargeDeadlineTimers.delete(recordKey);
+    rechargeDeadlineValues.delete(recordKey);
+    handleRechargeDeadline(recordKey, deadlineAt);
+  }, Math.min(delay, 2_147_000_000));
+  rechargeDeadlineTimers.set(recordKey, timer);
+}
+
+function showRechargeUrgentToast(notification: any): void {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const recordKey = String(data.recordKey || '').trim();
+  const deadlineAt = resolveRechargeDeadline(notification);
+  if (!recordKey || !(deadlineAt > 0) || Date.now() >= deadlineAt) {
+    if (recordKey && deadlineAt > 0) handleRechargeDeadline(recordKey, deadlineAt);
+    return;
+  }
+  const id = urgentNotificationId(recordKey, deadlineAt);
+  if (urgentRechargeShown.has(id)) return;
+  closeRechargeToastWindows(recordKey);
+  urgentRechargeShown.add(id);
+  const apiId = String(notification.id || '');
+  const event = {
+    ...notification,
+    id,
+    apiId,
+    variant: 'urgent',
+    deadlineAt,
+    data: { ...data, urgent: true, deadlineAt },
+  };
+  writeLog('NOTIFY', `充值支付超时升级提醒: ${recordKey}`);
+  showSystemNotificationWindow(event);
+}
+
+async function triggerRechargeUrgent(notification: any): Promise<void> {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const recordKey = String(data.recordKey || '').trim();
+  if (!recordKey || rechargeEscalationInFlight.has(recordKey)) return;
+  const deadlineAt = resolveRechargeDeadline(notification);
+  if (!(deadlineAt > 0) || Date.now() >= deadlineAt) {
+    handleRechargeDeadline(recordKey, deadlineAt);
+    return;
+  }
+  rechargeEscalationInFlight.add(recordKey);
+  try {
+    const apiId = String(notification.id || '');
+    // 升级前确认服务端待办仍在：若已由其他端确认支付/驳回，则直接收掉本地倒计时。
+    const list = await Promise.race<any[] | null>([
+      callServerApi('/api/print/notifications?status=pending')
+        .then((data: any) => Array.isArray(data?.list) ? data.list : [])
+        .catch(() => null),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 3000)),
+    ]);
+    if (Array.isArray(list)) {
+      const fresh = list.find((item: any) => String(item?.id || '') === apiId);
+      if (!fresh) {
+        cancelRechargeLifecycle(recordKey, true);
+        closeRechargeToastWindows(recordKey);
+        return;
+      }
+      if (String(fresh?.recipient || '') !== username) return;
+      if (Date.now() >= resolveRechargeDeadline(fresh)) {
+        handleRechargeDeadline(recordKey, resolveRechargeDeadline(fresh));
+        return;
+      }
+      // 再核对一次充值单本身：即使审批提醒还没来得及标为已处理，只要已经支付/驳回也不能弹红色催办。
+      const detail = await Promise.race<any>([
+        callServerApi(`/api/print/notifications/${encodeURIComponent(apiId)}/detail`).catch(() => null),
+        new Promise<null>(resolve => setTimeout(() => resolve(null), 2000)),
+      ]);
+      if (detail && detail.form?.kind === 'recharge' && detail.form?.actionable !== true) {
+        cancelRechargeLifecycle(recordKey, true);
+        closeRechargeToastWindows(recordKey);
+        return;
+      }
+      showRechargeUrgentToast(fresh);
+      return;
+    }
+    showRechargeUrgentToast(notification);
+  } finally {
+    rechargeEscalationInFlight.delete(recordKey);
+  }
+}
+
+function ensureRechargeEscalation(notification: any): void {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const recordKey = String(data.recordKey || '').trim();
+  if (!recordKey) return;
+  const deadlineAt = resolveRechargeDeadline(notification);
+  const escalateAt = resolveRechargeEscalateAt(notification);
+  if (!(deadlineAt > 0) || !(escalateAt > 0) || Date.now() >= deadlineAt) return;
+  const urgentId = urgentNotificationId(recordKey, deadlineAt);
+  if (urgentRechargeShown.has(urgentId)) return;
+  const oldValue = rechargeEscalationValues.get(recordKey);
+  const oldTimer = rechargeEscalationTimers.get(recordKey);
+  if (oldTimer && oldValue === escalateAt) return;
+  if (oldTimer) clearTimeout(oldTimer);
+  rechargeEscalationValues.set(recordKey, escalateAt);
+  const delay = escalateAt - Date.now();
+  if (delay <= 0) {
+    void triggerRechargeUrgent(notification);
+    return;
+  }
+  const timer = setTimeout(() => {
+    rechargeEscalationTimers.delete(recordKey);
+    rechargeEscalationValues.delete(recordKey);
+    void triggerRechargeUrgent(notification);
+  }, Math.min(delay, 2_147_000_000));
+  rechargeEscalationTimers.set(recordKey, timer);
+}
+
+function registerRechargeLifecycle(notification: any): { deadlineAt: number; escalateAt: number } {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const recordKey = String(data.recordKey || '').trim();
+  const apiId = String(notification.id || '');
+  const deadlineAt = resolveRechargeDeadline(notification);
+  const escalateAt = resolveRechargeEscalateAt(notification);
+  if (recordKey) {
+    rechargeKnownNotices.set(apiId, {
+      apiId,
+      recordKey,
+      deadlineAt,
+      escalateAt,
+      own: String(notification.recipient || '') === username,
+      notification,
+    });
+    ensureRechargeDeadline(recordKey, deadlineAt);
+    ensureRechargeEscalation(notification);
+  }
+  return { deadlineAt, escalateAt };
+}
+
+function expireRechargeNotification(notification: any, deadlineAt: number): void {
+  const data = notification?.data && typeof notification.data === 'object' ? notification.data : {};
+  const recordKey = String(data.recordKey || '').trim();
+  const apiId = String(notification.id || '');
+  if (recordKey) handleRechargeDeadline(recordKey, deadlineAt);
+  if (apiId && String(notification.recipient || '') === username) {
+    void dismissRechargeApproval(apiId);
+  }
 }
 
 async function fetchNotifications(status = 'pending', keepApiId = ''): Promise<any[]> {
@@ -191,8 +461,34 @@ async function fetchNotifications(status = 'pending', keepApiId = ''): Promise<a
       if (!payload?.apiId) continue;
       if (keepApiId && String(payload.apiId) === keepApiId) continue;
       if (pendingIds.has(String(payload.apiId))) continue;
+      const payloadType = String(payload?.data?.type || '');
+      const payloadRecordKey = String(payload?.data?.recordKey || '');
+      if (payloadType === 'recharge' && payloadRecordKey) {
+        cancelRechargeLifecycle(payloadRecordKey, true);
+      }
       const win = erpToastWindows.get(toastId);
       if (win && !win.isDestroyed()) win.close();
+    }
+    // 离线期间进入收件箱的充值审批/支付提醒：客户端上线后补弹一次。
+    // 只补弹 recipient 明确等于当前登录账号的提醒，避免主账号替子账号接口人弹窗。
+    next.forEach((item: any) => {
+      const type = String(item?.data?.type || '').trim();
+      if (type !== 'recharge' && type !== 'recharge-paid') return;
+      if (String(item?.recipient || '') !== username) return;
+      if (item?.status && item.status !== 'pending') return;
+      showErpNotification({ notification: item }, { skipRefresh: true });
+    });
+    // 已经支付/驳回/忽略的审批提醒不再维持本地倒计时；对应弹窗随列表刷新一并关闭。
+    for (const [apiId, info] of Array.from(rechargeKnownNotices.entries())) {
+      if (pendingIds.has(apiId)) continue;
+      rechargeKnownNotices.delete(apiId);
+      const stillPending = Array.from(rechargeKnownNotices.values()).some(item => item.recordKey === info.recordKey);
+      if (!stillPending) {
+        cancelRechargeLifecycle(info.recordKey, false);
+        if (!(keepApiId && keepApiId === info.apiId)) {
+          closeRechargeToastWindows(info.recordKey);
+        }
+      }
     }
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -305,10 +601,24 @@ function escapeNotificationHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function notificationToastHtml(title: string, body: string, applicant?: string): string {
+function notificationToastHtml(
+  title: string,
+  body: string,
+  applicant?: string,
+  options: { urgent?: boolean; deadlineAt?: number } = {},
+): string {
+  const urgent = options.urgent === true;
+  const deadlineAt = Number(options.deadlineAt) > 0 ? Number(options.deadlineAt) : 0;
   const applicantRow = applicant
     ? `  <div class="applicant">申请人：${escapeNotificationHtml(applicant)}</div>\n`
     : '';
+  const countdownRow = deadlineAt > 0
+    ? `  <div class="countdown" id="countdown" data-deadline="${deadlineAt}">剩余支付时间 --:--</div>\n`
+    : '';
+  const closeButton = urgent
+    ? ''
+    : '  <button class="close" id="close" title="关闭通知">×</button>\n';
+  const appLabel = urgent ? '讯能手 ERP 打印客户端 · 支付超时提醒' : '讯能手 ERP 打印客户端';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -331,26 +641,47 @@ padding:18px 46px 16px 18px;color:#1f2937}
 background:#e6f4ff;color:#5a6d85;font-size:20px;line-height:26px;cursor:pointer;font-weight:700}
 .close:hover{background:#ff4d4f;color:#fff}
 .applicant{font-size:12px;color:#153b66;font-weight:700;margin-top:8px;word-break:break-all}
+.countdown{font-size:12px;color:#1677ff;font-weight:700;margin-top:8px;font-variant-numeric:tabular-nums}
 .hint{font-size:11px;color:#8c8c8c;margin-top:8px}
 .toast{cursor:default}
+.toast.urgent{border:2px solid #ff4d4f;border-left:6px solid #d93025;background:linear-gradient(135deg,#fff2f0 0%,#ffe1de 100%);box-shadow:0 12px 42px rgba(217,48,37,.5)}
+.toast.urgent .app,.toast.urgent .title,.toast.urgent .applicant{color:#b42318}
+.toast.urgent .body{color:#7a271a}
+.toast.urgent .countdown{color:#d93025}
+.toast.urgent .btn.primary{background:#d93025;border-color:#d93025}
+.toast.urgent .bar{background:linear-gradient(90deg,#d93025,#ff7875)}
 </style>
 </head>
 <body>
-<div class="toast">
-  <button class="close" id="close" title="关闭通知">×</button>
-  <div class="app">讯能手 ERP 打印客户端</div>
+<div class="toast${urgent ? ' urgent' : ''}">
+${closeButton}  <div class="app">${appLabel}</div>
   <div class="title">${escapeNotificationHtml(title)}</div>
   <div class="body">${escapeNotificationHtml(body)}</div>
-${applicantRow}  <div class="actions">
+${applicantRow}${countdownRow}  <div class="actions">
     <button class="btn primary" id="detail">查看并处理</button>
     <button class="btn" id="open">浏览器打开</button>
   </div>
   <div class="bar"></div>
 </div>
 <script>
-document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close'});
+var closeBtn=document.getElementById('close');
+if(closeBtn) closeBtn.addEventListener('click',()=>{location.href='erp-toast://close'});
 document.getElementById('detail').addEventListener('click',()=>{location.href='erp-toast://detail';});
 document.getElementById('open').addEventListener('click',()=>{location.href='erp-toast://open';});
+(function(){
+  var el=document.getElementById('countdown');
+  if(!el) return;
+  var deadline=Number(el.getAttribute('data-deadline')||0);
+  function tick(){
+    if(!(deadline>0)) return;
+    var remaining=Math.max(0,deadline-Date.now());
+    var total=Math.ceil(remaining/1000);
+    var m=Math.floor(total/60),s=total%60;
+    el.textContent='剩余支付时间 '+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');
+  }
+  tick();
+  setInterval(tick,1000);
+})();
 </script>
 </body>
 </html>`;
@@ -377,6 +708,11 @@ function notificationDetailHtml(detail: any): string {
   const fields = form.fields || {};
   const isRecharge = form.kind === 'recharge';
   const actionable = isRecharge && form.actionable === true;
+  const countdownDeadline = isRecharge ? resolveRechargeDeadline(notification) : 0;
+  const countdownEscalateAt = isRecharge ? resolveRechargeEscalateAt(notification) : 0;
+  const countdownHtml = countdownDeadline > 0
+    ? `<div class="detail-countdown" id="detailCountdown" data-deadline="${countdownDeadline}" data-escalate="${countdownEscalateAt}">支付倒计时：--:--</div>`
+    : '';
   const imageSrc = resolveNotificationImage(String(form.image || ''));
   const row = (label: string, value: any) =>
     `<div class="field"><span>${escapeNotificationHtml(label)}</span><b>${escapeNotificationHtml(value || '—')}</b></div>`;
@@ -446,11 +782,13 @@ function notificationDetailHtml(detail: any): string {
 .btn{height:34px;padding:0 14px;border-radius:6px;border:1px solid #91caff;background:#e6f4ff;color:#0958d9;font-size:13px;cursor:pointer;font-weight:600}
 .btn.primary{background:#1677ff;border-color:#1677ff;color:#fff}.btn.danger{background:#fff1f0;border-color:#ffa39e;color:#cf1322}
 .btn:disabled{opacity:.55;cursor:not-allowed}.msg{font-size:12px;color:#cf1322;margin-top:8px;min-height:18px}
+.detail-countdown{padding:10px 12px;margin-bottom:12px;border:1px solid #91caff;border-radius:8px;background:#e6f4ff;color:#0958d9;font-size:14px;font-weight:700;font-variant-numeric:tabular-nums}
+.detail-countdown.urgent{border-color:#ff7875;background:#fff1f0;color:#cf1322}
 .close{position:absolute;right:12px;top:10px;width:30px;height:30px;border:0;border-radius:50%;background:rgba(255,255,255,.2);color:#fff;font-size:20px;cursor:pointer}
 </style></head><body><div class="wrap">
 <button class="close" id="close">×</button>
 <div class="head"><div class="app">讯能手 ERP 打印客户端 · 待处理表单</div><div class="title">${escapeNotificationHtml(notification.title || '')}</div><div class="body">${escapeNotificationHtml(notification.body || '')}</div></div>
-<div class="content"><div class="panel">${fieldsHtml}${imageHtml}${messageHtml}</div>${actionsHtml}</div>
+<div class="content">${countdownHtml}<div class="panel">${fieldsHtml}${imageHtml}${messageHtml}</div>${actionsHtml}</div>
 </div>
 <script>
 document.getElementById('close').addEventListener('click',()=>{location.href='erp-toast://close';});
@@ -460,6 +798,21 @@ const receiptImage=document.getElementById('receiptImage');const lightbox=docume
 if(receiptImage&&lightbox){receiptImage.addEventListener('click',()=>{lightbox.hidden=false;});}
 const lightboxClose=document.getElementById('lightboxClose');if(lightboxClose&&lightbox){lightboxClose.addEventListener('click',()=>{lightbox.hidden=true;});}
 if(lightbox)lightbox.addEventListener('click',e=>{if(e.target===lightbox)lightbox.hidden=true;});
+const detailCountdown=document.getElementById('detailCountdown');
+if(detailCountdown){
+  const deadline=Number(detailCountdown.getAttribute('data-deadline')||0);
+  const escalateAt=Number(detailCountdown.getAttribute('data-escalate')||0);
+  const tickCountdown=()=>{
+    if(!(deadline>0))return;
+    const remaining=Math.max(0,deadline-Date.now());
+    const total=Math.ceil(remaining/1000),m=Math.floor(total/60),s=total%60;
+    detailCountdown.textContent=remaining>0
+      ? '支付倒计时：'+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')
+      : '支付倒计时：00:00（已超时）';
+    if((remaining<=0)||(escalateAt>0&&Date.now()>=escalateAt)) detailCountdown.classList.add('urgent');
+  };
+  tickCountdown();setInterval(tickCountdown,1000);
+}
 const confirm=document.getElementById('confirm');
 if(confirm)confirm.addEventListener('click',()=>{
   const bank=document.getElementById('bank');const msg=document.getElementById('msg');
@@ -548,10 +901,34 @@ function showNativeNotificationFallback(event: any): void {
   writeLog('WARN', `提醒无可用系统通道，已仅落日志: ${String(event.title || '')}`);
 }
 
+function shakeToastWindow(win: BrowserWindow, toastId: string): void {
+  if (win.isDestroyed() || shakingToastIds.has(toastId)) return;
+  shakingToastIds.add(toastId);
+  const origin = win.getBounds();
+  const offsets = [9, -9, 7, -7, 4, -4, 0];
+  let index = 0;
+  const timer = setInterval(() => {
+    if (win.isDestroyed()) {
+      clearInterval(timer);
+      shakingToastIds.delete(toastId);
+      return;
+    }
+    win.setPosition(origin.x + offsets[index], origin.y);
+    index += 1;
+    if (index >= offsets.length) {
+      clearInterval(timer);
+      setTimeout(() => shakingToastIds.delete(toastId), 60);
+    }
+  }, 55);
+}
+
 function showSystemNotificationWindow(event: any): void {
   const id = String(event.id);
   const apiId = String(event.apiId || event.id || '');
   const applicant = String(event?.data?.applicant || '').trim().slice(0, 60);
+  const urgent = event?.variant === 'urgent' || event?.data?.urgent === true;
+  const deadlineAt = Number(event?.deadlineAt || event?.data?.deadlineAt || 0);
+  const hasCountdown = deadlineAt > Date.now();
   const existing = erpToastWindows.get(id);
   if (existing && !existing.isDestroyed()) {
     existing.showInactive();
@@ -562,7 +939,7 @@ function showSystemNotificationWindow(event: any): void {
   try {
     win = new BrowserWindow({
       width: 390,
-      height: applicant ? 245 : 225,
+      height: (applicant ? 245 : 225) + (hasCountdown ? 26 : 0),
       show: false,
       frame: false,
       transparent: true,
@@ -671,13 +1048,35 @@ function showSystemNotificationWindow(event: any): void {
     })();
   });
   win.on('closed', () => {
+    const deadlineTimer = toastDeadlineTimers.get(id);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    toastDeadlineTimers.delete(id);
+    const shakeTimer = toastShakeIntervals.get(id);
+    if (shakeTimer) clearInterval(shakeTimer);
+    toastShakeIntervals.delete(id);
+    shakingToastIds.delete(id);
     erpToastWindows.delete(id);
     erpToastPayloads.delete(id);
     layoutErpToastWindows();
   });
   erpToastWindows.set(id, win);
+  if (hasCountdown) {
+    const deadlineTimer = setTimeout(() => {
+      if (!win.isDestroyed()) win.close();
+    }, Math.min(deadlineAt - Date.now(), 2_147_000_000));
+    toastDeadlineTimers.set(id, deadlineTimer);
+  }
+  if (urgent) {
+    const shakeTimer = setInterval(() => shakeToastWindow(win, id), 10_000);
+    toastShakeIntervals.set(id, shakeTimer);
+  }
   void win.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(
-    notificationToastHtml(String(event.title || ''), String(event.body || ''), applicant),
+    notificationToastHtml(
+      String(event.title || ''),
+      String(event.body || ''),
+      applicant,
+      { urgent, deadlineAt: hasCountdown ? deadlineAt : 0 },
+    ),
   )}`).then(() => {
     layoutErpToastWindows();
     win.showInactive();
@@ -690,7 +1089,7 @@ function showSystemNotificationWindow(event: any): void {
   });
 }
 
-function showErpNotification(payload: any): void {
+function showErpNotification(payload: any, options: { skipRefresh?: boolean } = {}): void {
   const notification = payload?.notification;
   if (!notification || typeof notification !== 'object') return;
   // 同一业务记录+同一内容只提醒一次；内容变化（如驳回后重新申请、任务进入新月份）
@@ -700,12 +1099,38 @@ function showErpNotification(payload: any): void {
   const title = String(notification.title || '').trim().slice(0, 120);
   const body = String(notification.body || '').trim().slice(0, 500);
   if (!title || !body) return;
+  const now = Date.now();
+  if (recordKey && (eventType === 'recharge-paid' || eventType === 'recharge-rejected')) {
+    cancelRechargeLifecycle(recordKey, true);
+    closeRechargeToastWindows(recordKey);
+  }
+  const eventId = String(notification?.data?.eventId || '').trim();
   const contentSig = crypto.createHash('sha256').update(`${title}\n${body}`).digest('hex').slice(0, 12);
+  const eventSig = eventId
+    ? crypto.createHash('sha256').update(eventId).digest('hex').slice(0, 16)
+    : contentSig;
   const apiId = String(notification.id || '');
   const id = eventType && recordKey
-    ? `erp-business-${eventType}-${recordKey}-${contentSig}`
+    ? `erp-business-${eventType}-${recordKey}-${eventSig}`
     : String(apiId || `erp-notify-${Date.now()}`);
-  const now = Date.now();
+  if (eventType === 'recharge' && recordKey) {
+    const deadlineAt = resolveRechargeDeadline(notification);
+    if (deadlineAt > 0 && now >= deadlineAt) {
+      expireRechargeNotification(notification, deadlineAt);
+      return;
+    }
+    const lifecycle = registerRechargeLifecycle(notification);
+    if (lifecycle.escalateAt > 0 && now >= lifecycle.escalateAt) {
+      // 离线后补弹时已经超过 1 分钟：跳过普通蓝色弹窗，直接进入红色升级提醒。
+      if (urgentRechargeShown.has(urgentNotificationId(recordKey, lifecycle.deadlineAt))) return;
+      if (!shownErpNotifications.has(id)) {
+        shownErpNotifications.set(id, now);
+        persistNotificationHistory();
+      }
+      void triggerRechargeUrgent(notification);
+      return;
+    }
+  }
   if (shownErpNotifications.has(id)) return;
   shownErpNotifications.set(id, now);
   persistNotificationHistory();
@@ -714,7 +1139,7 @@ function showErpNotification(payload: any): void {
   if (apiId) closeToastForApiId(apiId);
   const event = { ...notification, id, apiId: apiId || id, title, body, receivedAt: now };
   showSystemNotificationWindow(event);
-  void refreshNotifications('pending');
+  if (!options.skipRefresh) void refreshNotifications('pending');
 }
 
 // ============ 自动更新 ============

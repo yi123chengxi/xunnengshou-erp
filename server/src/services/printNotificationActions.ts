@@ -3,8 +3,8 @@ import { getGenericRecord } from '../database/generic-record-store';
 import { store } from '../database/store';
 import { genericRecordSnapshot, ensureGenericRecordsMigrated, syncGenericRecords } from './generic-sync';
 import {
+  getAnyPrintNotification,
   getPrintNotification,
-  hasPrintNotification,
   markPrintNotification,
   storePrintNotification,
 } from './printNotificationInbox';
@@ -12,6 +12,28 @@ import { notifyPrintClients } from '../ws/print-ws';
 
 const roundMoney = (value: unknown): number => Math.round((Number(value) || 0) * 100) / 100;
 const textOf = (value: unknown): string => String(value ?? '').trim();
+
+const RECHARGE_URGENT_LIMIT_MS = 5 * 60 * 1000;
+const RECHARGE_NORMAL_LIMIT_MS = 10 * 60 * 1000;
+const RECHARGE_URGENT_AFTER_MS = 60 * 1000;
+const isUrgentRechargePlatform = (platform: unknown): boolean => {
+  const value = textOf(platform).toLowerCase();
+  return !!value && (value.includes('拼多多') || value.includes('抖音'));
+};
+
+const rechargeCreatedAtMs = (row: any, recKey: string): number => {
+  const explicit = Number(row?.createdAtMs);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const stored = textOf(row?.createdAt);
+  if (stored) {
+    const numeric = Number(stored);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    const parsed = Date.parse(stored);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const matched = /^rech-(\d{13})$/.exec(recKey);
+  return matched ? Number(matched[1]) || 0 : 0;
+};
 
 const RECEIPT_KEY = (owner: string) => `recharge_record_${owner}`;
 const BANK_KEY = (owner: string) => `pageData_finance_bank-account_${owner}`;
@@ -240,6 +262,14 @@ function registeredUserAliases(user: any): string[] {
     .filter(Boolean);
 }
 
+async function resolveRegisteredUsername(value: unknown): Promise<string> {
+  const raw = textOf(value);
+  if (!raw) return '';
+  const users = await loadRegisteredUsers();
+  const user = users.find((item: any) => registeredUserAliases(item).includes(raw));
+  return textOf(user?.username) || raw;
+}
+
 async function displayNameForUser(username: string): Promise<string> {
   const users = await loadRegisteredUsers();
   const user = users.find((item: any) => textOf(item?.username) === username);
@@ -282,28 +312,41 @@ export async function backfillPendingRechargeNotifications(
       const recKey = textOf(row.key || row.id);
       if (!recKey) continue;
       const id = `recharge:${recKey}`;
-      if (await hasPrintNotification(owner, id)) continue;
+      const existingNotice = await getAnyPrintNotification(owner, id);
+      if (existingNotice && existingNotice.status !== 'pending') continue;
 
       const financePerson = textOf(row.financePerson);
       const financeUser = users.find((user: any) => registeredUserAliases(user).includes(financePerson));
       const recipient = textOf(financeUser?.username) || financePerson || owner;
       const applicant = textOf(row.applicant);
-      const applicantUser = users.find((user: any) => textOf(user?.username) === applicant);
+      const applicantUser = users.find((user: any) => registeredUserAliases(user).includes(applicant));
       const applicantName = textOf(applicantUser?.displayName || applicantUser?.contactPerson) || applicant;
       const amount = Number(row.amount) || 0;
       const shopName = textOf(row.shopName);
-      const createdAtMs = Date.parse(textOf(row.createdAt));
+      const platform = textOf(row.platform);
+      const urgent = isUrgentRechargePlatform(platform);
+      const createdAtMs = rechargeCreatedAtMs(row, recKey) || Date.now();
+      const deadlineAt = createdAtMs + (urgent ? RECHARGE_URGENT_LIMIT_MS : RECHARGE_NORMAL_LIMIT_MS);
+      if (deadlineAt <= Date.now()) {
+        if (existingNotice) {
+          try { await markPrintNotification(owner, owner, id, 'dismissed'); } catch { /* ignore */ }
+        }
+        continue;
+      }
       await storePrintNotification(owner, recipient, {
         id,
         title: `【充值审批】${shopName}`,
         body: `${shopName} 申请充值 ¥${amount.toFixed(2)}，请及时处理`,
-        createdAt: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+        createdAt: createdAtMs,
         data: {
           type: 'recharge',
           recordKey: recKey,
           shopName,
           amount,
           applicant: applicantName,
+          platform,
+          deadlineAt,
+          escalateAt: urgent ? createdAtMs + RECHARGE_URGENT_AFTER_MS : 0,
           url: businessUrl,
         },
       });
@@ -816,7 +859,7 @@ export async function confirmRechargeFromPrintClient(
       warnings.push('提醒状态更新失败');
     }
 
-    const applicant = textOf(finalRecharge.applicant);
+    const applicant = await resolveRegisteredUsername(finalRecharge.applicant);
     if (!alreadyPaidByOther && applicant) {
       const paidNotice = {
         id: `recharge-paid:${recKey}`,
@@ -826,14 +869,15 @@ export async function confirmRechargeFromPrintClient(
         data: {
           type: 'recharge-paid',
           recordKey: recKey,
+          eventId: textOf(finalRecharge.paidAt) || new Date().toISOString(),
           shopName: finalRecharge.shopName || '',
           amount: Number(finalRecharge.amount) || 0,
           url: notification.data?.url || '',
         },
       };
       try {
-        await storePrintNotification(owner, applicant, paidNotice);
-        notifyPrintClients(applicant, paidNotice);
+        const stored = await storePrintNotification(owner, applicant, paidNotice);
+        if (stored.shouldBroadcast) notifyPrintClients(applicant, stored.notification);
       } catch {
         warnings.push('申请人已支付提醒发送失败');
       }
