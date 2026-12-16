@@ -32,6 +32,7 @@ import {
   type BusinessLicenseImportField,
 } from '../utils/businessLicenseImport';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
+import { getRecentSalesProgress, RECENT_SALES_PROGRESS_MAX } from '../utils/recentSalesProgress';
 
 // ===================== 销售额统计类型 =====================
 interface SalesRecord {
@@ -1103,14 +1104,45 @@ const BusinessLicensePage: React.FC = () => {
     recentSales: { title: tipTitle('近12个月销售额', '数据来源：销售额统计中最近12个月该公司的销售额总和（小规模纳税人超450万显示异常）'), key: 'recentSales', width: 180, align: 'center' as const,
       render: (_: any, r: BusinessLicense) => {
         const total = recentSalesTotals[r.companyName] || 0;
-        if (total === 0) return <Text type="secondary">—</Text>;
         // 小规模纳税人超过450万显示异常
         const isAbnormal = r.companyType === '小规模纳税人' && total > 4500000;
+        const progress = getRecentSalesProgress(total);
         return (
-          <span style={{ whiteSpace: 'normal' }}>
-            <Text strong style={{ color: isAbnormal ? '#f5222d' : '#722ed1' }}>¥{total.toFixed(2)}</Text>
-            {isAbnormal && <Text style={{ color: '#f5222d', fontWeight: 700, marginLeft: 4 }}>异</Text>}
-          </span>
+          <div style={{ whiteSpace: 'normal', width: '100%', minWidth: 132 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, marginBottom: 4 }}>
+              <Text strong style={{ color: progress.fill, fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                ¥{total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </Text>
+              {isAbnormal && <Text style={{ color: '#f5222d', fontWeight: 700 }}>异</Text>}
+            </div>
+            <Tooltip title={`近12个月销售额 ¥${total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}，达到 400 万档位的 ${progress.percent.toFixed(1)}%`}>
+              <div
+                role="progressbar"
+                aria-label="近12个月销售额进度"
+                aria-valuemin={0}
+                aria-valuemax={RECENT_SALES_PROGRESS_MAX}
+                aria-valuenow={Math.min(Math.max(0, total), RECENT_SALES_PROGRESS_MAX)}
+                style={{
+                  width: '100%',
+                  height: 8,
+                  borderRadius: 999,
+                  background: progress.track,
+                  border: `1px solid ${progress.border}`,
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    width: `${progress.percent}%`,
+                    height: '100%',
+                    borderRadius: 999,
+                    background: progress.fill,
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+            </Tooltip>
+          </div>
         );
       } },
     image: { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center',
