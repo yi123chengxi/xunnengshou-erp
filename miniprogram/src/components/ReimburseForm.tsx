@@ -16,6 +16,11 @@ const FIELD_INPUT = { flex: 1, minWidth: 0, height: 40, background: '#ffffff', b
 const FIELD_TEXTAREA = { flex: 1, minWidth: 0, height: 88, background: '#ffffff', border: '1px solid #c9d4e3', borderRadius: 0, padding: '10px 12px', fontSize: 15, boxSizing: 'border-box' } as const
 const ACCOUNT_TYPES = ['支付宝', '银行账户', '收款码'] as const
 
+/** 与网页端 ReimbursementPage 的 EXPENSE_CATEGORIES 同一份预设，点击下拉选择 */
+const EXPENSE_CATEGORIES = [
+  '差旅费', '交通费', '餐饮费', '办公用品', '通讯费', '招待费', '培训费', '维修费', '其他费用',
+] as const
+
 /** 与网页端 receivingAccountOptions 同一展示口径（不用 emoji，避免小程序字体差异） */
 const accountLabel = (a: ReceivingAccount) =>
   `[${a.type}] ${a.name} ${a.account}${a.bankName ? ` (${a.bankName})` : ''}`
@@ -180,7 +185,19 @@ const ReimburseForm = ({ embedded = false }: { embedded?: boolean }) => {
       </View>
       <View style={{ ...FORM_ROW }}>
         <Text style={{ ...FORM_LBL }}>费用分类</Text>
-        <Input style={{ ...FIELD_INPUT }} placeholder="如：差旅费/办公费" placeholderStyle="color:#b0bcca" value={category} onInput={e => setCategory(e.detail.value)} />
+        <Picker
+          mode="selector"
+          range={EXPENSE_CATEGORIES.slice()}
+          value={Math.max(0, EXPENSE_CATEGORIES.indexOf(category as any))}
+          onChange={e => setCategory(EXPENSE_CATEGORIES[Number(e.detail.value)])}
+        >
+          <View style={{ ...FIELD_INPUT, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <Text style={{ color: category ? '#1f2733' : '#b0bcca', fontSize: 15 }}>
+              {category || '请选择费用分类'}
+            </Text>
+            <Text style={{ color: '#1677ff', fontSize: 15 }}>▾</Text>
+          </View>
+        </Picker>
       </View>
       <View style={{ ...FORM_ROW }}>
         <Text style={{ ...FORM_LBL }}>金额（元）</Text>
