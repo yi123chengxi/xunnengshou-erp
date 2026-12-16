@@ -83,7 +83,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
   const [titles, setTitles] = useState<DevChampionTitle[]>([]);
   const [showChampion, setShowChampion] = useState(false);
   const [champForm, setChampForm] = useState<{ id?: string; metricKey: string; name: string; icon: string }>({ metricKey: '', name: '', icon: '' });
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
 
   const [showGroupSettings, setShowGroupSettings] = useState(false);
   const [opsMonth, setOpsMonth] = useState(dayjs().format('YYYY-MM'));
@@ -124,6 +124,9 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
   }, [owner]);
 
   const reloadServerGroups = useCallback(() => {
+    // 保活页面不会重新挂载，登录/同步回源落地后的账号表必须靠这里重建：
+    // setTick 让姓名解析索引随每次回源（sync-data-updated / visibilitychange）重读 localStorage
+    setTick(t => t + 1);
     void fetchAnalyticsSummary<any>('shop-operations', { month: opsMonth, platform })
       .then(setServerGroupReport)
       .catch(() => { /* 保留上一份服务端结果 */ });
@@ -151,7 +154,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
   }, [opsShops]);
 
   // 人员标识统一解析为账号管理「姓名」：只改展示，value 与落库仍用原值，保住与店铺 person 的统计关联
-  const toPersonName = useMemo(() => createPersonNameResolver(), []);
+  const toPersonName = useMemo(() => createPersonNameResolver(), [tick]);
   // 同一姓名对应多个标识（历史数据账号名与姓名混存）时补注原值，避免下拉出现两条无法区分的同名项
   const personOptions = useMemo(() => {
     const byName = new Map<string, string[]>();
