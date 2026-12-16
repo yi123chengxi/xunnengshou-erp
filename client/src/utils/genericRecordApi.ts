@@ -65,7 +65,7 @@ const BATCH_MAX_ROWS = 500;
 const BATCH_MAX_CHARS = 4 * 1024 * 1024;
 const nativeSet = getOriginalSetItem();
 
-interface Snapshot {
+export interface Snapshot {
   list: any[];
   total: number;
   updatedAt: number;
@@ -1042,6 +1042,22 @@ export async function hydrateGenericRecord(key: string, force = false): Promise<
   });
   loadInFlight.set(key, task);
   return task;
+}
+
+/** 当前会话最近一次服务端/同步后的内存快照；不依赖 localStorage 镜像是否写成功。 */
+export function peekGenericRecordSnapshot(key: string): Snapshot | null {
+  const current = recent.get(key);
+  if (!current) return null;
+  const list = Array.from(current.byKey.values());
+  return {
+    list,
+    total: list.length,
+    updatedAt: current.serverVersion,
+    hasMore: false,
+    sortOrders: { ...current.sortOrders },
+    recordVersions: { ...current.recordVersions },
+    deletes: [],
+  };
 }
 
 export async function fetchGenericRecordDataset(

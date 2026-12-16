@@ -10,7 +10,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { saveDataset, loadDataset } from '../utils/dataStore';
 import { flushDatasetUploadAsync } from '../utils/serverSync';
 import { recordSupplierPayment, incrementCustomerReceived } from '../utils/paySummary';
 import { resolveCompanyCred } from '../utils/nameSync';
@@ -23,7 +23,7 @@ import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOpt
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
-import { hydrateGenericRecord } from '../utils/genericRecordApi';
+import { hydrateGenericRecord, peekGenericRecordSnapshot } from '../utils/genericRecordApi';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -203,8 +203,41 @@ const PaymentRequestPage: React.FC = () => {
     void compressImageFile(file).then(onComplete).catch(() => message.error('图片处理失败'));
   }, []);
 
-  const load = useCallback(() => {
-    try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
+  const readRecordsForDisplay = useCallback((): PaymentRequestRec[] | null => {
+    let localRows: PaymentRequestRec[] | null = null;
+    let localTs = 0;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw !== null && raw !== '') {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) localRows = parsed as PaymentRequestRec[];
+      }
+      localTs = Number(localStorage.getItem(`${storageKey}_ts`) || 0) || 0;
+    } catch { /* localStorage 镜像损坏时继续使用内存或 IndexedDB */ }
+    const memory = peekGenericRecordSnapshot(storageKey);
+    if (memory) {
+      // 真表同步后的内存快照优先于可能因配额失败而没有写入的 localStorage 镜像。
+      // 只有本机存在更新且尚未同步完的本地改动时，才临时优先本地镜像。
+      if (localRows && localRows.length > 0 && localTs > Number(memory.updatedAt || 0)) return localRows;
+      return memory.list as PaymentRequestRec[];
+    }
+    return localRows;
+  }, [storageKey]);
+
+  const load = useCallback((sourceRecords?: PaymentRequestRec[]) => {
+    const nextRecords = Array.isArray(sourceRecords) ? sourceRecords : readRecordsForDisplay();
+    if (nextRecords) {
+      setRecords(nextRecords);
+    } else {
+      // localStorage 没有可用镜像时从 IndexedDB 补读；不能因为镜像为空就把页面清空。
+      void loadDataset(storageKey).then((stored) => {
+        if (!stored || peekGenericRecordSnapshot(storageKey)) return;
+        try {
+          const rows = JSON.parse(stored.json || '[]');
+          if (Array.isArray(rows)) setRecords(rows as PaymentRequestRec[]);
+        } catch { /* 保留当前页面状态 */ }
+      }).catch(() => { /* 等待服务端同步或手动重试 */ });
+    }
     try {
       const bas = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]');
       setBankAccounts(bas.filter((b: any) => b.status !== 'disabled' || !b.status));
@@ -226,13 +259,14 @@ const PaymentRequestPage: React.FC = () => {
       ip.forEach((p: any) => { if (p.purchaserName && !seen.has(p.purchaserName)) { seen.add(p.purchaserName); opts.push({ id: p.id || '', name: p.purchaserName }); } });
       setCustomerOptions(opts);
     } catch { setCustomerOptions([]); }
-  }, [storageKey]);
+  }, [storageKey, readRecordsForDisplay]);
   const hydrateFromServer = useCallback(async (force = true) => {
     if (force) setRecordsLoading(true);
     setSyncError('');
     try {
-      await hydrateGenericRecord(storageKey, force);
-      load();
+      const snapshot = await hydrateGenericRecord(storageKey, force);
+      // 直接使用服务端/记录同步层返回的完整快照，不经 localStorage 二次转手，避免配额满时白屏。
+      load(Array.isArray(snapshot.list) ? snapshot.list as PaymentRequestRec[] : []);
     } catch (error: any) {
       load(); // 同步失败时仍然展示本机已有记录，但不能把空缓存当“暂无数据”
       setSyncError(error?.message || '收/付申请同步失败，请检查网络后重试');
