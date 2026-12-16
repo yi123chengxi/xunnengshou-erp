@@ -7,6 +7,7 @@ import {
   loadPlatformStaffList, platformKey, getDevIdentity,
 } from '../../utils/devStore';
 import type { DevPointRecord, AnalyticsPlatform } from '../../utils/devStore';
+import { createPersonNameResolver } from '../../utils/tenantUsers';
 
 const SCORE_ITEM_OPTIONS = [
   { key: 'sales-amount', label: '销售额', source: '月末盘点-发货金额' },
@@ -93,6 +94,15 @@ const DevActionPointsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platf
 
   const staffList = useMemo(() => loadPlatformStaffList(platform), [platform]);
 
+  // 绩效考核「保存薪资到历史」写入的 staffName 是店铺负责人原值（账号名与姓名混存），而本页名单
+  // 用的是账号管理姓名：只按字面相等匹配会把同一个人拆成两行、筛不到、统计少算。
+  // 这里统一按解析后的姓名比对，并把列表与卡片的人员列统一显示姓名（不改存量记录）。
+  const toPersonName = useMemo(() => createPersonNameResolver(), [records]);
+  const samePerson = useCallback((a?: string, b?: string) => {
+    const x = String(a || '').trim(); const y = String(b || '').trim();
+    return !!x && !!y && (x === y || toPersonName(x) === toPersonName(y));
+  }, [toPersonName]);
+
   const load = useCallback(() => {
     setRecords(platform === 'dev' ? loadPointRecords() : loadPlatformPointRecords(platform));
     // 同步读取最新考核项目列（可能在绩效考核页有增删）
@@ -108,7 +118,7 @@ const DevActionPointsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platf
   // ============ 运营积分统计 ============
   const staffStats = useMemo(() => {
     const rows = staffList.map(s => {
-      const mine = records.filter(r => r.staffName === s.name);
+      const mine = records.filter(r => samePerson(r.staffName, s.name));
       const byType = new Map<string, { points: number; count: number }>();
       mine.forEach(r => {
         const normalizedType = normalizeType(r.actionType);
@@ -129,15 +139,15 @@ const DevActionPointsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platf
       });
     });
     return { rows, sums, grand };
-  }, [staffList, records]);
+  }, [staffList, records, samePerson]);
 
   // ============ 积分列表 ============
   const filteredRecords = useMemo(() => records.filter(r => {
     const recMonth = (r.actionTitle || '').substring(0, 7) || dayjs(r.createdAt).format('YYYY-MM');
-    return (!aStaff || r.staffName === aStaff) && (!aType || normalizeType(r.actionType) === aType) &&
+    return (!aStaff || samePerson(r.staffName, aStaff)) && (!aType || normalizeType(r.actionType) === aType) &&
       (!aMonth || recMonth === aMonth) &&
       (!aFrom || r.createdAt >= aFrom) && (!aTo || r.createdAt <= aTo + 'T23:59:59');
-  }), [records, aStaff, aType, aMonth, aFrom, aTo]);
+  }), [records, aStaff, aType, aMonth, aFrom, aTo, samePerson]);
 
   const handleAdjust = () => {
     adjustForm.validateFields().then(values => {
@@ -313,7 +323,7 @@ const DevActionPointsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platf
           columns={[
             { title: '时间', dataIndex: 'createdAt', width: 130, align: 'center', render: (v: string) => dayjs(v).format('MM/DD HH:mm') },
             { title: '月份', key: 'month', width: 90, align: 'center', render: (_: any, r: DevPointRecord) => { const m = (r.actionTitle || '').substring(0, 7); return m || dayjs(r.createdAt).format('YYYY-MM'); } },
-            { title: '运营人员', dataIndex: 'staffName', width: 100, align: 'center' },
+            { title: '运营人员', dataIndex: 'staffName', width: 100, align: 'center', render: (v: string) => toPersonName(v) },
             { title: '类型', dataIndex: 'actionType', width: 100, align: 'center', render: (v: string) => <Tag color="blue">{typeLabel(v)}</Tag> },
             { title: '积分值', dataIndex: 'points', width: 80, align: 'center', render: (v: number) => <span style={{ color: v >= 0 ? '#16a34a' : '#ef4444', fontWeight: 700 }}>{v > 0 ? `+${v}` : v}</span> },
             { title: '原因/备注', dataIndex: 'reason', width: 180, align: 'center', render: (v: string) => v || '—' },

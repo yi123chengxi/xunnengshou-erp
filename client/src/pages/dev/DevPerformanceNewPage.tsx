@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import { platformKey, loadPlatformPointRecords, savePlatformPointRecords } from '../../utils/devStore';
 import type { AnalyticsPlatform, DevPointRecord } from '../../utils/devStore';
 import { calcListingStats, loadNonExclusiveBrands } from '../../utils/listingStats';
+import { createPersonNameResolver } from '../../utils/tenantUsers';
 
 // ============ 工具函数 ============
 const getDataOwner = (): string => {
@@ -87,6 +88,9 @@ const DevPerformanceNewPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ pla
   const owner = useMemo(() => getDataOwner(), []);
   const [shops, setShops] = useState<any[]>([]);
   const [staffList, setStaffList] = useState<{ id: string; name: string }[]>([]);
+  // 仅驱动展示层姓名索引重建的计数器：本页为 KeepAlive 保活页，切回不重新挂载，
+  // 同步回源或窗口重新可见后需重读账号表，否则新填/新改的姓名不会生效
+  const [nameTick, setNameTick] = useState(0);
 
   const [ranks, setRanks] = useState<RankItem[]>([]);
   const [rankModal, setRankModal] = useState(false);
@@ -126,6 +130,21 @@ const DevPerformanceNewPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ pla
       setStaffList(persons.map((name, i) => ({ id: `person-${i}-${name}`, name })));
     } catch { setShops([]); setStaffList([]); }
   }, [owner]);
+
+  // 账号表可能在别处变更（账号管理改名、其他浏览器同步回源），保活页面靠这两个事件重建姓名索引
+  useEffect(() => {
+    const bump = () => setNameTick(t => t + 1);
+    window.addEventListener('sync-data-updated', bump);
+    document.addEventListener('visibilitychange', bump);
+    return () => {
+      window.removeEventListener('sync-data-updated', bump);
+      document.removeEventListener('visibilitychange', bump);
+    };
+  }, []);
+
+  // 运营人员标识统一解析为账号管理「姓名」：只改展示，userName/userId 与落库仍用原值，
+  // 保住绩效分矩阵、工资表、历史薪资与积分明细之间的人员关联
+  const toPersonName = useMemo(() => createPersonNameResolver(), [nameTick]);
 
   // 月度业务数据：销售额、销售件数、利润、上架数量（按运营人员聚合）
   const monthData = useMemo(() => {
@@ -615,7 +634,7 @@ const DevPerformanceNewPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ pla
                   const total = Object.values(row.scores).reduce((s, c) => s + calcScore(c), 0);
                   return (
                     <tr key={row.userId}>
-                      <td style={{ padding: 8, border: '1px solid #f0f0f0', fontWeight: 600 }}>{row.userName}</td>
+                      <td style={{ padding: 8, border: '1px solid #f0f0f0', fontWeight: 600 }}>{toPersonName(row.userName)}</td>
                       {scoreColumns.map((col, ci) => {
                         const cell = row.scores[col] || emptyCell();
                         return (
@@ -694,7 +713,7 @@ const DevPerformanceNewPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ pla
                   const completionColor = cal.targetCompletion >= 100 ? '#16a34a' : cal.targetCompletion > 0 ? '#d97706' : '#999';
                   return (
                     <tr key={s.id}>
-                      <td style={{ padding: 6, border: '1px solid #f0f0f0', fontWeight: 600 }}>{s.name}</td>
+                      <td style={{ padding: 6, border: '1px solid #f0f0f0', fontWeight: 600 }}>{toPersonName(s.name)}</td>
                       <td style={{ padding: 4, border: '1px solid #f0f0f0', background: salaryEditing ? (ranks.findIndex(r => r.id === salaryRankMap[s.id]) >= 0 ? RANK_BG_COLORS[ranks.findIndex(r => r.id === salaryRankMap[s.id]) % RANK_BG_COLORS.length] : undefined) : undefined, color: salaryEditing ? (ranks.findIndex(r => r.id === salaryRankMap[s.id]) >= 0 ? RANK_COLORS[ranks.findIndex(r => r.id === salaryRankMap[s.id]) % RANK_COLORS.length] : undefined) : undefined }}>
                         <div className={!salaryEditing ? 'perf-locked-select' : undefined}>
                           <Select size="small" style={{ width: '100%' }} placeholder="未定职级" disabled={!salaryEditing}
@@ -775,7 +794,7 @@ const DevPerformanceNewPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ pla
             </div>
             <Table rowKey="userName" size="small" bordered pagination={false} dataSource={h.rows}
               columns={[
-                { title: '运营人员', dataIndex: 'userName', width: 100, align: 'center' },
+                { title: '运营人员', dataIndex: 'userName', width: 100, align: 'center', render: (v: string) => toPersonName(v) },
                 { title: '职级', dataIndex: 'rankName', width: 130, align: 'center' },
                 { title: '基本工资', dataIndex: 'baseSalary', width: 90, align: 'right' },
                 { title: '绩效分', dataIndex: 'perfScore', width: 80, align: 'center', render: (v: number) => v?.toFixed(1) },

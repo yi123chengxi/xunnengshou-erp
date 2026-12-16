@@ -9,6 +9,7 @@ import {
   loadPlatformPointRecords, loadPlatformStaffList,
 } from '../../utils/devStore';
 import type { DevReward, DevRedeem, AnalyticsPlatform } from '../../utils/devStore';
+import { createPersonNameResolver } from '../../utils/tenantUsers';
 
 const PERIOD_OPTIONS = [
   { value: 'thisMonth', label: '本月汇总' },
@@ -85,24 +86,30 @@ const DevPointsStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfo
 
   const staffList = useMemo(() => loadPlatformStaffList(platform), [platform]);
   const records = useMemo(() => platform === 'dev' ? loadPointRecords() : loadPlatformPointRecords(platform), [redeems, period, platform]);
+  // 与积分明细页同口径：绩效自动生成的记录 staffName 可会是账号名，按解析后的姓名比对避免同人拆行
+  const toPersonName = useMemo(() => createPersonNameResolver(), [records]);
+  const samePerson = useCallback((a?: string, b?: string) => {
+    const x = String(a || '').trim(); const y = String(b || '').trim();
+    return !!x && !!y && (x === y || toPersonName(x) === toPersonName(y));
+  }, [toPersonName]);
 
   // 每人积分汇总（周期内获得 = 动作积分记录合计；已兑换/可用结合兑换记录）
   const stats = useMemo(() => staffList.map(s => {
-    const recs = records.filter(r => r.staffName === s.name && inPeriod(r.createdAt, period));
+    const recs = records.filter(r => samePerson(r.staffName, s.name) && inPeriod(r.createdAt, period));
     const rewardPoints = recs.filter(r => r.points > 0).reduce((a, r) => a + r.points, 0);
     const penaltyPoints = recs.filter(r => r.points < 0).reduce((a, r) => a + r.points, 0);
     const totalPoints = rewardPoints + penaltyPoints;
     const myRedeems = redeems.filter(r => r.username === s.id);
     const redeemedPoints = myRedeems.filter(r => r.status === '已兑换').reduce((a, r) => a + r.points, 0);
     const pendingPoints = myRedeems.filter(r => r.status === '待审批').reduce((a, r) => a + r.points, 0);
-    const allTimeEarned = records.filter(r => r.staffName === s.name).reduce((a, r) => a + r.points, 0);
+    const allTimeEarned = records.filter(r => samePerson(r.staffName, s.name)).reduce((a, r) => a + r.points, 0);
     return {
       key: s.id, staffName: s.name,
       totalPoints, recordCount: recs.length, rewardPoints, penaltyPoints,
       redeemedPoints, redeemCount: myRedeems.filter(r => r.status === '已兑换').length,
       allTimeEarned, availablePoints: allTimeEarned - redeemedPoints - pendingPoints,
     };
-  }), [staffList, records, redeems, period]);
+  }), [staffList, records, redeems, period, samePerson]);
 
   const shown = selectedStaff ? stats.filter(s => s.key === selectedStaff) : stats;
   const totalEarned = shown.reduce((s, x) => s + x.totalPoints, 0);
