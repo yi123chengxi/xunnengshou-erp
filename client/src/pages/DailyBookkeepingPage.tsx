@@ -26,6 +26,11 @@ import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankA
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { syncGenericRecordChanges } from '../utils/genericRecordApi';
 import { absoluteImageUrl, attachImageToRecord, resolveImageValue } from '../utils/imageSpace';
+import {
+  DAILY_BOOKKEEPING_MAX_IMAGES,
+  appendDailyBookkeepingImage,
+  dailyBookkeepingRecordImages,
+} from '../utils/dailyBookkeepingImages';
 import { storeReceivingQrSnapshot } from '../utils/receivingAccountImage';
 import {
   fetchDailyBookkeepingLight, fetchDailyBookkeepingRecord,
@@ -107,6 +112,7 @@ interface BookRecord {
   recvBank?: string;     // 收款银行（开户银行）
   payBank?: string;      // 付款银行（开户银行）
   image?: string;        // 图片 URL（历史记录可能仍为 base64）
+  images?: string[];     // 多张图片 URL（最多 5 张，保存在图片空间）
   hasImage?: boolean;
   imagePendingMigration?: boolean;
   _rowVersion?: number;
@@ -260,10 +266,13 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   // 银行账户列表（收款/付款账户下拉数据源）
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   // 图片上传
-  const [formImage, setFormImage] = useState('');
+  const [formImages, setFormImages] = useState<string[]>([]);
   // 凭证详情弹窗
   const [voucherDetailVisible, setVoucherDetailVisible] = useState(false);
   const [voucherDetailRecord, setVoucherDetailRecord] = useState<BookRecord | null>(null);
+  // 凭证多图展开画廊
+  const [imageGalleryVisible, setImageGalleryVisible] = useState(false);
+  const [imageGalleryRecord, setImageGalleryRecord] = useState<BookRecord | null>(null);
   // 部门（账户管理分组名称）
   const [departmentOptions, setDepartmentOptions] = useState<string[]>([]);
   const [formDepartment, setFormDepartment] = useState('');
@@ -291,31 +300,78 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     void compressImageFile(file).then(onComplete).catch(() => message.error('图片处理失败'));
   }, []);
 
+  const addFormImage = (url: string) => {
+    const clean = String(url || '').trim();
+    if (!clean) return;
+    if (formImages.length >= DAILY_BOOKKEEPING_MAX_IMAGES) {
+      message.warning(`最多只能上传 ${DAILY_BOOKKEEPING_MAX_IMAGES} 张图片`);
+      return;
+    }
+    if (formImages.includes(clean)) return;
+    setFormImages(appendDailyBookkeepingImage(formImages, clean));
+  };
+
   // 从剪切板读取图片（按钮）：http 部署下读取被浏览器禁用时引导用户区域 Ctrl+V
-  const handlePasteImage = useCallback(async () => {
+  const handlePasteImage = async () => {
+    if (formImages.length >= DAILY_BOOKKEEPING_MAX_IMAGES) {
+      message.warning(`最多只能上传 ${DAILY_BOOKKEEPING_MAX_IMAGES} 张图片`);
+      return;
+    }
     const res = await readClipboardImage();
     if (!res.ok) { message.warning(clipboardImageFailureText(res.reason)); return; }
     try {
-      setFormImage(await compressImageFile(res.blob));
+      const compressed = await compressImageFile(res.blob);
+      if (formImages.length >= DAILY_BOOKKEEPING_MAX_IMAGES) {
+        message.warning(`最多只能上传 ${DAILY_BOOKKEEPING_MAX_IMAGES} 张图片`);
+        return;
+      }
+      setFormImages(prev => appendDailyBookkeepingImage(prev, compressed));
       message.success('已从剪切板粘贴图片');
     } catch {
       message.error('图片处理失败，请重新截图后再试');
     }
-  }, []);
+  };
 
-  // 点击上传文件
-  const handleUploadImage = useCallback(() => {
+  // 点击上传文件（可一次选择多张，最多 5 张）
+  const handleUploadImage = () => {
+    if (formImages.length >= DAILY_BOOKKEEPING_MAX_IMAGES) {
+      message.warning(`最多只能上传 ${DAILY_BOOKKEEPING_MAX_IMAGES} 张图片`);
+      return;
+    }
+    const remaining = DAILY_BOOKKEEPING_MAX_IMAGES - formImages.length;
     const input = document.createElement('input');
-    input.type = 'file'; input.accept = 'image/*';
+    input.type = 'file'; input.accept = 'image/*'; input.multiple = true;
     input.onchange = async (ev: any) => {
-      const file = ev.target?.files?.[0];
-      if (!file) return;
-      if (file.size > 5 * 1024 * 1024) { message.warning('图片大小不能超过5MB'); return; }
-      const dataUrl = await compressImageFile(file);
-      setFormImage(dataUrl);
+      const picked = Array.from(ev.target?.files || []) as File[];
+      if (picked.length === 0) return;
+      if (picked.length > remaining) {
+        message.warning(`最多还能上传 ${remaining} 张，已选择前 ${remaining} 张`);
+      }
+      const accepted = picked.slice(0, remaining).filter(file => {
+        if (file.size > 5 * 1024 * 1024) {
+          message.warning(`图片“${file.name}”超过 5MB，已跳过`);
+          return false;
+        }
+        return true;
+      });
+      const urls: string[] = [];
+      for (const file of accepted) {
+        try {
+          urls.push(await compressImageFile(file));
+        } catch {
+          message.warning(`图片“${file.name}”处理失败，已跳过`);
+        }
+      }
+      if (urls.length > 0) {
+        setFormImages(prev => {
+          let next = prev;
+          urls.forEach(url => { next = appendDailyBookkeepingImage(next, url); });
+          return next;
+        });
+      }
     };
     input.click();
-  }, []);
+  };
 
   const load = useCallback(async () => {
     try {
@@ -969,7 +1025,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormAmount(Math.abs(Number(original.amount) || 0));  // 保持正数，由 bookType 反转实现冲红
     setFormPayAccount(resolveBankFormKey(original.payAccountKey, original.payAccount, original.payBank));
     setFormRecvAccount(resolveBankFormKey(original.recvAccountKey, original.recvAccount, original.recvBank));
-    setFormImage(original.image || '');
+    setFormImages(dailyBookkeepingRecordImages(original).slice(0, DAILY_BOOKKEEPING_MAX_IMAGES));
     message.success(`已填充凭证 ${vNo} 的冲红内容（${original.bookType === '支出' ? '支出冲红→记为收入' : '收入冲红→记为支出'}）`);
   };
 
@@ -986,7 +1042,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormRemark('');
     setFormPayAccount('');
     setFormRecvAccount('');
-    setFormImage('');
+    setFormImages([]);
     setFormIsAdvance(false);
     setFormAdvanceRecv('');
     setFormReversalVoucherNo('');
@@ -1032,7 +1088,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     setFormRemark(r.remark || '');
     setFormPayAccount(resolveBankFormKey(r.payAccountKey, r.payAccount, r.payBank));
     setFormRecvAccount(resolveBankFormKey(r.recvAccountKey, r.recvAccount, r.recvBank));
-    setFormImage(r.image || '');
+    setFormImages(dailyBookkeepingRecordImages(r).slice(0, DAILY_BOOKKEEPING_MAX_IMAGES));
     // 本人垫付字段恢复
     setFormIsAdvance(!!r.isPersonalAdvance);
     setFormIsReturn(!!r.isReturn);
@@ -1070,7 +1126,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       applicantName: getDisplayName(),
       applyDate: rec.bookDate,
       status: 'pending_review',
-      receipts: rec.image ? [rec.image] : [],
+      receipts: dailyBookkeepingRecordImages(rec),
       source: 'daily_book',
       sourceBookKey: rec.key,
       receivingAccount: rec.advanceRecvAccount || '',
@@ -1094,7 +1150,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         category: subCat,
         amount: Math.abs(Number(rec.amount)) || 0,
         description: rec.remark || `日常记账垫付-${subCat}`,
-        receipts: rec.image ? [rec.image] : r.receipts,
+        receipts: dailyBookkeepingRecordImages(rec).length > 0
+          ? dailyBookkeepingRecordImages(rec)
+          : r.receipts,
         updatedAt: new Date().toISOString(),
       } : r);
       safeSetItem(bkKey, JSON.stringify(updated));
@@ -1154,6 +1212,41 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     }
   }, [formType, editRecord?.key]);
 
+  /** 将新增图片上传到图片空间，记录内只保存图片空间 URL（最多 5 张）。 */
+  const uploadFormImages = async (
+    images: string[],
+    recordKey: string,
+    recordName: string,
+  ): Promise<string[] | null> => {
+    const urls: string[] = [];
+    const limited = images.slice(0, DAILY_BOOKKEEPING_MAX_IMAGES);
+    for (let index = 0; index < limited.length; index += 1) {
+      const raw = String(limited[index] || '').trim();
+      if (!raw) continue;
+      if (!/^data:image\//i.test(raw)) {
+        urls.push(raw);
+        continue;
+      }
+      try {
+        const attached = await attachImageToRecord(raw, {
+          module: 'finance',
+          moduleLabel: '日常记账',
+          childKey: 'daily-bookkeeping',
+          childLabel: '日常记账',
+          recordKey,
+          recordName,
+          field: `images[${index}]`,
+          public: false,
+        });
+        urls.push(attached.url);
+      } catch {
+        message.error(`第 ${index + 1} 张图片上传图片空间失败，请重试`);
+        return null;
+      }
+    }
+    return urls;
+  };
+
   const handleSaveMulti = async (): Promise<void> => {
     if (!formDate) { message.warning('请选择记账日期'); return; }
     if (formType !== '收入' && formType !== '支出') { message.warning('批量明细仅支持收入和支出'); return; }
@@ -1188,25 +1281,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     const nowIso = new Date().toISOString();
     const nowTime = `${formDate.format('YYYY-MM-DD')} ${new Date().toTimeString().slice(0, 8)}`;
     const firstKey = `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-0`;
-    let savedImage = formImage || '';
-    if (/^data:image\//i.test(savedImage)) {
-      try {
-        const attached = await attachImageToRecord(savedImage, {
-          module: 'finance',
-          moduleLabel: '日常记账',
-          childKey: 'daily-bookkeeping',
-          childLabel: '日常记账',
-          recordKey: firstKey,
-          recordName: voucherNo,
-          field: 'image',
-          public: false,
-        });
-        savedImage = attached.url;
-      } catch {
-        message.error('附件上传图片空间失败，请重试');
-        return;
-      }
-    }
+    const savedImages = await uploadFormImages(formImages, firstKey, voucherNo);
+    if (savedImages === null) return;
 
     const newRecords: BookRecord[] = [];
     const bankEntries: Parameters<typeof applyBankTransactions>[1] = [];
@@ -1233,8 +1309,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         recvAccountKey: needsRecv ? formRecvAccount : '',
         recvBank: needsRecv ? (selectedRecvBank?.bankName || '') : '',
         payBank: needsPay ? (selectedPayBank?.bankName || '') : '',
-        image: savedImage,
-        hasImage: !!savedImage,
+        image: savedImages[0] || '',
+        images: savedImages,
+        hasImage: savedImages.length > 0,
         isPersonalAdvance: formIsAdvance,
         isReturn: lineIsReturn,
         advanceRecvAccount: formIsAdvance ? formAdvanceRecv : '',
@@ -1335,25 +1412,8 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       : '';
     const recordKey = editRecord?.key || `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const voucherNo = editRecord?.voucherNo || generateVoucherNo(records, formDate.format('YYYY-MM-DD'));
-    let savedImage = formImage || '';
-    if (/^data:image\//i.test(savedImage)) {
-      try {
-        const attached = await attachImageToRecord(savedImage, {
-          module: 'finance',
-          moduleLabel: '日常记账',
-          childKey: 'daily-bookkeeping',
-          childLabel: '日常记账',
-          recordKey,
-          recordName: voucherNo,
-          field: 'image',
-          public: false,
-        });
-        savedImage = attached.url;
-      } catch {
-        message.error('附件上传图片空间失败，请重试');
-        return;
-      }
-    }
+    const savedImages = await uploadFormImages(formImages, recordKey, voucherNo);
+    if (savedImages === null) return;
     const rec: BookRecord = {
       key: recordKey,
       voucherNo,
@@ -1370,8 +1430,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       recvAccountKey: actualNeedRecv ? formRecvAccount : reversalRecvKey,
       recvBank: actualNeedRecv ? (selectedRecvBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '支出' ? (reversalOriginal.payBank || '') : ''),
       payBank: actualNeedPay ? (selectedPayBank?.bankName || '') : (isReversal && reversalOriginal?.bookType === '收入' ? (reversalOriginal.recvBank || '') : ''),
-      image: savedImage,
-      hasImage: !!savedImage,
+      image: savedImages[0] || '',
+      images: savedImages,
+      hasImage: savedImages.length > 0,
       isPersonalAdvance: formIsAdvance,
       isReturn: isIncomeReturn,
       advanceRecvAccount: formIsAdvance ? formAdvanceRecv : '',
@@ -1517,6 +1578,27 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     }
   };
 
+  /** 表格“展开”入口：按需读取完整凭证，打开包含全部图片的预览画廊。 */
+  const openImageGallery = async (record: BookRecord) => {
+    let full = record;
+    if (record.hasImage) {
+      try {
+        full = await fetchDailyBookkeepingRecord(record.key) as BookRecord;
+      } catch {
+        if (dailyBookkeepingRecordImages(record).length === 0) {
+          message.error('凭证图片加载失败，请刷新后重试');
+          return;
+        }
+      }
+    }
+    if (dailyBookkeepingRecordImages(full).length === 0) {
+      message.info('该凭证暂无图片');
+      return;
+    }
+    setImageGalleryRecord(full);
+    setImageGalleryVisible(true);
+  };
+
   const { wrapColumns } = useResizableColumns('colWidths_dailyBookkeeping');
   const isReimbursement = (r: BookRecord) => r.key.startsWith('bk-reim-');
   const columns: ColumnsType<BookRecord> = wrapColumns([
@@ -1575,13 +1657,42 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     { title: '收款银行', dataIndex: 'recvBank', key: 'recvBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.recvAccountKey || '', r.recvAccount || '', v) },
     { title: '付款银行', dataIndex: 'payBank', key: 'payBank', width: 200, align: 'center', render: (v: string, r: BookRecord) => renderBankCell(r.payAccountKey || '', r.payAccount || '', v) },
     { title: '记账说明', dataIndex: 'remark', key: 'remark', width: 220, render: (v: string) => v || '—' },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string, r: BookRecord) => {
-      const imageSrc = resolveImageValue(v);
-      return imageSrc
-        ? <Image src={imageSrc} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }} />
-        : r.hasImage
-          ? <Button size="small" type="link" onClick={() => { void openVoucherDetail(r); }}>查看</Button>
-          : <span style={{ color: '#ccc' }}>—</span>;
+    { title: '图片', dataIndex: 'image', key: 'image', width: 104, align: 'center', render: (v: string, r: BookRecord) => {
+      const images = dailyBookkeepingRecordImages(r);
+      const imageSrc = resolveImageValue(images[0] || v);
+      if (!imageSrc && !r.hasImage) return <span style={{ color: '#ccc' }}>—</span>;
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
+          {imageSrc && (
+            <span
+              onClick={() => { void openImageGallery(r); }}
+              style={{ position: 'relative', display: 'inline-block', cursor: 'zoom-in' }}
+            >
+              <Image
+                src={imageSrc}
+                width={38}
+                height={38}
+                preview={false}
+                style={{ objectFit: 'cover', borderRadius: 4, cursor: 'zoom-in' }}
+              />
+              {images.length > 1 && (
+                <span style={{
+                  position: 'absolute', top: -7, right: -9, padding: '0 4px', borderRadius: 8,
+                  background: PRIMARY, color: '#fff', fontSize: 10, lineHeight: '16px',
+                }}>+{images.length - 1}</span>
+              )}
+            </span>
+          )}
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto', fontSize: 11 }}
+            onClick={() => { void openImageGallery(r); }}
+          >
+            {images.length > 1 ? `展开${images.length}张` : '展开'}
+          </Button>
+        </div>
+      );
     } },
     { title: '记账人', dataIndex: 'person', key: 'person', width: 90, align: 'center', render: (v: string) => v || '—' },
     { title: '操作', key: 'action', width: 180, align: 'center', render: (_v: any, r: BookRecord) => {
@@ -2178,20 +2289,26 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
         )}
         {/* 图片上传 + 粘贴剪切板：按钮读不到时可直接在本区域按 Ctrl+V */}
         <div style={{ marginTop: 12, outline: 'none' }} tabIndex={0}
-          onPaste={e => pasteImageTo(e, setFormImage)}>
+          onPaste={e => pasteImageTo(e, addFormImage)}>
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span>图片</span>
-            <Button size="small" icon={<SnippetsOutlined />} onClick={handlePasteImage}>粘贴剪切板</Button>
+            <span>图片（{formImages.length}/{DAILY_BOOKKEEPING_MAX_IMAGES}）</span>
+            <Button
+              size="small"
+              icon={<SnippetsOutlined />}
+              onClick={() => { void handlePasteImage(); }}
+              disabled={formImages.length >= DAILY_BOOKKEEPING_MAX_IMAGES}
+            >粘贴剪切板</Button>
           </div>
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-            {formImage ? (
-              <div style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={resolveImageValue(formImage)} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
+          <div style={{ display: 'flex', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
+            {formImages.map((image, index) => (
+              <div key={`${image.slice(0, 32)}-${index}`} style={{ position: 'relative', display: 'inline-block' }}>
+                <Image src={resolveImageValue(image)} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
                 <Button size="small" danger type="text" icon={<DeleteOutlined />}
-                  onClick={() => setFormImage('')}
+                  onClick={() => setFormImages(prev => prev.filter((_, i) => i !== index))}
                   style={{ position: 'absolute', top: -8, right: -8, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
               </div>
-            ) : (
+            ))}
+            {formImages.length < DAILY_BOOKKEEPING_MAX_IMAGES && (
               <div
                 style={{ width: 120, height: 120, border: '2px dashed #d9d9d9', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#999', transition: 'border-color 0.2s' }}
                 onClick={handleUploadImage}
@@ -2201,6 +2318,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
                 <div style={{ textAlign: 'center' }}>
                   <PictureOutlined style={{ fontSize: 24 }} />
                   <div style={{ fontSize: 12, marginTop: 4 }}>点击上传</div>
+                  <div style={{ fontSize: 11, marginTop: 2 }}>最多 {DAILY_BOOKKEEPING_MAX_IMAGES} 张</div>
                 </div>
               </div>
             )}
@@ -2352,6 +2470,7 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
       >
         {voucherDetailRecord && (() => {
           const r = voucherDetailRecord;
+          const detailImages = dailyBookkeepingRecordImages(r).map(src => resolveImageValue(src)).filter(Boolean);
           const parsed = parseCategory(r.category || '');
           const absAmt = Math.abs(Number(r.amount) || 0);
           const isDebit = r.bookType === '支出' || (parsed.sub || '').includes('退货') || (parsed.main || '').includes('退货'); // 支出/退货→借方, 收入→贷方
@@ -2437,13 +2556,22 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 12, color: '#666' }}>
                 <span>收款账户: {r.recvAccount || '—'}{r.recvBank ? ` (${r.recvBank})` : ''}</span>
                 <span>付款账户: {r.payAccount || '—'}{r.payBank ? ` (${r.payBank})` : ''}</span>
-                <span>附件 {r.image ? '1' : '0'} 张</span>
+                <span>附件 {detailImages.length} 张</span>
               </div>
               {/* 附件图片 */}
-              {r.image && (
-                <div style={{ marginTop: 8 }}>
-                  <Image src={resolveImageValue(r.image)} width={120} style={{ borderRadius: 4, border: '1px solid #eee' }} />
-                </div>
+              {detailImages.length > 0 && (
+                <Image.PreviewGroup>
+                  <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {detailImages.map((src, index) => (
+                      <Image
+                        key={`${src.slice(0, 32)}-${index}`}
+                        src={src}
+                        width={120}
+                        style={{ borderRadius: 4, border: '1px solid #eee' }}
+                      />
+                    ))}
+                  </div>
+                </Image.PreviewGroup>
               )}
               {/* 签章区 */}
               <div style={{ display: 'flex', justifyContent: 'space-around', marginTop: 16, paddingTop: 12, borderTop: '2px solid #5a8a5a', fontSize: 13 }}>
@@ -2460,6 +2588,53 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
                   <span style={{ color: PRIMARY, fontWeight: 500 }}>{r.cashier || '______'}</span>
                 </div>
               </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* 凭证多图展开画廊 */}
+      <Modal
+        title={(
+          <span style={{ color: PRIMARY }}>
+            <PictureOutlined style={{ marginRight: 8 }} />
+            凭证图片{imageGalleryRecord ? `（${dailyBookkeepingRecordImages(imageGalleryRecord).length} 张）` : ''}
+          </span>
+        )}
+        open={imageGalleryVisible}
+        onCancel={() => { setImageGalleryVisible(false); setImageGalleryRecord(null); }}
+        footer={<Button type="primary" onClick={() => { setImageGalleryVisible(false); setImageGalleryRecord(null); }}>关闭</Button>}
+        width={760}
+        destroyOnClose
+      >
+        {imageGalleryRecord && (() => {
+          const galleryImages = dailyBookkeepingRecordImages(imageGalleryRecord)
+            .map(src => resolveImageValue(src))
+            .filter(Boolean);
+          return (
+            <div>
+              <div style={{ marginBottom: 12, color: '#666', fontSize: 12 }}>
+                凭证号：{imageGalleryRecord.voucherNo || '—'}　|　共 {galleryImages.length} 张图片，点击任意图片可放大并左右切换。
+              </div>
+              {galleryImages.length > 0 ? (
+                <Image.PreviewGroup>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 12 }}>
+                    {galleryImages.map((src, index) => (
+                      <div key={`${src.slice(0, 32)}-${index}`} style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: 6, background: '#fafafa' }}>
+                        <Image
+                          src={src}
+                          width="100%"
+                          height={150}
+                          style={{ objectFit: 'cover', borderRadius: 6, cursor: 'zoom-in' }}
+                        />
+                        <div style={{ textAlign: 'center', fontSize: 11, color: '#888', marginTop: 4 }}>图片 {index + 1}</div>
+                      </div>
+                    ))}
+                  </div>
+                </Image.PreviewGroup>
+              ) : (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无图片" />
+              )}
             </div>
           );
         })()}

@@ -3,10 +3,12 @@ import { attachImageToRecord } from './imageSpace';
 import { syncGenericRecordChanges } from './genericRecordApi';
 import { getOriginalSetItem } from './storageQuota';
 import { saveDatasetAt } from './dataStore';
+import { dailyBookkeepingRecordImages } from './dailyBookkeepingImages';
 
 export interface DailyBookkeepingRecordLike {
   key: string;
   image?: string;
+  images?: string[];
   hasImage?: boolean;
   imagePendingMigration?: boolean;
   _rowVersion?: number;
@@ -139,24 +141,34 @@ export async function migrateLegacyDailyBookkeepingImages(
     const upserts: DailyBookkeepingRecordLike[] = [];
     const rowVersions: Record<string, number> = {};
     for (const source of pending) {
-      const rawImage = String(source.image || '');
-      if (!/^data:image\//i.test(rawImage)) continue;
+      const rawImages = dailyBookkeepingRecordImages(source);
+      if (!rawImages.some(raw => /^data:image\//i.test(raw))) continue;
       try {
-        const attached = await attachImageToRecord(rawImage, {
-          module: 'finance',
-          moduleLabel: '日常记账',
-          childKey: 'daily-bookkeeping',
-          childLabel: '日常记账',
-          recordKey: source.key,
-          recordName: source.voucherNo || source.key,
-          field: 'image',
-          public: false,
-        });
+        const nextImages: string[] = [];
+        for (let index = 0; index < rawImages.length; index += 1) {
+          const rawImage = rawImages[index];
+          if (!/^data:image\//i.test(rawImage)) {
+            nextImages.push(rawImage);
+            continue;
+          }
+          const attached = await attachImageToRecord(rawImage, {
+            module: 'finance',
+            moduleLabel: '日常记账',
+            childKey: 'daily-bookkeeping',
+            childLabel: '日常记账',
+            recordKey: source.key,
+            recordName: source.voucherNo || source.key,
+            field: index === 0 ? 'image' : `images[${index}]`,
+            public: false,
+          });
+          nextImages.push(attached.url);
+        }
         const { _rowVersion, hasImage, imagePendingMigration, ...record } = source;
         rowVersions[source.key] = Number(_rowVersion) || 0;
         upserts.push({
           ...record,
-          image: attached.url,
+          image: nextImages[0] || '',
+          images: nextImages,
         });
       } catch {
         failed++;

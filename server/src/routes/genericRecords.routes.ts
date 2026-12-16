@@ -183,13 +183,28 @@ function parseDailyRows(rows: Array<{ record_json: string; updated_at: number }>
   return out;
 }
 
+function dailyImageList(record: any): string[] {
+  const raw: unknown[] = Array.isArray(record?.images) ? record.images : [];
+  const list: string[] = raw
+    .map(item => String(item ?? '').trim())
+    .filter(item => item.length > 0);
+  if (list.length > 0) return Array.from(new Set(list)).slice(0, 5);
+  const legacy = String(record?.image || '').trim();
+  return legacy ? [legacy] : [];
+}
+
 function dailyLightRecord(record: any, includeImage: boolean): any {
-  const image = String(record?.image || '');
-  const hasImage = !!image;
-  const imagePendingMigration = /^data:image\//i.test(image);
+  const rawImages = dailyImageList(record);
+  const imagePendingMigration = rawImages.some(image => /^data:image\//i.test(image));
+  const images = includeImage
+    ? rawImages
+    : rawImages.filter(image => !/^data:image\//i.test(image));
+  const image = images[0] || '';
+  const hasImage = rawImages.length > 0;
   return {
     ...record,
-    image: includeImage ? image : (imagePendingMigration ? '' : image),
+    image,
+    images,
     hasImage,
     imagePendingMigration,
   };
@@ -257,7 +272,7 @@ router.get('/daily-bookkeeping/pending-images', async (req: Request, res: Respon
     const limit = Math.max(1, Math.min(20, Number(req.query.limit) || 5));
     const rows = await listGenericRecords(dailyBookkeepingKey(owner), owner, { limit: 20000, offset: 0 });
     const pending = parseDailyRows(rows)
-      .filter(record => /^data:image\//i.test(String(record?.image || '')))
+      .filter(record => dailyImageList(record).some(image => /^data:image\//i.test(image)))
       .slice(0, limit);
     res.json({ code: 200, data: { list: pending } });
   } catch (err: any) {

@@ -637,6 +637,7 @@ test('仓库数据分析统计源按负责人设置限制为本人数据', async
 test('简易账簿轻量接口从记录级真表读取，列表不返回历史 Base64 图片', async () => {
   const key = `daily_bookkeeping_${A}`;
   const recordKey = 'daily-light-test-1';
+  const multiKey = 'daily-light-multi-1';
   const write = await POST('/api/records/sync', {
     key,
     operationId: 'daily-light-op-1',
@@ -652,6 +653,19 @@ test('简易账簿轻量接口从记录级真表读取，列表不返回历史 B
       person: A,
       image: PNG_1x1,
       createdAt: '2026-12-10T10:00:00.000Z',
+    }, {
+      key: multiKey,
+      voucherNo: 'PZ-20261210-002',
+      bookDate: '2026-12-10',
+      bookType: '支出',
+      category: '管理费用-办公费用',
+      amount: 99,
+      counterparty: '多图接口测试',
+      remark: 'test multi',
+      person: A,
+      image: PNG_1x1,
+      images: [PNG_1x1, '/uploads/images/bill-b.jpg'],
+      createdAt: '2026-12-10T10:00:00.000Z',
     }],
     deletes: [],
   }, tokA);
@@ -664,6 +678,12 @@ test('简易账簿轻量接口从记录级真表读取，列表不返回历史 B
   assert.equal(row.image, '', '列表不得传输历史 Base64 图片');
   assert.equal(row.hasImage, true);
   assert.equal(row.imagePendingMigration, true);
+  const multiRow = list.json.data.list.find((item: any) => item.key === multiKey);
+  assert.ok(multiRow, '多图凭证应进入轻量列表');
+  assert.equal(multiRow.image, '/uploads/images/bill-b.jpg');
+  assert.deepEqual(multiRow.images, ['/uploads/images/bill-b.jpg'], '列表只返回图片空间地址，不返回 Base64');
+  assert.equal(multiRow.hasImage, true);
+  assert.equal(multiRow.imagePendingMigration, true);
 
   const detail = await GET(
     `/api/records/daily-bookkeeping/record?key=${encodeURIComponent(recordKey)}`,
