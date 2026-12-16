@@ -136,6 +136,7 @@ const STRICT_PRIVATE_PREFIXES = [
   'customer_archive_',
   // 提现任务状态（键末段为主账号）：发起后需同步到同租户负责人电脑弹出提醒
   'withdrawal_task_status_',
+  'recharge_finance_manager_',
   'shop_info_', 'broadband_accounts_', 'shop_profit_', 'shopmgr_',
   'business_license_', 'accounting_companies_', 'sales_stats_', 'sales_task_status_',
   'platform_labor_pricing_',
@@ -776,7 +777,7 @@ const TENANT_OWNER_FAMILIES = [
   // 服务端启动迁移会把“子账号后缀桶”并回企业主账号桶，避免历史数据永久不可见。
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
-  'withdrawal_record_',
+  'withdrawal_record_', 'recharge_finance_manager_',
   'basic_data_product_recycle_bin_',
 ];
 

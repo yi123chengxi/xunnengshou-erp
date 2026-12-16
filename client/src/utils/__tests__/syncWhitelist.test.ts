@@ -11,7 +11,7 @@ const FINANCE_KEYS = [
   'ledger_summary_sources_owner1', 'ledger_auto_subjects_owner1', 'ledger_mode_owner1', 'ledger_period_amounts_owner1',
   'other_payables_owner1', 'other_receivables_owner1', 'customer_statements_owner1', 'autoReconSettings_owner1',
   'invoice_apply_requests_owner1', 'invoice_apply_settings_owner1', 'bank_reconciliation_owner1', 'installment_posted_owner1',
-  'pageData_finance_bank-account_owner1',
+  'pageData_finance_bank-account_owner1', 'recharge_finance_manager_owner1',
 ];
 
 describe('财务域同步白名单', () => {
@@ -61,7 +61,7 @@ describe('财务域同步白名单', () => {
     // 客户端 isTodoNotifyKey 与服务端 sync.routes 的 TODO_NOTIFY_PREFIXES 成对登记，
     // 服务端写入后走 WebSocket 广播，在线端收到就做整表增量拉取
     const TODO_KEYS = [
-      'recharge_record_owner1', 'month_end_check_owner1', 'month_end_check_task_status_owner1',
+      'recharge_record_owner1', 'recharge_finance_manager_owner1', 'month_end_check_owner1', 'month_end_check_task_status_owner1',
       'withdrawal_record_owner1', 'withdrawal_task_status_owner1',
       'shop_info_owner1', 'shop_profit_owner1', 'business_license_owner1',
       'accounting_companies_owner1', 'sales_stats_owner1', 'sales_task_status_owner1',

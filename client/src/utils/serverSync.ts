@@ -86,6 +86,7 @@ const SYNC_PREFIXES = [
   'month_end_return_',         // 月末退货统计（开发者后台跨账号读取）
   'month_end_ship_',           // 月末出货统计（开发者后台跨账号读取）
   'recharge_record_',          // 充值记录（开发者后台跨账号读取）
+  'recharge_finance_manager_', // 充值记录页设置的财务负责人（主账号维度，换电脑/浏览器须一致）
   'withdrawal_task_status_',   // 提现任务状态（发起提现任务后须同步到负责人电脑，否则负责人端全局通知恢复无数据可弹）
   'bound_purchasers_',         // 已绑定采购商（供应商↔采购商协作）
   'independent_purchasers_',   // 独立采购商（跨账号协作）
@@ -203,7 +204,7 @@ export function isUploadOnlyKey(key: string): boolean {
 // 在线端收到即做一次增量拉取，不再等 30/60 秒轮询。
 const TODO_NOTIFY_PREFIXES = [
   'pageData_basic-data_',
-  'recharge_record_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
+  'recharge_record_', 'recharge_finance_manager_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_', 'withdrawal_task_status_',
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
@@ -426,7 +427,7 @@ const OWNER_FAMILIES = [
   'pageData_', 'customers_', 'customerReceipts_', 'purchaser_suppliers_', 'purchaser_bills_',
   'newstyle_progress_', 'newstyle_photo_', 'newstyle_arrival_', 'newstyle_listing_', 'accounts_',
   'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_', 'sales_stats_',
-  'month_end_check_', 'month_end_ship_', 'month_end_return_', 'withdrawal_record_',
+  'month_end_check_', 'month_end_ship_', 'month_end_return_', 'withdrawal_record_', 'recharge_finance_manager_',
   'basic_data_product_recycle_bin_',
 ];
 export function isEmptyOwnerKey(key: string): boolean {
