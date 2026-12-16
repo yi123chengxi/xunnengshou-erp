@@ -485,7 +485,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
     ...(photoOnly ? [{ title: HTp('颜色', '源自主表单“颜色”字段，按关联货号匹配'), key: 'color', width: 100, align: 'center' as const, render: (_v: any, r: PhotoRec) => { const p = progress.find(x => x.styleCode === r.styleCode); return p?.color || '—'; } }] : []),
     ...(photoOnly ? [{ title: HTp('码段', '源自主表单“码段”字段，按关联货号匹配'), key: 'sizeRange', width: 120, align: 'center' as const, render: (_v: any, r: PhotoRec) => { const p = progress.find(x => x.styleCode === r.styleCode); return p?.sizeRange ? formatSizes(p.sizeRange) : '—'; } }] : []),
     ...(photoOnly ? [{ title: HTp('品牌', '源自主表单“品牌”字段，按关联货号匹配。匹配规则：货号品牌与店铺品牌一致（含双方均空）视为匹配；若店铺品牌在台账中“是否专版”为“普通”，则货号品牌为空时也视为匹配'), key: 'brand', width: 100, align: 'center' as const, render: (_v: any, r: PhotoRec) => { const p = progress.find(x => x.styleCode === r.styleCode); return p?.brand ? <Tag color="purple">{p.brand}</Tag> : '—'; } }] : []),
-    { title: photoOnly ? HTp('图片', '新款回传图片，点击可放大查看') : '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
+    { title: photoOnly ? HTp('图片', '新款回传图片，点击可放大查看') : '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
     ...(!photoOnly ? [{ title: '图片接收状态', dataIndex: 'recvStatus', key: 'recvStatus', width: 110, align: 'center' as const, render: (v: string) => <Tag color={v === '已收到' ? 'blue' : 'default'}>{v || '未收到'}</Tag> }] : []),
     ...(!photoOnly ? [{ title: HT('何时上架', '源自主表单，决定预计上架完成的计算口径'), key: 'listMode', width: 100, align: 'center' as const, render: (_v: any, r: PhotoRec) => { const m = modeOf(r); return m ? <Tag color={m === '拍完上架' ? 'green' : m === '到货上架' ? 'blue' : 'default'}>{m}</Tag> : '—'; } }] : []),
     ...(!photoOnly ? [{
@@ -652,7 +652,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
                     {shopDetail.images.map((img: string, i: number) => (
                       <div key={i} style={{ position: 'relative', width: 64, height: 64 }}>
-                        <AntdImage src={img} width={64} height={64} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                        <AntdImage src={absoluteImageUrl(img)} width={64} height={64} style={{ objectFit: 'cover', borderRadius: 4 }} />
                         <Button type="text" size="small" danger icon={<DeleteOutlined />} style={{ position: 'absolute', top: -4, right: -4, background: '#fff', borderRadius: '50%', width: 18, height: 18, padding: 0, fontSize: 9 }}
                           onClick={() => setShopListDetails(prev => ({ ...prev, [shopName]: { ...prev[shopName], images: prev[shopName].images.filter((_: string, idx: number) => idx !== i) } }))} />
                       </div>
@@ -782,7 +782,7 @@ const ArrivalTab: React.FC<{ arrivals: ArrivalRec[]; save: (l: ArrivalRec[]) => 
   const columns: ColumnsType<ArrivalRec> = [
     { title: '序号', key: 'idx', width: 60, align: 'center', render: (_v, _r, i) => i + 1 },
     { title: '关联货号', dataIndex: 'styleCode', key: 'styleCode', width: 130, align: 'center', render: v => <Text strong>{v}</Text> },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
+    { title: '图片', dataIndex: 'image', key: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
     { title: '日期', dataIndex: 'date', key: 'date', width: 110, align: 'center' },
     { title: HT('到货情况', '新增默认已到货；超过到货逾期期限仍未到货时主表显示到货逾期'), dataIndex: 'arrivalStatus', key: 'arrivalStatus', width: 110, align: 'center', render: v => <Tag color={v === '已到货' ? 'green' : 'orange'}>{v || '未到货'}</Tag> },
     { title: '上架超时日期', dataIndex: 'overdueDate', key: 'overdueDate', width: 120, align: 'center', render: v => v || '—' },
@@ -879,7 +879,7 @@ const ListingTab: React.FC<{ listings: ListingRec[]; save: (l: ListingRec[]) => 
     { title: '货号', dataIndex: 'styleCode', key: 'styleCode', width: 130, align: 'center', render: v => <Text strong>{v}</Text> },
     { title: HT('上架平台', '外拍回传表「上架」动作勾选平台的并集'), key: 'platforms', width: 160, render: (_v, r) => { const set: string[] = []; photos.filter(p => p.styleCode === r.styleCode).forEach(p => (p.platforms || []).forEach(pl => { if (!set.includes(pl)) set.push(pl); })); return set.length ? set.map(p => <Tag key={p} color="blue" style={{ marginBottom: 2 }}>{p}</Tag>) : '—'; } },
     { title: HT('数据完善', '由商品属性全部字段是否填写自动判定，不可手工修改'), dataIndex: 'dataComplete', key: 'dataComplete', width: 110, align: 'center', render: v => <Tag color={v === '资料已完善' ? 'green' : 'orange'}>{v}</Tag> },
-    { title: '图片', key: 'image', width: 80, align: 'center', render: (_v, r) => { const ims = r.images?.length ? r.images : (r.image ? [r.image] : []); return ims.length ? (<span style={{ position: 'relative', display: 'inline-block' }}><AntdImage src={ims[0]} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} />{ims.length > 1 && <Tag color="blue" style={{ position: 'absolute', top: -8, right: -14, padding: '0 4px', fontSize: 10, lineHeight: '16px' }}>+{ims.length - 1}</Tag>}</span>) : '—'; } },
+    { title: '图片', key: 'image', width: 80, align: 'center', render: (_v, r) => { const ims = r.images?.length ? r.images : (r.image ? [r.image] : []); return ims.length ? (<span style={{ position: 'relative', display: 'inline-block' }}><AntdImage src={absoluteImageUrl(ims[0])} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} />{ims.length > 1 && <Tag color="blue" style={{ position: 'absolute', top: -8, right: -14, padding: '0 4px', fontSize: 10, lineHeight: '16px' }}>+{ims.length - 1}</Tag>}</span>) : '—'; } },
     ...activeBuiltins.map((k: string) => ({ title: labelOf(k), dataIndex: k, key: k, width: 100, align: 'center' as const, render: (v: string) => v || '—' })),
     ...extraFields.map((f: string) => ({ title: f, key: `ex_${f}`, width: 100, align: 'center' as const, render: (_v: any, r: ListingRec) => r.extra?.[f] || '—' })),
     { title: '创建人', dataIndex: 'creator', key: 'creator', width: 100, align: 'center' },
@@ -1481,7 +1481,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
       title: '货号', dataIndex: 'styleCode', key: 'styleCode', width: 130, align: 'center',
       render: (v, r) => (<span>{dupSet.has(v) && <Tooltip title="货号重复"><Tag color="red" style={{ marginRight: 4 }}>❗重复</Tag></Tooltip>}<Text strong style={{ cursor: 'pointer', color: PRIMARY }} onClick={() => setDetailRec(r)}>{v}</Text></span>),
     },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center', render: (v: string) => (v ? <AntdImage src={v} width={imgSize} height={imgSize} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
+    { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center', render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={imgSize} height={imgSize} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
     { title: '成本价', dataIndex: 'costPrice', key: 'costPrice', width: 90, align: 'right', render: v => (v ? `¥${v}` : '—') },
     { title: '颜色', dataIndex: 'color', key: 'color', width: 110, ellipsis: true, render: v => v || '—' },
     { title: '码段', dataIndex: 'sizeRange', key: 'sizeRange', width: 90, align: 'center', render: v => formatSizes(v) || '—' },
@@ -1714,7 +1714,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
           <Descriptions.Item label="回传记录">{photos.filter(p => p.styleCode === detailRec.styleCode).length} 条</Descriptions.Item>
           <Descriptions.Item label="到货任务">{arrivals.filter(a => a.styleCode === detailRec.styleCode).length} 条</Descriptions.Item>
           <Descriptions.Item label="备注" span={2}>{detailRec.remark || '—'}</Descriptions.Item>
-          <Descriptions.Item label="款式图片" span={2}>{detailRec.image ? <AntdImage src={detailRec.image} width={96} height={96} style={{ objectFit: 'cover', borderRadius: 6 }} /> : '—'}</Descriptions.Item>
+          <Descriptions.Item label="款式图片" span={2}>{detailRec.image ? <AntdImage src={absoluteImageUrl(detailRec.image)} width={96} height={96} style={{ objectFit: 'cover', borderRadius: 6 }} /> : '—'}</Descriptions.Item>
         </Descriptions>)}
       </Modal>
 
@@ -1726,14 +1726,14 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
         <Table rowKey="key" bordered size="small" pagination={false} dataSource={relRecords}
           columns={((relType === 'photo' ? [
             { title: '创建时间', dataIndex: 'createdAt', width: 110, align: 'center' },
-            { title: '图片', dataIndex: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
+            { title: '图片', dataIndex: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
             { title: '图片接收状态', dataIndex: 'recvStatus', width: 110, align: 'center', render: (v: string) => <Tag color={v === '已收到' ? 'blue' : 'default'}>{v || '未收到'}</Tag> },
             { title: '预计上架完成', dataIndex: 'planListDate', width: 120, align: 'center', render: (v: string) => v || '—' },
             { title: '创建人', dataIndex: 'creator', width: 100, align: 'center' },
             { title: '备注', dataIndex: 'remark', ellipsis: true, render: (v: string) => v || '—' },
           ] : [
             { title: '日期', dataIndex: 'date', width: 110, align: 'center' },
-            { title: '图片', dataIndex: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={v} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
+            { title: '图片', dataIndex: 'image', width: 70, align: 'center', render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '—') },
             { title: '到货情况', dataIndex: 'arrivalStatus', width: 110, align: 'center', render: (v: string) => <Tag color={v === '已到货' ? 'green' : 'orange'}>{v || '未到货'}</Tag> },
             { title: '上架超时日期', dataIndex: 'overdueDate', width: 120, align: 'center', render: (v: string) => v || '—' },
             { title: '创建人', dataIndex: 'creator', width: 100, align: 'center' },

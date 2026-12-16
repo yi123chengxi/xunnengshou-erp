@@ -1,10 +1,16 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { View, Text, Input, Picker, Image, Checkbox, CheckboxGroup } from '@tarojs/components'
 import Taro from '@tarojs/taro'
-import { createNewStyle } from '../services/api'
+import { createNewStyle, getListPage } from '../services/api'
 import { chooseAndUploadImage } from '../services/upload'
 import { fullImageUrl } from '../utils/imageUrl'
 import ListView from './ListView'
+
+// 制作工艺下拉固定选项（与用户要求的注塑鞋/冷粘鞋两项一致）
+const CRAFT_OPTIONS = ['注塑鞋', '冷粘鞋']
+// 弹层遮罩与底部面板样式（与 BankAccountsView 等现有弹层一致）
+const MASK = { position: 'fixed', left: 0, top: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000 } as const
+const SHEET = { position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', padding: '24rpx 24rpx 40rpx', zIndex: 1001, maxHeight: '70%', boxSizing: 'border-box', overflowY: 'scroll' } as const
 
 // 与 Web NewStyleProgressPage 四页签同构：主表单/回传图片/到货款式/商品属性
 const TABS = [
@@ -59,9 +65,21 @@ const NewStyleProgressView = ({ tick = 0 }: { tick?: number }) => {
   const [reload, setReload] = useState(0)
   const cur = TABS.find(t => t.key === tab) || TABS[0]
 
+  // 品牌台账选项：复用服务端 /wx/lists/brands（与网页端品牌台账同源：自有品牌 ∪ 授权品牌）
+  const [brandOptions, setBrandOptions] = useState<string[]>([])
+  // 下拉弹层：'brand'=品牌台账，'craft'=制作工艺；空=关闭
+  const [pickerFor, setPickerFor] = useState<'brand' | 'craft' | ''>('')
+  useEffect(() => {
+    getListPage('brands', '')
+      .then(res => setBrandOptions((res.list || []).map((it: any) => String(it.title || '')).filter(Boolean)))
+      .catch(() => setBrandOptions([]))
+  }, [tick])
+
   // 左标签右输入的行布局：标签固定宽，输入框自适应填满右侧
   // 行内 style 的数字按真实 px 渲染（约 2 倍 rpx），所以尺寸属性一律显式带 rpx 单位
   const labelStyle = { width: '150rpx', flexShrink: 0, fontSize: '28rpx', color: '#5a6d85' }
+  // 品牌/制作工艺：输入框保留手输新增能力，右侧加下拉箭头弹出候选（与网页版 AutoComplete 同行为）
+  const hasPicker = (key: string) => key === 'brand' || key === 'craft'
   const fieldRow = (f: Field) => (
     <View key={f.key} style={{ display: 'flex', alignItems: 'center', marginBottom: '20rpx' }}>
       <Text style={labelStyle}>{f.label}{f.required ? '*' : ''}</Text>
@@ -73,6 +91,14 @@ const NewStyleProgressView = ({ tick = 0 }: { tick?: number }) => {
         value={form[f.key] || ''}
         onInput={e => setField(f.key, e.detail.value)}
       />
+      {hasPicker(f.key) ? (
+        <View
+          style={{ width: '56rpx', height: '56rpx', lineHeight: '56rpx', textAlign: 'center', marginLeft: '8rpx', flexShrink: 0, fontSize: '32rpx', color: '#1677ff', background: '#e6f4ff', borderRadius: '8rpx' }}
+          onClick={() => setPickerFor(f.key as 'brand' | 'craft')}
+        >
+          ▾
+        </View>
+      ) : null}
     </View>
   )
 
@@ -83,6 +109,7 @@ const NewStyleProgressView = ({ tick = 0 }: { tick?: number }) => {
     setSizes([...PRESET_SIZES])
     setModeIdx(0)
     setImage('')
+    setPickerFor('')
     setFormVisible(v => !v)
   }
 
@@ -202,6 +229,35 @@ const NewStyleProgressView = ({ tick = 0 }: { tick?: number }) => {
               保存并继续
             </View>
           </View>
+
+          {/* 品牌/制作工艺下拉弹层：点选即填入，同时保留上方输入框可手动新增 */}
+          {pickerFor ? (
+            <View>
+              <View style={MASK} onClick={() => setPickerFor('')} />
+              <View style={SHEET}>
+                <View style={{ display: 'flex', alignItems: 'center', marginBottom: '20rpx' }}>
+                  <Text style={{ flex: 1, fontSize: '30rpx', fontWeight: 600 }}>
+                    {pickerFor === 'brand' ? '选择品牌' : '选择制作工艺'}
+                  </Text>
+                  <Text style={{ fontSize: '28rpx', color: '#1677ff' }} onClick={() => setPickerFor('')}>关闭</Text>
+                </View>
+                {(pickerFor === 'brand' ? brandOptions : CRAFT_OPTIONS).map((opt, i) => (
+                  <View
+                    key={`${opt}-${i}`}
+                    style={{ padding: '20rpx 0', borderBottom: '1px solid #f0f0f0', fontSize: '28rpx', color: form[pickerFor] === opt ? '#1677ff' : '#333' }}
+                    onClick={() => { setField(pickerFor, opt); setPickerFor('') }}
+                  >
+                    {opt}{form[pickerFor] === opt ? ' ✓' : ''}
+                  </View>
+                ))}
+                {(pickerFor === 'brand' ? brandOptions : CRAFT_OPTIONS).length === 0 ? (
+                  <View style={{ padding: '24rpx 0', fontSize: '26rpx', color: '#999', textAlign: 'center' }}>
+                    暂无品牌数据，可在上方输入框手动输入
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
         </View>
       ) : (
         <ListView

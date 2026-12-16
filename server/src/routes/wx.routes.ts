@@ -17,6 +17,8 @@ import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { listMolds } from '../database/mold-store';
 import { buildSnapshot } from './cooperation.routes';
 import { listBoundPurchasers, listCoopAppsFor } from '../database/cooperation-store';
+// 新款进度权威真表：小程序读写必须与 Web /api/newstyle/* 同源，否则小程序新增在网页端看不到
+import { listNewStyleRows, upsertNewStyleRow, NewStyleDataset } from '../database/newstyle-store';
 import { verifyJWT, verifyCredentials, issueToken, isCredentialAccountDisabled, JWTPayload } from './auth.routes';
 import { sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getJwtSecret } from '../utils/jwtSecret';
@@ -84,6 +86,23 @@ async function readRows(key: string): Promise<any[]> {
   } catch {
     return [];
   }
+}
+
+/**
+ * 新款进度读取：优先读权威真表 newstyle_records（与 Web /api/newstyle/list 同源），
+ * 真表为空时回退旧同步键 newstyle_<ds>_<owner>（兼容尚未迁移的历史数据）。
+ * 历史缺陷：小程序原先只读旧键，Web 已改读真表，导致「小程序新增、网页端看不到」。
+ */
+async function readNewStyleRows(owner: string, dataset: NewStyleDataset): Promise<any[]> {
+  try {
+    const rows = await listNewStyleRows(owner, dataset);
+    if (rows.length) {
+      return rows
+        .map(r => { try { return JSON.parse(r.record_json); } catch { return null; } })
+        .filter((x: any) => x && typeof x === 'object');
+    }
+  } catch { /* 真表查询失败回退旧键 */ }
+  return readRows(`newstyle_${dataset}_${owner}`);
 }
 
 async function readMap(key: string): Promise<Record<string, any>> {
@@ -2283,7 +2302,8 @@ router.post('/newstyle', verifyJWT, async (req: Request, res: Response) => {
       return;
     }
     const dsKey = `newstyle_progress_${owner}`;
-    const rows = await readRows(dsKey);
+    // 真表优先读取，保证旧键双写时也含真表全量
+    const rows = await readNewStyleRows(owner, 'progress');
     // 派生字段与 Web handleSave 新增分支同口径：状态类默认值 + 创建日今天 + 创建人当前用户
     const rec: any = {
       key: `ns-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2304,7 +2324,11 @@ router.post('/newstyle', verifyJWT, async (req: Request, res: Response) => {
       remark: String(req.body.remark || '').trim(),
       creator: name,
     };
+    // 权威真表 newstyle_records：与 Web /api/newstyle/save 同源，网页端 /api/newstyle/list 才能看到本次新增。
+    // 同时双写旧键 dsKey：兼容尚未更新的小程序客户端仍从旧键读取的路径，避免升级期丢数据。
+    await upsertNewStyleRow(owner, 'progress', rec.key, JSON.stringify(rec), Date.now());
     await writeRows(dsKey, [rec, ...rows], owner);
+    // 通知键与网页端 subscribeRemoteDataset 订阅的 newstyle_progress_<owner> 对齐，网页端收到即重拉真表
     notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
@@ -3905,7 +3929,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
     } else if (page === 'progress') {
       // 主表单：数据完善状态取自商品属性登记表（与 Web 主表同口径）
       const [rows, listingRows] = await Promise.all([
-        readRows(`newstyle_progress_${owner}`), readRows(`newstyle_listing_${owner}`),
+        readNewStyleRows(owner, 'progress'), readNewStyleRows(owner, 'listing'),
       ]);
       const completeOf = (code: string): string => {
         const l = listingRows.find((x: any) => x.styleCode === code);
@@ -3923,7 +3947,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
       });
     } else if (page === 'newstylePhoto') {
       // 回传图片
-      const rows = await readRows(`newstyle_photo_${owner}`);
+      const rows = await readNewStyleRows(owner, 'photo');
       items = rows.map((r: any) => ({
         key: r.key || r.styleCode, title: pick(r.styleCode, r.key) || '回传图片',
         tag: r.recvStatus, tone: r.recvStatus === '已收到' ? 'blue' : 'gray',
@@ -3932,7 +3956,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
       }));
     } else if (page === 'newstyleArrival') {
       // 到货款式
-      const rows = await readRows(`newstyle_arrival_${owner}`);
+      const rows = await readNewStyleRows(owner, 'arrival');
       items = rows.map((r: any) => ({
         key: r.key || r.styleCode, title: pick(r.styleCode, r.key) || '到货款式',
         tag: r.arrivalStatus, tone: r.arrivalStatus === '已到货' ? 'green' : 'orange',
@@ -3941,7 +3965,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
       }));
     } else if (page === 'newstyleListing') {
       // 商品属性
-      const rows = await readRows(`newstyle_listing_${owner}`);
+      const rows = await readNewStyleRows(owner, 'listing');
       items = rows.map((r: any) => ({
         key: r.key || r.styleCode, title: pick(r.styleCode, r.key) || '商品属性',
         tag: r.dataComplete, tone: r.dataComplete === '资料已完善' ? 'green' : 'orange',
