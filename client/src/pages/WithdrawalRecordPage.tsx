@@ -14,6 +14,7 @@ import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
+import RechargePaymentCountdownAlert from '../components/RechargePaymentCountdownAlert';
 import { safeSetItem } from '../utils/storageQuota';
 import { ensureDatasetFromServer, flushDatasetUploadAsync, pullDatasetsForKeys } from '../utils/serverSync';
 import {
@@ -21,6 +22,24 @@ import {
   isNotificationBlocked,
   isNotificationTypeEnabled,
 } from '../utils/pushNotification';
+import {
+  isRechargeFinanceManagerAvailable,
+  listRechargeFinanceManagerOptions,
+  loadRechargeFinanceManager,
+  normalizeRechargeFinanceManager,
+  rechargeFinanceManagerKey,
+  saveRechargeFinanceManager,
+} from '../utils/rechargeFinanceManager';
+import {
+  sendRechargeApprovalNotification,
+  sendRechargePaidNotification,
+} from '../utils/rechargeNotification';
+import {
+  formatRechargeCountdown,
+  isUrgentRechargePlatform,
+  rechargeDeadlineAt,
+  rechargeUrgentAfterMs,
+} from '../utils/rechargeCountdown';
 import { closeTaskNotify, hasWithdrawRecordAroundLaunch, readWithdrawTaskLaunchAt } from '../utils/taskNotify';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
@@ -141,6 +160,7 @@ interface RechargeRecord {
   rejectReason?: string;     // 驳回原因
   paidAt?: string;            // 充值日期（确认支付时间）
   createdAt: string;
+  createdAtMs?: number;       // 创建时间戳（跨电脑倒计时统一口径）
   updatedAt: string;
 }
 
@@ -177,6 +197,8 @@ const rechargeCreatedAtText = (record: RechargeRecord): string => {
 
 /** 充值记录排序时间：优先创建时间，旧数据缺字段时从 rech-<毫秒时间戳> 的 key 还原。 */
 const rechargeCreatedAtMs = (record: RechargeRecord): number => {
+  const explicit = Number(record.createdAtMs);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
   const stored = String(record.createdAt || '').trim();
   if (stored) {
     const numeric = Number(stored);
@@ -186,6 +208,43 @@ const rechargeCreatedAtMs = (record: RechargeRecord): number => {
   }
   const matched = /^rech-(\d{13})$/.exec(String(record.key || ''));
   return matched ? Number(matched[1]) || 0 : 0;
+};
+
+/** 表格倒计时独立计时，避免整页每秒重渲染。 */
+const RechargeCountdownCell: React.FC<{ record: RechargeRecord }> = ({ record }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (record.status !== 'pending') return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [record.status, record.key, record.createdAtMs, record.createdAt, record.platform]);
+
+  if (record.status !== 'pending') return <Text type="secondary">—</Text>;
+  const createdAtMs = rechargeCreatedAtMs(record);
+  if (!createdAtMs) return <Text type="secondary">—</Text>;
+  const deadlineAt = rechargeDeadlineAt(createdAtMs, record.platform);
+  const remaining = Math.max(0, deadlineAt - nowMs);
+  const expired = remaining <= 0;
+  const urgentAfter = rechargeUrgentAfterMs(record.platform);
+  const urgentStage = urgentAfter > 0 && nowMs >= createdAtMs + urgentAfter;
+  return (
+    <Tooltip title={expired
+      ? '支付倒计时已结束'
+      : isUrgentRechargePlatform(record.platform)
+        ? '拼多多/抖音支付时限 5 分钟'
+        : '其他平台支付时限 10 分钟'}>
+      <Text
+        strong
+        style={{
+          color: expired ? '#ff4d4f' : urgentStage ? '#cf1322' : undefined,
+          fontVariantNumeric: 'tabular-nums',
+        }}
+      >
+        {formatRechargeCountdown(remaining)}
+      </Text>
+    </Tooltip>
+  );
 };
 
 /** 安全解析 localStorage 里的列表值：非法 JSON 或非数组一律当作空表 */
@@ -225,12 +284,14 @@ const WithdrawalRecordPage: React.FC = () => {
   const serverCacheKey = `withdrawal_records_cache_v2_${owner}`;
   const shopKey = `shop_info_${owner}`;
   const bankKey = `pageData_finance_bank-account_${owner}`;
+  const rechargeFinanceKey = rechargeFinanceManagerKey(owner);
   const refreshKeys = useMemo(() => [
     shopKey, bankKey,
     `recharge_record_${owner}`,
+    rechargeFinanceKey,
     `withdrawal_task_status_${owner}`,
     `shopmgr_managers_${owner}`,
-  ], [shopKey, bankKey, owner]);
+  ], [shopKey, bankKey, owner, rechargeFinanceKey]);
 
   const [records, setRecords] = useState<WithdrawalRecord[]>([]);
   const reloadSeqRef = React.useRef(0);
@@ -315,6 +376,25 @@ const WithdrawalRecordPage: React.FC = () => {
   // ===================== 充值记录状态 =====================
   const rechargeKey = `recharge_record_${owner}`;
   const [rechargeRecords, setRechargeRecords] = useState<RechargeRecord[]>([]);
+  // 账号列表提前加载，供财务负责人设置/申请充值下拉共用
+  const [accounts, setAccounts] = useState<any[]>([]);
+  const loadAccounts = useCallback(() => {
+    try {
+      const data = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
+      const next = Array.isArray(data) ? data.filter((a: any) => a.status !== 'disabled') : [];
+      setAccounts(prev => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+    } catch { setAccounts([]); }
+  }, [owner]);
+  useEffect(() => { loadAccounts(); }, [loadAccounts]);
+  const canManageRechargeFinance = isShopScopeAdmin();
+  const financeManagerOptions = useMemo(
+    () => listRechargeFinanceManagerOptions(owner),
+    [owner, accounts],
+  );
+  const [rechargeFinanceManager, setRechargeFinanceManager] = useState<string>(() => loadRechargeFinanceManager(owner));
+  const [rechargeFinanceModalVisible, setRechargeFinanceModalVisible] = useState(false);
+  const [rechargeFinanceDraft, setRechargeFinanceDraft] = useState('');
+  const [rechargeFinanceSaving, setRechargeFinanceSaving] = useState(false);
   const [rechFieldOrder, setRechFieldOrder] = useState<string[]>(() => {
     try {
       const s = localStorage.getItem(`rechFieldOrder_${owner}`);
@@ -326,11 +406,15 @@ const WithdrawalRecordPage: React.FC = () => {
             const paidAtIndex = arr.indexOf('paidAt');
             arr.splice(paidAtIndex >= 0 ? paidAtIndex : arr.length, 0, 'createdAt');
           }
+          if (!arr.includes('payCountdown')) {
+            const createdAtIndex = arr.indexOf('createdAt');
+            arr.splice(createdAtIndex >= 0 ? createdAtIndex + 1 : arr.length, 0, 'payCountdown');
+          }
           return arr;
         }
       }
     } catch {}
-    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'status', 'createdAt', 'paidAt'];
+    return ['shopName', 'shopCode', 'platform', 'amount', 'qrcode', 'accountName', 'bankName', 'bankAccountNo', 'applicant', 'operator', 'financePerson', 'status', 'createdAt', 'payCountdown', 'paidAt'];
   });
   const [rechFieldVis, setRechFieldVis] = useState<Record<string, boolean>>(() => {
     try {
@@ -339,10 +423,11 @@ const WithdrawalRecordPage: React.FC = () => {
         const d = JSON.parse(s);
         if (d.paidAt === undefined) d.paidAt = true;
         if (d.createdAt === undefined) d.createdAt = true;
+        if (d.payCountdown === undefined) d.payCountdown = true;
         return d;
       }
     } catch {}
-    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','status','createdAt','paidAt'].forEach(k => d[k] = true); return d;
+    const d: Record<string, boolean> = {}; ['shopName','shopCode','platform','amount','qrcode','accountName','bankName','bankAccountNo','applicant','operator','financePerson','status','createdAt','payCountdown','paidAt'].forEach(k => d[k] = true); return d;
   });
   const [rechFieldConfigVisible, setRechFieldConfigVisible] = useState(false);
   // 充值记录搜索状态
@@ -445,6 +530,7 @@ const WithdrawalRecordPage: React.FC = () => {
     { key: 'financePerson', label: '财务负责人', width: 100 },
     { key: 'status', label: '状态', width: 90 },
     { key: 'createdAt', label: '创建时间', width: 170 },
+    { key: 'payCountdown', label: '支付倒计时', width: 120 },
     { key: 'paidAt', label: '充值日期', width: 140 },
   ];
   // 动态计算 scroll.x，确保表头与数据列对齐
@@ -463,12 +549,16 @@ const WithdrawalRecordPage: React.FC = () => {
   const [applyAmount, setApplyAmount] = useState<number>(0);
   const [applyQrcode, setApplyQrcode] = useState<string>('');
   const [applyFinancePerson, setApplyFinancePerson] = useState<string>('');
+  const [applySubmitting, setApplySubmitting] = useState(false);
+  const applySubmittingRef = React.useRef(false);
   const qrcodeFileRef = React.useRef<HTMLInputElement>(null);
 
   // 确认支付弹窗
   const [payVisible, setPayVisible] = useState(false);
   const [payRecord, setPayRecord] = useState<RechargeRecord | null>(null);
   const [payBankKey, setPayBankKey] = useState<string>('');
+  const [paySubmitting, setPaySubmitting] = useState(false);
+  const paySubmittingRef = React.useRef(false);
 
   // 驳回弹窗
   const [rejectVisible, setRejectVisible] = useState(false);
@@ -505,16 +595,20 @@ const WithdrawalRecordPage: React.FC = () => {
       applyIfChanged(setShops, readList(localStorage.getItem(shopKey)));
       applyIfChanged(setBankAccounts, readList(localStorage.getItem(bankKey)));
       applyIfChanged(setRechargeRecords, readList(localStorage.getItem(rechargeKey)));
+      setRechargeFinanceManager(loadRechargeFinanceManager(owner));
     }
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
+    loadAccounts();
     // 门店、银行账户和充值记录走数据集新鲜副本；提现记录只认专用真表。
-    const keys = [shopKey, bankKey, rechargeKey];
+    const keys = [shopKey, bankKey, rechargeKey, rechargeFinanceKey];
     return (async () => {
       const raws = await Promise.all(keys.map(k => readFreshDataset(k).catch(() => null)));
       if (seq !== reloadSeqRef.current) return;
       applyIfChanged(setShops, readList(raws[0]));
       applyIfChanged(setBankAccounts, readList(raws[1]));
       applyIfChanged(setRechargeRecords, readList(raws[2]));
+      const nextFinanceManager = normalizeRechargeFinanceManager(owner, raws[3]);
+      setRechargeFinanceManager(prev => prev === nextFinanceManager ? prev : nextFinanceManager);
       try {
         const serverList = await listAllWithdrawals();
         if (seq !== reloadSeqRef.current) return;
@@ -536,7 +630,7 @@ const WithdrawalRecordPage: React.FC = () => {
         } catch { /* ignore */ }
       }
     })();
-  }, [storageKey, serverCacheKey, shopKey, bankKey, rechargeKey, owner]);
+  }, [storageKey, serverCacheKey, shopKey, bankKey, rechargeKey, rechargeFinanceKey, owner, loadAccounts]);
   useEffect(() => { void reload({ initial: true }); }, [reload]);
 
   // 自动触发（同步落地 / 窗口回焦 / 标签页转可见）合并成一次防抖静默回源：
@@ -568,9 +662,9 @@ const WithdrawalRecordPage: React.FC = () => {
   // 都会 notifyDatasetUpdated('withdrawal_records_<owner>')，本页订阅后约半秒静默回源，
   // 不必等轮询就出现在表格里（广播不达时由下面的低频兜底补齐）。
   // 本页是 KeepAlive 保活页，切到别的标签页时不再回源，切回来由 visibilitychange 补一次。
-  useEffect(() => subscribeRemoteDataset([`withdrawal_records_${owner}`, rechargeKey], () => {
+  useEffect(() => subscribeRemoteDataset([`withdrawal_records_${owner}`, rechargeKey, rechargeFinanceKey], () => {
     if (document.visibilityState === 'visible') void reload();
-  }), [owner, rechargeKey, reload]);
+  }), [owner, rechargeKey, rechargeFinanceKey, reload]);
 
   // 保活页面低频静默比对（与收/付款申请页同口径）：只在标签页可见时跑，无变化不重渲染
   useEffect(() => {
@@ -586,6 +680,16 @@ const WithdrawalRecordPage: React.FC = () => {
     window.addEventListener('recharge-record-updated', handleRechargeUpdated);
     return () => window.removeEventListener('recharge-record-updated', handleRechargeUpdated);
   }, [reload]);
+
+  // 同浏览器多标签页修改财务负责人或账号列表时立即回读
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === rechargeFinanceKey) setRechargeFinanceManager(loadRechargeFinanceManager(owner));
+      if (e.key === `accounts_${owner}`) loadAccounts();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [owner, rechargeFinanceKey, loadAccounts]);
 
   // ===================== 显式取数（查询 / 搜索 / 刷新） =====================
   /** 强制回源：先把服务端数据集拉到本地（充值/店铺/银行账户/任务状态），再读提现专用真表覆盖列表 */
@@ -743,8 +847,9 @@ const WithdrawalRecordPage: React.FC = () => {
     safeSetItem(`${rechargeKey}_ts`, String(Date.now()));
     saveDataset(rechargeKey, json);
     setRechargeRecords(list);
-    void flushDatasetUploadAsync(rechargeKey, json).catch(() => false);
+    const uploadPromise = flushDatasetUploadAsync(rechargeKey, json).catch(() => false);
     broadcastLocalDataChange();
+    return uploadPromise;
   };
 
   // ========== 提现任务相关 ==========
@@ -841,140 +946,252 @@ const WithdrawalRecordPage: React.FC = () => {
     });
   }, [taskStatusKey, activeTaskNotifs]);
 
-  // 账号列表
-  const [accounts, setAccounts] = useState<any[]>([]);
-  const loadAccounts = useCallback(() => {
-    try {
-      const data = JSON.parse(localStorage.getItem(`accounts_${owner}`) || '[]');
-      setAccounts(data.filter((a: any) => a.status !== 'disabled'));
-    } catch { setAccounts([]); }
-  }, [owner]);
-  useEffect(() => { loadAccounts(); }, [loadAccounts]);
-
   // ===================== 充值记录 CRUD =====================
-  const handleApplyRecharge = () => {
+  const openRechargeFinanceSettings = () => {
+    if (!canManageRechargeFinance) {
+      message.warning('仅主账号可设置财务负责人');
+      return;
+    }
+    loadAccounts();
+    const current = loadRechargeFinanceManager(owner);
+    setRechargeFinanceDraft(current && isRechargeFinanceManagerAvailable(owner, current) ? current : '');
+    setRechargeFinanceModalVisible(true);
+  };
+
+  const handleSaveRechargeFinanceManager = async () => {
+    if (!canManageRechargeFinance) {
+      message.warning('仅主账号可设置财务负责人');
+      return;
+    }
+    if (!rechargeFinanceDraft) {
+      message.warning('请选择财务负责人');
+      return;
+    }
+    if (!isRechargeFinanceManagerAvailable(owner, rechargeFinanceDraft)) {
+      message.warning('所选财务负责人已停用或不存在，请重新选择');
+      return;
+    }
+    setRechargeFinanceSaving(true);
+    try {
+      const synced = await saveRechargeFinanceManager(owner, rechargeFinanceDraft);
+      const saved = loadRechargeFinanceManager(owner);
+      setRechargeFinanceManager(saved);
+      setRechargeFinanceModalVisible(false);
+      message.success('财务负责人设置已保存');
+      if (!synced) message.warning('设置已保存到本机，尚未同步到服务器，请检查网络后重试');
+    } finally {
+      setRechargeFinanceSaving(false);
+    }
+  };
+
+  /** 新申请必须使用统一设置；编辑历史记录时若尚未设置，则兼容其原来的财务负责人。 */
+  const resolveApplyFinancePerson = (record?: RechargeRecord | null): string => {
+    const configured = loadRechargeFinanceManager(owner);
+    const fallback = record ? normalizeRechargeFinanceManager(owner, record.financePerson) : '';
+    const candidate = configured || fallback;
+    if (candidate && isRechargeFinanceManagerAvailable(owner, candidate)) {
+      if (configured && configured !== rechargeFinanceManager) setRechargeFinanceManager(configured);
+      return candidate;
+    }
+    if (configured) {
+      message.warning('当前财务负责人已停用或不存在，请重新设置财务负责人');
+      if (canManageRechargeFinance) {
+        setRechargeFinanceDraft('');
+        setRechargeFinanceModalVisible(true);
+      }
+    } else {
+      message.warning(canManageRechargeFinance ? '请先设置财务负责人' : '请先联系主账号设置财务负责人');
+      if (canManageRechargeFinance) {
+        setRechargeFinanceDraft('');
+        setRechargeFinanceModalVisible(true);
+      }
+    }
+    return '';
+  };
+
+  const openRechargeApply = (record?: RechargeRecord | null) => {
+    const financePerson = resolveApplyFinancePerson(record);
+    if (!financePerson) return;
+    setApplyEditKey(record?.key || null);
+    setApplyShop(record?.shopId || '');
+    setApplyAmount(record?.amount || 0);
+    setApplyQrcode(record?.qrcode || '');
+    setApplyFinancePerson(financePerson);
+    setApplyVisible(true);
+  };
+
+  const handleApplyRecharge = async () => {
+    if (applySubmittingRef.current) return;
     if (!applyShop) { message.warning('请选择店铺'); return; }
     if (!applyAmount || applyAmount <= 0) { message.warning('请输入充值金额'); return; }
-    if (!applyFinancePerson) { message.warning('请选择财务负责人'); return; }
+    const financePerson = normalizeRechargeFinanceManager(owner, applyFinancePerson)
+      || loadRechargeFinanceManager(owner);
+    if (!financePerson) { message.warning('请先设置财务负责人'); return; }
+    if (!isRechargeFinanceManagerAvailable(owner, financePerson)) {
+      message.warning('财务负责人已停用或不存在，请重新设置');
+      return;
+    }
     const shop = shops.find(s => s.key === applyShop);
     const currentUser = localStorage.getItem('username') || '';
+    const editKey = applyEditKey;
+    const existingRec = editKey ? rechargeRecords.find(r => r.key === editKey) : null;
+    if (editKey && !existingRec) {
+      message.error('未找到原充值记录，请刷新后重试');
+      return;
+    }
 
-    if (applyEditKey) {
-      // 编辑模式：查找原始记录判断状态
-      const existingRec = rechargeRecords.find(r => r.key === applyEditKey);
-      const isRejected = existingRec?.status === 'rejected';
-      const updated = rechargeRecords.map(r => r.key === applyEditKey ? {
+    applySubmittingRef.current = true;
+    setApplySubmitting(true);
+    const nowMs = Date.now();
+    let uploadPromise: Promise<boolean>;
+    let recordKey = editKey || '';
+    let applicant = existingRec?.applicant || currentUser;
+    let notificationCreatedAtMs = existingRec ? rechargeCreatedAtMs(existingRec) : nowMs;
+    let action: '申请' | '重新申请' | '更新' = '申请';
+    let successText = '充值申请已提交';
+
+    if (editKey && existingRec) {
+      const isRejected = existingRec.status === 'rejected';
+      const updated = rechargeRecords.map(r => r.key === editKey ? {
         ...r,
         shopId: applyShop, shopName: shop?.shopName || '', shopCode: shop?.accountId || '',
         platform: shop?.platform || '', amount: applyAmount, qrcode: applyQrcode,
-        financePerson: applyFinancePerson,
+        financePerson,
         // 被驳回的记录重置为待审核，待审核记录保持原状态
-        ...(isRejected ? { accountName: '', bankName: '', bankAccountNo: '', status: 'pending' as RechargeStatus, rejectReason: '' } : {}),
+        ...(isRejected ? {
+          accountName: '', bankName: '', bankAccountNo: '', status: 'pending' as RechargeStatus,
+          rejectReason: '', createdAt: new Date(nowMs).toLocaleString('zh-CN'), createdAtMs: nowMs,
+        } : {}),
         operator: currentUser, updatedAt: new Date().toLocaleString('zh-CN'),
       } : r);
-      saveRechRecords(updated);
+      uploadPromise = saveRechRecords(updated);
+      action = isRejected ? '重新申请' : '更新';
+      successText = isRejected ? '已重新提交充值申请' : '充值记录已更新';
+      if (isRejected) notificationCreatedAtMs = nowMs;
       if (isRejected) {
-        notification.destroy(`rech-rejected-${applyEditKey}`);
+        notification.destroy(`rech-rejected-${editKey}`);
         // 清除已显示的驳回通知标记，以便再次驳回时可重新通知
         try {
           const rejKey = `rech_rejected_shown_${owner}`;
           const shown: string[] = JSON.parse(localStorage.getItem(rejKey) || '[]');
-          localStorage.setItem(rejKey, JSON.stringify(shown.filter(k => k !== applyEditKey)));
+          localStorage.setItem(rejKey, JSON.stringify(shown.filter(k => k !== editKey)));
         } catch {}
       }
-      // 审批提醒只发送到财务负责人登录的打印客户端，网页端不弹提醒。
-      if (applyFinancePerson && !isNotificationBlocked(applyFinancePerson)) {
-        void sendPrintClientNotification(
-          applyFinancePerson,
-          '【充值审批】' + (shop?.shopName || ''),
-          `${shop?.shopName || ''} ${isRejected ? '重新申请' : '更新'}充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
-          { type: 'recharge', recordKey: applyEditKey, applicant: getDisplayName(existingRec?.applicant || currentUser), url: window.location.origin + '/purchaser/finance/shop-management' },
-        );
-      }
-      message.success(isRejected ? '已重新提交充值申请' : '充值记录已更新');
     } else {
-      // 新增模式
       const rec: RechargeRecord = {
         key: `rech-${Date.now()}`,
         shopId: applyShop, shopName: shop?.shopName || '', shopCode: shop?.accountId || '',
         platform: shop?.platform || '', amount: applyAmount, qrcode: applyQrcode,
         accountName: '', bankName: '', bankAccountNo: '',
         applicant: currentUser, operator: currentUser,
-        financePerson: applyFinancePerson, status: 'pending',
-        createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '',
+        financePerson, status: 'pending',
+        createdAt: new Date(nowMs).toLocaleString('zh-CN'), createdAtMs: nowMs, updatedAt: '',
       };
-      saveRechRecords([rec, ...rechargeRecords]);
-      // 审批提醒只发送到财务负责人登录的打印客户端，网页端不弹提醒。
-      if (applyFinancePerson && !isNotificationBlocked(applyFinancePerson)) {
-        void sendPrintClientNotification(
-          applyFinancePerson,
-          '【充值审批】' + (shop?.shopName || ''),
-          `${shop?.shopName || ''} 申请充值 ¥${applyAmount.toFixed(2)}，请及时处理`,
-          { type: 'recharge', recordKey: rec.key, applicant: getDisplayName(currentUser), url: window.location.origin + '/purchaser/finance/shop-management' },
-        );
-      }
-      message.success('充值申请已提交');
+      recordKey = rec.key;
+      uploadPromise = saveRechRecords([rec, ...rechargeRecords]);
     }
-    setApplyVisible(false); setApplyEditKey(null);
-    setApplyShop(''); setApplyAmount(0); setApplyQrcode(''); setApplyFinancePerson('');
+
+    // 先落本机并关闭窗口，上传完成后立即把审批提醒广播给财务负责人。
+    setApplyVisible(false);
+    setApplyEditKey(null);
+    setApplyShop('');
+    setApplyAmount(0);
+    setApplyQrcode('');
+    setApplyFinancePerson('');
+    message.success(successText);
+
+    try {
+      const uploaded = await uploadPromise;
+      if (!uploaded) {
+        message.warning('充值申请已保存到本机，但尚未同步到服务器，财务负责人暂时收不到提醒，请检查网络后重试');
+        return;
+      }
+      await sendRechargeApprovalNotification({
+        owner,
+        financePerson,
+        currentUser,
+        applicant,
+        shopName: shop?.shopName || '',
+        amount: applyAmount,
+        recordKey,
+        action,
+        platform: shop?.platform || '',
+        createdAtMs: notificationCreatedAtMs,
+        url: window.location.origin + '/purchaser/finance/shop-management',
+      });
+    } finally {
+      applySubmittingRef.current = false;
+      setApplySubmitting(false);
+    }
   };
 
   const handleConfirmPay = async () => {
-    if (!payRecord) return;
+    if (!payRecord || paySubmittingRef.current) return;
+    if (payRecord.status === 'paid') { message.info('该充值已支付'); return; }
     if (!payBankKey) { message.warning('请选择付款银行账户'); return; }
     const bank = bankAccounts.find(b => b.key === payBankKey);
 
     if (!bank) { message.error('银行账户数据中未找到该账户'); return; }
-    const bankOk = await pushBankTransaction(
-      owner,
-      bank.name || (bank as any).shortName || '',
-      'out',
-      payRecord.amount,
-      `充值支出 — ${payRecord.shopName} ${fmt(payRecord.amount)}`,
-      localStorage.getItem('username') || 'admin',
-      new Date().toLocaleString('zh-CN'),
-      String(bank.key || ''),
-      `recharge-payment:${payRecord.key}`,
-    );
-    if (!bankOk) {
-      message.error('银行流水写入未确认，本次充值未完成');
-      return;
-    }
-
-    const updated = rechargeRecords.map(r => r.key === payRecord.key ? {
-      ...r, status: 'paid' as RechargeStatus, operator: localStorage.getItem('username') || '',
-      accountName: bank?.name || '', bankName: bank ? `${bank.bankName}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : '',
-      bankAccountNo: bank?.bankAccountNo || '', bankAccountKey: String(bank?.key || ''),
-      paidAt: dayjs().format('YYYY-MM-DD HH:mm:ss'), updatedAt: new Date().toLocaleString('zh-CN'),
-    } : r);
-    saveRechRecords(updated);
-    writeRechargeBookkeeping(payRecord, bank);
-    // 会计账薄：写入两条自动分录（借：销售费用，贷：银行存款），摘要=店铺名称+推广广告费
-    if (acctMode) {
-      writeAutoEntries(owner, {
-        sourceKey: `recharge-${payRecord.key}`,
-        debitSubject: rechDebit || '销售费用',
-        creditSubject: rechCredit || '银行存款',
-        amount: Math.abs(Number(payRecord.amount)) || 0,
-        summary: `${payRecord.shopName || ''}+推广广告费`,
-      });
-    }
-    setPayVisible(false); setPayRecord(null);
-    notification.destroy(`rech-notify-${payRecord.key}`);
-    // 通知申请人“已支付”：只发送到申请人登录的打印客户端，网页端不弹提醒。
-    if (payRecord.applicant && !isNotificationBlocked(payRecord.applicant)) {
-      void sendPrintClientNotification(
-        payRecord.applicant,
-        '【充值已支付】' + (payRecord.shopName || ''),
-        `${payRecord.shopName} 充值 ${fmt(payRecord.amount)} 已由财务确认支付`,
-        {
-          type: 'recharge-paid',
-          recordKey: payRecord.key,
-          url: window.location.origin + '/purchaser/finance/shop-management',
-        },
+    paySubmittingRef.current = true;
+    setPaySubmitting(true);
+    try {
+      const bankOk = await pushBankTransaction(
+        owner,
+        bank.name || (bank as any).shortName || '',
+        'out',
+        payRecord.amount,
+        `充值支出 — ${payRecord.shopName} ${fmt(payRecord.amount)}`,
+        localStorage.getItem('username') || 'admin',
+        new Date().toLocaleString('zh-CN'),
+        String(bank.key || ''),
+        `recharge-payment:${payRecord.key}`,
       );
+      if (!bankOk) {
+        message.error('银行流水写入未确认，本次充值未完成');
+        return;
+      }
+
+      const paidAt = dayjs().format('YYYY-MM-DD HH:mm:ss');
+      const updated = rechargeRecords.map(r => r.key === payRecord.key ? {
+        ...r, status: 'paid' as RechargeStatus, operator: localStorage.getItem('username') || '',
+        accountName: bank?.name || '', bankName: bank ? `${bank.bankName}${bank.branchName ? '(' + bank.branchName + ')' : ''}` : '',
+        bankAccountNo: bank?.bankAccountNo || '', bankAccountKey: String(bank?.key || ''),
+        paidAt, updatedAt: new Date().toLocaleString('zh-CN'),
+      } : r);
+      const uploadPromise = saveRechRecords(updated);
+      writeRechargeBookkeeping(payRecord, bank);
+      // 会计账薄：写入两条自动分录（借：销售费用，贷：银行存款），摘要=店铺名称+推广广告费
+      if (acctMode) {
+        writeAutoEntries(owner, {
+          sourceKey: `recharge-${payRecord.key}`,
+          debitSubject: rechDebit || '销售费用',
+          creditSubject: rechCredit || '银行存款',
+          amount: Math.abs(Number(payRecord.amount)) || 0,
+          summary: `${payRecord.shopName || ''}+推广广告费`,
+        });
+      }
+      setPayVisible(false); setPayRecord(null);
+      notification.destroy(`rech-notify-${payRecord.key}`);
+      const uploaded = await uploadPromise.catch(() => false);
+      if (!uploaded) {
+        message.warning('充值已支付，但支付状态尚未同步到服务器，申请人暂时收不到提醒，请检查网络后刷新重试');
+      } else {
+        // 支付状态上传成功后再提醒申请人；服务端按类型+记录+支付时间去重，只弹一次。
+        await sendRechargePaidNotification({
+          owner,
+          applicant: payRecord.applicant,
+          shopName: payRecord.shopName || '',
+          amount: payRecord.amount,
+          recordKey: payRecord.key,
+          paidAt,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        });
+      }
+      message.success(`已确认支付 ${fmt(payRecord.amount)}，银行支出明细已记录，日常记账已生成`);
+    } finally {
+      paySubmittingRef.current = false;
+      setPaySubmitting(false);
     }
-    message.success(`已确认支付 ${fmt(payRecord.amount)}，银行支出明细已记录，日常记账已生成`);
   };
 
   // 撤回充值
@@ -1059,12 +1276,7 @@ const WithdrawalRecordPage: React.FC = () => {
 
   // 编辑充值记录（复用申请弹窗，支持待审核和被驳回记录）
   const handleRechEdit = (rec: RechargeRecord) => {
-    setApplyEditKey(rec.key);
-    setApplyShop(rec.shopId);
-    setApplyAmount(rec.amount);
-    setApplyQrcode(rec.qrcode);
-    setApplyFinancePerson(rec.financePerson);
-    setApplyVisible(true);
+    openRechargeApply(rec);
   };
 
   const saveRechFieldConfig = (order: string[] = rechFieldOrder, vis: Record<string, boolean> = rechFieldVis) => {
@@ -1933,8 +2145,13 @@ const WithdrawalRecordPage: React.FC = () => {
               <Button type="primary" icon={<SearchOutlined />} onClick={handleRechSearchApply}>搜索</Button>
               <Button onClick={handleRechSearchReset}>重置</Button>
               <Button icon={<ReloadOutlined />} onClick={() => { void syncFromServer({ withTip: true }); }}>刷新</Button>
-              <Button type="primary" icon={<PlusOutlined />} onClick={() => { setApplyEditKey(null); setApplyShop(''); setApplyAmount(0); setApplyQrcode(''); setApplyFinancePerson(''); setApplyVisible(true); }}>申请充值</Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => openRechargeApply(null)}>申请充值</Button>
               <Button icon={<SettingOutlined />} onClick={() => setRechFieldConfigVisible(true)}>显示字段</Button>
+              <Tooltip title={rechargeFinanceManager
+                ? `当前财务负责人：${financeManagerOptions.find(o => o.value === rechargeFinanceManager)?.label || getDisplayName(rechargeFinanceManager)}`
+                : '尚未设置财务负责人'}>
+                <Button icon={<TeamOutlined />} onClick={openRechargeFinanceSettings}>财务负责人设置</Button>
+              </Tooltip>
             </Space>
           </Col>
         </Row>
@@ -1999,6 +2216,10 @@ const WithdrawalRecordPage: React.FC = () => {
                 }},
                 createdAt: { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 170, align: 'center' as const,
                   render: (_v: string, r: RechargeRecord) => <Text type="secondary" style={{ fontSize: 12 }}>{rechargeCreatedAtText(r)}</Text> },
+                payCountdown: {
+                  title: '支付倒计时', key: 'payCountdown', width: 120, align: 'center' as const,
+                  render: (_: unknown, r: RechargeRecord) => <RechargeCountdownCell record={r} />,
+                },
                 paidAt: { title: '充值日期', dataIndex: 'paidAt', key: 'paidAt', width: 140, align: 'center' as const, render: (v: string) => v ? <Text type="secondary" style={{ fontSize: 12 }}>{v}</Text> : '—' },
               };
               return map[k];
@@ -2034,7 +2255,8 @@ const WithdrawalRecordPage: React.FC = () => {
       {/* ============ 申请充值弹窗 ============ */}
       <Modal title={<span><WalletOutlined style={{ marginRight: 8, color: PRIMARY }} />{applyEditKey ? '编辑充值申请' : '申请充值'}</span>}
         open={applyVisible} onCancel={() => { setApplyVisible(false); setApplyEditKey(null); }} onOk={handleApplyRecharge}
-        okText={applyEditKey ? '重新申请' : '确认申请'} cancelText="取消" width={520}>
+        okText={applyEditKey ? '重新申请' : '确认申请'} cancelText="取消" width={520}
+        confirmLoading={applySubmitting}>
         <div style={{ padding: '8px 0' }}>
           <Row gutter={16}>
             <Col span={12}>
@@ -2081,11 +2303,52 @@ const WithdrawalRecordPage: React.FC = () => {
           </div>
           <div style={{ marginTop: 12 }}>
             <Text style={{ display: 'block', marginBottom: 4 }}><TeamOutlined style={{ marginRight: 4 }} />财务负责人 <Text type="danger">*</Text></Text>
-            <Select value={applyFinancePerson || undefined} onChange={v => setApplyFinancePerson(v)} style={{ width: '100%' }}
+            <Select value={applyFinancePerson || undefined} disabled style={{ width: '100%' }}
               showSearch optionFilterProp="label"
-              options={accounts.map((a: any) => ({ value: a.username, label: `${a.displayName || a.person || a.username}` }))}
-              placeholder="选择财务负责人" />
+              options={financeManagerOptions}
+              placeholder="请先在充值记录页设置财务负责人" />
+            <Text type="secondary" style={{ display: 'block', marginTop: 4, fontSize: 12 }}>
+              财务负责人由充值记录页面统一设置，申请时不能修改。
+            </Text>
           </div>
+        </div>
+      </Modal>
+
+      {/* ============ 设置财务负责人弹窗 ============ */}
+      <Modal
+        title={<span><TeamOutlined style={{ marginRight: 8, color: PRIMARY }} />设置财务负责人</span>}
+        open={rechargeFinanceModalVisible}
+        onCancel={() => setRechargeFinanceModalVisible(false)}
+        onOk={() => { void handleSaveRechargeFinanceManager(); }}
+        okText="保存"
+        cancelText="取消"
+        width={460}
+        confirmLoading={rechargeFinanceSaving}
+        destroyOnClose
+      >
+        <div style={{ padding: '6px 0' }}>
+          <Text type="secondary" style={{ display: 'block', marginBottom: 12 }}>
+            设置后，所有新提交的充值申请都会默认使用该财务负责人，申请人不能修改；充值申请提交后会立即通知该负责人。
+          </Text>
+          <Text style={{ display: 'block', marginBottom: 6 }}>财务负责人 <Text type="danger">*</Text></Text>
+          <Select
+            value={rechargeFinanceDraft || undefined}
+            onChange={setRechargeFinanceDraft}
+            style={{ width: '100%' }}
+            showSearch
+            allowClear
+            optionFilterProp="label"
+            options={financeManagerOptions}
+            placeholder="请选择财务负责人"
+          />
+          {!canManageRechargeFinance && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginTop: 12 }}
+              message="仅主账号可以修改财务负责人设置"
+            />
+          )}
         </div>
       </Modal>
 
@@ -2138,6 +2401,12 @@ const WithdrawalRecordPage: React.FC = () => {
               <Descriptions.Item label="申请人">{payRecord.applicant}</Descriptions.Item>
               <Descriptions.Item label="申请时间">{payRecord.createdAt}</Descriptions.Item>
             </Descriptions>
+            <div style={{ marginTop: 12 }}>
+              <RechargePaymentCountdownAlert
+                createdAtMs={rechargeCreatedAtMs(payRecord)}
+                platform={payRecord.platform}
+              />
+            </div>
             {payRecord.qrcode && (
               <div style={{ marginTop: 12, textAlign: 'center' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>充值二维码</Text>
@@ -2174,7 +2443,7 @@ const WithdrawalRecordPage: React.FC = () => {
             <Row justify="end" style={{ marginTop: 16 }}>
               <Space>
                 <Button onClick={() => setPayVisible(false)}>取消</Button>
-                <Button type="primary" onClick={handleConfirmPay}>已支付</Button>
+                <Button type="primary" loading={paySubmitting} onClick={() => { void handleConfirmPay(); }}>已支付</Button>
               </Space>
             </Row>
           </div>
