@@ -152,8 +152,11 @@ const EXTRA_TITLES: Record<string, string> = {
   // 店铺管理子路由直跳时的中文标题（否则回退取末段显示英文 check/withdrawal）
   'shop-management/check': '月末盘点',
   'shop-management/withdrawal': '提现/充值',
+  'shop-management/phone-list': '手机号列表',
   'ecommerce/shop-management/check': '月末盘点',
   'ecommerce/shop-management/withdrawal': '提现/充值',
+  'ecommerce/shop-management/phone-list': '手机号列表',
+  'finance/shop-management/phone-list': '手机号列表',
 };
 
 // 根据菜单 key 查找标题

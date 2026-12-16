@@ -137,7 +137,7 @@ const STRICT_PRIVATE_PREFIXES = [
   // 提现任务状态（键末段为主账号）：发起后需同步到同租户负责人电脑弹出提醒
   'withdrawal_task_status_',
   'recharge_finance_manager_',
-  'shop_info_', 'broadband_accounts_', 'shop_profit_', 'shopmgr_',
+  'shop_info_', 'shop_phone_list_', 'broadband_accounts_', 'shop_profit_', 'shopmgr_',
   'business_license_', 'accounting_companies_', 'sales_stats_', 'sales_task_status_',
   'platform_labor_pricing_',
   'inventory_check_', 'stock_change_log_', 'sales_outbound_',
@@ -779,7 +779,7 @@ const TENANT_OWNER_FAMILIES = [
   'newstyle_arrival_', 'newstyle_listing_', 'accounts_', 'account_groups_',
   // 店铺管理的数组型数据集：历史页面若在 owner 校正前挂载，会把子账号误当主账号写入。
   // 服务端启动迁移会把“子账号后缀桶”并回企业主账号桶，避免历史数据永久不可见。
-  'shop_info_', 'shop_profit_', 'business_license_', 'accounting_companies_',
+  'shop_info_', 'shop_phone_list_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_', 'recharge_finance_manager_',
   'basic_data_product_recycle_bin_',

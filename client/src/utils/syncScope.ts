@@ -196,6 +196,7 @@ const ECOMMERCE_PREFIXES = [
   'market_',
   'newstyle_',
   'shop_info_',
+  'shop_phone_list_',
   'broadband_accounts_',
   'shop_profit_',
   'shopmgr_',

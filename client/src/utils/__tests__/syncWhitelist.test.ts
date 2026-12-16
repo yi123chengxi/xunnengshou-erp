@@ -91,4 +91,11 @@ describe('财务域同步白名单', () => {
     ].forEach(key => expect(isNeverShrinkKey(key)).toBe(true));
     expect(isSyncKey('recharge_record_owner1')).toBe(true);
   });
+
+  it('手机号列表按 JSON 数据集跨端同步、实时通知且启用防缩水', () => {
+    const key = 'shop_phone_list_owner1';
+    expect(isSyncKey(key)).toBe(true);
+    expect(isTodoNotifyKey(key)).toBe(true);
+    expect(isNeverShrinkKey(key)).toBe(true);
+  });
 });

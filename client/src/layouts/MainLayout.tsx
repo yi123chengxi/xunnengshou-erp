@@ -1232,10 +1232,13 @@ const MainLayout: React.FC = () => {
     // 通知弹窗点击直跳的子路由（不在静态菜单里，需显式补中文标题，否则标签页显示英文路径）
     'shop-management/check': '月末盘点',
     'shop-management/withdrawal': '提现/充值',
+    'shop-management/phone-list': '手机号列表',
     'finance/shop-management/check': '月末盘点',
     'finance/shop-management/withdrawal': '提现/充值',
+    'finance/shop-management/phone-list': '手机号列表',
     'ecommerce/shop-management/check': '月末盘点',
     'ecommerce/shop-management/withdrawal': '提现/充值',
+    'ecommerce/shop-management/phone-list': '手机号列表',
   };
 
   const getMenuTitle = (key: string): string => {

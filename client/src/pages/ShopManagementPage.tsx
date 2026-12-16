@@ -2,13 +2,14 @@ import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import { Layout, Menu } from 'antd';
 import {
   ShopOutlined, CalculatorOutlined, DollarOutlined, FileTextOutlined, ProfileOutlined,
-  BarChartOutlined, TeamOutlined, TrophyOutlined, GiftOutlined, AuditOutlined, PictureOutlined,
+  BarChartOutlined, TeamOutlined, TrophyOutlined, GiftOutlined, AuditOutlined, PictureOutlined, MobileOutlined,
 } from '@ant-design/icons';
 import ShopListPage from './ShopListPage';
 import MonthEndCheckPage from './MonthEndCheckPage';
 import ShopProfitPage from './ShopProfitPage';
 import WithdrawalRecordPage from './WithdrawalRecordPage';
 import BusinessLicensePage from './BusinessLicensePage';
+import ShopPhoneListPage from './ShopPhoneListPage';
 import { DevStaffPaymentPage } from './dev/DevPaymentPages';
 import DevGroupStatsPage from './dev/DevGroupStatsPage';
 import DevActionPointsPage from './dev/DevActionPointsPage';
@@ -32,6 +33,7 @@ const shopPages: SubPageItem[] = [
   { key: 'profit', label: '月利润表', icon: <CalculatorOutlined />, component: ShopProfitPage },
   { key: 'withdrawal', label: '提现/充值', icon: <DollarOutlined />, component: WithdrawalRecordPage },
   { key: 'business-license', label: '营业执照列表', icon: <ProfileOutlined />, component: BusinessLicensePage },
+  { key: 'phone-list', label: '手机号列表', icon: <MobileOutlined />, component: ShopPhoneListPage },
 ];
 
 const ShopManagementPage: React.FC = () => {
@@ -100,6 +102,7 @@ const ShopManagementPage: React.FC = () => {
   }, [effectiveActiveKey, visibleAnalytics]);
   const fillContent = effectiveActiveKey === 'list'
     || effectiveActiveKey === 'business-license'
+    || effectiveActiveKey === 'phone-list'
     || effectiveActiveKey === 'withdrawal';
 
   // 构建菜单项（店铺管理 + 业绩分析分组；子页全被禁止时隐藏整个分组）

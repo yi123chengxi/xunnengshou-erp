@@ -6,7 +6,7 @@ import {
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ShopOutlined, ReloadOutlined,
   ImportOutlined, UploadOutlined, TeamOutlined, SearchOutlined, ClearOutlined,
-  PictureOutlined, CheckCircleOutlined, SnippetsOutlined,
+  PictureOutlined, CheckCircleOutlined, SnippetsOutlined, MobileOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { Dayjs } from 'dayjs';
@@ -39,6 +39,13 @@ import {
   canApplyDeStore, canCompleteDeStore, canDeleteShopAfterDeStore, isDeStoreApplying,
   deStoreRefundAccountSnapshotOf, ShopDeStoreState,
 } from '../utils/deStore';
+import {
+  normalizeShopPhone,
+  parseShopPhoneList,
+  readShopPhoneList,
+  shopPhoneListKey,
+  type ShopPhoneRecord,
+} from '../utils/shopPhoneList';
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
@@ -146,6 +153,7 @@ const ShopListPage: React.FC = () => {
   );
   const shopMenuKey = permScope === 'purchaser' ? PURCHASER_SHOP_MENU_KEY : SHOP_MENU_KEY;
   const storageKey = `shop_info_${owner}`;
+  const phoneListKey = shopPhoneListKey(owner);
   const licenseKey = `business_license_${owner}`;
   const broadbandStorageKey = `broadband_accounts_${owner}`;
   const platformKey = `custom_platforms_${owner}`;
@@ -154,13 +162,14 @@ const ShopListPage: React.FC = () => {
   const licenseReloadSeq = useRef(0);
   const refreshKeys = useMemo(() => [
     storageKey,
+    phoneListKey,
     licenseKey,
     broadbandStorageKey,
     platformKey,
     financeBankAccountKey,
     `brandauth_own_${owner}`,
     `brandauth_auth_brandledger_${owner}`,
-  ], [storageKey, licenseKey, broadbandStorageKey, platformKey, financeBankAccountKey, owner]);
+  ], [storageKey, phoneListKey, licenseKey, broadbandStorageKey, platformKey, financeBankAccountKey, owner]);
 
   const [shops, setShops] = useState<ShopInfo[]>([]);
   const [companyNames, setCompanyNames] = useState<string[]>([]);
@@ -423,6 +432,34 @@ const ShopListPage: React.FC = () => {
   const [personPickerVisible, setPersonPickerVisible] = useState(false);
   const [accounts, setAccounts] = useState<any[]>([]);
 
+  // 店铺手机号选择弹窗（数据来自 店铺管理 → 手机号列表）
+  const [phonePickerVisible, setPhonePickerVisible] = useState(false);
+  const [phonePickerSearch, setPhonePickerSearch] = useState('');
+  const [phoneList, setPhoneList] = useState<ShopPhoneRecord[]>(() => readShopPhoneList(owner));
+  const loadPhoneList = useCallback(() => {
+    setPhoneList(readShopPhoneList(owner));
+    void readFreshDataset(phoneListKey).then(raw => {
+      if (raw) setPhoneList(parseShopPhoneList(raw));
+    }).catch(() => { /* 保留本地缓存 */ });
+  }, [owner, phoneListKey]);
+  useEffect(() => { loadPhoneList(); }, [loadPhoneList]);
+
+  const filteredPhoneList = useMemo(() => {
+    const q = phonePickerSearch.trim().toLowerCase();
+    if (!q) return phoneList;
+    return phoneList.filter(item =>
+      [item.phone, item.user, item.remark, item.phoneOwner]
+        .join(' ')
+        .toLowerCase()
+        .includes(q));
+  }, [phoneList, phonePickerSearch]);
+
+  const currentPhoneShopCount = useMemo(() => {
+    const normalized = normalizeShopPhone(formPhone);
+    if (!normalized) return 0;
+    return shops.filter(shop => normalizeShopPhone(shop.shopPhone) === normalized).length;
+  }, [formPhone, shops]);
+
   // 加载账号列表
   const loadAccounts = useCallback(() => {
     try {
@@ -436,6 +473,7 @@ const ShopListPage: React.FC = () => {
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
     try { setShops(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setShops([]); }
+    setPhoneList(readShopPhoneList(owner));
     try {
       const list = JSON.parse(localStorage.getItem(broadbandStorageKey) || '[]');
       setBroadbandAccounts(Array.isArray(list) ? list.filter(item => item && item.account) : []);
@@ -453,6 +491,9 @@ const ShopListPage: React.FC = () => {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) setShops(parsed);
       } catch { /* 保留同步缓存显示 */ }
+    }).catch(() => { /* 保留同步缓存显示 */ });
+    void readFreshDataset(phoneListKey).then(raw => {
+      if (raw) setPhoneList(parseShopPhoneList(raw));
     }).catch(() => { /* 保留同步缓存显示 */ });
     void readFreshDataset(broadbandStorageKey).then(raw => {
       if (!raw) return;
@@ -482,7 +523,7 @@ const ShopListPage: React.FC = () => {
       }
       if (seq === licenseReloadSeq.current && names.length > 0) setCompanyNames(names);
     }).catch(() => { /* 保留当前公司列表 */ });
-  }, [storageKey, broadbandStorageKey, licenseKey]);
+  }, [storageKey, phoneListKey, broadbandStorageKey, licenseKey, owner]);
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => {
     const onSync = () => reload();
@@ -1111,7 +1152,20 @@ const ShopListPage: React.FC = () => {
       />
     )},
     { label: '店铺手机号', required: false, node: (
-      <Input value={formPhone} onChange={e => setFormPhone(e.target.value)} placeholder="请输入店铺手机号" />
+      <Input
+        value={formPhone}
+        readOnly
+        placeholder="点击选择店铺手机号"
+        onClick={() => {
+          loadPhoneList();
+          setPhonePickerSearch('');
+          setPhonePickerVisible(true);
+        }}
+        suffix={formPhone
+          ? <ClearOutlined onClick={e => { e.stopPropagation(); setFormPhone(''); }} style={{ color: '#999', cursor: 'pointer' }} />
+          : <MobileOutlined style={{ color: PRIMARY, cursor: 'pointer' }} />}
+        style={{ cursor: 'pointer' }}
+      />
     )},
     { label: '负责人', required: false, node: (
       <Input value={resolveShopPersonDisplayName(owner, formPerson)} readOnly placeholder="点击选择负责人" onClick={() => { loadAccounts(); setPersonPickerVisible(true); }}
@@ -1472,6 +1526,69 @@ const ShopListPage: React.FC = () => {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* 店铺手机号选择弹窗 */}
+      <Modal
+        title={<span><MobileOutlined style={{ marginRight: 8, color: PRIMARY }} />选择店铺手机号</span>}
+        open={phonePickerVisible}
+        onCancel={() => setPhonePickerVisible(false)}
+        footer={<Button onClick={() => setPhonePickerVisible(false)}>取消</Button>}
+        width={680}
+        destroyOnClose
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 12, flexWrap: 'wrap' }}>
+          <Input
+            value={phonePickerSearch}
+            onChange={e => setPhonePickerSearch(e.target.value)}
+            placeholder="搜索手机号码 / 使用人 / 备注"
+            allowClear
+            style={{ width: 300 }}
+          />
+          <Text type="secondary" style={{ fontSize: 12 }}>点击任意一行即可选择；如需维护号码，请到“店铺管理 → 手机号列表”。</Text>
+        </div>
+        <Table<ShopPhoneRecord>
+          bordered
+          size="small"
+          rowKey="key"
+          dataSource={filteredPhoneList}
+          pagination={{ pageSize: 8, hideOnSinglePage: true }}
+          scroll={{ x: 560, y: 360 }}
+          locale={{ emptyText: '暂无手机号，请先在“店铺管理 → 手机号列表”中添加' }}
+          columns={[
+            {
+              title: '手机号码', dataIndex: 'phone', key: 'phone', width: 160,
+              render: (value: string) => <Text strong>{value}</Text>,
+            },
+            {
+              title: '使用人', dataIndex: 'user', key: 'user', width: 130,
+              render: (value: string) => value || <Text type="secondary">—</Text>,
+            },
+            {
+              title: '备注', dataIndex: 'remark', key: 'remark',
+              ellipsis: true,
+              render: (value: string) => value || <Text type="secondary">—</Text>,
+            },
+          ]}
+          onRow={record => ({
+            onClick: () => {
+              setFormPhone(record.phone);
+              setPhonePickerVisible(false);
+              message.success(`已选择手机号：${record.phone}`);
+            },
+            style: { cursor: 'pointer' },
+          })}
+          rowClassName={record =>
+            normalizeShopPhone(record.phone) === normalizeShopPhone(formPhone) ? 'shop-phone-row-selected' : ''}
+        />
+        <style>{`.shop-phone-row-selected td { background: #e6f4ff !important; }`}</style>
+        {formPhone && (
+          <div style={{ marginTop: 10 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              当前已选：{formPhone}（店铺列表中已有 {currentPhoneShopCount} 家店铺使用该号码）
+            </Text>
           </div>
         )}
       </Modal>

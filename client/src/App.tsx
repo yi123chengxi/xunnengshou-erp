@@ -60,6 +60,7 @@ const loadDailyBookkeepingPage = () => import('./pages/DailyBookkeepingPage');
 const loadBookkeepingStatsPage = () => import('./pages/BookkeepingStatsPage');
 const loadShopManagementPage = () => import('./pages/ShopManagementPage');
 const loadBusinessLicensePage = () => import('./pages/BusinessLicensePage');
+const loadShopPhoneListPage = () => import('./pages/ShopPhoneListPage');
 const ShopProfitPage = lazyRouteWithRetry(loadShopProfitPage, '月利润表');
 const ShopListPage = lazyRouteWithRetry(loadShopListPage, '店铺列表');
 const MonthEndCheckPage = lazyRouteWithRetry(loadMonthEndCheckPage, '月末盘点');
@@ -68,6 +69,7 @@ const DailyBookkeepingPage = lazyRouteWithRetry(loadDailyBookkeepingPage, '日�
 const BookkeepingStatsPage = lazyRouteWithRetry(loadBookkeepingStatsPage, '记账统计');
 const ShopManagementPage = lazyRouteWithRetry(loadShopManagementPage, '店铺管理');
 const BusinessLicensePage = lazyRouteWithRetry(loadBusinessLicensePage, '营业执照');
+const ShopPhoneListPage = lazyRouteWithRetry(loadShopPhoneListPage, '手机号列表');
 const NotificationSettingsPage = React.lazy(() => import('./pages/NotificationSettings'));
 const ContractFactoryPage = React.lazy(() => import('./pages/ContractFactoryPage'));
 const loadReimbursementPage = () => import('./pages/ReimbursementPage');
@@ -141,6 +143,7 @@ function preloadCurrentRoute(): void {
   if (path.includes('/finance/daily-bookkeeping')) return run(loadDailyBookkeepingPage);
   if (path.includes('/finance/boss-dashboard')) return run(loadBossDashboard);
   if (path.includes('shop-management/business-license')) return run(loadBusinessLicensePage);
+  if (path.includes('shop-management/phone-list')) return run(loadShopPhoneListPage);
   if (path.includes('shop-management/withdrawal')) return run(loadWithdrawalRecordPage);
   if (path.includes('shop-management/check')) return run(loadMonthEndCheckPage);
   if (path.includes('shop-management/profit')) return run(loadShopProfitPage);
@@ -361,6 +364,7 @@ function App() {
           <Route path="finance/shop-management/check" element={<MonthEndCheckPage />} />
           <Route path="finance/shop-management/withdrawal" element={<WithdrawalRecordPage />} />
           <Route path="finance/shop-management/business-license" element={<BusinessLicensePage />} />
+          <Route path="finance/shop-management/phone-list" element={<ShopPhoneListPage />} />
           {/* 合作管理 - 合作申请 */}
           <Route path="customer/cooperation-manage" element={<CooperationManage />} />
           {/* 客户信息 - 专用页面，显示直接客户和已合作的采购商 */}
@@ -395,6 +399,7 @@ function App() {
           <Route path="ecommerce/shop-management/check" element={<MonthEndCheckPage />} />
           <Route path="ecommerce/shop-management/withdrawal" element={<WithdrawalRecordPage />} />
           <Route path="ecommerce/shop-management/business-license" element={<BusinessLicensePage />} />
+          <Route path="ecommerce/shop-management/phone-list" element={<ShopPhoneListPage />} />
           <Route path="ecommerce/opportunity" element={<MarketPage />} />
           <Route path="ecommerce/manage" element={<BrandManagePage />} />
           {/* 订单毛利率 */}
@@ -460,6 +465,7 @@ function App() {
           <Route path="ecommerce/shop-management/check" element={<MonthEndCheckPage />} />
           <Route path="ecommerce/shop-management/withdrawal" element={<WithdrawalRecordPage />} />
           <Route path="ecommerce/shop-management/business-license" element={<BusinessLicensePage />} />
+          <Route path="ecommerce/shop-management/phone-list" element={<ShopPhoneListPage />} />
           <Route path="suppliers/factory-list" element={<ContractFactoryPage title="加工厂列表" />} />
           <Route path="suppliers/bill" element={<PurchaserBillPage />} />
           <Route path="suppliers/cooperation" element={<PurchaserCooperationManage />} />
@@ -492,6 +498,7 @@ function App() {
           <Route path="finance/shop-management/check" element={<MonthEndCheckPage />} />
           <Route path="finance/shop-management/withdrawal" element={<WithdrawalRecordPage />} />
           <Route path="finance/shop-management/business-license" element={<BusinessLicensePage />} />
+          <Route path="finance/shop-management/phone-list" element={<ShopPhoneListPage />} />
           {/* 空间订购 */}
           <Route path="storage-pricing" element={<StoragePricing />} />
         </Route>
