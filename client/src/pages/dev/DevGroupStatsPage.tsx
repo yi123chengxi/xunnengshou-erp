@@ -9,8 +9,16 @@ import {
 import type { DevChampionTitle, AnalyticsPlatform } from '../../utils/devStore';
 import { loadNonExclusiveBrands, calcListingStats } from '../../utils/listingStats';
 import { fetchAnalyticsSummary } from '../../utils/analyticsApi';
+import { createPersonNameResolver } from '../../utils/tenantUsers';
 
 const fmtMoney = (v: number) => `¥${(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** 组长/组员下拉的搜索匹配：姓名与原始标识（账号名）都能命中 */
+const matchPersonOption = (input: string, option: any): boolean => {
+  const kw = (input || '').trim().toLowerCase();
+  if (!kw) return true;
+  return String(option?.label ?? '').toLowerCase().includes(kw) || String(option?.value ?? '').toLowerCase().includes(kw);
+};
 
 const getDataOwner = (): string => {
   const username = localStorage.getItem('username') || '';
@@ -142,6 +150,18 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
     return Array.from(set);
   }, [opsShops]);
 
+  // 人员标识统一解析为账号管理「姓名」：只改展示，value 与落库仍用原值，保住与店铺 person 的统计关联
+  const toPersonName = useMemo(() => createPersonNameResolver(), []);
+  // 同一姓名对应多个标识（历史数据账号名与姓名混存）时补注原值，避免下拉出现两条无法区分的同名项
+  const personOptions = useMemo(() => {
+    const byName = new Map<string, string[]>();
+    personList.forEach((p) => { const n = toPersonName(p); byName.set(n, [...(byName.get(n) || []), p]); });
+    return personList.map((p) => {
+      const n = toPersonName(p);
+      return { value: p, label: (byName.get(n) || []).length > 1 ? `${n}（${p}）` : n };
+    });
+  }, [personList, toPersonName]);
+
   // 计算单个运营人员的运营统计数据
   const calcOpsStats = useCallback((personName: string) => {
     const personShops = opsShops.filter((s: any) => s.person === personName);
@@ -264,13 +284,13 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
     if (!sortKey) return groups;
     return [...groups].sort((a, b) => {
       if (sortKey === 'leaderName') {
-        const cmp = a.leaderName.localeCompare(b.leaderName, 'zh-CN');
+        const cmp = toPersonName(a.leaderName).localeCompare(toPersonName(b.leaderName), 'zh-CN');
         return sortDir === 'asc' ? cmp : -cmp;
       }
       const va = getSortValue(a, sortKey); const vb = getSortValue(b, sortKey);
       return sortDir === 'asc' ? va - vb : vb - va;
     });
-  }, [groups, sortKey, sortDir]);
+  }, [groups, sortKey, sortDir, toPersonName]);
 
   const handleSort = (key: string) => {
     if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
@@ -385,7 +405,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
                     <tr style={{ background: '#f0f5ff', borderTop: '1px solid #f0f0f0', cursor: 'pointer' }} onClick={() => setExpanded(prev => { const n = new Set(prev); if (n.has(g.leaderId)) n.delete(g.leaderId); else n.add(g.leaderId); return n; })}>
                       <td style={{ padding: '10px 12px' }}>
                         <span style={{ color: '#bbb', fontSize: 11, marginRight: 6 }}>{expanded.has(g.leaderId) ? '▼' : '▶'}</span>
-                        <span style={{ fontWeight: 700 }}>{g.leaderName}</span>
+                        <span style={{ fontWeight: 700 }}>{toPersonName(g.leaderName)}</span>
                         {g.roleName && <Tag color="blue" style={{ marginLeft: 6 }}>{g.roleName}</Tag>}
                       </td>
                       <td style={{ padding: '10px 8px', textAlign: 'center' }}>{g.memberCount}</td>
@@ -396,7 +416,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
                     {expanded.has(g.leaderId) && g.members.map((mem: MemberStat) => (
                       <tr key={`${g.leaderId}-${mem.staffName}`} style={{ borderTop: '1px solid #f5f5f5' }}>
                         <td style={{ padding: '8px 12px 8px 36px', color: '#666' }}>
-                          {mem.staffName}{mem.isLeader && <span style={{ fontSize: 10, color: '#1677ff', marginLeft: 4 }}>(组长)</span>}
+                          {toPersonName(mem.staffName)}{mem.isLeader && <span style={{ fontSize: 10, color: '#1677ff', marginLeft: 4 }}>(组长)</span>}
                         </td>
                         <td style={{ padding: '8px', textAlign: 'center', color: '#ccc', fontSize: 11 }}>-</td>
                         {OPS_METRICS.map(m => (
@@ -426,7 +446,7 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <div>
                       <div style={{ fontSize: 22 }}>{c.title.icon || '🏆'}</div>
-                      <div style={{ fontWeight: 700 }}>{(c.winner as unknown as MemberStat).staffName}</div>
+                      <div style={{ fontWeight: 700 }}>{toPersonName((c.winner as unknown as MemberStat).staffName)}</div>
                       <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>
                         {(c.winner as unknown as MemberStat).groupName} · {
                           (() => {
@@ -464,8 +484,8 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
           <div key={grp.id} style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: '12px 16px', marginBottom: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div>
               <span style={{ fontWeight: 700, fontSize: 14 }}>{grp.name}</span>
-              <span style={{ color: '#999', fontSize: 12, marginLeft: 12 }}>组长：{grp.leader}</span>
-              <span style={{ color: '#999', fontSize: 12, marginLeft: 12 }}>组员：{grp.members.length > 0 ? grp.members.join('、') : '无'}</span>
+              <span style={{ color: '#999', fontSize: 12, marginLeft: 12 }}>组长：{toPersonName(grp.leader)}</span>
+              <span style={{ color: '#999', fontSize: 12, marginLeft: 12 }}>组员：{grp.members.length > 0 ? grp.members.map(toPersonName).join('、') : '无'}</span>
             </div>
             <Space>
               <Button size="small" icon={<EditOutlined />} onClick={() => setEditingGroup({ id: grp.id, name: grp.name, leader: grp.leader, members: [...grp.members] })}>编辑</Button>
@@ -503,9 +523,9 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
                 onChange={v => setEditingGroup({ ...editingGroup, leader: v })}
                 placeholder="选择组长（运营人员）"
                 style={{ width: '100%' }}
-                options={personList.map(p => ({ value: p, label: p }))}
+                options={personOptions}
                 showSearch
-                filterOption={(input, option) => (option?.label as string || '').includes(input)}
+                filterOption={matchPersonOption}
               />
             </div>
             <div>
@@ -516,9 +536,9 @@ const DevGroupStatsPage: React.FC<{ platform?: AnalyticsPlatform }> = ({ platfor
                 onChange={v => setEditingGroup({ ...editingGroup, members: v })}
                 placeholder="选择组员（运营人员，可多选）"
                 style={{ width: '100%' }}
-                options={personList.filter(p => p !== editingGroup.leader).map(p => ({ value: p, label: p }))}
+                options={personOptions.filter(o => o.value !== editingGroup.leader)}
                 showSearch
-                filterOption={(input, option) => (option?.label as string || '').includes(input)}
+                filterOption={matchPersonOption}
               />
             </div>
           </div>
