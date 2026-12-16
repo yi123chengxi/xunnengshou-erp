@@ -330,6 +330,35 @@ function protectStaleStatus(existing: any, incoming: any): any {
   return out;
 }
 
+// 账号列表键（accounts_<主账号>）的分组字段陈旧保护。
+// 【为什么会回滚】group 是「账号管理-编辑账号」写入的权限载体（resolvePerm 的分组三态层直接读
+// accounts_ 行的 group），但同一个键还会被多条通道整键上传：登录时更新 lastLogin（Auth.tsx）、
+// 账号页挂载时的分组权限自愈重算（AccountManage.tsx）。刚登录的那台设备此刻还没做过本轮拉取，
+// 手里是一份陈旧快照；而 accounts_ 属永不缩水键，服务端走「行级并集 + incoming 整行覆盖」
+// （它不在 VERSIONED_ROW_PREFIXES 里，没有行版本守卫），于是别人刚改好的分组被陈旧行原样盖回，
+// 表现为「上午改到人事组，过一会又回到运营组」，且该账号实际生效的分组权限层一起回滚。
+// 【保护口径】客户端在分组真正发生变化时给该行打 _groupTs，服务端据此只回保分组三字段，
+// 其余字段（姓名/手机号/备注/最近登录等）仍以 incoming 为准，不影响正常多端维护。
+// 与 protectStaleStatus 有意不同：incoming 缺戳按「陈旧」处理——分组只有账号管理一个写入口，
+// 升级后的客户端必然打戳，缺戳只可能来自升级前的旧构建或从未同步的浏览器，正是本函数要挡的对象；
+// 而存量行自己从未打过戳时不改写原语义，避免把历史合法编辑永久卡死。
+const ACCOUNT_LIST_PREFIX = 'accounts_';
+const isAccountListKey = (key: string): boolean => key.startsWith(ACCOUNT_LIST_PREFIX);
+const GROUP_EVENT_FIELDS = ['group', 'groupPermissions', '_groupTs'];
+const explicitGroupTs = (r: any): number => (r && typeof r === 'object' && Number(r._groupTs) > 0) ? Number(r._groupTs) : 0;
+function protectStaleGroup(existing: any, incoming: any): any {
+  const et = explicitGroupTs(existing);
+  if (!et) return incoming;
+  const it = explicitGroupTs(incoming);
+  if (it >= et) return incoming;
+  const out: any = { ...incoming };
+  GROUP_EVENT_FIELDS.forEach((f) => {
+    if (existing[f] !== undefined) out[f] = existing[f];
+    else delete out[f];
+  });
+  return out;
+}
+
 // ============ 收/付申请待处理推送（系统级 Web Push，浏览器关闭仍可提醒） ============
 const payReqPushThrottle = new Map<string, number>();
 
@@ -722,8 +751,8 @@ router.put('/dataset', async (req: Request, res: Response) => {
       // （行缺 key/id 无法安合并时，退而记录级并集，仍比整键替换安全）
       if (isNeverShrinkKey(key)) {
         const coop = isCooperationMirrorKey(key);
-        const guarded = mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key))
-          || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key));
+        const guarded = mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key), isAccountListKey(key))
+          || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key), isAccountListKey(key));
         if (guarded) {
           const guardedFinal = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, guarded);
           const gTs = Math.max(ts, row.updated_at);
@@ -763,8 +792,8 @@ router.put('/dataset', async (req: Request, res: Response) => {
     // 客户端已过期 → 并集合并，防止旧数据删除新增记录
     const coop = isCooperationMirrorKey(key);
     const merged = isNeverShrinkKey(key)
-      ? (mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key))
-        || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key)))
+      ? (mergeWithExplicitRemovals(row.dataset_json, json, req.body.removedIds, coop, isVersionedRowKey(key), isAccountListKey(key))
+        || mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key), isAccountListKey(key)))
       : mergeArrayDatasets(row.dataset_json, json, isMergeAlwaysKey(key), coop, isStickyHandledKey(key), isVersionedRowKey(key));
     const finalJson = await applyNeverShrinkLedgerToSaved(key, row.dataset_json, merged || json);
     const finalTs = Math.max(ts, row.updated_at);
@@ -808,6 +837,7 @@ function mergeArrayDatasets(
   coopGuard = false,
   stickyHandled = false,
   rowVersionGuard = false,
+  groupGuard = false,
 ): string | null {
   try {
     const a = JSON.parse(existingJson);
@@ -828,7 +858,9 @@ function mergeArrayDatasets(
         ? { ...av, ...r }
         : (coopGuard
           ? protectStaleStatus(av, r)
-          : (rowVersionGuard && rowTimestampOf(av) > rowTimestampOf(r) ? av : r));
+          : (rowVersionGuard && rowTimestampOf(av) > rowTimestampOf(r)
+            ? av
+            : (groupGuard ? protectStaleGroup(av, r) : r)));
       if (av.delisted === true && base.delisted !== true) return { ...base, delisted: true, delistedAt: av.delistedAt };
       // 已处理墓碑粘滞（待登记收件箱）：服务端已 handled 的行不被对方的陈旧 handled=false 快照复活
       if (stickyHandled && av.handled === true && base.handled !== true) {
@@ -853,6 +885,7 @@ function mergeWithExplicitRemovals(
   removedIds: any,
   coopGuard = false,
   rowVersionGuard = false,
+  groupGuard = false,
 ): string | null {
   try {
     const a = JSON.parse(existingJson);
@@ -887,6 +920,13 @@ function mergeWithExplicitRemovals(
         const id = idOf(r);
         const av = id ? aById.get(id) : null;
         return av ? protectStaleStatus(av, r) : r;
+      });
+    }
+    if (groupGuard) {
+      rows = rows.map((r: any) => {
+        const id = idOf(r);
+        const av = id ? aById.get(id) : null;
+        return av ? protectStaleGroup(av, r) : r;
       });
     }
     return JSON.stringify([...rows, ...keepFromExisting]);

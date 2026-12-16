@@ -10,6 +10,7 @@ import { validateTenantUsername } from '../utils/tenantUsername';
 import { saveDataset } from '../utils/dataStore';
 import { API_BASE } from '../utils/apiBase';
 import { declareShrink } from '../utils/shrinkRegistry';
+import { stampGroupChange } from '../utils/accountGroupStamp';
 import { applyIfChanged } from '../utils/useDatasetSyncReload';
 import {
   PlusOutlined,
@@ -118,6 +119,7 @@ interface AccountRecord {
   notificationBlocked?: boolean; // 屏蔽弹窗通知
   group?: string; // 所属部门（原“分组”）
   groupPermissions?: string[]; // 最近一次从所属分组继承的完整权限快照
+  _groupTs?: number; // 分组变更版本戳（服务端据此拦住陈旧副本回滚分组，见 utils/accountGroupStamp）
   phone?: string; // 手机号码（可用于登录；同号多账号时禁用手机号登录）
 }
 
@@ -429,13 +431,17 @@ const AccountManage: React.FC = () => {
   const dataSourceRef = useRef<AccountRecord[]>(dataSource);
   useEffect(() => { dataSourceRef.current = dataSource; }, [dataSource]);
   const commitRows = useCallback((rows: AccountRecord[]): boolean => {
-    const json = JSON.stringify(rows);
+    // 分组真正变化的行在此统一打 _groupTs（本页是 accounts_ 的唯一写入口）：
+    // 陈旧浏览器整表上传时，服务端 protectStaleGroup 靠这个戳认出「你这份分组比我旧」，
+    // 只回保分组字段，避免登录/自愈等无关写入把刚改好的分组盖回去
+    const next = stampGroupChange(dataSourceRef.current, rows);
+    const json = JSON.stringify(next);
     try { localStorage.setItem(getAccountsStorageKey(), json); } catch { /* 配额满/隐私模式：下面回读校验会给出明确报错 */ }
     let stored: string | null = null;
     try { stored = localStorage.getItem(getAccountsStorageKey()); } catch { stored = null; }
     if (stored !== json) return false;
-    dataSourceRef.current = rows;
-    setDataSource(rows);
+    dataSourceRef.current = next;
+    setDataSource(next);
     return true;
   }, []);
 
@@ -758,6 +764,7 @@ const AccountManage: React.FC = () => {
       const nextRoles: string[] = values.roles || [];
       const nextPerms: string[] = editPermsRef.current;
       const nextGroupPerms: string[] = permissionsOfGroup(values.group || '');
+      const groupChanged = (selectedRecord.group || '') !== (values.group || '');
       const nextRows = dataSourceRef.current.map(item =>
         item.key === selectedRecord.key
           ? {
@@ -787,6 +794,10 @@ const AccountManage: React.FC = () => {
           regUsers[idx].roles = nextRoles;
           regUsers[idx].customPermissions = nextPerms;
           regUsers[idx].groupPermissions = nextGroupPerms;
+          // 分组同步进注册表：此前只同步角色/独立权限，注册表行的 group 永远停在导入值，
+          // 与服务端按 _permTs 做权限字段保护（syncGuard REGISTERED_USER_PERM_FIELDS 含 group）
+          // 的口径对不上。仅在分组真变化时写，避免用一份可能陈旧的列表行去覆盖注册表
+          if (groupChanged) regUsers[idx].group = values.group || '';
           regUsers[idx].phone = inputPhone;
           // 权限编辑版本戳：子账号设备合并层按 _permTs 采纳服务端新版权限（防停留在新增时快照）
           regUsers[idx]._permTs = Date.now();

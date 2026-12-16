@@ -997,6 +997,58 @@ test('8c. 店铺列表旧快照不能覆盖新版本，显式删除仍会生效'
   assert.ok(!kept.some((row: any) => row.key === 'shop-2'));
 });
 
+// 子账号「所属分组」回滚回归护栏：accounts_<主账号> 是永不缩水键且不在行版本守卫名单里，
+// 服务端原本对同 key 行一律「incoming 整行覆盖」。而登录写 lastLogin、账号页挂载自愈
+// 等多条通道都会整键上传本端快照，刚登录（本轮拉取还没发生）的子账号设备手里的陈旧分组
+// 于是把主账号刚改好的分组盖回去，表现为「改到人事组，过段时间又回到运营组」。
+test('8c2. 陈旧账号列表快照不能回滚刚改好的所属分组', async () => {
+  const key = `accounts_${A}`;
+  const T = 1700000000000;
+  const edited = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([
+      { key: 'acc-main', username: A, accountType: '主账号', group: '' },
+      { key: 'acc-sub', username: A_SUB, accountType: '子账号', group: '人事部', groupPermissions: ['factory/dashboard'], _groupTs: T },
+    ]),
+    updatedAt: Date.now(),
+  }, tokA);
+  assert.equal(edited.status, 200, `保存账号列表应成功：${JSON.stringify(edited.json)}`);
+
+  // 另一台浏览器刚登录，只更新了最近登录时间，却把整份陈旧名单推上来
+  const stale = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([
+      { key: 'acc-main', username: A, accountType: '主账号', group: '' },
+      { key: 'acc-sub', username: A_SUB, accountType: '子账号', group: '运营', groupPermissions: [], lastLogin: '2026-12-16' },
+    ]),
+    updatedAt: Date.now() + 1,
+    baseTs: edited.json?.newTs,
+  }, tokA);
+  assert.equal(stale.status, 200);
+
+  const afterStale = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  const rows = JSON.parse(afterStale.json?.json || '[]');
+  const subRow = rows.find((row: any) => row.key === 'acc-sub');
+  assert.equal(subRow?.group, '人事部', '陈旧副本不能把刚改好的分组盖回旧组');
+  assert.deepEqual(subRow?.groupPermissions, ['factory/dashboard'], '分组权限快照一并回保');
+  assert.equal(subRow?._groupTs, T, '版本戳保留服务端较新的一份');
+  assert.equal(subRow?.lastLogin, '2026-12-16', '非分组字段仍以 incoming 为准，最近登录照常跨端同步');
+
+  // 带更新戳的合法再次编辑必须生效，保护不能把分组永久锁死
+  const reedit = await PUT('/api/sync/dataset', {
+    key,
+    json: JSON.stringify([
+      { key: 'acc-main', username: A, accountType: '主账号', group: '' },
+      { key: 'acc-sub', username: A_SUB, accountType: '子账号', group: '运营', groupPermissions: [], _groupTs: T + 600000 },
+    ]),
+    updatedAt: Date.now() + 2,
+    baseTs: stale.json?.newTs,
+  }, tokA);
+  assert.equal(reedit.status, 200);
+  const finalRows = JSON.parse((await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA)).json?.json || '[]');
+  assert.equal(finalRows.find((row: any) => row.key === 'acc-sub')?.group, '运营', '带更新版本戳的合法编辑不得被拦住');
+});
+
 test('8d. 月末盘点旧快照不能覆盖新增，显式删除不会复活', async () => {
   const key = `month_end_check_${A}`;
   const first = await PUT('/api/sync/dataset', {

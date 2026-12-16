@@ -341,13 +341,17 @@ export function sanitizeRegisteredUsersJson(json: string): string {
  * 1) incoming 新增的行（服务端无同 username）一律采纳 —— 子账号在自己会话里建的子账号
  *    必须能落到服务端，否则新账号在其它浏览器登录时报「用户名或密码错误」。
  * 2) 同 username 按 _permTs 判定权限字段：incoming 不更新时沿用服务端的角色/独立权限/
- *    个人覆写/状态，其余字段（手机号、备注、企业信息、lastLogin 等）仍以 incoming 为准。
+ *    个人覆写/状态/所属分组，其余字段（手机号、备注、企业信息、lastLogin 等）仍以 incoming 为准。
  * 3) 密码凭据以服务端存量为准（读取下发已脱敏，客户端不带 passwordHash）；
  *    incoming 显式携带新明文密码时才丢掉继承的旧哈希，交给哈希阶段重算。
  * 4) 缩水保护：incoming 缺失的行默认保留，只有随 body 显式申报 removedIds 的 username
  *    才真正删除（且仅认可存量中确实存在的账号、限量），防陈旧副本整表擦除他人账号。
  */
-const REGISTERED_USER_PERM_FIELDS = ['roles', 'customPermissions', 'permOverrides', 'displayName', 'status', 'accountStatus', '_permTs'] as const;
+// group/groupPermissions 一并纳入版本保护：账号管理编辑分组时会同步刷新注册表行的分组并推进
+// _permTs，未推进版本的陈旧副本（长期没拉到最新数据的子账号端尤其常见）不得把分组镜像盖回旧值。
+// 注：分组权限的展示与解析权威源仍是 accounts_<主账号> 行（见 client/utils/perm.ts readAccountGroup），
+// 注册表这一份是跨端传播的镜像，两边同向只会减少漂移，不会改变生效口径。
+const REGISTERED_USER_PERM_FIELDS = ['roles', 'customPermissions', 'permOverrides', 'displayName', 'status', 'accountStatus', 'group', 'groupPermissions', '_permTs'] as const;
 const MAX_REGISTERED_USER_REMOVALS = 200;
 
 export function mergeRegisteredUsersJson(existingJson: string, incomingJson: string, removedNames?: any): string {

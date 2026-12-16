@@ -1012,12 +1012,12 @@ function mergeRegisteredUsers(serverJson: string): any[] | null {
       const sp = String(su.phone || '').trim();
       const lp = String(lu.phone || '').trim();
       if (sp && sp !== lp) { lu.phone = sp; changed = true; }
-      // 管理端权威字段传播：主账号编辑的角色/独立权限/个人三态覆写/姓名/状态须同步到子账号设备，
+      // 管理端权威字段传播：主账号编辑的角色/独立权限/个人三态覆写/姓名/状态/所属分组须同步到子账号设备，
       // 否则子账号本地副本停留在「新增账号时」的权限快照，刷新/重登都不更新；
       // _permTs 版本守卫：仅服务端编辑版本更新才采纳，防主账号未上传的本地新编辑被服务端旧值回滚
       // （子账号会话不上传 registeredUsers，主账号为唯一编辑方）
       if ((Number(su._permTs) || 0) > (Number(lu._permTs) || 0)) {
-        (['roles', 'customPermissions', 'permOverrides', 'displayName', 'status', 'accountStatus', '_permTs'] as const).forEach(f => {
+        (['roles', 'customPermissions', 'permOverrides', 'displayName', 'status', 'accountStatus', 'group', 'groupPermissions', '_permTs'] as const).forEach(f => {
           if ((su as any)[f] !== undefined) { (lu as any)[f] = (su as any)[f]; changed = true; permsChanged = true; }
         });
       }
