@@ -167,9 +167,10 @@ import {
   resolveBillAmountFields, deriveReconState, isOrderDerived,
 } from '../utils/reconState';
 import {
-  isAccountingMode, pushBankTransaction, voidBankTransactions,
+  isAccountingMode, pushBankTransaction, voidBankTransactions, correctBankBalance, buildBalanceCorrectionTxn, auditBankBalances,
   writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption,
 } from '../utils/accountingBridge';
+import type { BankBalanceAuditRow } from '../utils/accountingBridge';
 import { isInstallmentOrder, depositAmountOf, sumPayRecords, mergePayRecords, payProgressText, postInstallmentEffects, postShipRevenueEntry, installmentStatusOf } from '../utils/receiptWrite';
 import type { PayRecord } from '../utils/receiptWrite';
 import { compressImageFile, recompressDataUrl, OVERSIZE_DATAURL_CHARS } from '../utils/imageCompress';
@@ -1041,6 +1042,8 @@ const ModuleChildPage: React.FC = () => {
   const { wrapColumns: wrapBankDetailCols } = useResizableColumns<any>('colWidths_bankDetail');
   // 银行流水表格：列宽拖拽自由调整（持久化）
   const { wrapColumns: wrapBankFlowCols } = useResizableColumns<any>('colWidths_bankFlow');
+  // 余额体检表格：单独一份持久化键，不与流水表共用列宽
+  const { wrapColumns: wrapBankAuditCols } = useResizableColumns<any>('colWidths_bankAudit');
   // 打单拣货表格：列宽拖拽自由调整（持久化）+ 居中对齐
   const { colWidths: pickColWidths, wrapColumns: wrapPickCols } = useResizableColumns<any>('colWidths_picking');
   const params = useParams<{ moduleKey: string; childKey: string }>();
@@ -2102,6 +2105,13 @@ const ModuleChildPage: React.FC = () => {
   const [bankLogVisible, setBankLogVisible] = useState(false);
   const [bankLogTitle, setBankLogTitle] = useState('');
   const [bankLogData, setBankLogData] = useState<any[]>([]);
+  // 银行账户余额体检（比对账面余额与按明细重算的余额）弹窗
+  const [bankAuditVisible, setBankAuditVisible] = useState(false);
+  const [bankAuditRows, setBankAuditRows] = useState<BankBalanceAuditRow[]>([]);
+  // 默认只看有差异的账户（体检的意义就在差异上，全部列出来反而看不清）
+  const [bankAuditOnlyDiff, setBankAuditOnlyDiff] = useState(true);
+  // 正在纠正的账户 key；批量纠正时为 '__all__'
+  const [bankAuditFixing, setBankAuditFixing] = useState('');
 
   // 银行账号遮罩：保留前4后4，中间以 **** 代替
   const maskBankAcct = (v: any): string => {
@@ -8452,6 +8462,128 @@ const ModuleChildPage: React.FC = () => {
     message.success(`${reconcileTarget.name} ${monthStr} 对账完成：共 ${txnCount} 笔交易，收入 ¥${totalIn.toFixed(2)}，支出 ¥${totalOut.toFixed(2)}`);
   }, [reconcileTarget, reconcileMonth, reconcileResults, reconcileKey, normalizeBankTxns]);
 
+  // ============ 银行账户余额体检（按明细重算余额，差异一键纠正） ============
+  // 余额是账户上的存储字段（各写入点同步加减，不由明细求和派生），历史上手改余额只动字段
+  // 不落明细，日积月累就出现「明细正常、金额又不对」。体检把两个口径摆在一起，纠正一律走
+  // correctBankBalance：改余额的同时补一笔「纠正余额」明细，账面与明细重新对齐且留下痕迹。
+  // 体检数据源单独存一份 ref：批量纠正要按写入结果逐户递推重算，不能依赖 setState 的提交时机
+  const bankAuditSourceRef = useRef<any[]>([]);
+
+  const patchBankAccount = useCallback((accountKey: string, patch: Record<string, any>) => {
+    setDataSource(prev => prev.map(item => (
+      String(item.key || item.id || '') === accountKey ? { ...item, ...patch } : item
+    )));
+  }, []);
+
+  const runBankBalanceAudit = useCallback(async () => {
+    // 先回源再体检：内存副本可能落后于其他端刚写入的明细，拿着旧副本比对没有意义
+    let rows: any[] = dataSource || [];
+    try {
+      const stored = await readFreshDataset(sharedDataKey);
+      const parsed = stored ? JSON.parse(stored) : null;
+      if (Array.isArray(parsed)) {
+        rows = parsed;
+        setDataSource(parsed);
+      }
+    } catch { /* 回源失败就体检内存副本，结果弹窗里不谎报来源 */ }
+    bankAuditSourceRef.current = rows;
+    setBankAuditRows(auditBankBalances(rows));
+    setBankAuditOnlyDiff(true);
+    setBankAuditVisible(true);
+  }, [dataSource, sharedDataKey]);
+
+  /** 把纠正结果写回体检快照并重算差异（纠正成功后该账户必然转为“一致”） */
+  const refreshAuditAfterFix = useCallback((accountKey: string, nextAccount: Record<string, any>) => {
+    bankAuditSourceRef.current = bankAuditSourceRef.current.map((item: any) => (
+      String(item.key || item.id || '') === accountKey ? nextAccount : item
+    ));
+    setBankAuditRows(auditBankBalances(bankAuditSourceRef.current));
+  }, []);
+
+  const fixBankBalanceFromDetail = useCallback(async (
+    target: BankBalanceAuditRow, options: { silent?: boolean } = {},
+  ): Promise<boolean> => {
+    if (target.expected === null) {
+      message.info('该账户明细不足以重算余额，请先核对明细后再手工调整');
+      return false;
+    }
+    // silent=批量纠正：进度与结果由调用方统一提示，并避开逐户抢占忙标记
+    const manageBusy = !options.silent;
+    if (manageBusy) setBankAuditFixing(target.accountKey);
+    const baseAccount: any = bankAuditSourceRef.current.find((item: any) =>
+      String(item.key || item.id || '') === target.accountKey
+    ) || { key: target.accountKey, name: target.accountName, bankName: target.bankName };
+    // sourceKey 带时间戳：同一次纠正的 409 重放靠它幂等，而“漂移又复发”是另一次事件，
+    // 不能因为目标值相同就被当成重复提交而不记明细
+    const sourceKey = `balance-audit:${target.accountKey}:${target.expected}:${Date.now()}`;
+    try {
+      const res = await correctBankBalance(getDataOwner(), target.accountKey, target.expected, {
+        accountName: target.accountName,
+        person: getCurrentUserDisplayName(),
+        remark: '纠正余额',
+        sourceKey,
+      });
+      if (!res.ok) {
+        // 原子通道不可用（离线 / 该账户尚未上传）：本地兜底同时落余额与纠正明细，
+        // 由本页整表回写带上去，否则账面改了而明细永远补不上
+        const txns = Array.isArray(baseAccount.transactions) ? [...baseAccount.transactions] : [];
+        const txn = buildBalanceCorrectionTxn(Number(baseAccount.balance) || 0, target.expected, {
+          sourceKey, person: getCurrentUserDisplayName(), remark: '纠正余额',
+        });
+        if (txn) txns.push(txn);
+        const localAccount = { ...baseAccount, balance: target.expected, transactions: txns, updatedAtTs: Date.now() };
+        patchBankAccount(target.accountKey, { balance: target.expected, transactions: txns, updatedAtTs: Date.now() });
+        refreshAuditAfterFix(target.accountKey, localAccount);
+        message.warning(`「${target.accountName || target.accountKey}」余额已在本机纠正并补记明细，未能写入服务器${res.reason ? `（${res.reason}）` : ''}`, 6);
+        return true;
+      }
+      const fixedAccount = {
+        ...baseAccount, key: target.accountKey, balance: res.balance,
+        transactions: res.transactions, updatedAtTs: Date.now(),
+      };
+      patchBankAccount(target.accountKey, { balance: res.balance, transactions: res.transactions, updatedAtTs: Date.now() });
+      refreshAuditAfterFix(target.accountKey, fixedAccount);
+      appendBankLog(baseAccount, '余额体检纠正', res.changed
+        ? `账面 ¥${target.balance.toFixed(2)} 按明细调整为 ¥${res.balance.toFixed(2)}，自动记入${target.diff > 0 ? '支出' : '收入'}明细 ¥${Math.abs(target.diff).toFixed(2)}`
+        : `账面 ¥${target.balance.toFixed(2)} 已与明细一致，未产生明细`);
+      if (manageBusy) {
+        message.success(res.changed
+          ? `「${target.accountName || target.accountKey}」已按明细纠正为 ¥${res.balance.toFixed(2)}，并补记一笔纠正明细`
+          : `「${target.accountName || target.accountKey}」余额已与明细一致`);
+        refreshBankAccountList();
+      }
+      return true;
+    } catch {
+      message.error(`「${target.accountName || target.accountKey}」纠正失败，请稍后重试`);
+      return false;
+    } finally {
+      if (manageBusy) setBankAuditFixing('');
+    }
+  }, [getCurrentUserDisplayName, getDataOwner, patchBankAccount, refreshAuditAfterFix, refreshBankAccountList]);
+
+  const fixAllBankBalanceDiff = useCallback(async () => {
+    const targets = bankAuditRows.filter(row => row.status === 'diff');
+    if (targets.length === 0) { message.success('没有需要纠正的账户'); return; }
+    setBankAuditFixing('__all__');
+    let done = 0;
+    // 串行：所有账户共用同一个存储键，并发提交只会相互 409 重放
+    for (const target of targets) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await fixBankBalanceFromDetail(target, { silent: true })) done += 1;
+    }
+    setBankAuditFixing('');
+    refreshBankAccountList();
+    const failed = targets.length - done;
+    if (failed > 0) message.warning(`已按明细纠正 ${done} 个账户，${failed} 个未成功`, 6);
+    else message.success(`已按明细纠正 ${done} 个账户的余额，并逐户补记「纠正余额」明细`);
+  }, [bankAuditRows, fixBankBalanceFromDetail, refreshBankAccountList]);
+
+  // 进入银行账户页就静默比对（纯内存计算，不发请求也不写数据）：差异直接挂在体检按键上，
+  // 否则“昨天调好今天又不对”只能靠用户自己发现
+  const bankAuditLiveDiff = useMemo(() => (
+    pageConfig?.title === '银行账户' ? auditBankBalances(dataSource || []).filter(row => row.status === 'diff').length : 0
+  ), [dataSource, pageConfig?.title]);
+
   const recordBankTransFromAudit = useCallback(async (orderId: string, isSecondAudit?: boolean) => {
     const owner = getDataOwner();
     const order = readOrderFromStorage(orderId);
@@ -10609,6 +10741,24 @@ const ModuleChildPage: React.FC = () => {
         saveBankAccount();
         return;
       }
+      // 银行账户编辑改余额：余额不随本次整表写入落新值（下面从 values 剔除），改由「纠正余额」
+      // 明细的原子写入统一落库并回填内存，避免两条写入通道赛跑把这笔调整覆盖掉
+      let bankBalanceFix: { accountKey: string; accountName: string; target: number; sourceKey: string } | null = null;
+      if (pageConfig?.title === '银行账户' && editMode && selectedRecord
+        && values.balance !== undefined && values.balance !== null) {
+        const accountKey = String(selectedRecord.key || selectedRecord.id || '');
+        const oldBalance = Math.round((Number(selectedRecord.balance) || 0) * 100) / 100;
+        const newBalance = Math.round((Number(values.balance) || 0) * 100) / 100;
+        if (accountKey && oldBalance !== newBalance) {
+          bankBalanceFix = {
+            accountKey,
+            accountName: String(selectedRecord.name || selectedRecord.shortName || ''),
+            target: newBalance,
+            sourceKey: `balance-fix:${accountKey}:${Date.now()}`,
+          };
+          delete values.balance;
+        }
+      }
       // 唯一性检查：商品编码、国标码（排除自身）
       const pc = String(values.productCode || '').trim();
       const nc = String(values.nationalCode || '').trim();
@@ -10757,6 +10907,45 @@ const ModuleChildPage: React.FC = () => {
       );
       setEditVisible(false);
       message.success('编辑成功');
+      // 银行账户余额纠正：走统一原子通道补记一笔「纠正余额」明细（调增记收入/调减记支出），
+      // 成功后用写入结果回填内存——本页持久化是整表回写，不回填会把这笔明细覆盖掉
+      if (bankBalanceFix) {
+        const fix = bankBalanceFix;
+        const fixRecord = selectedRecord;
+        void (async () => {
+          const res = await correctBankBalance(getDataOwner(), fix.accountKey, fix.target, {
+            accountName: fix.accountName,
+            person: getCurrentUserDisplayName(),
+            remark: '纠正余额',
+            sourceKey: fix.sourceKey,
+          });
+          const patchRow = (patch: Record<string, any>) => setDataSource(prev => prev.map(item =>
+            String(item.key || item.id || '') === fix.accountKey ? { ...item, ...patch } : item
+          ));
+          if (!res.ok) {
+            // 原子通道不可用（离线/账户尚未上传）：本地兜底同时落余额与纠正明细，
+            // 由本页整表回写链路带上去；否则余额改了而明细永远补不上（下次改成同一值已识别不出变化）
+            setDataSource(prev => prev.map(item => {
+              if (String(item.key || item.id || '') !== fix.accountKey) return item;
+              const txns = Array.isArray(item.transactions) ? [...item.transactions] : [];
+              const txn = buildBalanceCorrectionTxn(Number(item.balance) || 0, fix.target, {
+                sourceKey: fix.sourceKey, person: getCurrentUserDisplayName(), remark: '纠正余额',
+              });
+              if (txn) txns.push(txn);
+              return { ...item, balance: fix.target, transactions: txns };
+            }));
+            message.warning(`余额已保存，但「纠正余额」明细未能写入服务器${res.reason ? `（${res.reason}）` : ''}，已先记在本机`, 6);
+            return;
+          }
+          patchRow({ balance: res.balance, transactions: res.transactions });
+          appendBankLog(fixRecord, '纠正余额', res.changed
+            ? `余额调整为 ¥${res.balance.toFixed(2)}，自动记入${res.delta > 0 ? '收入' : '支出'}明细 ¥${Math.abs(res.delta).toFixed(2)}`
+            : `余额调整为 ¥${res.balance.toFixed(2)}（与账户当前余额一致，未产生明细）`);
+          if (res.changed) {
+            message.success(`已自动记入一笔${res.delta > 0 ? '增加' : '减少'} ¥${Math.abs(res.delta).toFixed(2)} 的余额纠正明细`);
+          }
+        })();
+      }
       // 记录订单日志（含具体变更明细）
       if (pageConfig?.title === '订单管理' && selectedRecord?.id) {
         const labelMap: Record<string, string> = {
@@ -15570,6 +15759,19 @@ const handleBatchAttrsConfirm = () => {
               <SwapOutlined style={{ marginRight: 6 }} />银行流水
             </div>
           </div>
+          {/* 余额体检：账面余额 vs 按明细重算，角标是静默比对出的差异账户数 */}
+          <Space size={8}>
+            <Badge count={bankAuditLiveDiff} size="small" offset={[-4, 4]}>
+              <Button
+                size="small"
+                icon={<AuditOutlined />}
+                style={{ color: '#722ed1', borderColor: bankAuditLiveDiff ? '#722ed1' : '#d9d9d9' }}
+                onClick={() => { void runBankBalanceAudit(); }}
+              >
+                余额体检
+              </Button>
+            </Badge>
+          </Space>
         </div>
       )}
 
@@ -22795,6 +22997,148 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Col span={8}><Text type="secondary" style={{ fontSize: 12 }}>支出</Text><div style={{ color: '#ff4d4f', fontWeight: 500 }}>¥{totalOut.toFixed(2)}</div></Col>
                 <Col span={8}><Text type="secondary" style={{ fontSize: 12 }}>交易笔数</Text><div style={{ fontWeight: 500 }}>{monthTxns.length} 笔</div></Col>
               </Row>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* 银行账户余额体检弹窗：账面余额与按明细重算的余额并列，差异一键纠正 */}
+      <Modal
+        title={<span style={{ color: '#722ed1' }}><AuditOutlined style={{ marginRight: 8 }} />余额体检 — 账面余额与账户明细比对</span>}
+        open={bankAuditVisible}
+        onCancel={() => setBankAuditVisible(false)}
+        footer={null}
+        width={1180}
+        destroyOnClose
+      >
+        {(() => {
+          const diffRows = bankAuditRows.filter(r => r.status === 'diff');
+          const unknownRows = bankAuditRows.filter(r => r.status === 'unknown');
+          const brokenRows = bankAuditRows.filter(r => r.chainBreaks > 0);
+          const shownRows = bankAuditOnlyDiff ? diffRows : bankAuditRows;
+          const absDiff = diffRows.reduce((s, r) => s + Math.abs(r.diff), 0);
+          const busy = bankAuditFixing !== '';
+          return (
+            <div>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', background: '#f7f9fc', border: '1px solid #f0f0f0', borderRadius: 6, padding: '10px 14px', marginBottom: 10, fontSize: 13 }}>
+                <span>账户总数：<b>{bankAuditRows.length}</b> 个</span>
+                <span style={{ color: diffRows.length ? '#cf1322' : '#3f8600', fontWeight: 600 }}>余额与明细不符：{diffRows.length} 个</span>
+                <span>差异金额合计（取绝对值）：<b>¥{absDiff.toFixed(2)}</b></span>
+                <span style={{ color: brokenRows.length ? '#d46b08' : '#999' }}>明细链待复核：{brokenRows.length} 个</span>
+                <span style={{ color: '#999' }}>无法重算：{unknownRows.length} 个</span>
+              </div>
+              {diffRows.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 10 }}
+                  message={`共 ${diffRows.length} 个账户的余额与收支明细对不上`}
+                  description="「按明细纠正」会把余额改成明细重算值，并自动补记一笔「纠正余额」明细（调增记收入、调减记支出），账面与明细即重新对齐。若你确认错的是明细而不是余额，请改用行内「编辑」直接改余额。"
+                />
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+                <Checkbox checked={bankAuditOnlyDiff} onChange={e => setBankAuditOnlyDiff(e.target.checked)}>
+                  只看有差异的账户
+                </Checkbox>
+                <span style={{ color: '#8c8c8c', fontSize: 12 }}>重算口径：逐笔采用明细的「交易后余额」读数递推（末笔没写读数才按金额累计），已作废明细不计</span>
+                <Space size={8} style={{ marginLeft: 'auto' }}>
+                  <Button size="small" icon={<ReloadOutlined />} disabled={busy} onClick={() => { void runBankBalanceAudit(); }}>重新体检</Button>
+                  <Tooltip title={isViewOnly ? '当前为只读模式，无法纠正余额' : undefined}>
+                    <Button
+                      size="small" type="primary" icon={<AuditOutlined />}
+                      disabled={isViewOnly || busy || diffRows.length === 0}
+                      loading={bankAuditFixing === '__all__'}
+                      onClick={() => {
+                        Modal.confirm({
+                          title: `按明细纠正 ${diffRows.length} 个账户的余额？`,
+                          icon: <ExclamationCircleOutlined style={{ color: '#faad14' }} />,
+                          content: (
+                            <div style={{ fontSize: 13, lineHeight: 2 }}>
+                              <div>每个账户都会把余额改为明细重算值，并自动记一笔「纠正余额」明细（可在账户明细里查看操作人与时间）。</div>
+                              {brokenRows.length > 0 && <div style={{ color: '#d46b08' }}>其中 {brokenRows.length} 个账户的明细「交易后余额」与上一笔累计不符，纠正时以明细最后的读数为准，建议先逐个查看明细。</div>}
+                              <div style={{ color: '#8c8c8c' }}>该操作不删除任何明细，只追加纠正流水。</div>
+                            </div>
+                          ),
+                          okText: '全部纠正',
+                          cancelText: '取消',
+                          onOk: () => { void fixAllBankBalanceDiff(); },
+                        });
+                      }}
+                    >
+                      全部按明细纠正{diffRows.length ? `（${diffRows.length}）` : ''}
+                    </Button>
+                  </Tooltip>
+                </Space>
+              </div>
+              <Table
+                bordered
+                size="small"
+                rowKey="accountKey"
+                dataSource={shownRows}
+                pagination={shownRows.length > 10 ? { pageSize: 10, size: 'small', showSizeChanger: false } : false}
+                scroll={{ x: 1080 }}
+                locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={bankAuditOnlyDiff ? '所有账户的余额都与明细一致' : '暂无账户'} /> }}
+                columns={wrapBankAuditCols([
+                  { title: '账户名称', dataIndex: 'accountName', key: 'accountName', width: 170, render: (v: string, r: BankBalanceAuditRow) => v || r.accountKey || '—' },
+                  { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 120, render: (v: string) => v || '—' },
+                  {
+                    title: '账面余额', dataIndex: 'balance', key: 'balance', width: 120, align: 'right' as const,
+                    render: (v: number, r: BankBalanceAuditRow) => (
+                      <Text strong style={{ color: r.status === 'diff' ? '#cf1322' : undefined }}>¥{v.toFixed(2)}</Text>
+                    ),
+                  },
+                  {
+                    title: '按明细重算', dataIndex: 'expected', key: 'expected', width: 120, align: 'right' as const,
+                    render: (v: number | null, r: BankBalanceAuditRow) => v === null
+                      ? <Tooltip title={r.reason || '明细不足以重算'}><span style={{ color: '#bbb' }}>—</span></Tooltip>
+                      : <Text strong style={{ color: '#3f8600' }}>¥{v.toFixed(2)}</Text>,
+                  },
+                  {
+                    title: '差额', dataIndex: 'diff', key: 'diff', width: 130, align: 'right' as const,
+                    render: (v: number, r: BankBalanceAuditRow) => r.status === 'unknown'
+                      ? <span style={{ color: '#bbb' }}>无法判定</span>
+                      : v === 0
+                        ? <Tag color="success" style={{ marginRight: 0 }}>一致</Tag>
+                        : <Text strong style={{ color: '#cf1322' }}>{v > 0 ? '账面多 +' : '账面少 -'}¥{Math.abs(v).toFixed(2)}</Text>,
+                  },
+                  {
+                    title: '明细笔数', dataIndex: 'txnCount', key: 'txnCount', width: 100, align: 'center' as const,
+                    render: (v: number, r: BankBalanceAuditRow) => <span>{v} 笔{r.voidedCount > 0 ? <Text type="secondary" style={{ fontSize: 12 }}>（另作废 {r.voidedCount}）</Text> : ''}</span>,
+                  },
+                  {
+                    title: '明细链', dataIndex: 'chainBreaks', key: 'chainBreaks', width: 100, align: 'center' as const,
+                    render: (v: number) => v > 0
+                      ? <Tooltip title="有明细行的「交易后余额」与上一笔累计对不上，建议逐笔查看备注与金额"><Tag color="warning" style={{ marginRight: 0 }}>{v} 处不符</Tag></Tooltip>
+                      : <Text type="secondary">正常</Text>,
+                  },
+                  { title: '末笔明细时间', dataIndex: 'lastTxnTime', key: 'lastTxnTime', width: 150, render: (v: string) => v || '—' },
+                  {
+                    title: '操作', key: 'action', width: 190, fixed: 'right' as const,
+                    render: (_: any, r: BankBalanceAuditRow) => (
+                      <Space size={4}>
+                        <Button
+                          type="link" size="small" icon={<WalletOutlined />}
+                          onClick={() => {
+                            const rec = bankAuditSourceRef.current.find((item: any) => String(item.key || item.id || '') === r.accountKey);
+                            setBankDetailRecord(rec || { key: r.accountKey, name: r.accountName, bankName: r.bankName });
+                            setBankDetailFilter('');
+                            setBankDetailRange(null);
+                            setBankDetailVisible(true);
+                          }}
+                        >查看明细</Button>
+                        <Tooltip title={r.expected === null ? '明细不足以重算余额，请人工核对后通过「编辑」调整' : (isViewOnly ? '当前为只读模式' : undefined)}>
+                          <Button
+                            type="link" size="small" icon={<AuditOutlined />} style={{ color: '#722ed1' }}
+                            disabled={isViewOnly || r.status !== 'diff' || r.expected === null}
+                            loading={bankAuditFixing === r.accountKey}
+                            onClick={() => { void fixBankBalanceFromDetail(r); }}
+                          >按明细纠正</Button>
+                        </Tooltip>
+                      </Space>
+                    ),
+                  },
+                ])}
+              />
             </div>
           );
         })()}

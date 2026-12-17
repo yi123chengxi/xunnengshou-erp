@@ -430,6 +430,221 @@ export const pushBankTransaction = async (
   return result.ok;
 };
 
+/** 本地日期时间串（YYYY-MM-DD HH:mm:ss）：流水时间参与月度对账归属，不能用 UTC 日期 */
+const localDateTime = (now: Date): string => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+};
+
+export interface BankBalanceCorrectionResult {
+  ok: boolean;
+  changed: boolean;
+  delta: number;
+  balance: number;
+  transactions: any[];
+  reason?: string;
+}
+
+/**
+ * 构造一条余额纠正流水：调增记收入、调减记支出，balanceAfter 即目标余额。
+ * 原子通道与本地兜底通道共用这一份口径，否则两条路径产出的流水结构会分叉。
+ * 差额为 0 时返回 null（不需要明细）。
+ */
+export const buildBalanceCorrectionTxn = (
+  currentBalance: number,
+  targetBalance: number,
+  opts: { sourceKey: string; person?: string; remark?: string } = { sourceKey: '' },
+): any | null => {
+  const current = roundMoney(Number(currentBalance) || 0);
+  const target = roundMoney(Number(targetBalance) || 0);
+  const delta = roundMoney(target - current);
+  if (!opts.sourceKey || delta === 0) return null;
+  const label = String(opts.remark || '纠正余额').trim() || '纠正余额';
+  const now = new Date();
+  return {
+    key: `txn-src-${opts.sourceKey.replace(/[^a-zA-Z0-9:_-]/g, '_').slice(0, 150)}`,
+    time: localDateTime(now),
+    type: delta > 0 ? 'in' : 'out',
+    amount: Math.abs(delta),
+    balanceAfter: target,
+    counterparty: '',
+    orderNo: '',
+    orderId: '',
+    voucherNo: '',
+    sourceKey: opts.sourceKey,
+    person: opts.person || '',
+    remark: `${label}（¥${current.toFixed(2)} 调整为 ¥${target.toFixed(2)}）`,
+    isBalanceCorrection: true,
+    voided: false,
+    createdAt: now.toISOString(),
+  };
+};
+
+/**
+ * 余额纠正：把账户余额直接改成目标值，并自动补记一笔差额明细（备注「纠正余额」）。
+ *
+ * 银行账户的 balance 是账户对象上的存储字段（由各写入点同步加减维护，不由流水求和派生），
+ * 手工改余额只动字段不动流水，明细累计与余额就会脱节——表现为「明细正常但金额不对」。
+ * 因此余额修改一律落一条可见流水：调增记收入、调减记支出，balanceAfter 即目标余额。
+ * 走统一原子通道（服务端最新快照 + 行版本提交 + 冲突重放），与其他端并发写入互不覆盖；
+ * sourceKey 由调用方生成，重试或重复提交只会保留一条明细。
+ */
+export const correctBankBalance = async (
+  owner: string,
+  accountKey: string,
+  targetBalance: number,
+  opts: { accountName?: string; person?: string; remark?: string; sourceKey?: string } = {},
+): Promise<BankBalanceCorrectionResult> => {
+  const empty: BankBalanceCorrectionResult = { ok: false, changed: false, delta: 0, balance: 0, transactions: [] };
+  if (!owner || !accountKey) return { ...empty, reason: '缺少银行账户标识' };
+  const target = roundMoney(Number(targetBalance) || 0);
+  const label = String(opts.remark || '纠正余额').trim() || '纠正余额';
+  const sourceKey = String(opts.sourceKey || `balance-fix:${accountKey}:${Date.now()}`);
+  const mutation = await mutateGenericRecordsAtomic(
+    `pageData_finance_bank-account_${owner}`,
+    rows => {
+      let index = rows.findIndex(row => String(row?.key || row?.id || '') === accountKey);
+      if (index < 0) {
+        // 账户唯一键取不到时按户名兜底，但同名多账户不猜测（与写入流水同口径）
+        const name = String(opts.accountName || '').trim();
+        if (name) {
+          const matches = rows
+            .map((row, i) => ({ row, i }))
+            .filter(({ row }) => [row?.name, row?.shortName].some(value => String(value || '').trim() === name));
+          if (matches.length === 1) index = matches[0].i;
+        }
+      }
+      if (index < 0) {
+        throw Object.assign(
+          new Error(`银行账户不存在：${accountKey}`),
+          { nonRetryable: true },
+        );
+      }
+      const account = rows[index];
+      const txns: any[] = Array.isArray(account.transactions) ? account.transactions : [];
+      const current = roundMoney(Number(account.balance) || 0);
+      if (txns.some(txn => String(txn?.sourceKey || '') === sourceKey)) {
+        // 本次纠正已记过明细（冲突重放/重复提交）：只把余额对齐目标值，不再追加
+        const changed = current !== target;
+        if (changed) {
+          account.balance = target;
+          account.updatedAtTs = Date.now();
+        }
+        return { rows, changed, result: { delta: roundMoney(target - current), balance: target, transactions: txns } };
+      }
+      const delta = roundMoney(target - current);
+      if (delta === 0) return { rows, changed: false, result: { delta: 0, balance: current, transactions: txns } };
+      const txn = buildBalanceCorrectionTxn(current, target, { sourceKey, person: opts.person, remark: label });
+      if (!txn) return { rows, changed: false, result: { delta: 0, balance: current, transactions: txns } };
+      txns.push(txn);
+      account.transactions = txns;
+      account.balance = target;
+      account.updatedAtTs = Date.now();
+      return { rows, changed: true, result: { delta, balance: target, transactions: txns } };
+    },
+  );
+  if (!mutation.ok) return { ...empty, reason: mutation.reason };
+  const txnRows = mutation.result?.transactions;
+  return {
+    ok: true,
+    changed: !!mutation.changed,
+    delta: Number(mutation.result?.delta) || 0,
+    balance: Number(mutation.result?.balance) || 0,
+    transactions: Array.isArray(txnRows) ? txnRows : [],
+  };
+};
+
+export interface BankBalanceAuditRow {
+  accountKey: string;
+  accountName: string;
+  bankName: string;
+  /** 账户上存的账面余额 */
+  balance: number;
+  /** 按明细重算出的应有余额；null 表示明细不足以推算（无流水或流水全无「交易后余额」） */
+  expected: number | null;
+  /** balance - expected，正数表示账面比明细多 */
+  diff: number;
+  txnCount: number;
+  voidedCount: number;
+  /** 明细链断点数：某笔「交易后余额」与「上一笔 + 本笔金额」对不上 */
+  chainBreaks: number;
+  lastTxnTime: string;
+  status: 'ok' | 'diff' | 'unknown';
+  reason?: string;
+}
+
+/** 流水带符号金额：收入为正、支出为负（兼容 in/out 与 收入/支出 两种历史写法） */
+const txnSigned = (txn: any): number => {
+  const amount = Math.abs(Number(txn?.amount) || 0);
+  const type = String(txn?.type || '');
+  return (type === 'in' || type === '收入' || type === 'income') ? amount : -amount;
+};
+
+const hasBalanceAfter = (txn: any): boolean =>
+  txn?.balanceAfter !== undefined && txn?.balanceAfter !== null && txn?.balanceAfter !== ''
+  && !Number.isNaN(Number(txn.balanceAfter));
+
+/**
+ * 余额体检：逐账户比对「账面余额」与「按明细重算的余额」，列出差异。
+ *
+ * 重算以**明细自己给出的「交易后余额」读数**逐笔递推（每笔的 balanceAfter 都是写入当时在账面余额
+ * 上加减得出的，见 applyBankTransactions），最后一笔读数即为应有余额，其后没写读数的行再按金额累计。
+ * 数组顺序即写入顺序（补录一笔日期更早的流水会落在末尾，按时间排会误判断点）；作废物（voided）不计，
+ * 作废时余额已同步回滚。
+ * 不能只从首笔读数一路累加金额：账面与明细一旦已经漂移，后续写入的读数是基于漂移后的账面产生的，
+ * 纯累加会把这段历史差异重复计入，导致“纠正一次仍报差异”、永远收敛不了。因此遇到读数就以读数为准，
+ * 同时把「上一笔读数 + 本笔金额」与本笔读数对不上计入 chainBreaks（一旦断点就重新以该笔读数为基准，
+ * 避开一个断点级联成一串）；「纠正余额」行本身就是重新对表，不计断点。
+ */
+export const auditBankBalances = (accounts: any[]): BankBalanceAuditRow[] => {
+  const isCorrectionTxn = (txn: any): boolean => !!txn?.isBalanceCorrection || String(txn?.remark || '').includes('纠正余额');
+  const rows: BankBalanceAuditRow[] = [];
+  (Array.isArray(accounts) ? accounts : []).forEach(account => {
+    const txns: any[] = Array.isArray(account?.transactions) ? account.transactions : [];
+    const active = txns.filter(txn => !txn?.voided);
+    const balance = roundMoney(Number(account?.balance) || 0);
+    const base: Omit<BankBalanceAuditRow, 'expected' | 'diff' | 'status' | 'reason'> = {
+      accountKey: String(account?.key || account?.id || ''),
+      accountName: String(account?.name || account?.shortName || ''),
+      bankName: String(account?.bankName || ''),
+      balance,
+      txnCount: active.length,
+      voidedCount: txns.length - active.length,
+      chainBreaks: 0,
+      lastTxnTime: String(active.length ? (active[active.length - 1]?.time || active[active.length - 1]?.date || '') : ''),
+    };
+    if (active.length === 0) {
+      rows.push({ ...base, expected: null, diff: 0, status: 'unknown', reason: '该账户没有未作废明细，账面余额即期初值' });
+      return;
+    }
+    const anchorIndex = active.findIndex(hasBalanceAfter);
+    if (anchorIndex < 0) {
+      rows.push({ ...base, expected: null, diff: 0, status: 'unknown', reason: '明细缺少「交易后余额」，无法按明细重算' });
+      return;
+    }
+    let run = roundMoney(Number(active[anchorIndex].balanceAfter) || 0);
+    let chainBreaks = 0;
+    for (let i = anchorIndex + 1; i < active.length; i += 1) {
+      const next = roundMoney(run + txnSigned(active[i]));
+      if (!hasBalanceAfter(active[i])) { run = next; continue; }
+      const reading = roundMoney(Number(active[i].balanceAfter) || 0);
+      // 读数与累计对不上：明细链有断点（该笔当时的账面就是读数，而非累计值），以读数为准继续
+      if (reading !== next && !isCorrectionTxn(active[i])) chainBreaks += 1;
+      run = reading;
+    }
+    const diff = roundMoney(balance - run);
+    rows.push({
+      ...base,
+      expected: run,
+      diff,
+      chainBreaks,
+      status: diff === 0 ? 'ok' : 'diff',
+      reason: chainBreaks > 0 ? `有 ${chainBreaks} 笔明细的「交易后余额」与上一笔累计不符` : undefined,
+    });
+  });
+  return rows;
+};
+
 /** 按业务来源或兼容字段批量作废流水；只打作废标记并回滚余额。 */
 export const voidBankTransactions = async (
   owner: string,
