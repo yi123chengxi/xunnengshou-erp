@@ -4,6 +4,7 @@ import Taro from '@tarojs/taro'
 import {
   getPurchaserSuppliers, createPaymentRequest, PurchaserSupplierBrief,
 } from '../services/api'
+import SmartImage from './SmartImage'
 
 /** 合作状态 → 文案与配色（与 Web PurchaserSupplierList 的状态语义一致） */
 const STATUS: Record<string, { text: string; color: string; bg: string; border: string }> = {
@@ -26,6 +27,7 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
   const [detailItem, setDetailItem] = useState<PurchaserSupplierBrief | null>(null)
+  const [payDetailItem, setPayDetailItem] = useState<PurchaserSupplierBrief | null>(null)
   const [payTarget, setPayTarget] = useState<PurchaserSupplierBrief | null>(null)
   const [payAmount, setPayAmount] = useState('')
   const [payBusy, setPayBusy] = useState(false)
@@ -40,11 +42,11 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick, applied])
 
+  // 账款字段单独渲染（已付货款旁带「明细」按钮），其余字段走下方 map
   const detailFields = (s: PurchaserSupplierBrief): [string, string][] => [
     ['供应商名称', s.supplierName || '—'],
     ['简称', s.shortName || '—'],
     ['合作状态', statusOf(s.cooperationStatus).text],
-    ['应付欠款', `¥${Number(s.dueAmount || 0).toFixed(2)}`],
     ['联系人', s.contactPerson || '—'],
     ['联系电话', s.contactPhone || '—'],
     ['邮箱', s.email || '—'],
@@ -169,12 +171,91 @@ const PurchaserSuppliersView = ({ tick = 0 }: { tick?: number }) => {
               <Text style={{ flex: 1, minWidth: 0, fontSize: 16, fontWeight: 600 }}>{detailItem.supplierName || '供应商详情'}</Text>
               <Text style={{ fontSize: 18, color: '#86909c' }} onClick={() => setDetailItem(null)}>×</Text>
             </View>
+            {/* 账款信息：采购金额 / 已付货款（带明细）/ 应付欠款，与网页端 supplier-pay 同源 */}
+            <View style={{ background: '#f7f9fc', padding: '8px 12px', marginBottom: 8 }}>
+              <View style={{ display: 'flex', alignItems: 'center', padding: '4px 0' }}>
+                <Text style={{ width: 80, fontSize: 13, color: '#86909c' }}>采购金额</Text>
+                <Text style={{ flex: 1, fontSize: 13, color: '#1f2733' }}>¥{Number(detailItem.purchaseAmount || 0).toFixed(2)}</Text>
+              </View>
+              <View style={{ display: 'flex', alignItems: 'center', padding: '4px 0' }}>
+                <Text style={{ width: 80, fontSize: 13, color: '#86909c' }}>已付货款</Text>
+                <Text style={{ flex: 1, fontSize: 13, color: '#1f2733' }}>¥{Number(detailItem.paidAmount || 0).toFixed(2)}</Text>
+                <View
+                  style={{ padding: '2px 10px', fontSize: 12, color: '#1677ff', border: '1px solid #1677ff', borderRadius: 4 }}
+                  onClick={() => setPayDetailItem(detailItem)}
+                >
+                  明细
+                </View>
+              </View>
+              <View style={{ display: 'flex', alignItems: 'center', padding: '4px 0' }}>
+                <Text style={{ width: 80, fontSize: 13, color: '#86909c' }}>应付欠款</Text>
+                <Text style={{ flex: 1, fontSize: 13, fontWeight: 600, color: Number(detailItem.dueAmount || 0) > 0 ? '#f5222d' : '#52c41a' }}>
+                  ¥{Number(detailItem.dueAmount || 0).toFixed(2)}
+                </Text>
+              </View>
+            </View>
             {detailFields(detailItem).map(([label, value]) => (
               <View key={label} style={{ display: 'flex', alignItems: 'flex-start', padding: '6px 0', borderBottom: '1px solid #f2f4f7' }}>
                 <Text style={{ flexShrink: 0, width: 80, fontSize: 13, color: '#86909c' }}>{label}</Text>
                 <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#1f2733', wordBreak: 'break-all' }}>{value}</Text>
               </View>
             ))}
+          </View>
+        </View>
+      )}
+
+      {/* 已付货款明细弹层（付款台账，与网页端「已付货款明细」同源同源字段） */}
+      {payDetailItem && (
+        <View>
+          <View style={{ position: 'fixed', left: 0, top: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1300 }} onClick={() => setPayDetailItem(null)} />
+          <View style={{ position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', padding: '16px 20px 28px', zIndex: 1301, maxHeight: '80%', boxSizing: 'border-box', overflowY: 'scroll' }}>
+            <View style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 16, fontWeight: 600 }}>
+                已付货款明细 - {payDetailItem.supplierName || ''}
+              </Text>
+              <Text style={{ fontSize: 18, color: '#86909c' }} onClick={() => setPayDetailItem(null)}>×</Text>
+            </View>
+            {(payDetailItem.paymentRecords || []).length === 0 && (
+              <View style={{ padding: '24px 0', textAlign: 'center', fontSize: 14, color: '#86909c' }}>暂无付款记录</View>
+            )}
+            {(payDetailItem.paymentRecords || []).map((r, i) => {
+              const no = String(r.bankAccountNo || '').replace(/\s/g, '')
+              const masked = no.length <= 8 ? no : `${no.slice(0, 4)} **** **** ${no.slice(-4)}`
+              return (
+                <View key={r.key || i} style={{ padding: '10px 0', borderBottom: '1px solid #f2f4f7' }}>
+                  <View style={{ display: 'flex', alignItems: 'center' }}>
+                    <Text style={{ flex: 1, fontSize: 13, color: '#86909c' }}>付款日期</Text>
+                    <Text style={{ fontSize: 13, color: '#1f2733' }}>{r.payDate || '—'}</Text>
+                  </View>
+                  <View style={{ display: 'flex', alignItems: 'center', marginTop: 4 }}>
+                    <Text style={{ flex: 1, fontSize: 13, color: '#86909c' }}>付款金额</Text>
+                    <Text style={{ fontSize: 14, fontWeight: 600, color: '#f5222d' }}>¥{Number(r.amount || 0).toFixed(2)}</Text>
+                  </View>
+                  <View style={{ display: 'flex', alignItems: 'flex-start', marginTop: 4 }}>
+                    <Text style={{ width: 72, fontSize: 13, color: '#86909c' }}>付款账户</Text>
+                    <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#1f2733', wordBreak: 'break-all' }}>
+                      {r.bankAccount || '—'}{r.bankName ? ` ${r.bankName}` : ''}{masked ? ` ${masked}` : ''}
+                    </Text>
+                  </View>
+                  <View style={{ display: 'flex', alignItems: 'center', marginTop: 4 }}>
+                    <Text style={{ flex: 1, fontSize: 13, color: '#86909c' }}>操作人</Text>
+                    <Text style={{ fontSize: 13, color: '#1f2733' }}>{r.operator || '—'}</Text>
+                  </View>
+                  {!!r.screenshot && (
+                    <View style={{ display: 'flex', alignItems: 'flex-start', marginTop: 6 }}>
+                      <Text style={{ width: 72, fontSize: 13, color: '#86909c' }}>付款截图</Text>
+                      <SmartImage src={r.screenshot} mode="aspectFit" style={{ width: 96, height: 96, border: '1px solid #d9e2ef', background: '#fff' }} />
+                    </View>
+                  )}
+                </View>
+              )
+            })}
+            <View
+              style={{ marginTop: 16, height: 40, lineHeight: '40px', textAlign: 'center', fontSize: 15, color: '#fff', background: '#1677ff', borderRadius: 0 }}
+              onClick={() => setPayDetailItem(null)}
+            >
+              关闭
+            </View>
           </View>
         </View>
       )}

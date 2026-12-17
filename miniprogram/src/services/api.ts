@@ -569,6 +569,18 @@ export const confirmRecon = (key: string) =>
 
 // ============ 采购商「供应商」模块（只读，与 Web 采购商平台同源） ============
 
+/** 已付货款明细记录（付款台账，与 Web 已付货款明细弹窗同字段） */
+export interface SupplierPaymentRecord {
+  key: string
+  payDate: string
+  amount: number
+  bankAccount: string
+  bankName: string
+  bankAccountNo: string
+  operator: string
+  screenshot: string
+}
+
 /** 采购商供应商条目（服务端 supplier_directory 真表下发；不含 cooperationToken 等凭证字段） */
 export interface PurchaserSupplierBrief {
   id: string
@@ -585,8 +597,14 @@ export interface PurchaserSupplierBrief {
   supplierInitiated: boolean
   supplierUsername: string
   supplierNo: string
+  /** 采购金额（服务端按 supplier-pay 同源统计算好） */
+  purchaseAmount: number
+  /** 已付货款（服务端按 supplier-pay 同源统计算好） */
+  paidAmount: number
   /** 应付欠款（服务端按 supplier-pay 同源统计算好，= 采购金额 − 已付货款） */
   dueAmount: number
+  /** 已付货款明细（付款台账记录，点击「明细」展示） */
+  paymentRecords: SupplierPaymentRecord[]
   /** 申请付款所需的供应商收款账户（与网页端同字段口径） */
   accountName: string
   bankName: string

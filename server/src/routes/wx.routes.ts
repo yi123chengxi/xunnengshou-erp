@@ -2602,9 +2602,10 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
  *  1) 状态白名单：只放行 approved/pending/terminating/terminated，空状态行直接排除；
  *  2) 剪掉自引用行（supplierUsername === owner）与三无行（账号/编号/名称全空）；
  *  3) 同源去重：按账号 > 公司编号 > 名称分组，保留凭证全/状态新的主条目并吸收空字段。
- *  应付欠款取 supplierPaySummary（与 Web /analytics/summary?scope=supplier-pay 同源，
- *  即「采购金额 − 已付货款」）算好的 dueAmount，服务端直接挂到每行下发；小程序不再自行匹配，
+ *  采购金额/已付货款/应付欠款取 supplierPaySummary（与 Web /analytics/summary?scope=supplier-pay 同源，
+ *  即「应付欠款 = 采购金额 − 已付货款」）算好，服务端直接挂到每行下发；小程序不再自行匹配，
  *  也不再依赖单独统计接口（那条新路由在未部署环境为 404，曾导致欠款恒为 0）。
+ *  详情所需字段：purchaseAmount、paidAmount、dueAmount、paymentRecords（已付货款明细，裁剪字段）。
  */
 router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response) => {
   try {
@@ -2622,19 +2623,33 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       console.error('[wx] purchaser-suppliers pay stats error:', e.message);
     }
     const strs = (v: any): string[] => Array.isArray(v) ? v.map((x: any) => String(x || '')).filter(Boolean) : [];
-    /** 与 Web resolvePayStats 同款多键匹配：id / 账号 / 编号 / 名称（统计行已按身份聚合各别名） */
-    const dueOf = (s: any): number => {
+    /** 与 Web resolvePayStats 同款多键匹配：id / 账号 / 编号 / 名称（统计行已按身份聚合各别名）。
+     *  返回整行统计（采购金额/已付货款/应付欠款/付款明细），供详情展示，全部同源不再自行计算。 */
+    const payOf = (s: any): any => {
       const id = String(s.id || '').trim();
       const uname = String(s.supplierUsername || '').trim();
       const no = String(s.supplierNo || '').trim();
       const name = String(s.supplierName || '').trim();
-      const hit = payRows.find((r: any) =>
+      return payRows.find((r: any) =>
         (!!id && (String(r.supplierId || '') === id || strs(r.supplierIds).includes(id))) ||
         (!!uname && (String(r.supplierUsername || '') === uname || strs(r.supplierUsernames).includes(uname))) ||
         (!!no && (String(r.supplierNo || '') === no || strs(r.supplierNos).includes(no))) ||
         (!!name && (String(r.supplierName || '') === name || strs(r.supplierNames).includes(name)))
-      );
-      return Number(hit?.dueAmount) || 0;
+      ) || null;
+    };
+    /** 付款明细裁剪下发：只保留小程序明细弹窗所需字段，避免整行数据外泄/体积过大 */
+    const payDetailsOf = (pay: any): any[] => {
+      const rows = Array.isArray(pay?.paymentRecords) ? pay.paymentRecords : [];
+      return rows.map((r: any) => ({
+        key: String(r.key || ''),
+        payDate: String(r.payDate || ''),
+        amount: Number(r.amount) || 0,
+        bankAccount: String(r.bankAccount || ''),
+        bankName: String(r.bankName || ''),
+        bankAccountNo: String(r.bankAccountNo || ''),
+        operator: String(r.operator || ''),
+        screenshot: String(r.screenshot || ''),
+      }));
     };
 
     // 与网页端 /cooperation/snapshot 的 suppliers 完全同源：关系视图主导 + 旧真表按账号/编号去重补充
@@ -2693,29 +2708,36 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       .some(v => String(v || '').toLowerCase().includes(q));
 
     // 不下发 cooperationToken：那是跨租户身份凭证，小程序只读列表用不到，避免经接口外泄
-    const list = merged.filter(hit).map((s: any) => ({
-      id: String(s.id || ''),
-      supplierName: String(s.supplierName || ''),
-      shortName: String(s.shortName || ''),
-      contactPerson: String(s.contactPerson || ''),
-      contactPhone: String(s.contactPhone || ''),
-      email: String(s.email || ''),
-      cooperationStatus: String(s.cooperationStatus || ''),
-      addedDate: String(s.addedDate || ''),
-      cooperationDate: String(s.cooperationDate || ''),
-      terminateApplyDate: String(s.terminateApplyDate || ''),
-      supplierInitiated: !!s.supplierInitiated,
-      supplierUsername: String(s.supplierUsername || ''),
-      supplierNo: String(s.supplierNo || ''),
-      // 应付欠款：服务端按 supplier-pay 同源统计算好，小程序直接用，不再自行匹配
-      dueAmount: dueOf(s),
-      // 申请付款所需的供应商收款账户（与 Web PurchaserSupplierList 同字段口径）
-      accountName: String(s.accountName || ''),
-      bankName: String(s.bankName || ''),
-      branchName: String(s.branchName || ''),
-      bankAccountNo: String(s.bankAccountNo || ''),
-      remark: String(s.remark || ''),
-    }));
+    const list = merged.filter(hit).map((s: any) => {
+      const pay = payOf(s); // 与 Web supplier-pay 同源统计行（采购/已付/欠款/明细）
+      return {
+        id: String(s.id || ''),
+        supplierName: String(s.supplierName || ''),
+        shortName: String(s.shortName || ''),
+        contactPerson: String(s.contactPerson || ''),
+        contactPhone: String(s.contactPhone || ''),
+        email: String(s.email || ''),
+        cooperationStatus: String(s.cooperationStatus || ''),
+        addedDate: String(s.addedDate || ''),
+        cooperationDate: String(s.cooperationDate || ''),
+        terminateApplyDate: String(s.terminateApplyDate || ''),
+        supplierInitiated: !!s.supplierInitiated,
+        supplierUsername: String(s.supplierUsername || ''),
+        supplierNo: String(s.supplierNo || ''),
+        // 采购金额/已付货款/应付欠款：服务端按 supplier-pay 同源统计算好，小程序直接用，不再自行计算
+        purchaseAmount: Number(pay?.purchaseAmount) || 0,
+        paidAmount: Number(pay?.paidAmount) || 0,
+        dueAmount: Number(pay?.dueAmount) || 0,
+        // 已付货款明细（付款台账）：点击「明细」展示，同源 paymentRecords 裁剪字段
+        paymentRecords: payDetailsOf(pay),
+        // 申请付款所需的供应商收款账户（与 Web PurchaserSupplierList 同字段口径）
+        accountName: String(s.accountName || ''),
+        bankName: String(s.bankName || ''),
+        branchName: String(s.branchName || ''),
+        bankAccountNo: String(s.bankAccountNo || ''),
+        remark: String(s.remark || ''),
+      };
+    });
     res.json({ code: 200, data: { list, total: list.length } });
   } catch (err: any) {
     console.error('[wx] purchaser-suppliers error:', err.message);
