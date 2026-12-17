@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, Select, AutoComplete,
-  Popconfirm, Tag, Radio, Upload, Image, Divider, Tooltip, Checkbox, DatePicker,
+  Popconfirm, Tag, Radio, Upload, Image, Divider, Tooltip, Checkbox, DatePicker, Descriptions,
 } from 'antd';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ShopOutlined, ReloadOutlined,
@@ -435,6 +435,7 @@ const ShopListPage: React.FC = () => {
   // 店铺手机号选择弹窗（数据来自 店铺管理 → 手机号列表）
   const [phonePickerVisible, setPhonePickerVisible] = useState(false);
   const [phonePickerSearch, setPhonePickerSearch] = useState('');
+  const [phoneDetailShop, setPhoneDetailShop] = useState<ShopInfo | null>(null);
   const [phoneList, setPhoneList] = useState<ShopPhoneRecord[]>(() => readShopPhoneList(owner));
   const loadPhoneList = useCallback(() => {
     setPhoneList(readShopPhoneList(owner));
@@ -453,6 +454,17 @@ const ShopListPage: React.FC = () => {
         .toLowerCase()
         .includes(q));
   }, [phoneList, phonePickerSearch]);
+
+  const phoneDetailKey = phoneDetailShop ? normalizeShopPhone(phoneDetailShop.shopPhone) : '';
+  const phoneDetailRecord = useMemo(() => {
+    if (!phoneDetailKey) return null;
+    return phoneList.find(item => normalizeShopPhone(item.phone) === phoneDetailKey) || null;
+  }, [phoneDetailKey, phoneList]);
+  const phoneDetailUsageShops = useMemo(() => {
+    if (!phoneDetailKey) return [];
+    return scopeShops(owner, shops)
+      .filter(shop => normalizeShopPhone(shop.shopPhone) === phoneDetailKey);
+  }, [owner, phoneDetailKey, shops]);
 
   const currentPhoneShopCount = useMemo(() => {
     const normalized = normalizeShopPhone(formPhone);
@@ -999,7 +1011,18 @@ const ShopListPage: React.FC = () => {
         </div>
       ) : <Text type="secondary">—</Text> },
     { title: '店铺手机号', dataIndex: 'shopPhone', key: 'shopPhone', width: 130,
-      render: (v: string) => v || <Text type="secondary">—</Text> },
+      render: (v: string, r: ShopInfo) => v ? (
+        <Tooltip title="点击查看手机号详细信息">
+          <a
+            onClick={(e) => {
+              e.stopPropagation();
+              loadPhoneList();
+              setPhoneDetailShop(r);
+            }}
+            style={{ color: PRIMARY, fontWeight: 500, cursor: 'pointer' }}
+          >{v}</a>
+        </Tooltip>
+      ) : <Text type="secondary">—</Text> },
     { title: '负责人', dataIndex: 'person', key: 'person', width: 100,
       render: (v: string) => resolveShopPersonDisplayName(owner, v) || <Text type="secondary">—</Text> },
     { title: '备注', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true,
@@ -1590,6 +1613,71 @@ const ShopListPage: React.FC = () => {
               当前已选：{formPhone}（店铺列表中已有 {currentPhoneShopCount} 家店铺使用该号码）
             </Text>
           </div>
+        )}
+      </Modal>
+
+      {/* 店铺手机号详细信息弹窗 */}
+      <Modal
+        title={<span><MobileOutlined style={{ marginRight: 8, color: PRIMARY }} />手机号详细信息</span>}
+        open={!!phoneDetailShop}
+        onCancel={() => setPhoneDetailShop(null)}
+        footer={<Button onClick={() => setPhoneDetailShop(null)}>关闭</Button>}
+        width={680}
+        destroyOnClose
+      >
+        {phoneDetailShop && (
+          <>
+            <Descriptions bordered column={1} size="small" labelStyle={{ width: 130, fontWeight: 600 }}>
+              <Descriptions.Item label="手机号码">
+                <Text strong copyable>{phoneDetailRecord?.phone || phoneDetailShop.shopPhone || '—'}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="手机号权属人">
+                {phoneDetailRecord?.phoneOwner || <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="使用人">
+                {phoneDetailRecord?.user || <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="使用店铺数">
+                <Tag color={phoneDetailUsageShops.length > 0 ? 'blue' : 'default'}>
+                  {phoneDetailUsageShops.length} 家
+                </Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="备注">
+                {phoneDetailRecord?.remark || <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              {phoneDetailRecord?.createdAt && (
+                <Descriptions.Item label="登记时间">{phoneDetailRecord.createdAt}</Descriptions.Item>
+              )}
+            </Descriptions>
+            {!phoneDetailRecord && (
+              <div style={{ marginTop: 12 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  手机号列表中暂无该号码的详细资料，可到“手机号列表”中补充权属人、使用人和备注。
+                </Text>
+              </div>
+            )}
+            {phoneDetailUsageShops.length > 0 && (
+              <>
+                <Divider orientation="left" style={{ margin: '16px 0 10px' }}>使用该手机号的店铺</Divider>
+                <Table<ShopInfo>
+                  bordered
+                  size="small"
+                  rowKey="key"
+                  pagination={false}
+                  dataSource={phoneDetailUsageShops}
+                  scroll={{ y: 260 }}
+                  columns={[
+                    { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 220, ellipsis: true },
+                    { title: '所属平台', dataIndex: 'platform', key: 'platform', width: 120 },
+                    {
+                      title: '负责人', dataIndex: 'person', key: 'person', width: 120,
+                      render: (value: string) => resolveShopPersonDisplayName(owner, value) || <Text type="secondary">—</Text>,
+                    },
+                  ]}
+                />
+              </>
+            )}
+          </>
         )}
       </Modal>
 

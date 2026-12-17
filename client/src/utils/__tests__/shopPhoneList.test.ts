@@ -15,6 +15,11 @@ describe('店铺手机号列表 JSON 数据', () => {
     expect(normalizeShopPhone('（0571）8888 6666')).toBe('057188886666');
   });
 
+  it('历史“手机号（使用人或备注）”格式仍能关联到手机号列表', () => {
+    expect(normalizeShopPhone('18968738732（易总黑色苹果手机）')).toBe('18968738732');
+    expect(normalizeShopPhone('17121083308(财务手机)')).toBe('17121083308');
+  });
+
   it('能从 JSON 解析完整字段并兼容旧字段名', () => {
     const list = parseShopPhoneList(JSON.stringify([
       { key: 'p1', phone: '13800138000', phoneOwner: '张三', user: '李四', remark: '主号', createdAt: '2026-12-16' },

@@ -13,9 +13,17 @@ export interface ShopPhoneRecord {
 export const shopPhoneListKey = (owner: string): string =>
   `${SHOP_PHONE_LIST_PREFIX}${owner}`;
 
-/** 比较号码时忽略空格、横线和括号，展示与保存仍保留用户输入格式。 */
-export const normalizeShopPhone = (value: unknown): string =>
-  String(value ?? '').trim().replace(/[\s\-()（）]/g, '');
+/**
+ * 比较号码时只保留核心号码：忽略空格、横线、括号，并兼容历史数据里
+ * “18968738732（易总黑色苹果手机）”这种号码后附带说明的写法。
+ * 展示与保存仍保留用户输入的原样。
+ */
+export const normalizeShopPhone = (value: unknown): string => {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const phonePart = raw.match(/\+?\d[\d\s\-()（）]*/);
+  return (phonePart ? phonePart[0] : raw).replace(/[\s\-()（）]/g, '');
+};
 
 const textOf = (value: unknown): string => String(value ?? '').trim();
 
