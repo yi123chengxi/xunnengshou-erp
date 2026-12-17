@@ -117,6 +117,13 @@ import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
 import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
+import {
+  BANK_PASSWORD_MASK,
+  bankPasswordFieldLabel,
+  bankPasswordViewLogAction,
+  isBankPasswordField,
+  preserveUnchangedBankPasswords,
+} from '../utils/bankPasswordPrivacy';
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
 import {
   authorizeBusinessRecordDeletion, deleteBusinessRecordsExplicit,
@@ -10035,6 +10042,7 @@ const ModuleChildPage: React.FC = () => {
       columns.map(c => {
         const val = row[c.dataIndex];
         if (val === undefined || val === null || val === '') return '';
+        if (pageConfig?.title === '银行账户' && isBankPasswordField(c.dataIndex)) return BANK_PASSWORD_MASK;
         return typeof val === 'string' && val.includes(',') ? `"${val}"` : String(val);
       }).join(',')
     );
@@ -10426,12 +10434,13 @@ const ModuleChildPage: React.FC = () => {
       editValues.openDate = dayjs(editValues.openDate);
     }
     if (pageConfig?.title === '银行账户') {
-      // 密码字段可能在新旧账户间缺失：先清空表单，避免 setFieldsValue 合并时残留上一账户密码
+      // 密码字段可能在新旧账户间缺失：先清空表单，避免残留上一账户密码。
+      // 已保存密码也不回填明文，编辑窗口仅以 *** 占位；保存时留空代表保持原密码。
       editForm.resetFields();
       editForm.setFieldsValue({
         ...editValues,
-        uShieldPwd: record.uShieldPwd ?? '',
-        withdrawPwd: record.withdrawPwd ?? '',
+        uShieldPwd: '',
+        withdrawPwd: '',
       });
     } else {
       editForm.setFieldsValue(editValues);
@@ -10758,6 +10767,10 @@ const ModuleChildPage: React.FC = () => {
           };
           delete values.balance;
         }
+      }
+      // 编辑窗口密码输入框不回显原密码：留空表示不修改，输入新值才替换。
+      if (pageConfig?.title === '银行账户' && editMode && selectedRecord) {
+        preserveUnchangedBankPasswords(values, selectedRecord);
       }
       // 唯一性检查：商品编码、国标码（排除自身）
       const pc = String(values.productCode || '').trim();
@@ -12755,10 +12768,10 @@ const handleBatchAttrsConfirm = () => {
     if (record.balance !== undefined && record.balance !== '') fields.push({ label: '账户余额', key: 'balance', value: <Text style={{ fontFamily: 'monospace', color: '#000', fontWeight: 700 }}>{`¥${Number(record.balance).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`}</Text> });
     if (record.openDate) fields.push({ label: '开户日期', key: 'openDate', value: record.openDate });
     if (record.shortName) fields.push({ label: '账户简称', key: 'shortName', value: record.shortName });
-    // 银行账户：查看详情展示全部字段（U盾密码/取款密码明文可复制，开户许可证图片点击放大）
+    // 银行账户：查看详情不展示密码明文，只允许在表格点击眼睛查看；开户许可证图片点击放大
     if (pageConfig?.title === '银行账户') {
-      if (record.uShieldPwd) fields.push({ label: 'U盾密码', key: 'uShieldPwd', value: <Text style={{ fontFamily: 'monospace' }} copyable={{ text: String(record.uShieldPwd) }}>{record.uShieldPwd}</Text> });
-      if (record.withdrawPwd) fields.push({ label: '取款密码', key: 'withdrawPwd', value: <Text style={{ fontFamily: 'monospace' }} copyable={{ text: String(record.withdrawPwd) }}>{record.withdrawPwd}</Text> });
+      if (record.uShieldPwd) fields.push({ label: 'U盾密码', key: 'uShieldPwd', value: <Text type="secondary" style={{ fontFamily: 'monospace' }}>{BANK_PASSWORD_MASK}</Text> });
+      if (record.withdrawPwd) fields.push({ label: '取款密码', key: 'withdrawPwd', value: <Text type="secondary" style={{ fontFamily: 'monospace' }}>{BANK_PASSWORD_MASK}</Text> });
       if (record.openingPermit) fields.push({ label: '开户许可证', key: 'openingPermit', value: (
         <img src={record.openingPermit} alt="开户许可证" style={{ maxWidth: 220, maxHeight: 160, objectFit: 'contain', borderRadius: 4, border: '1px solid #eee', cursor: 'zoom-in' }}
           onClick={() => setPreviewImgSrc(record.openingPermit)} />
@@ -13916,14 +13929,22 @@ const handleBatchAttrsConfirm = () => {
           );
         };
       }
-      // 银行账户：U盾密码/取款密码默认隐藏（••••••），点击切换明文/隐藏
+      // 银行账户：U盾密码/取款密码默认隐藏，只有点击小眼睛才显示并写入操作日志
       if (pageConfig?.title === '银行账户' && (col.dataIndex === 'uShieldPwd' || col.dataIndex === 'withdrawPwd')) {
         baseCol.render = (v: string, r: any) => {
           if (!v) return <span style={{ color: '#bbb' }}>—</span>;
           const rk = `${r.key}:${col.dataIndex}`;
           const shown = !!pwdRevealed[rk];
           return (
-            <a onClick={(e) => { e.stopPropagation(); setPwdRevealed(prev => ({ ...prev, [rk]: !shown })); }}
+            <a onClick={(e) => {
+              e.stopPropagation();
+              const next = !shown;
+              setPwdRevealed(prev => ({ ...prev, [rk]: next }));
+              if (next && isBankPasswordField(col.dataIndex)) {
+                const field = col.dataIndex;
+                appendBankLog(r, bankPasswordViewLogAction(field), `点击眼睛查看${bankPasswordFieldLabel(field)}`);
+              }
+            }}
               title={shown ? '点击隐藏' : '点击显示'}
               style={{ color: shown ? PRIMARY : '#8c8c8c', fontFamily: shown ? undefined : 'monospace', letterSpacing: shown ? undefined : 1 }}>
               {shown ? v : '••••••'} {shown ? <EyeInvisibleOutlined style={{ fontSize: 12 }} /> : <EyeOutlined style={{ fontSize: 12 }} />}
@@ -18434,7 +18455,17 @@ const handleBatchAttrsConfirm = () => {
                     ) : pageConfig?.title === '银行账户' && (col.dataIndex === 'uShieldPwd' || col.dataIndex === 'withdrawPwd') ? (
                       <Input
                         size="small"
-                        placeholder={col.title}
+                        type="password"
+                        placeholder={
+                          editMode && selectedRecord?.[col.dataIndex]
+                            ? BANK_PASSWORD_MASK
+                            : `请输入${col.title}`
+                        }
+                        title={
+                          editMode && selectedRecord?.[col.dataIndex]
+                            ? '已保存，留空表示不修改；输入新密码可替换'
+                            : `请输入${col.title}`
+                        }
                         name={`bank-${selectedRecord?.key || 'new'}-${col.dataIndex}`}
                         autoComplete="new-password"
                         data-lpignore="true"
@@ -18491,7 +18522,7 @@ const handleBatchAttrsConfirm = () => {
         </ConfigProvider>
       </Modal>
 
-      {/* 银行账户操作日志弹窗（查看账号/复制信息/编辑） */}
+      {/* 银行账户操作日志弹窗（查看账号/密码、复制信息、编辑） */}
       <Modal
         title={<span style={{ color: PRIMARY }}><FileTextOutlined style={{ marginRight: 8 }} />{bankLogTitle}</span>}
         open={bankLogVisible}
@@ -18507,7 +18538,11 @@ const handleBatchAttrsConfirm = () => {
             { title: '时间', dataIndex: 'time', key: 'time', width: 160 },
             { title: '操作人', dataIndex: 'operator', key: 'operator', width: 120 },
             { title: '操作', dataIndex: 'action', key: 'action', width: 120, align: 'center' as const,
-              render: (v: string) => <Tag color={v === '查看银行账号' ? 'blue' : v === '复制银行信息' ? 'cyan' : 'orange'}>{v}</Tag> },
+              render: (v: string) => <Tag color={
+                v === '查看U盾密码' || v === '查看取款密码'
+                  ? 'red'
+                  : v.startsWith('查看') ? 'blue' : v === '复制银行信息' ? 'cyan' : 'orange'
+              }>{v}</Tag> },
             { title: '银行账号', dataIndex: 'bankAccountTail', key: 'bankAccountTail', width: 150,
               render: (v: string) => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{v ? `尾号 ${v}` : '—'}</span> },
             { title: '说明', dataIndex: 'detail', key: 'detail', render: (v: string) => v || '—' },
