@@ -1343,7 +1343,7 @@ const ReimbursementPage: React.FC = () => {
     if (!payRecord) return;
     if (paymentBusyRef.current) return;
     if (!payBankKey) { message.warning('请选择支付银行账户'); return; }
-    if (payScreenshots.length === 0) { message.warning('请上传支付截图凭证'); return; }
+    // 支付截图凭证为可选项（用户要求）：不上传也能支付，persistImagesToCloud 对空数组返回空集，下游凭证展示按长度判空已兼容
     const bank = bankAccounts.find((b: any) => b.key === payBankKey);
     if (!bank) { message.error('未找到所选银行账户'); return; }
     const now = new Date().toISOString();
@@ -1468,7 +1468,7 @@ const ReimbursementPage: React.FC = () => {
     if (paymentBusyRef.current) return;
     if (selectedRecs.length === 0) { message.warning('请至少选择一笔报销'); return; }
     if (!batchBankKey) { message.warning('请选择支付银行账户'); return; }
-    if (batchScreenshots.length === 0) { message.warning('请上传支付截图凭证'); return; }
+    // 与单笔支付同口径：支付截图凭证不必填
     const bank = bankAccounts.find((b: any) => b.key === batchBankKey);
     if (!bank) { message.error('未找到所选银行账户'); return; }
     const now = new Date().toISOString();
@@ -2695,7 +2695,7 @@ const ReimbursementPage: React.FC = () => {
         <div style={{ marginBottom: 12, outline: 'none' }} tabIndex={0}
           onPaste={e => pasteImageTo(e, url => setPayScreenshots(prev => [...prev, url]))}>
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span>支付截图凭证 <span style={{ color: '#ff4d4f' }}>*</span></span>
+            <span>支付截图凭证 <span style={{ color: '#8c8c8c', fontWeight: 400 }}>（选填）</span></span>
             <Button size="small" icon={<SnippetsOutlined />} onClick={() => handlePasteImage(url => setPayScreenshots(prev => [...prev, url]))}>粘贴剪切板</Button>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -2789,7 +2789,7 @@ const ReimbursementPage: React.FC = () => {
         <div style={{ marginBottom: 12, outline: 'none' }} tabIndex={0}
           onPaste={e => pasteImageTo(e, url => setBatchScreenshots(prev => [...prev, url]))}>
           <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span>支付截图凭证 <span style={{ color: '#ff4d4f' }}>*</span></span>
+            <span>支付截图凭证 <span style={{ color: '#8c8c8c', fontWeight: 400 }}>（选填）</span></span>
             <Button size="small" icon={<SnippetsOutlined />} onClick={() => handlePasteImage(url => setBatchScreenshots(prev => [...prev, url]))}>粘贴剪切板</Button>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -2958,7 +2958,7 @@ const ReimbursementPage: React.FC = () => {
                       <Text strong style={{ fontSize: 13 }}>发票/收据</Text>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
                         {r.receipts.map((img, idx) => (
-                          <Image key={idx} src={img} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                          <Image key={idx} src={absoluteImageUrl(img)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4 }} />
                         ))}
                       </div>
                     </div>
@@ -2968,7 +2968,7 @@ const ReimbursementPage: React.FC = () => {
                       <Text strong style={{ fontSize: 13 }}>支付截图</Text>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
                         {(r.payScreenshots || []).map((img, idx) => (
-                          <Image key={idx} src={img} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                          <Image key={idx} src={absoluteImageUrl(img)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4 }} />
                         ))}
                       </div>
                     </div>
