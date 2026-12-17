@@ -4,6 +4,7 @@ import {
   RECON_BOOKED, RECON_IN_FLIGHT, RECON_PENDING, reconStateOf, isBookedRow, isOrderDerived,
   orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState,
+  RECON_PUR_DONE, RECON_PUR_CONFIRMED, purReconStateOf, canPurConfirm, canPurRevertConfirm,
 } from '../reconState';
 
 const bill = (over: Record<string, any> = {}): any => ({
@@ -176,5 +177,46 @@ describe('deriveReconState 行状态自愈', () => {
   it('无存活记录时不动（撤回后不得被自愈复活）', () => {
     const d = deriveReconState(bill({ reconResult: RECON_PENDING }), false);
     expect(d).toEqual({ reconResult: RECON_PENDING, changed: false });
+  });
+});
+
+// 采购商平台「采购账单」操作列（查看 + 确认 + 更多）的判据：行状态字段是 reconcileResult，
+// 终态值域与供应商侧不同，两侧不得互套
+const purBill = (over: Record<string, any> = {}): any => ({
+  key: 'PB-1', outboundNo: 'CK-1', supplier: '供应商A', totalAmount: 1000, reconcileResult: '', ...over,
+});
+
+describe('采购商侧确认无误判据', () => {
+  it('采购商终态集不含「确认无误」（并入会提前生成会计分录）', () => {
+    expect(RECON_PUR_DONE).toEqual(['对账完成', '已对账', '按供方入账']);
+    expect(RECON_PUR_DONE).not.toContain(RECON_PUR_CONFIRMED);
+    expect(RECON_PUR_DONE).not.toContain(RECON_IN_FLIGHT);
+    expect(RECON_PUR_DONE).not.toContain(RECON_PENDING);
+  });
+
+  it('行状态归一：空串保持为空（未发起对账），不像供应商侧那样归一为待对账', () => {
+    expect(purReconStateOf({})).toBe('');
+    expect(purReconStateOf(purBill())).toBe('');
+    expect(purReconStateOf(purBill({ reconcileResult: '  已发起对账  ' }))).toBe(RECON_IN_FLIGHT);
+  });
+
+  it('未发起/在途/不相符均可确认（与供应商侧不同：采购账单常由供方先发起）', () => {
+    expect(canPurConfirm(purBill())).toBe(true);
+    expect(canPurConfirm(purBill({ reconcileResult: RECON_IN_FLIGHT }))).toBe(true);
+    expect(canPurConfirm(purBill({ reconcileResult: '不相符' }))).toBe(true);
+  });
+
+  it('三个终态与已确认行不可重复确认，作废行一律不放行', () => {
+    RECON_PUR_DONE.forEach(st => expect(canPurConfirm(purBill({ reconcileResult: st }))).toBe(false));
+    expect(canPurConfirm(purBill({ reconcileResult: RECON_PUR_CONFIRMED }))).toBe(false);
+    expect(canPurConfirm(purBill({ voided: true }))).toBe(false);
+  });
+
+  it('撤回确认仅对本端单方「确认无误」开放，且作废行不保留该入口（避免自锁）', () => {
+    expect(canPurRevertConfirm(purBill({ reconcileResult: RECON_PUR_CONFIRMED }))).toBe(true);
+    ['', RECON_IN_FLIGHT, '不相符', '对账完成', '已对账', '按供方入账'].forEach(st => {
+      expect(canPurRevertConfirm(purBill({ reconcileResult: st }))).toBe(false);
+    });
+    expect(canPurRevertConfirm(purBill({ reconcileResult: RECON_PUR_CONFIRMED, voided: true }))).toBe(false);
   });
 });

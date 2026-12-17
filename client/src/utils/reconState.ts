@@ -116,3 +116,32 @@ export const deriveReconState = (row: any, hasAliveRecon: boolean): { reconResul
   if (hasAliveRecon && st === RECON_PENDING) return { reconResult: RECON_IN_FLIGHT, changed: true };
   return { reconResult: st, changed: false };
 };
+
+/* ==================== 采购商侧（采购账单）判据 ====================
+ * 采购商平台的行状态字段是 reconcileResult（供应商侧叫 reconResult），终态值域也不同：
+ * 供应商按「按采方入账」收口，采购商按「已对账 / 按供方入账」收口。两侧共用本文件，
+ * 但各自一套常量与函数，避免把一方的值域口径套到另一方（曾出现过把「确认无误」
+ * 并进采购商 RECON_DONE 的误判，会让确认档直接生成会计分录）。
+ */
+
+/** 采购商侧对账终态：双方已达成合意，本端不得再单方改写 */
+export const RECON_PUR_DONE: string[] = ['对账完成', '已对账', '按供方入账'];
+
+/** 采购商侧本端单方确认档（与供应商侧「确认无误」同语义、同档显示） */
+export const RECON_PUR_CONFIRMED = '确认无误';
+
+/** 采购商账单行状态归一（未发起对账时为空串，语义等同未对账） */
+export const purReconStateOf = (row: any): string => String(row?.reconcileResult || '').trim();
+
+/**
+ * 采购商可确认无误：未作废、未处于对账终态、未确认过。
+ * 与供应商侧 canConfirmBill 的差异：采购商在「已发起对账」后仍允许确认——采购账单常由
+ * 供应商先行发起，若沿用供应商门槛会让本端永远没有确认入口，无法给供应商侧的撤回拦截
+ * （读 purResult）提供生产者。争议中的「不相符」同样可被确认覆盖，表示争议已解决。
+ */
+export const canPurConfirm = (row: any): boolean => !row?.voided
+  && !RECON_PUR_DONE.includes(purReconStateOf(row))
+  && purReconStateOf(row) !== RECON_PUR_CONFIRMED;
+
+/** 采购商可撤回确认：仅本端单方「确认无误」可撤销，终态不得单方抹掉 */
+export const canPurRevertConfirm = (row: any): boolean => !row?.voided && purReconStateOf(row) === RECON_PUR_CONFIRMED;

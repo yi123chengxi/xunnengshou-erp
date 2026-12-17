@@ -2,13 +2,14 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Card, Table, Button, Space, Tag, message, Typography, Modal, Input, InputNumber, DatePicker,
   Row, Col, Image, Popover, Empty, Upload, Select, Descriptions, Checkbox, AutoComplete, Alert, Dropdown,
-  Radio, Tooltip, Popconfirm, Spin,
+  Radio, Tooltip, Spin,
 } from 'antd';
 import {
   PlusOutlined, FileTextOutlined, PictureOutlined, DeleteOutlined, TeamOutlined, ReloadOutlined,
   CameraOutlined, CopyOutlined, EditOutlined, EyeOutlined, SettingOutlined, ShopOutlined,
   SearchOutlined, ShoppingCartOutlined, SwapOutlined, UndoOutlined, ClockCircleOutlined,
   MenuOutlined, DownloadOutlined, FileExcelOutlined, RollbackOutlined, StopOutlined,
+  MoreOutlined, CheckCircleOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -29,6 +30,7 @@ import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { compressImageFile } from '../utils/imageCompress';
 import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
+import { RECON_PUR_DONE, RECON_PUR_CONFIRMED, canPurConfirm, canPurRevertConfirm } from '../utils/reconState';
 import { resolveLatestCompanyName } from '../utils/nameSync';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo, findUserByNoOrUniqueName, noFromUsername } from '../utils/cooperationCred';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
@@ -39,8 +41,11 @@ const PRIMARY = '#1890ff';
 // 明细行是否有效（有编码/数量/单价任一即保留，避免丢失数据）
 const hasData = (it: BillItem) => (it.styleCode || '').trim() || (it.productCode || '').trim() || (Number(it.quantity) || 0) > 0 || (Number(it.unitPrice) || 0) > 0;
 
-// 对账完成终态（对账完成/已对账/按供方入账）
-const RECON_DONE = ['对账完成', '已对账', '按供方入账'];
+// 对账终态（对账完成/已对账/按供方入账）与本端单方确认档（确认无误）：
+// 判据与供应商平台账单明细同一真值源（utils/reconState 采购商套），页面不再内联字符串比较。
+// 确认档不并入 RECON_DONE——那是会计入账与列表筛选的口径（已核对但双方尚未走到终态）
+const RECON_DONE = RECON_PUR_DONE;
+const RECON_CONFIRMED = RECON_PUR_CONFIRMED;
 // 对账记录列表中是否存在供应商发起的记录（凭证优先；单号回退仅当同号唯一，防同号重复误判）
 const matchSupplierRecon = (list: any[], b: { key: string; outboundNo: string }) => {
   const base = (x: any) => (x.initiator || (x.source === 'bill' ? 'supplier' : '')) === 'supplier' &&
@@ -58,6 +63,9 @@ const matchPurchaserRecon = (list: any[], b: { key: string; outboundNo: string }
   const byDoc = list.filter((x: any) => base(x) && !!b.outboundNo && String(x.docNo || '').trim() === String(b.outboundNo).trim());
   return byDoc.length === 1;
 };
+/** 该账单当前存活的对账记录（不分发起方）：两个匹配助手各自带主体校验与同号消歧，取并集即全部 */
+const aliveReconOf = (list: any[], b: { key: string; outboundNo: string; supplier?: string }) =>
+  (Array.isArray(list) ? list : []).filter((x: any) => x && !x.delisted && (matchSupplierRecon([x], b) || matchPurchaserRecon([x], b)));
 
 /** 账单创建时间（毫秒）：createdAt 优先（兼容 'YYYY/M/D HH:mm:ss' 与 ISO），缺失时回退 key 内时间戳、账单日期；用于列表按最新创建排前 */
 const billCreatedMs = (b: any): number => {
@@ -1588,8 +1596,8 @@ const PurchaserBillPage: React.FC = () => {
     list.forEach(b => {
       // 供应商为空时不能发起对账
       if (!b.supplier || !String(b.supplier).trim()) { skipped += 1; return; }
-      // 已对账完成或供应商已发起对账的账单不再发起
-      if (RECON_DONE.includes(String(b.reconcileResult || '')) || matchSupplierRecon(reconList, b)) { skipped += 1; return; }
+      // 已对账完成 / 供应商已发起对账 / 本方已确认无误 的账单不再发起（确认档需先撤回确认）
+      if (RECON_DONE.includes(String(b.reconcileResult || '')) || canPurRevertConfirm(b) || matchSupplierRecon(reconList, b)) { skipped += 1; return; }
       // 按凭证（本方账单 key）去重：同号重复的两张账单各自持有唯一 key，允许分别发起；
       // 不再按 docNo 去重，否则第二张同号单会被误判“已发起”而无法发起
       if (reconList.some((r: any) => r.source === 'bill' && r.initiator === 'purchaser' && (r.orderNo === b.key || (!!r.matchedBillKey && r.matchedBillKey === b.key)))) { skipped += 1; return; }
@@ -1636,7 +1644,7 @@ const PurchaserBillPage: React.FC = () => {
       initiatedKeys.push(b.key);
       added += 1;
     });
-    if (added === 0) { message.warning(skipped > 0 ? '所选账单已对账完成、供应商为空或供应商已发起对账，不能发起对账' : '没有可发起对账的账单'); return; }
+    if (added === 0) { message.warning(skipped > 0 ? '所选账单已对账完成、已确认无误、供应商为空或供应商已发起对账，不能发起对账' : '没有可发起对账的账单'); return; }
     // 分平台库落库：同时写入本账号采购商库与供应商侧库（墓碑优先）
     upsertRecords(reconList);
     // 发起后账单对账结果置为"已发起对账" + 记录日志
@@ -1706,6 +1714,91 @@ const PurchaserBillPage: React.FC = () => {
     } : b));
     reload();
     message.success('已撤回对账请求');
+  };
+
+  /** 确认无误（采购商单方核对）：与供应商平台「账单明细」同口径——写行状态 + 账单日志，
+   * 并把确认断言（purResult）打到存活对账记录上：供应商侧「撤回对账」早已有拦接
+   * （“采购商已完成/确认该对账，无法撤回”），此前无人写入该字段，确认后才真正闭环 */
+  const confirmBill = (r: BillRecord) => {
+    const owner = getDataOwner();
+    const displayName = getCurrentUserDisplayName();
+    if (!canPurConfirm(r)) {
+      if ((r as any).voided) message.warning('账单已作废，无法确认无误');
+      else if (RECON_DONE.includes(r.reconcileResult)) message.warning(`账单当前对账结果为“${r.reconcileResult === '已对账' ? '对账完成' : r.reconcileResult}”，已是对账终态，无需重复确认`);
+      else message.warning('该账单已确认无误，如需调整请先在「更多」里撤回确认');
+      return;
+    }
+    Modal.confirm({
+      title: '确认对账无误',
+      content: `确定出库单 ${r.outboundNo || r.key}（供应商：${r.supplier || '—'}）金额 ¥${(Number(r.totalAmount) || 0).toFixed(2)} 已对账确认无误吗？`,
+      okText: '确认无误', cancelText: '取消',
+      onOk: () => {
+        const now = new Date().toLocaleString('zh-CN');
+        const all: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        commitBills(all.map((b: any) => b.key === r.key ? {
+          ...b,
+          reconcileResult: RECON_CONFIRMED,
+          diffNote: '',
+          purchaserReconciler: displayName,
+          confirmTime: now,
+          billLog: appendBillLogEntry((b as any).billLog, '确认无误', displayName, `出库单号 ${r.outboundNo} 采购商确认对账无误`),
+        } : b));
+        try {
+          const recs = loadRoleAll('purchaser', owner);
+          const ids = new Set(aliveReconOf(recs, r).map((x: any) => String(x.key)));
+          if (ids.size) upsertRecords(recs.map((x: any) => (x && ids.has(String(x.key)))
+            ? { ...x, purResult: RECON_CONFIRMED, purConfirmedBy: displayName, purConfirmedAt: now } : x));
+        } catch { /* 对账记录不可用时行状态已落库，不阻断确认 */ }
+        reload();
+        message.success(`出库单 ${r.outboundNo || r.key} 已确认无误`);
+      },
+    });
+  };
+
+  /** 撤回确认：只抹掉本端的「确认无误」（对账单仍在流程里则回到已发起对账，从未发起则回到未对账） */
+  const revertBillConfirm = (r: BillRecord) => {
+    if (!canPurRevertConfirm(r)) {
+      message.warning((r as any).voided ? '账单已作废，无需撤回确认' : `账单当前对账结果为“${r.reconcileResult || '未对账'}”，仅“确认无误”可撤回确认`);
+      return;
+    }
+    const owner = getDataOwner();
+    let recs: any[] = [];
+    try { recs = loadRoleAll('purchaser', owner); } catch { recs = []; }
+    const hasAlive = aliveReconOf(recs, r).length > 0;
+    const back = hasAlive ? '已发起对账' : '';
+    Modal.confirm({
+      title: '撤回确认',
+      content: (
+        <div>
+          <div>{`确定撤回出库单 ${r.outboundNo || r.key} 的“确认无误”吗？`}</div>
+          <div style={{ marginTop: 8, color: '#8c8c8c' }}>
+            {hasAlive ? '对账单仍在流程中，账单恢复为“已发起对账”。' : '该账单未曾发起对账，恢复为“未对账”。'}
+          </div>
+        </div>
+      ),
+      okText: '确认撤回', cancelText: '取消',
+      onOk: () => {
+        const all: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        commitBills(all.map((b: any) => b.key === r.key ? {
+          ...b,
+          reconcileResult: back,
+          purchaserReconciler: back ? (b.purchaserReconciler || '') : '',
+          confirmTime: '',
+          billLog: appendBillLogEntry((b as any).billLog, '撤回确认', getCurrentUserDisplayName(), `出库单号 ${r.outboundNo} 采购商撤回确认`),
+        } : b));
+        // 同步抹掉确认断言，否则供应商侧仍会被 purResult 拦住撤回
+        try {
+          const list = loadRoleAll('purchaser', owner);
+          const ids = new Set(aliveReconOf(list, r).map((x: any) => String(x.key)));
+          if (ids.size) upsertRecords(list.map((x: any) => {
+            if (!x || !ids.has(String(x.key))) return x;
+            const c = { ...x }; delete c.purResult; delete c.purConfirmedBy; delete c.purConfirmedAt; return c;
+          }));
+        } catch { /* ignore */ }
+        reload();
+        message.success('已撤回确认');
+      },
+    });
   };
 
   // 作废/取消作废：不删除账单行，仅打/清 voided 标记，作废后该行不计入采购统计（数量/采购金额划线灰字）；
@@ -1778,7 +1871,7 @@ const PurchaserBillPage: React.FC = () => {
     qty: { title: '数量', dataIndex: 'totalQty', key: 'qty', width: 80, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>{n}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>{n}</Text>; } },
     amount: { title: '采购金额', dataIndex: 'totalAmount', key: 'amount', width: 100, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; } },
     supplier: { title: '供应商', dataIndex: 'supplier', key: 'supplier', width: 140, align: 'center' as const, render: (t: string, r: any) => supplierNameByCode.get(String(r?.supplierCode || '').trim().toUpperCase()) || t || '-' },
-    reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
+    reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' || val === RECON_CONFIRMED ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
     diffNote: { title: '差异说明', dataIndex: 'diffNote', key: 'diffNote', width: 120, align: 'center' as const, ellipsis: true, render: (t: string) => t || '-' },
     supplierReconciler: { title: '供应商对账人', dataIndex: 'supplierReconciler', key: 'supplierReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
     purchaserReconciler: { title: '采购商对账人', dataIndex: 'purchaserReconciler', key: 'purchaserReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
@@ -1795,40 +1888,60 @@ const PurchaserBillPage: React.FC = () => {
       },
     },
   };
-  const actionColumn = { title: '操作', key: 'action', width: 210, fixed: 'right' as const, align: 'center' as const, render: (_: any, r: BillRecord) => {
-    // 已对账/对账完成/按供方入账的账单锁定：隐藏编辑与删除，仅可查看
+  const actionColumn = { title: '操作', key: 'action', width: 188, fixed: 'right' as const, align: 'center' as const, render: (_: any, r: BillRecord) => {
+    // 已对账/对账完成/按供方入账的账单锁定：隐藏编辑与作废，仅可查看
     const locked = RECON_DONE.includes(r.reconcileResult);
     // 采购商已发起对账（状态标记或存在采购商发起记录）
     const initiated = r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r);
-    // 对账完成/供应商已发起/本方已发起：移除"发起对账"按键
-    const hideInitiate = locked || initiated || matchSupplierRecon(reconRecords, r);
+    // 本端已确认无误：需先撤回确认才能编辑/作废/再次发起
+    const confirmed = canPurRevertConfirm(r);
+    // 对账完成/供应商已发起/本方已发起/已确认：移除"发起对账"按键
+    const hideInitiate = locked || confirmed || initiated || matchSupplierRecon(reconRecords, r);
+    // 作废：已确认的行需先撤回确认；已作废的行始终保留「取消作废」入口，避免自锁
+    const canVoid = !locked && !confirmed && ((r as any).voided || !initiated);
+    // 布局与供应商平台「账单明细」一致：常驻「查看 + 确认」，其余按状态出现收进「更多」
     return (
-      <Space size={4} wrap style={{ justifyContent: 'center' }}>
-        <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => openDetail(r)}>查看</Button>
-        {!hideInitiate && <Button type="link" size="small" icon={<SwapOutlined />} style={{ color: '#722ed1' }} onClick={() => initiateReconForBills([r])}>发起对账</Button>}
-        {initiated && !locked && <Button type="link" size="small" icon={<UndoOutlined />} style={{ color: '#fa8c16' }} onClick={() => withdrawRecon(r)}>撤回对账</Button>}
-        {!locked && !initiated && <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>编辑</Button>}
-        {!locked && !initiated && ((r as any).voided
-          ? <Popconfirm
-              title="确认取消作废"
-              description="取消作废后该行将重新计入统计，确定取消作废吗？"
-              onConfirm={() => voidBill(r, false)}
-              okText="确定"
-              cancelText="取消"
-            >
-              <Button type="link" size="small" icon={<RollbackOutlined />}>取消作废</Button>
-            </Popconfirm>
-          : <Popconfirm
-              title="确认作废"
-              description="作废后该行保留但不再计入统计，确定作废吗？"
-              onConfirm={() => voidBill(r, true)}
-              okText="确定"
-              cancelText="取消"
-              okType="danger"
-            >
-              <Button type="link" size="small" danger icon={<StopOutlined />}>作废</Button>
-            </Popconfirm>)}
-      </Space>
+      <span style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'nowrap', justifyContent: 'center' }}>
+        <Tooltip title="查看该账单的货品明细">
+          <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => openDetail(r)}
+            style={{ color: PRIMARY, fontWeight: 500, paddingInline: 4 }}>查看</Button>
+        </Tooltip>
+        <Tooltip title={(r as any).voided ? '账单已作废，无法确认无误'
+          : locked ? `账单已是“${r.reconcileResult}”终态，无需重复确认`
+          : confirmed ? '已确认无误，如需编辑或再次发起请先在「更多」里撤回确认'
+          : '确认该账单对账无误'}>
+          <Button type="link" size="small" icon={<CheckCircleOutlined />} onClick={() => confirmBill(r)}
+            style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
+        </Tooltip>
+        <Dropdown trigger={['click']} placement="bottomRight" menu={{
+          items: [
+            ...(!hideInitiate ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账' }] : []),
+            ...(confirmed ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认' }] : []),
+            ...(initiated && !locked ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
+            ...(!locked && !initiated && !confirmed ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑' }] : []),
+            ...(canVoid ? [{ key: 'void', danger: !(r as any).voided, icon: (r as any).voided ? <RollbackOutlined /> : <StopOutlined />, label: (r as any).voided ? '取消作废' : '作废' }] : []),
+          ],
+          onClick: ({ key }) => {
+            if (key === 'initRecon') initiateReconForBills([r]);
+            else if (key === 'revertConfirm') revertBillConfirm(r);
+            else if (key === 'withdrawRecon') withdrawRecon(r);
+            else if (key === 'edit') openEdit(r);
+            else if (key === 'void') {
+              Modal.confirm({
+                title: (r as any).voided ? '确认取消作废' : '确认作废',
+                content: (r as any).voided ? '取消作废后该行将重新计入统计，确定取消作废吗？' : '作废后该行保留但不再计入统计，确定作废吗？',
+                okText: '确定', cancelText: '取消',
+                okButtonProps: (r as any).voided ? undefined : { danger: true },
+                onOk: () => voidBill(r, !(r as any).voided),
+              });
+            }
+          },
+        }}>
+          <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
+            <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, paddingInline: 4, minWidth: 24 }} />
+          </Tooltip>
+        </Dropdown>
+      </span>
     );
   } };
   const columns: ColumnsType<BillRecord> = wrapColumns([
@@ -1920,8 +2033,8 @@ const PurchaserBillPage: React.FC = () => {
       <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
         <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
         <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」手工录入的账单；<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>供应商在供应商平台发货时自动写入的账单（出库单号前缀 MC-PUSH-），与供应商发货订单联动生成。</div>
-        <div>2、账单对账：勾选账单后点击「发起对账 / 批量发起对账」，账单发送至供应商平台对账管理，按出库单号自动匹配核对；发起后对账结果显示蓝色「已发起对账」标签，对账完成前可「撤回对账」；已对账完成/按供方入账或供应商已发起对账的账单不可重复发起。</div>
-        <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。</div>
+        <div>2、账单对账：操作列默认只显示「查看」和「确认」，其余操作（发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废）按状态收进「更多」。勾选账单后点击「发起对账 / 批量发起对账」，账单发送至供应商平台对账管理，按出库单号自动匹配核对；发起后对账结果显示蓝色「已发起对账」标签，对账完成前可「撤回对账」；已对账完成/按供方入账、已确认无误或供应商已发起对账的账单不可重复发起。</div>
+        <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、确认无误、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；「确认无误」是采购商单方核对（同时锁定该对账单，供应商侧不能再单方撤回），需先「撤回确认」才能编辑或再次发起，本身不生成会计分录；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。</div>
         <div>4、退货登记：点击「退货登记」生成负数退货账单（账单来源=<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>，单号 RT- 前缀），自动镜像同步至供应商平台账单明细；库存联动：本侧退货出库、供应商侧退货仓入库；退货账单与正常账单走相同对账流程，对账完成后会计分录按负数冲抵。</div>
       </div>
 
