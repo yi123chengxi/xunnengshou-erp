@@ -156,6 +156,7 @@ import {
   printTemplateListKey,
   resolvePrintTemplateOwner,
 } from '../utils/printTemplateStorage';
+import { composeStyleCodeLabel, formatBomAmount, formatBomQty } from '../utils/bomDisplay';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
@@ -11514,8 +11515,9 @@ const ModuleChildPage: React.FC = () => {
     return item.name || '—';
   }, [detailBomNameFields]);
 
-  // 解析子BOM项名称（同样使用优先级回退逻辑）
-  const resolveSubItemName = useCallback((sub: any) => {
+  // 展开的子 BOM 行按「款式编码 + 商品编码」定位货品：
+  // BOM 快照只存 {key,name,code,price,qty,level,unit}，款式编码须按 key 回查产品列表补齐。
+  const resolveSubItemStyleCode = useCallback((sub: any) => {
     let productRecord: any = null;
     const getField = (field: string): string => {
       if (sub[field]) return String(sub[field]);
@@ -11530,16 +11532,11 @@ const ModuleChildPage: React.FC = () => {
           }
         } catch {}
       }
-      // 商品编码别名：快照项仅有 code，档案侧对应 productCode
       if (field === 'code' && productRecord?.productCode) return String(productRecord.productCode);
       return productRecord?.[field] ? String(productRecord[field]) : '';
     };
-    for (const key of detailBomNameFields) {
-      const val = getField(key);
-      if (val) return val;
-    }
-    return sub.name || '—';
-  }, [detailBomNameFields]);
+    return composeStyleCodeLabel(getField('styleCode'), getField('code'), sub.name || '');
+  }, []);
 
   // 打开子BOM编辑弹窗
   const handleOpenBomSubEditor = useCallback((record: any) => {
@@ -17377,6 +17374,13 @@ const handleBatchAttrsConfirm = () => {
           const semiTotalCost = semiProducts.reduce((sum: number, item: any) =>
             sum + getSemiEffectivePrice(item) * (Number(item.qty) || 1), 0);
           const totalCost = semiTotalCost + calcRawCost(rawMaterials) + calcRawCost(processes) + calcRawCost(prodFees.map((f: any) => ({ price: f.unitCost || f.amount || 0, qty: 1 })));
+          // 分组汇总金额：与总成本同源（半成品走递归有效成本价，原材料/工艺走单价×数量）
+          const renderGroupSummary = (color: string, total: number) => (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, paddingTop: 4, borderTop: '1px dashed rgba(0,0,0,0.12)', fontSize: 12 }}>
+              <Text strong style={{ fontSize: 12, color }}>汇总金额</Text>
+              <Text strong style={{ fontSize: 12, color }}>¥{formatBomAmount(total)}</Text>
+            </div>
+          );
 
           if (semiProducts.length === 0 && rawMaterials.length === 0 && processes.length === 0 && prodFees.length === 0) {
             return null;
@@ -17418,7 +17422,7 @@ const handleBatchAttrsConfirm = () => {
                             ) : <span style={{ width: 12, display: 'inline-block' }} />}
                             <Text strong>{buildBomItemName(item)}{item.unit ? ` (${item.unit})` : ''}</Text>
                           </div>
-                          <Text strong type="secondary">¥{effPrice.toFixed(2)} × {item.qty} = ¥{(effPrice * (Number(item.qty) || 1)).toFixed(2)}</Text>
+                          <Text strong type="secondary">¥{effPrice.toFixed(2)} × {formatBomQty(item.qty)} = ¥{(effPrice * (Number(item.qty) || 1)).toFixed(2)}</Text>
                         </div>
                         {hasSubBom && isExpanded && (
                           <div style={{ marginLeft: 16, marginRight: 16, borderLeft: '2px solid #d9d9d9', paddingLeft: 8, paddingRight: 8, marginBottom: 4 }}>
@@ -17426,21 +17430,21 @@ const handleBatchAttrsConfirm = () => {
                               const subEffPrice = getSemiEffectivePrice(sub);
                               return (
                                 <div key={`sub-semi-${j}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
-                                  <Text type="secondary">{resolveSubItemName(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
-                                  <Text type="secondary">¥{subEffPrice.toFixed(2)} × {sub.qty} = ¥{(subEffPrice * (Number(sub.qty) || 1)).toFixed(2)}</Text>
+                                  <Text type="secondary">{resolveSubItemStyleCode(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
+                                  <Text type="secondary">¥{subEffPrice.toFixed(2)} × {formatBomQty(sub.qty)} = ¥{(subEffPrice * (Number(sub.qty) || 1)).toFixed(2)}</Text>
                                 </div>
                               );
                             })}
                             {(subBom.rawMaterials || []).map((sub: any, j: number) => (
                               <div key={`sub-raw-${j}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
-                                <Text type="secondary">{resolveSubItemName(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
-                                <Text type="secondary">¥{Number(sub.price).toFixed(2)} × {sub.qty} = ¥{(Number(sub.price) * Number(sub.qty)).toFixed(2)}</Text>
+                                <Text type="secondary">{resolveSubItemStyleCode(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
+                                <Text type="secondary">¥{Number(sub.price).toFixed(2)} × {formatBomQty(sub.qty)} = ¥{(Number(sub.price) * (Number(sub.qty) || 1)).toFixed(2)}</Text>
                               </div>
                             ))}
                             {(subBom.processes || []).map((sub: any, j: number) => (
                               <div key={`sub-proc-${j}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
                                 <Text type="secondary">{sub.name}</Text>
-                                <Text type="secondary">¥{Number(sub.price).toFixed(2)} × {sub.qty} = ¥{(Number(sub.price) * Number(sub.qty)).toFixed(2)}</Text>
+                                <Text type="secondary">¥{Number(sub.price).toFixed(2)} × {formatBomQty(sub.qty)} = ¥{(Number(sub.price) * (Number(sub.qty) || 1)).toFixed(2)}</Text>
                               </div>
                             ))}
                           </div>
@@ -17448,6 +17452,7 @@ const handleBatchAttrsConfirm = () => {
                       </div>
                     );
                   })}
+                  {renderGroupSummary('#1677ff', semiTotalCost)}
                 </div>
               )}
               {rawMaterials.length > 0 && !detailBomHiddenSections.has('raw') && (
@@ -17456,9 +17461,10 @@ const handleBatchAttrsConfirm = () => {
                   {rawMaterials.map((item: any, i: number) => (
                     <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 12 }}>
                       <Text>{buildBomItemName(item)}{item.unit ? ` (${item.unit})` : ''}</Text>
-                      <Text type="secondary">¥{Number(item.price).toFixed(2)} × {item.qty} = ¥{(Number(item.price) * Number(item.qty)).toFixed(2)}</Text>
+                      <Text type="secondary">¥{Number(item.price).toFixed(2)} × {formatBomQty(item.qty)} = ¥{(Number(item.price) * (Number(item.qty) || 1)).toFixed(2)}</Text>
                     </div>
                   ))}
+                  {renderGroupSummary('#52c41a', calcRawCost(rawMaterials))}
                 </div>
               )}
               {processes.length > 0 && !detailBomHiddenSections.has('proc') && (
@@ -17467,9 +17473,10 @@ const handleBatchAttrsConfirm = () => {
                   {processes.map((item: any, i: number) => (
                     <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 12 }}>
                       <Text>{item.name}</Text>
-                      <Text type="secondary">¥{Number(item.price).toFixed(2)} × {item.qty} = ¥{(Number(item.price) * Number(item.qty)).toFixed(2)}</Text>
+                      <Text type="secondary">¥{Number(item.price).toFixed(2)} × {formatBomQty(item.qty)} = ¥{(Number(item.price) * (Number(item.qty) || 1)).toFixed(2)}</Text>
                     </div>
                   ))}
+                  {renderGroupSummary('#faad14', calcRawCost(processes))}
                 </div>
               )}
               {prodFees.length > 0 && !detailBomHiddenSections.has('fee') && (
