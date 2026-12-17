@@ -896,6 +896,48 @@ test('6. 普通用户不能写 dev_sub_accounts / 他人 roles_（403）', async
   assert.equal(roles.status, 403, '普通用户写他人 roles_ 必须 403');
 });
 
+test('6a. 固定标签偏好按登录账号和平台隔离，可跨端恢复且拒绝非法地址', async () => {
+  const pinned = [
+    { key: 'dashboard', title: '供应商首页', path: '/dashboard', pinned: true },
+    { key: 'reimbursement', title: '报销', path: '/finance/reimbursement', pinned: true },
+  ];
+  const anonymous = await GET('/api/user-preferences/pinned-tabs?scope=supplier');
+  assert.equal(anonymous.status, 401);
+
+  const savedA = await PUT('/api/user-preferences/pinned-tabs', { scope: 'supplier', items: pinned }, tokA);
+  assert.equal(savedA.status, 200);
+  const readA = await GET('/api/user-preferences/pinned-tabs?scope=supplier', tokA);
+  assert.equal(readA.status, 200);
+  assert.equal(readA.json.data.exists, true);
+  assert.deepEqual(readA.json.data.items, pinned);
+
+  const readB = await GET('/api/user-preferences/pinned-tabs?scope=supplier', tokB);
+  assert.equal(readB.status, 200);
+  assert.equal(readB.json.data.exists, false, '其他账号不能读取或继承 A 的固定标签');
+  await PUT('/api/user-preferences/pinned-tabs', {
+    scope: 'supplier',
+    items: [{ key: 'customers', title: '客户', path: '/customer/customers', pinned: true }],
+  }, tokB);
+  const readAAfterB = await GET('/api/user-preferences/pinned-tabs?scope=supplier', tokA);
+  assert.deepEqual(readAAfterB.json.data.items, pinned, 'B 保存不得覆盖 A');
+
+  const purchaserA = await GET('/api/user-preferences/pinned-tabs?scope=purchaser', tokA);
+  assert.equal(purchaserA.json.data.exists, false, '供应商端与采购商端偏好互不混用');
+
+  const badScope = await GET('/api/user-preferences/pinned-tabs?scope=unknown', tokA);
+  assert.equal(badScope.status, 400);
+  const unsafe = await PUT('/api/user-preferences/pinned-tabs', {
+    scope: 'supplier',
+    items: [
+      { key: 'ok', title: '合法', path: '/finance/reimbursement', pinned: true },
+      { key: 'evil', title: '非法', path: 'javascript:alert(1)', pinned: true },
+      { key: 'proto', title: '非法', path: '//evil.example', pinned: true },
+    ],
+  }, tokA);
+  assert.equal(unsafe.status, 200);
+  assert.deepEqual(unsafe.json.data.items.map((item: any) => item.key), ['ok']);
+});
+
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {
   const convAB = makeConvId(A, B);
   const readC = await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokC);

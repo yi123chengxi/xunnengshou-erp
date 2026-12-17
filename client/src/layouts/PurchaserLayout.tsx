@@ -54,6 +54,8 @@ import { menuVisible, menuKeyFromPath, usePermTick } from '../utils/perm';
 import { compressImageFile } from '../utils/imageCompress';
 import { recordCompanyRename, repairCounterpartyNames } from '../utils/nameSync';
 import { getProfileUserInfo, getCertQueryUsername } from '../utils/profileInfo';
+import { usePinnedTabsPreference } from '../hooks/usePinnedTabsPreference';
+import { getTabsPreferenceUsername, readCachedPinnedTabs } from '../utils/pinnedTabsPreference';
 import { Result as AntResult } from 'antd';
 
 const { Header, Sider, Content } = Layout;
@@ -195,27 +197,18 @@ interface TabItem {
   pinned?: boolean;
 }
 
-// 从 localStorage 读取固定标签（完整数据）
-const PINNED_STORAGE_KEY = 'purchaser_pinned_tabs';
+// 先读当前账号的本机缓存；旧版全局键首次升级时自动迁移。
 const loadPinnedTabs = (): TabItem[] => {
-  try {
-    const raw = localStorage.getItem(PINNED_STORAGE_KEY);
-    if (raw) {
-      const items = JSON.parse(raw);
-      // 兼容旧格式（字符串数组）
-      if (Array.isArray(items) && items.length > 0 && typeof items[0] === 'string') {
-        return items.map((key: string) => ({ key, title: getMenuTitle(key), path: `/purchaser/${key}`, pinned: true }));
-      }
-      return (items as TabItem[]).map(t => ({ ...t, pinned: true }));
-    }
-  } catch { /* ignore */ }
-  return [];
-};
-const savePinnedTabs = (tabs: TabItem[]) => {
-  try {
-    const pinned = tabs.filter(t => t.pinned).map(({ key, title, path }) => ({ key, title, path, pinned: true }));
-    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(pinned));
-  } catch { /* ignore */ }
+  return readCachedPinnedTabs(
+    'purchaser',
+    getTabsPreferenceUsername(),
+    (key: string) => ({
+      key,
+      title: getMenuTitle(key),
+      path: `/purchaser/${key}`,
+      pinned: true,
+    }),
+  ) as TabItem[];
 };
 
 const PurchaserLayout: React.FC = () => {
@@ -280,6 +273,16 @@ const PurchaserLayout: React.FC = () => {
   useEffect(() => {
     try { localStorage.setItem('purchaser_active_tab', activeTab); } catch { /* ignore */ }
   }, [activeTab]);
+
+  // 固定标签跟随账号保存到服务器，换浏览器或电脑后自动恢复。
+  const persistPinnedTabs = usePinnedTabsPreference<TabItem>({
+    scope: 'purchaser',
+    tabs,
+    setTabs,
+    onSaveError: () => {
+      message.warning('固定标签已保存在本机，但云端同步失败，请检查网络后重试');
+    },
+  });
 
   // 右键菜单状态
   const [ctxMenu, setCtxMenu] = useState<{ visible: boolean; x: number; y: number; tabKey: string }>({ visible: false, x: 0, y: 0, tabKey: '' });
@@ -979,24 +982,21 @@ const PurchaserLayout: React.FC = () => {
 
   const pinTab = () => {
     const key = ctxMenu.tabKey;
-    setTabs(prev => {
-      const next = prev.map(t => t.key === key ? { ...t, pinned: true } : t);
-      // 固定标签移到前面
-      const pinned = next.filter(t => t.pinned);
-      const unpinned = next.filter(t => !t.pinned);
-      savePinnedTabs(next);
-      return [...pinned, ...unpinned];
-    });
+    const next = tabs.map(t => t.key === key ? { ...t, pinned: true } : t);
+    // 固定标签移到前面
+    const pinned = next.filter(t => t.pinned);
+    const unpinned = next.filter(t => !t.pinned);
+    const ordered = [...pinned, ...unpinned];
+    setTabs(ordered);
+    persistPinnedTabs(ordered, { key, pinned: true });
     closeCtxMenu();
   };
 
   const unpinTab = () => {
     const key = ctxMenu.tabKey;
-    setTabs(prev => {
-      const next = prev.map(t => t.key === key ? { ...t, pinned: false } : t);
-      savePinnedTabs(next);
-      return next;
-    });
+    const next = tabs.map(t => t.key === key ? { ...t, pinned: false } : t);
+    setTabs(next);
+    persistPinnedTabs(next, { key, pinned: false });
     closeCtxMenu();
   };
 

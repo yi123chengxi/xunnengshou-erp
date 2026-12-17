@@ -48,6 +48,7 @@ import customerDataRoutes from './routes/customerData.routes';
 import warehouseRoutes from './routes/warehouse.routes';
 import businessRecordRoutes from './routes/businessRecords.routes';
 import withdrawalRoutes from './routes/withdrawal.routes';
+import userPreferencesRoutes from './routes/userPreferences.routes';
 import { migrateLegacyMarketKey } from './services/market-listings';
 import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
@@ -108,6 +109,7 @@ app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900,
 app.use('/api/records', rateLimit({ name: 'records', windowMs: 60_000, max: 1800, message: '记录同步请求过于频繁，请稍后再试' }));
 app.use('/api/withdrawals', rateLimit({ name: 'withdrawals', windowMs: 60_000, max: 300, message: '提现记录操作过于频繁，请稍后再试' }));
 app.use('/api/analytics', rateLimit({ name: 'analytics', windowMs: 60_000, max: 600, message: '统计请求过于频繁，请稍后再试' }));
+app.use('/api/user-preferences', rateLimit({ name: 'user-preferences', windowMs: 60_000, max: 300, message: '个人设置保存过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/wx', wxRoutes);
@@ -152,6 +154,7 @@ app.use('/api/warehouse', warehouseRoutes);
 app.use('/api/bizdata', businessRecordRoutes);
 app.use('/api/records', genericRecordRoutes);
 app.use('/api/withdrawals', withdrawalRoutes);
+app.use('/api/user-preferences', userPreferencesRoutes);
 
 // 健康检查
 app.get('/api/health', (_req, res) => {
