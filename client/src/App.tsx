@@ -21,6 +21,7 @@ import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils
 import { startNewVersionWatch } from './utils/newVersionWatch';
 import { lazyRouteWithRetry } from './utils/lazyRoute';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from './config/presetPrintTemplates';
+import { PRINT_TEMPLATE_TYPES, migrateLegacyPrintTemplateKeys } from './utils/printTemplateStorage';
 import { connectChatWS, disconnectChatWS, REMOTE_UPDATE_EVENT } from './utils/chatSocket';
 import MainLayout from './layouts/MainLayout';
 import PurchaserLayout from './layouts/PurchaserLayout';
@@ -161,7 +162,13 @@ const Loading = () => (
 
 // 系统预设打印模板种入（只补不覆写）：登录拉取完成后执行，保证所有租户/所有页面（含打印弹窗下拉）均可见预设
 const seedAllPresets = () => {
-  try { Object.keys(PRESET_PRINT_TEMPLATES).forEach(seedPresetPrintTemplates); } catch { /* 忽略本地写入失败 */ }
+  try {
+    const owner = getSessionOwner();
+    PRINT_TEMPLATE_TYPES.forEach(type => {
+      migrateLegacyPrintTemplateKeys(type, owner);
+      if (PRESET_PRINT_TEMPLATES[type]) seedPresetPrintTemplates(type, owner);
+    });
+  } catch { /* 忽略本地写入失败 */ }
 };
 
 // 跨浏览器同步闸门：

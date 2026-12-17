@@ -3,12 +3,18 @@
  * - 预设数据以 JSON 文件形式内置于代码包，部署到阿里云等新环境后首次打开自动写入 localStorage，每个租户/新浏览器都自带；
  * - 种子策略为"只补不覆写"：本地已存在同 id 实例或同名实例时一律跳过，尊重用户自己的模板；
  * - 同一类型支持多个预设（如吊牌的"90*50中国双星-彩色"与"90*50通用版"）；
- * - 与服务端同步（serverSync 白名单 print_template_）互为兜底：有服务端数据时优先服务端恢复。
+ * - 每个租户使用独立的打印模板键，服务端只允许本租户读写。
  */
 import tagPresetDefault from './preset_tag_default.json';
 import tagPreset90x50 from './preset_tag_90x50.json';
 import pickingPresetA4 from './preset_picking_a4.json';
 import { getOriginalSetItem } from '../utils/storageQuota';
+import {
+  migrateLegacyPrintTemplateKeys,
+  printTemplateDataKey,
+  printTemplateListKey,
+  resolvePrintTemplateOwner,
+} from '../utils/printTemplateStorage';
 
 export interface PresetPrintTemplate {
   id: string;
@@ -16,7 +22,7 @@ export interface PresetPrintTemplate {
   data: any;
 }
 
-// 各模板类型的系统预设实例列表（id 为 'default' 时数据键为 print_template_<type>）
+// 各模板类型的系统预设实例列表
 export const PRESET_PRINT_TEMPLATES: Record<string, PresetPrintTemplate[]> = {
   tag: [
     { id: 'default', name: (tagPresetDefault as any)?.templateName || '90*50中国双星-彩色', data: tagPresetDefault },
@@ -27,27 +33,24 @@ export const PRESET_PRINT_TEMPLATES: Record<string, PresetPrintTemplate[]> = {
   ],
 };
 
-/** 模板实例数据键（与编辑器 tplDataKey 同口径：default 不带后缀） */
-function presetDataKey(type: string, id: string): string {
-  return id === 'default' ? `print_template_${type}` : `print_template_${type}_${id}`;
-}
-
 // rev1 内置数据的 savedAt 签名：命中即说明该租户从未手动保存过系统预设，可安全升级到新版；
 // 用户任何一次「保存」都会改写 savedAt（saveTemplate 重建数据不携 presetRev/presetSavedAt），此后视为用户数据不再覆写
 const LEGACY_PRESET_SAVED_AT = ['2026-11-05T08:00:00.000Z'];
 
-/** 首次打开时把系统预设写入本地（只补不覆写），保证新部署/新浏览器/新注册租户自带预设模板 */
-export function seedPresetPrintTemplates(type: string): void {
+/** 首次打开时把系统预设写入当前租户（只补不覆写），并先迁移旧版全局本机模板。 */
+export function seedPresetPrintTemplates(type: string, owner?: string): void {
   const presets = PRESET_PRINT_TEMPLATES[type];
+  const resolvedOwner = resolvePrintTemplateOwner(owner);
+  migrateLegacyPrintTemplateKeys(type, resolvedOwner);
   if (!presets || !presets.length) return;
   try {
-    const listKey = `print_template_list_${type}`;
+    const listKey = printTemplateListKey(type, resolvedOwner);
     let list: any[] = [];
     try { list = JSON.parse(localStorage.getItem(listKey) || '[]'); } catch { list = []; }
     if (!Array.isArray(list)) list = [];
     let changed = false;
     presets.forEach(preset => {
-      const dataKey = presetDataKey(type, preset.id);
+      const dataKey = printTemplateDataKey(type, preset.id, resolvedOwner);
       const hasId = list.some((t: any) => t && t.id === preset.id);
       // 名称去重：用户本地已有同名实例（如自建时间戳 id 的同名模板）时不再重复种入
       const hasName = list.some((t: any) => t && t.name === preset.name);

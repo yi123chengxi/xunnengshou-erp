@@ -1,7 +1,7 @@
 /**
  * 商品打印页（供应商平台-商品菜单）
  * 一期子页：①打印吊牌&条码 ②导入打印吊牌&条码；其余左子菜单项二期占位。
- * 打印复用项目多模板存储契约（print_template_list_<type> / print_template_<type>_<id>），
+ * 打印复用项目多模板存储契约（按租户隔离：print_template_list_<type>_<owner> / print_template_<type>_<id>_<owner>），
  * 预览走站内 iframe 弹窗（window.open 会被弹窗拦截器静默阻止）。
  */
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -25,6 +25,12 @@ import { getCurrentUserDisplayName } from '../utils/billLog';
 import request from '../utils/request';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
 import { PrintTemplateEditor } from './ModuleChildPage';
+import {
+  migrateLegacyPrintTemplateKeys,
+  printTemplateDataKey,
+  printTemplateLastKey,
+  printTemplateListKey,
+} from '../utils/printTemplateStorage';
 import {
   emptyProductPrintPickFilters,
   filterProductPrintPicker,
@@ -53,9 +59,9 @@ const TPL_TYPES = ['tag', 'barcode', 'wash', 'carton'] as const;
 type TplType = typeof TPL_TYPES[number];
 const TPL_LABEL: Record<string, string> = { tag: '吊牌', barcode: '商品条码', wash: '水洗标', carton: '箱唛' };
 const TPL_PAPER: Record<string, { w: number; h: number }> = { tag: { w: 89, h: 127 }, barcode: { w: 50, h: 30 }, wash: { w: 76, h: 130 }, carton: { w: 102, h: 152 } };
-const tplDataKey = (type: string, id: string) => id === 'default' ? `print_template_${type}` : `print_template_${type}_${id}`;
-const loadTplList = (type: string): { id: string; name: string }[] => {
-  const l = loadJson(`print_template_list_${type}`, null);
+const tplDataKey = (type: string, id: string, owner: string) => printTemplateDataKey(type, id, owner);
+const loadTplList = (type: string, owner: string): { id: string; name: string }[] => {
+  const l = loadJson(printTemplateListKey(type, owner), null);
   if (Array.isArray(l) && l.length) return l;
   return [{ id: 'default', name: `${TPL_LABEL[type]}模板` }];
 };
@@ -105,30 +111,30 @@ const migrateTplDataMm = (data: any): any => {
   }
   return data;
 };
-const loadTpl = (type: string, id: string): any => {
-  const raw = loadJson(tplDataKey(type, id), null);
+const loadTpl = (type: string, id: string, owner: string): any => {
+  const raw = loadJson(tplDataKey(type, id, owner), null);
   const data = migrateTplDataMm(raw);
-  if (data && data !== raw) { try { localStorage.setItem(tplDataKey(type, id), JSON.stringify(data)); } catch { /* 忽略回写失败 */ } }
+  if (data && data !== raw) { try { localStorage.setItem(tplDataKey(type, id, owner), JSON.stringify(data)); } catch { /* 忽略回写失败 */ } }
   return data;
 };
 // 编辑器最后保存的模板实例（由 PrintTemplateEditor.saveTemplate 写入）
-const lastEditorTplId = (type: string): string | null => {
-  try { const s = localStorage.getItem(`print_template_last_${type}`); if (!s) return null; return JSON.parse(s)?.id || null; } catch { return null; }
+const lastEditorTplId = (type: string, owner: string): string | null => {
+  try { const s = localStorage.getItem(printTemplateLastKey(type, owner)); if (!s) return null; return JSON.parse(s)?.id || null; } catch { return null; }
 };
 
 // 自定义打印独立模板库（scope='custom'）：与吊牌/条码等系统模板库完全隔离，仅本页读写
 const CUSTOM_SCOPE = 'custom';
-const customTplDataKey = (type: string, id: string) => id === 'default' ? `print_template_${CUSTOM_SCOPE}_${type}` : `print_template_${CUSTOM_SCOPE}_${type}_${id}`;
-const customTplListKey = (type: string) => `print_template_list_${CUSTOM_SCOPE}_${type}`;
+const customTplDataKey = (type: string, id: string, owner: string) => printTemplateDataKey(type, id, owner, CUSTOM_SCOPE);
+const customTplListKey = (type: string, owner: string) => printTemplateListKey(type, owner, CUSTOM_SCOPE);
 // 独立库仅展示已保存模板（无预设、无默认卡片）
-const loadCustomTplList = (type: string): { id: string; name: string }[] => {
-  const l = loadJson(customTplListKey(type), null);
+const loadCustomTplList = (type: string, owner: string): { id: string; name: string }[] => {
+  const l = loadJson(customTplListKey(type, owner), null);
   return Array.isArray(l) ? l : [];
 };
-const loadCustomTpl = (type: string, id: string): any => {
-  const raw = loadJson(customTplDataKey(type, id), null);
+const loadCustomTpl = (type: string, id: string, owner: string): any => {
+  const raw = loadJson(customTplDataKey(type, id, owner), null);
   const data = migrateTplDataMm(raw);
-  if (data && data !== raw) { try { localStorage.setItem(customTplDataKey(type, id), JSON.stringify(data)); } catch { /* 忽略回写失败 */ } }
+  if (data && data !== raw) { try { localStorage.setItem(customTplDataKey(type, id, owner), JSON.stringify(data)); } catch { /* 忽略回写失败 */ } }
   return data;
 };
 
@@ -267,7 +273,13 @@ const ProductPrintPage: React.FC = () => {
   const previewJobRef = useRef<{ type: TplType; tplId: string; tplData: any; html: string } | null>(null);
 
   // 系统预设模板：首次打开把内置预设写入本地（只补不覆写），新部署/新浏览器自带预设
-  useEffect(() => { Object.keys(PRESET_PRINT_TEMPLATES).forEach(seedPresetPrintTemplates); }, []);
+  useEffect(() => {
+    TPL_TYPES.forEach(type => {
+      migrateLegacyPrintTemplateKeys(type, owner);
+      migrateLegacyPrintTemplateKeys(type, owner, CUSTOM_SCOPE);
+    });
+    Object.keys(PRESET_PRINT_TEMPLATES).forEach(type => seedPresetPrintTemplates(type, owner));
+  }, [owner]);
   useEffect(() => {
     setCustomContents(loadJson(customKey, []));
     const st = loadJson(settingsKey, {});
@@ -279,10 +291,10 @@ const ProductPrintPage: React.FC = () => {
     const savedTpl = st.tplIds || {};
     const init: Record<string, string> = { tag: 'default', barcode: 'default', wash: 'default', carton: 'default' };
     (TPL_TYPES as readonly string[]).forEach(t => {
-      const list = loadTplList(t);
+      const list = loadTplList(t, owner);
       const val = savedTpl[t];
       if (val && (val === 'default' || list.some((x: any) => x.id === val))) { init[t] = val; return; }
-      const last = lastEditorTplId(t);
+      const last = lastEditorTplId(t, owner);
       init[t] = last && list.some((x: any) => x.id === last) ? last : (list[0]?.id || 'default');
     });
     setTplIds(init);
@@ -410,7 +422,7 @@ const ProductPrintPage: React.FC = () => {
   // 标签页 HTML 构建：有保存模板按元素渲染，无则默认版式；tplIdOverride 供下拉选模板同拍预览时显式传入（setState 异步，同拍读 state 会拿到旧值）
   const buildPages = useCallback(async (type: TplType, p: any, copies: number, tplIdOverride?: string, tplDataOverride?: any): Promise<string> => {
     const tid = tplIdOverride || resolveTplId(type);
-    const tpl = tplDataOverride || loadTpl(type, tid);
+    const tpl = tplDataOverride || loadTpl(type, tid, owner);
     // 调试：打印实际加载的模板信息
     console.log(`[buildPages] type=${type}, tplId=${tid}, tpl=${JSON.stringify({ name: tpl?.templateName, elementsCount: tpl?.elements?.length, paperSize: `${tpl?.paperWidth}x${tpl?.paperHeight}` })}`);
     if (tpl?.elements) {
@@ -545,7 +557,7 @@ const ProductPrintPage: React.FC = () => {
     if (!rows.length) { message.warning('没有可打印的商品'); return; }
     const tid = tplIdOverride || resolveTplId(type);
     const pages = (await Promise.all(rows.map(r => buildPages(type, r.product, r.qty, tid, tplDataOverride)))).join('');
-    const tpl = tplDataOverride || loadTpl(type, tid);
+    const tpl = tplDataOverride || loadTpl(type, tid, owner);
     const pw = Number(tpl?.paperWidth) || TPL_PAPER[type].w;
     const ph = Number(tpl?.paperHeight) || TPL_PAPER[type].h;
     setPreviewTitle(title);
@@ -589,7 +601,7 @@ const ProductPrintPage: React.FC = () => {
       const renderRes = await request.post('/print/render', { html: job.html });
       const printUrl = renderRes?.data?.data?.url;
       if (!printUrl) { message.error('打印内容生成失败'); return; }
-      const tpl = job.tplData || loadTpl(job.type, job.tplId);
+      const tpl = job.tplData || loadTpl(job.type, job.tplId, owner);
       const printerName = printer === '默认使用模板设置的打印机' ? (tpl?.printerName || '') : printer;
       const username = localStorage.getItem('username') || '';
       const jobRes = await request.post('/print/job', { type: 'url', content: printUrl, printerName, copies: 1, username });
@@ -614,7 +626,7 @@ const ProductPrintPage: React.FC = () => {
 
   const doPrintRow = async (type: TplType, copies: number) => {
     if (!selProduct) { message.warning('请先搜索并选择商品'); return; }
-    const tpl = loadTpl(type, resolveTplId(type));
+    const tpl = loadTpl(type, resolveTplId(type), owner);
     const pw = Number(tpl?.paperWidth) || TPL_PAPER[type].w;
     const ph = Number(tpl?.paperHeight) || TPL_PAPER[type].h;
     setPrintLoading(true);
@@ -818,9 +830,9 @@ const ProductPrintPage: React.FC = () => {
 
   // 删除已保存模板（独立本地库，纯前端存储，不涉及云端同步）：清实例键+列表键，刷新顶部卡片并重置载入目标
   const deleteCustomTpl = (id: string) => {
-    try { localStorage.removeItem(customTplDataKey(customType, id)); } catch { /* ignore */ }
-    const list = loadCustomTplList(customType).filter(t => t.id !== id);
-    safeSetItem(customTplListKey(customType), JSON.stringify(list));
+    try { localStorage.removeItem(customTplDataKey(customType, id, owner)); } catch { /* ignore */ }
+    const list = loadCustomTplList(customType, owner).filter(t => t.id !== id);
+    safeSetItem(customTplListKey(customType, owner), JSON.stringify(list));
     if (customLoadId === id) setCustomLoadId('');
     setCustomTplVersion(v => v + 1);
     message.success('模板已删除');
@@ -905,7 +917,7 @@ const ProductPrintPage: React.FC = () => {
     setPickApplied(emptyProductPrintPickFilters());
   }, []);
 
-  const tplOptions = (type: TplType) => loadTplList(type).map(t => ({ value: t.id, label: t.name }));
+  const tplOptions = (type: TplType) => loadTplList(type, owner).map(t => ({ value: t.id, label: t.name }));
 
   return (
     <div style={{ display: 'flex', gap: 0, height: '100%', minHeight: 0, background: '#fff' }}>
@@ -1073,13 +1085,13 @@ const ProductPrintPage: React.FC = () => {
               <Button size="small" icon={<PlusOutlined />} onClick={() => { setSrcChecked([]); setSrcModal('production'); }}>选择生产订单明细导入</Button>
               <Button size="small" icon={<FileTextOutlined />} onClick={() => { setFileText(''); setSrcModal('file'); }}>粘贴文件内容导入</Button>
               <Button size="small" icon={<PlusOutlined />} onClick={openProductPicker}>选择商品导入</Button>
-              <Dropdown menu={{ items: loadTplList('tag').map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, tag: key })); printGrid('tag', key); } }}>
+              <Dropdown menu={{ items: loadTplList('tag', owner).map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, tag: key })); printGrid('tag', key); } }}>
                 <Button size="small" icon={<PrinterOutlined />}>打印商品吊牌预览</Button>
               </Dropdown>
-              <Dropdown menu={{ items: loadTplList('barcode').map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, barcode: key })); printGrid('barcode', key); } }}>
+              <Dropdown menu={{ items: loadTplList('barcode', owner).map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, barcode: key })); printGrid('barcode', key); } }}>
                 <Button size="small" icon={<PrinterOutlined />}>打印商品条码预览</Button>
               </Dropdown>
-              <Dropdown menu={{ items: loadTplList('wash').map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, wash: key })); printGrid('wash', key); } }}>
+              <Dropdown menu={{ items: loadTplList('wash', owner).map(t => ({ key: t.id, label: t.name })), onClick: ({ key }) => { setTplIds(prev => ({ ...prev, wash: key })); printGrid('wash', key); } }}>
                 <Button size="small" icon={<PrinterOutlined />}>打印商品水洗标预览</Button>
               </Dropdown>
               <Button size="small" icon={<PlusOutlined />} onClick={openProductPicker}>添加商品</Button>
@@ -1138,11 +1150,11 @@ const ProductPrintPage: React.FC = () => {
               <Text type="secondary" style={{ fontSize: 12 }}>已保存模板（点“载入”到下方编辑器继续编辑；打印始终使用编辑器当前内容）</Text>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
-              {loadCustomTplList(customType).length === 0 && (
+              {loadCustomTplList(customType, owner).length === 0 && (
                 <Text type="secondary" style={{ fontSize: 12 }}>尚无已保存模板（在下方编辑器编辑后点“保存模板”，保存的模板仅在本页展示）</Text>
               )}
-              {loadCustomTplList(customType).map(t => {
-                const d = loadCustomTpl(customType, t.id);
+              {loadCustomTplList(customType, owner).map(t => {
+                const d = loadCustomTpl(customType, t.id, owner);
                 return (
                   <Card key={`${t.id}-${customTplVersion}`} size="small" style={{ width: 190, borderColor: customLoadId === t.id ? PRIMARY : undefined }}
                     styles={{ header: { padding: '0 8px', minHeight: 34 }, body: { padding: '6px 8px' } }}

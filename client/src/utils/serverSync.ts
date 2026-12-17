@@ -9,6 +9,7 @@
 import { saveDataset, loadDataset, listDatasetKeys, loadDatasetsUpdatedAt } from './dataStore';
 import { getOriginalSetItem, safeSetItem, emergencyFreeSpace } from './storageQuota';
 import { API_BASE } from './apiBase';
+import { decodePrintTemplateOwnerSegment } from './printTemplateStorage';
 import { repairPurchaserSupplierNames } from './cooperationTerminate';
 import { reconcileCooperationPairs } from './cooperationReconcile';
 import { migrateLegacyReconRecords } from './reconStore';
@@ -275,14 +276,13 @@ function keyOwner(key: string): string | null {
   }
   // 商机市场相关键为全局共享数据（跨账号可见），返回 null 使所有账号都能同步
   if (key.startsWith('market_')) return null;
-  // 打印模板为系统级预设/共享数据：跨账号同步，部署后新浏览器自动拉取
-  if (key.startsWith('print_template_')) return null;
   // 跨租户协作键：键内后缀是对方账号（供应商写的已绑定采购商、开发者后台读取的月末统计/充值记录）
   if (key.startsWith('bound_purchasers_') || key.startsWith('independent_purchasers_') ||
     key.startsWith('month_end_return_') || key.startsWith('month_end_ship_') || key.startsWith('recharge_record_')) return null;
   const idx = key.lastIndexOf('_');
   if (idx < 0) return key;
-  return key.slice(idx + 1);
+  const suffix = key.slice(idx + 1);
+  return key.startsWith('print_template_') ? decodePrintTemplateOwnerSegment(suffix) : suffix;
 }
 
 /** 判断是否为全局共享键（跨账号同步，如 registeredUsers、market_*） */

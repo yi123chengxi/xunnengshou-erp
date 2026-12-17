@@ -938,6 +938,34 @@ test('6a. 固定标签偏好按登录账号和平台隔离，可跨端恢复且�
   assert.deepEqual(unsafe.json.data.items.map((item: any) => item.key), ['ok']);
 });
 
+test('6b. 打印模板按租户隔离：本租户可读写，匿名/其他租户及旧全局键均不可访问', async () => {
+  const keyA = `print_template_picking_${A}`;
+  const keyB = `print_template_picking_${B}`;
+  const savedA = await putDataset(keyA, { templateName: 'A公司拣货单', elements: [] }, tokA);
+  assert.equal(savedA.status, 200, '本租户应可保存自己的打印模板');
+  const readA = await GET(`/api/sync/dataset?key=${encodeURIComponent(keyA)}`, tokA);
+  assert.equal(readA.status, 200);
+  assert.equal(JSON.parse(readA.json?.json || '{}').templateName, 'A公司拣货单');
+
+  const subReadA = await GET(`/api/sync/dataset?key=${encodeURIComponent(keyA)}`, tokASub);
+  assert.equal(subReadA.status, 200, '同公司子账号应共享主账号租户模板');
+
+  const crossRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(keyA)}`, tokB);
+  assert.equal(crossRead.status, 403, '其他租户不得读取 A 的打印模板');
+  const crossWrite = await putDataset(keyA, { templateName: '被B覆盖' }, tokB);
+  assert.equal(crossWrite.status, 403, '其他租户不得覆盖 A 的打印模板');
+  const anonymousRead = await GET(`/api/sync/dataset?key=${encodeURIComponent(keyA)}`);
+  assert.equal(anonymousRead.status, 401, '打印模板不再允许匿名读取');
+
+  const savedB = await putDataset(keyB, { templateName: 'B公司拣货单', elements: [] }, tokB);
+  assert.equal(savedB.status, 200);
+  const aReadB = await GET(`/api/sync/dataset?key=${encodeURIComponent(keyB)}`, tokA);
+  assert.equal(aReadB.status, 403, 'A 不得读取 B 的打印模板');
+
+  const legacyGlobal = await GET('/api/sync/dataset?key=print_template_picking', tokA);
+  assert.equal(legacyGlobal.status, 403, '旧版无租户后缀的全局模板键不可再读取');
+});
+
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {
   const convAB = makeConvId(A, B);
   const readC = await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokC);

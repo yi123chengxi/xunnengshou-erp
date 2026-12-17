@@ -5,7 +5,7 @@
  * - registeredUsers 数据集与 registered_users 表的密码哈希化、读取脱敏
  *
  * 背景：原先 /api/sync/* 完全无鉴权，任何人可匿名读写全部租户数据；且 registeredUsers 以明文密码
- * 全量同步到每个浏览器。此处把「匿名可访问」收敛到市场/打印模板/注册账号元数据等公开键。
+ * 全量同步到每个浏览器。此处把「匿名可访问」收敛到市场/注册账号元数据等公开键。
  */
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
@@ -86,13 +86,13 @@ export function currentSyncUser(req: Request): SyncUser | null {
 
 // ============ 键分类 ============
 
-/** 匿名可读写的键（访客分享页、打印模板、注册账号元数据） */
+/** 匿名可读写的键（访客分享页、公开市场数据、注册账号元数据） */
 const PUBLIC_EXACT = new Set([
   'registeredUsers',
   'market_publish_orders', 'market_ratings', 'market_trade_orders',
   'market_visitor_cart_shares', 'market_mold_listings',
 ]);
-const PUBLIC_PREFIXES = ['market_', 'print_template_'];
+const PUBLIC_PREFIXES = ['market_'];
 
 export function isPublicKey(key: string): boolean {
   if (PUBLIC_EXACT.has(key)) return true;
@@ -107,7 +107,7 @@ const SHARED_EXACT = new Set([
   'entity_codes',
 ]);
 const SHARED_PREFIXES = [
-  'market_', 'recon_db_', 'print_template_', 'dev_', 'cooperation_', 'brandauth_',
+  'market_', 'recon_db_', 'dev_', 'cooperation_', 'brandauth_',
   // 双方协作链路会写入对方账号下的数据（供应商推送账单、收款/付款申请、发票、绑定关系等）
   'purchaser_bills_', 'payment_requests_', 'payment_request_managers_',
   'invoice_record_', 'invoice_apply_requests_', 'purchaser_suppliers_', 'boundPurchasers_',
@@ -168,6 +168,8 @@ const STRICT_PRIVATE_PREFIXES = [
   'prodImgUrl_',
   // 仓库统计（备货/急采/配货/工价/分组/奖惩/负责人/导入数据源，键末段为账号）：与客户端 SYNC_PREFIXES 成对补入
   'ws_',
+  // 打印模板：新键末尾固定为当前租户主账号，只允许本租户读写。
+  'print_template_',
 ];
 
 /** 键的归属账号；共享键返回 null（与客户端 keyOwner 一致：取最后一个下划线后的账号名） */
@@ -187,7 +189,9 @@ export function keyOwnerOf(key: string): string | null {
   }
   const idx = key.lastIndexOf('_');
   if (idx < 0) return key;
-  return key.slice(idx + 1);
+  const suffix = key.slice(idx + 1);
+  if (!key.startsWith('print_template_')) return suffix;
+  try { return decodeURIComponent(suffix); } catch { return suffix; }
 }
 
 function isStrictPrivateKey(key: string): boolean {
@@ -198,7 +202,7 @@ export type SyncAction = 'read' | 'write' | 'delete';
 
 /**
  * 判定当前用户能否对该键执行动作：
- * - 公开键：匿名即可（market_* 访客下单/加购、registeredUsers 注册；print_template_* 读公开、写需登录）
+ * - 公开键：匿名即可（market_* 访客下单/加购、registeredUsers 注册）
  * - 共享键：需要登录
  * - 严格私有键：需要登录且归属账号必须是自己/自己所在的父账号
  * - 其余租户协作键：需要登录（对方账号下的账单/对账/品牌授权等链路按既有业务语义放行）
@@ -244,14 +248,7 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
     if (suffix === user.username) return true;
     return user.username === user.owner; // 主账号：交异步门禁校验目标属本租户
   }
-  // P1 任务11：打印模板 print_template_*（print_template_<type>[_<id>]、print_template_list_<type> 等）。
-  // 键无 owner 后缀且为系统级共享（预设模板下发、换浏览器恢复均依赖全局可读），故不做匿名可读的收敛；
-  // 但绝不允许匿名覆盖：写必须登录，杜绝未认证用户篡改全租户共用的打印模板（读沿用公开语义，删除沿用下方公开键 dev-only 策略）。
-  // 注：真正的按 owner 隔离需客户端将键改为 print_template_<owner>_<type> 并迁移存量数据，属较大改造，另行评估。
-  if (key.startsWith('print_template_')) {
-    if (action === 'write') return !!user;
-  }
-  // 公开键：匿名可读写（market_* 访客下单、registeredUsers 注册；print_template_* 的匿名写已在上方收窄为需登录），
+  // 公开键：匿名可读写（market_* 访客下单、registeredUsers 注册），
   // 但整表删除属破坏性操作：仅开发者后台允许（账号删除走 PUT 的 removedIds 墓碑机制，不依赖 DELETE 整表）
   if (isPublicKey(key)) {
     if (action === 'delete') return user?.role === 'dev';
