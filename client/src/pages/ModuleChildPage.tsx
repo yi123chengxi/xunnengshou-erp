@@ -124,6 +124,13 @@ import {
   isBankPasswordField,
   preserveUnchangedBankPasswords,
 } from '../utils/bankPasswordPrivacy';
+import {
+  buildPrintClientPrinterOptions,
+  DEFAULT_PRINTER_OPTION,
+  findOnlinePrinters,
+  submitHtmlToPrintClient,
+} from '../utils/printClient';
+import type { PrintClientPrinter } from '../utils/printClient';
 import { commitProductList, buildStoredProductListJson } from '../utils/productListSync';
 import {
   authorizeBusinessRecordDeletion, deleteBusinessRecordsExplicit,
@@ -141,6 +148,14 @@ import { pullDatasetsForPath, pullDatasetsForKeys, serverDatasetNewerThanLocal, 
 import { reconcileServerFirst, shouldSkipServerFirst } from '../utils/serverFirstDataset';
 import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegistry';
 import { PRESET_PRINT_TEMPLATES, seedPresetPrintTemplates } from '../config/presetPrintTemplates';
+import {
+  isPrintTemplateKeyForOwner,
+  migrateLegacyPrintTemplateKeys,
+  printTemplateDataKey,
+  printTemplateLastKey,
+  printTemplateListKey,
+  resolvePrintTemplateOwner,
+} from '../utils/printTemplateStorage';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
@@ -1310,8 +1325,39 @@ const ModuleChildPage: React.FC = () => {
   // 打印选择弹窗
   const [printDialogVisible, setPrintDialogVisible] = useState(false);
   const [printDialogType, setPrintDialogType] = useState<string>('');
-  const [printDialogPrinter, setPrintDialogPrinter] = useState('默认打印机');
+  const [printDialogPrinter, setPrintDialogPrinter] = useState(DEFAULT_PRINTER_OPTION);
   const [printDialogTemplate, setPrintDialogTemplate] = useState('');
+  const [printDialogPrinters, setPrintDialogPrinters] = useState<PrintClientPrinter[]>([]);
+  const [printDialogClientCount, setPrintDialogClientCount] = useState(0);
+  const [printDialogPrintersLoading, setPrintDialogPrintersLoading] = useState(false);
+  const [printDialogPrintTenant, setPrintDialogPrintTenant] = useState('');
+  const [printDialogSubmitting, setPrintDialogSubmitting] = useState(false);
+  const printDialogSubmittingRef = useRef(false);
+  const previewPrintButtonRef = useRef<any>(null);
+  const pendingPrintClientRef = useRef(false);
+
+  const loadPrintDialogPrinters = useCallback(async () => {
+    setPrintDialogPrintersLoading(true);
+    const owner = String(getDataOwner() || '').trim();
+    let username = '';
+    try { username = String(localStorage.getItem('username') || '').trim(); } catch { /* ignore */ }
+    try {
+      const found = await findOnlinePrinters([owner, username]);
+      setPrintDialogPrinters(found.printers);
+      setPrintDialogClientCount(found.clientCount);
+      setPrintDialogPrintTenant(found.tenantId || owner || username);
+    } finally {
+      setPrintDialogPrintersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!printDialogVisible) {
+      pendingPrintClientRef.current = false;
+      return;
+    }
+    void loadPrintDialogPrinters();
+  }, [printDialogVisible, loadPrintDialogPrinters]);
   // 打印弹窗BOM字段控制
   const BOM_PRINT_ALL_COLS = useMemo(() => ['款式编码', '商品简称', '商品编码', '层级', '单位', '单价', '每双所需数量', '计划生产数量', '库存数量', '需求总数量', '需采购数量', '小计', '供应商', '上级货品'], []);
   const [bomPrintCols, setBomPrintCols] = useState<string[]>(() => {
@@ -2040,6 +2086,7 @@ const ModuleChildPage: React.FC = () => {
   const [bankDetailRange, setBankDetailRange] = useState<[dayjs.Dayjs, dayjs.Dayjs] | null>(null);
   const [printPreviewVisible, setPrintPreviewVisible] = useState(false);
   const [printPreviewHtml, setPrintPreviewHtml] = useState('');
+  const [printPreviewUsePrintClient, setPrintPreviewUsePrintClient] = useState(false);
   const [fieldSettingsVisible, setFieldSettingsVisible] = useState(false);
   const ALL_BANK_FIELDS: { key: string; label: string }[] = [
     { key: 'time', label: '时间' }, { key: 'type', label: '类型' }, { key: 'amount', label: '金额' },
@@ -6103,7 +6150,12 @@ const ModuleChildPage: React.FC = () => {
       try {
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
-          if (k && !k.endsWith('_ts') && (/^print_template_/.test(k) || /^prodImgUrl_/.test(k))) keys.push(k);
+          if (
+            k && !k.endsWith('_ts') && (
+              (/^print_template_/.test(k) ? isPrintTemplateKeyForOwner(k, owner) : false)
+              || /^prodImgUrl_/.test(k)
+            )
+          ) keys.push(k);
         }
       } catch { /* ignore */ }
       let offlineNoted = false;
@@ -15036,14 +15088,15 @@ const handleBatchAttrsConfirm = () => {
             // 检查是否有已打印的记录，有则需要确认重复打印
             const printedKeys = dataSource.filter((r: any) => selectedRowKeys.includes(r.key) && r.printStatus === '已打印').map((r: any) => r.key);
             const doOpenPrintDialog = () => {
+              migrateLegacyPrintTemplateKeys('bom', getDataOwner());
               let tplName = '物料清单模板';
               try {
-                const list = JSON.parse(localStorage.getItem('print_template_list_bom') || '');
+                const list = JSON.parse(localStorage.getItem(printTemplateListKey('bom', getDataOwner())) || '');
                 if (Array.isArray(list) && list.length) tplName = list[0].name || tplName;
               } catch { /* ignore */ }
               setPrintDialogType('bom');
               setPrintDialogTemplate(tplName);
-              setPrintDialogPrinter('默认打印机');
+              setPrintDialogPrinter(DEFAULT_PRINTER_OPTION);
               setPrintDialogVisible(true);
             };
             if (printedKeys.length > 0) {
@@ -15092,19 +15145,20 @@ const handleBatchAttrsConfirm = () => {
           ],
           onClick: ({ key }) => {
             if (selectedRowKeys.length === 0) { message.warning('请先勾选需要打印的拣货单'); return; }
+            migrateLegacyPrintTemplateKeys(key, getDataOwner());
             const typeLabels: Record<string, string> = { picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码', bom: '物料清单', wash: '水洗标' };
             setPrintDialogType(key);
             // 初始化模板选择：优先上次选择，否则该类型多模板列表第一项（与模板编辑器列表一致）
             let initTplName = typeLabels[key] + '模板';
             try {
-              const multi = JSON.parse(localStorage.getItem(`print_template_list_${key}`) || '');
+              const multi = JSON.parse(localStorage.getItem(printTemplateListKey(key, getDataOwner())) || '');
               if (Array.isArray(multi) && multi.length) {
                 const saved = localStorage.getItem(`print_dialog_tpl_${key}`) || '';
                 initTplName = (saved && multi.some((t: any) => t.name === saved) ? saved : multi[0].name) || initTplName;
               }
             } catch { /* ignore */ }
             setPrintDialogTemplate(initTplName);
-            setPrintDialogPrinter('默认打印机');
+            setPrintDialogPrinter(DEFAULT_PRINTER_OPTION);
             setPrintDialogVisible(true);
           },
         }} trigger={['click']}>
@@ -15694,6 +15748,66 @@ const handleBatchAttrsConfirm = () => {
     );
   };
 
+  /** 打印设置窗口生成 HTML 后：预览走预览弹窗，直接执行则提交到打印客户端。 */
+  function finishPrintDialogHtml(html: string) {
+    if (pendingPrintClientRef.current) {
+      pendingPrintClientRef.current = false;
+      void sendPrintDialogToClient(html);
+      return;
+    }
+    setPrintPreviewUsePrintClient(true);
+    setPrintPreviewHtml(html);
+    setPrintPreviewVisible(true);
+  }
+
+  /** 将当前打印设置生成的 HTML 发送到打印客户端（静默打印，无浏览器页眉页脚）。 */
+  async function sendPrintDialogToClient(html: string) {
+    if (printDialogSubmittingRef.current) return;
+    if (printDialogClientCount <= 0 || printDialogPrinters.length === 0) {
+      message.warning(printDialogClientCount <= 0
+        ? '未检测到在线打印客户端，请先在连接打印机的电脑启动并登录讯能手打印客户端'
+        : '打印客户端已在线，但没有检测到可用打印机，请检查电脑的打印机设置');
+      return;
+    }
+    const tenantId = printDialogPrintTenant || getDataOwner() || String(localStorage.getItem('username') || '');
+    const labelMap: Record<string, string> = {
+      picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头',
+      barcode: '商品条码', bom: '物料清单', wash: '水洗标',
+    };
+    const label = labelMap[printDialogType] || '打印内容';
+    printDialogSubmittingRef.current = true;
+    setPrintDialogSubmitting(true);
+    try {
+      await submitHtmlToPrintClient({
+        html,
+        printerName: printDialogPrinter,
+        tenantId,
+        copies: 1,
+      });
+      // 只有打印任务确实下发成功后才标记为“已打印”。
+      if (printDialogType === 'picking' && pageConfig?.title === '打单拣货' && selectedRowKeys.length > 0) {
+        const ids = filteredData
+          .filter(r => selectedRowKeys.includes(r.key) && !r._pickLegacy)
+          .map((r: any) => r.orderId || r.id);
+        ids.forEach((oid: string) => {
+          patchOrderInStorage(oid, { printStatus: '已打印' });
+          appendOrderLog(oid, '打印拣货单', '拣货单已发送到打印客户端并打印，打印状态更新为已打印');
+        });
+        setDataSource(prev => prev.map(r => ids.includes(r.id) ? { ...r, printStatus: '已打印' } : r));
+      }
+      const printerLabel = printDialogPrinter === DEFAULT_PRINTER_OPTION ? '系统默认打印机' : printDialogPrinter;
+      message.success(`已把 ${label}任务发送到打印客户端（打印机：${printerLabel}）`);
+      setPrintPreviewVisible(false);
+      setPrintPreviewUsePrintClient(false);
+      setPrintDialogVisible(false);
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || error?.message || '发送打印客户端失败');
+    } finally {
+      printDialogSubmittingRef.current = false;
+      setPrintDialogSubmitting(false);
+    }
+  }
+
   // 新款研发：使用专属组件
   if (pageConfig?.title === '新款研发') {
     return <PlanDesignPage pageConfig={pageConfig} moduleKey={moduleKey} />;
@@ -15955,6 +16069,7 @@ const handleBatchAttrsConfirm = () => {
                           <tbody>${rowHtml}</tbody>
                         </table>
                       </body></html>`;
+                      setPrintPreviewUsePrintClient(false);
                       setPrintPreviewHtml(html);
                       setPrintPreviewVisible(true);
                     }}>打印</Button>
@@ -16952,19 +17067,20 @@ const handleBatchAttrsConfirm = () => {
             ],
             onClick: ({ key }) => {
               if (selectedRowKeys.length === 0) { message.warning('请先勾选需要打印的订单'); return; }
+              migrateLegacyPrintTemplateKeys(key, getDataOwner());
               const typeLabels: Record<string, string> = { picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码', bom: '物料清单', wash: '水洗标' };
               setPrintDialogType(key);
               // 初始化模板选择：优先上次选择，否则该类型多模板列表第一项（与模板编辑器列表一致）
               let initTplName = typeLabels[key] + '模板';
               try {
-                const multi = JSON.parse(localStorage.getItem(`print_template_list_${key}`) || '');
+                const multi = JSON.parse(localStorage.getItem(printTemplateListKey(key, getDataOwner())) || '');
                 if (Array.isArray(multi) && multi.length) {
                   const saved = localStorage.getItem(`print_dialog_tpl_${key}`) || '';
                   initTplName = (saved && multi.some((t: any) => t.name === saved) ? saved : multi[0].name) || initTplName;
                 }
               } catch { /* ignore */ }
               setPrintDialogTemplate(initTplName);
-              setPrintDialogPrinter('默认打印机');
+              setPrintDialogPrinter(DEFAULT_PRINTER_OPTION);
               setPrintDialogVisible(true);
             },
           }} trigger={['click']}>
@@ -20368,14 +20484,18 @@ const handleBatchAttrsConfirm = () => {
 
       {/* 打印选择弹窗 */}
       <Modal
-        title={<span style={{ color: PRIMARY }}><PrinterOutlined style={{ marginRight: 8 }} />打印设置 - {{ picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码' }[printDialogType] || ''}</span>}
+        title={<span style={{ color: PRIMARY }}><PrinterOutlined style={{ marginRight: 8 }} />打印设置 - {{ picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码', bom: '物料清单', wash: '水洗标' }[printDialogType] || ''}</span>}
         open={printDialogVisible}
-        onCancel={() => setPrintDialogVisible(false)}
+        onCancel={() => { pendingPrintClientRef.current = false; setPrintDialogVisible(false); }}
         width={480}
         footer={
           <Space>
-            <Button onClick={() => setPrintDialogVisible(false)}>取消</Button>
-            <Button icon={<EyeOutlined />} onClick={() => {
+            <Button onClick={() => { pendingPrintClientRef.current = false; setPrintDialogVisible(false); }}>取消</Button>
+            <Button
+              ref={previewPrintButtonRef}
+              icon={<EyeOutlined />}
+              disabled={printDialogSubmitting}
+              onClick={() => {
               // 从 localStorage 读取已保存的打印模板配置
               const owner = getDataOwner();
               const typeLabels: Record<string, string> = { picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码', bom: '物料清单', wash: '水洗标' };
@@ -20391,11 +20511,11 @@ const handleBatchAttrsConfirm = () => {
               if (printDialogType === 'bom') {
                 let bomTmpl: any = null;
                 try {
-                  const list = JSON.parse(localStorage.getItem('print_template_list_bom') || '');
+                  const list = JSON.parse(localStorage.getItem(printTemplateListKey('bom', owner)) || '');
                   const hit = Array.isArray(list) ? list.find((t: any) => t.name === printDialogTemplate) : null;
-                  const key = hit && hit.id !== 'default' ? `print_template_bom_${hit.id}` : 'print_template_bom';
+                  const key = printTemplateDataKey('bom', hit?.id || 'default', owner);
                   bomTmpl = migrateTplDataMm(JSON.parse(localStorage.getItem(key) || 'null'));
-                  if (!bomTmpl) bomTmpl = migrateTplDataMm(JSON.parse(localStorage.getItem('print_template_bom') || 'null'));
+                  if (!bomTmpl) bomTmpl = migrateTplDataMm(JSON.parse(localStorage.getItem(printTemplateDataKey('bom', 'default', owner)) || 'null'));
                 } catch { /* ignore */ }
                 const bw = bomTmpl?.paperWidth || 240;
                 const bh = bomTmpl?.paperHeight || 140;
@@ -20478,18 +20598,17 @@ const handleBatchAttrsConfirm = () => {
                   tableHtml += '</tbody></table>';
                   bomHtml += `<div style="${pageStyle}">${inner}${titleHtml}${infoHtml}${tableHtml}</div>`;
                 });
-                setPrintPreviewHtml(bomHtml);
-                setPrintPreviewVisible(true);
+                finishPrintDialogHtml(bomHtml);
                 return;
               }
               let tmpl: any = null;
-              try { tmpl = migrateTplDataMm(JSON.parse(localStorage.getItem(`print_template_${printDialogType}`) || 'null')); } catch { /* ignore */ }
+              try { tmpl = migrateTplDataMm(JSON.parse(localStorage.getItem(printTemplateDataKey(printDialogType, 'default', owner)) || 'null')); } catch { /* ignore */ }
               // 按弹窗所选模板名称匹配多模板列表，取对应实例数据键（与 bom 分支同口径）；未匹配到则维持默认实例
               try {
-                const pList = JSON.parse(localStorage.getItem(`print_template_list_${printDialogType}`) || '');
+                const pList = JSON.parse(localStorage.getItem(printTemplateListKey(printDialogType, owner)) || '');
                 const pHit = Array.isArray(pList) ? pList.find((t: any) => t.name === printDialogTemplate) : null;
                 if (pHit) {
-                  const pKey = pHit.id !== 'default' ? `print_template_${printDialogType}_${pHit.id}` : `print_template_${printDialogType}`;
+                  const pKey = printTemplateDataKey(printDialogType, pHit.id || 'default', owner);
                   const byName = migrateTplDataMm(JSON.parse(localStorage.getItem(pKey) || 'null'));
                   if (byName) tmpl = byName;
                 }
@@ -20885,41 +21004,72 @@ const handleBatchAttrsConfirm = () => {
                 <div class="info no-print">打印机：${printDialogPrinter} | 模板：${tmpl?.templateName || printDialogTemplate} | 纸张：${pw}×${ph}mm | 订单数：${selected.length}</div>
                 ${bodyHtml}
               </body></html>`;
-              setPrintPreviewHtml(html);
-              setPrintPreviewVisible(true);
-            }}>预览打印效果</Button>
-            <Button type="primary" icon={<PrinterOutlined />} onClick={() => {
-              const typeLabels: Record<string, string> = { picking: '拣货单', tag: '吊牌', carton: '箱唛', shipping: '唛头', barcode: '商品条码', bom: '物料清单', wash: '水洗标' };
-              // 打单拣货：执行拣货单打印后标记订单已打印并写操作日志（派生视图单源写入）
-              if (printDialogType === 'picking' && pageConfig?.title === '打单拣货' && selectedRowKeys.length > 0) {
-                const ids = filteredData.filter(r => selectedRowKeys.includes(r.key) && !r._pickLegacy).map((r: any) => r.orderId || r.id);
-                ids.forEach((oid: string) => {
-                  patchOrderInStorage(oid, { printStatus: '已打印' });
-                  appendOrderLog(oid, '打印拣货单', '拣货单已打印，打印状态更新为已打印');
-                });
-                setDataSource(prev => prev.map(r => ids.includes(r.id) ? { ...r, printStatus: '已打印' } : r));
-              }
-              message.success(`已发送 ${selectedRowKeys.length} 条订单的${typeLabels[printDialogType] || ''}打印任务（打印机：${printDialogPrinter}，模板：${printDialogTemplate}）`);
-              setPrintDialogVisible(false);
-            }}>执行打印</Button>
+              finishPrintDialogHtml(html);
+              }}>预览打印效果</Button>
+            <Button
+              type="primary"
+              icon={<PrinterOutlined />}
+              loading={printDialogSubmitting}
+              disabled={printDialogPrintersLoading || printDialogClientCount <= 0 || printDialogPrinters.length === 0}
+              onClick={() => {
+                if (printDialogClientCount <= 0 || printDialogPrinters.length === 0) {
+                  message.warning(printDialogClientCount <= 0
+                    ? '未检测到在线打印客户端，请先启动并登录讯能手打印客户端'
+                    : '打印客户端已在线，但没有检测到可用打印机，请检查电脑的打印机设置');
+                  return;
+                }
+                pendingPrintClientRef.current = true;
+                if (!previewPrintButtonRef.current?.click) {
+                  pendingPrintClientRef.current = false;
+                  message.error('打印内容生成失败，请重试');
+                  return;
+                }
+                previewPrintButtonRef.current.click();
+              }}
+            >执行打印</Button>
           </Space>
         }
         destroyOnClose
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: '12px 0' }}>
           <div>
-            <div style={{ fontSize: 13, color: '#5a6d85', marginBottom: 6 }}>打印机：</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <div style={{ fontSize: 13, color: '#5a6d85' }}>打印机：</div>
+              <Button
+                size="small"
+                type="link"
+                icon={<ReloadOutlined />}
+                loading={printDialogPrintersLoading}
+                onClick={() => { void loadPrintDialogPrinters(); }}
+              >刷新打印机</Button>
+            </div>
             <Select
               value={printDialogPrinter}
               onChange={setPrintDialogPrinter}
+              loading={printDialogPrintersLoading}
               style={{ width: '100%' }}
-              options={[
-                { label: '默认打印机', value: '默认打印机' },
-                { label: '热敏打印机 A', value: '热敏打印机 A' },
-                { label: '热敏打印机 B', value: '热敏打印机 B' },
-                { label: '标签打印机', value: '标签打印机' },
-              ]}
+              options={buildPrintClientPrinterOptions(
+                printDialogPrinters,
+                printDialogClientCount,
+                printDialogPrintersLoading,
+              )}
             />
+            {!printDialogPrintersLoading && printDialogClientCount <= 0 && (
+              <Alert
+                style={{ marginTop: 8 }}
+                type="warning"
+                showIcon
+                message="未检测到在线打印客户端"
+                description="请在连接打印机的电脑上启动并登录讯能手打印客户端，然后点击“刷新打印机”。"
+              />
+            )}
+            {!printDialogPrintersLoading && printDialogClientCount > 0 && (
+              <div style={{ marginTop: 6, fontSize: 12, color: '#52c41a' }}>
+                {printDialogPrinters.length > 0
+                  ? `已连接打印客户端，检测到 ${printDialogPrinters.length} 台可用打印机`
+                  : '打印客户端已在线，但没有检测到可用打印机，请检查电脑打印设置'}
+              </div>
+            )}
           </div>
           <div>
             <div style={{ fontSize: 13, color: '#5a6d85', marginBottom: 6 }}>模板名称：</div>
@@ -20932,7 +21082,7 @@ const handleBatchAttrsConfirm = () => {
                 const label = typeLabels[printDialogType] || '';
                 // 优先读取打印模板编辑器保存的多模板列表
                 try {
-                  const multi = JSON.parse(localStorage.getItem(`print_template_list_${printDialogType}`) || '');
+                  const multi = JSON.parse(localStorage.getItem(printTemplateListKey(printDialogType, getDataOwner())) || '');
                   if (Array.isArray(multi) && multi.length) return multi.map((t: any) => ({ label: t.name || `${label}模板`, value: t.name || `${label}模板` }));
                 } catch { /* ignore */ }
                 try {
@@ -22903,6 +23053,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           // 打印预览
           const handlePrintPreview = () => {
             const html = buildHtml();
+            setPrintPreviewUsePrintClient(false);
             setPrintPreviewHtml(html);
             setPrintPreviewVisible(true);
           };
@@ -24490,6 +24641,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     </tbody></table>
                     <div class="total">合计：¥${totalAmt}</div>
                   </body></html>`;
+                  setPrintPreviewUsePrintClient(false);
                   setPrintPreviewHtml(html);
                   setPrintPreviewVisible(true);
                 };
@@ -24851,6 +25003,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 </tbody></table>
                 <div class="total">合计：¥${totalAmt}</div>
               </body></html>`;
+              setPrintPreviewUsePrintClient(false);
               setPrintPreviewHtml(html);
               setPrintPreviewVisible(true);
             }}>打印</Button>
@@ -26004,13 +26157,25 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
       <Modal
         title={<span style={{ color: PRIMARY }}><PrinterOutlined style={{ marginRight: 8 }} />打印预览</span>}
         open={printPreviewVisible}
-        onCancel={() => setPrintPreviewVisible(false)}
+        onCancel={() => { setPrintPreviewVisible(false); setPrintPreviewUsePrintClient(false); }}
         width={1200}
         zIndex={1500}
         footer={
           <Space>
-            <Button onClick={() => setPrintPreviewVisible(false)}>关闭</Button>
-            <Button type="primary" icon={<PrinterOutlined />} onClick={handleDoPrint}>执行打印</Button>
+            <Button onClick={() => { setPrintPreviewVisible(false); setPrintPreviewUsePrintClient(false); }}>关闭</Button>
+            <Button
+              type="primary"
+              icon={<PrinterOutlined />}
+              loading={printPreviewUsePrintClient ? printDialogSubmitting : false}
+              disabled={printPreviewUsePrintClient && (printDialogPrintersLoading || printDialogClientCount <= 0 || printDialogPrinters.length === 0)}
+              onClick={() => {
+                if (printPreviewUsePrintClient) {
+                  void sendPrintDialogToClient(printPreviewHtml);
+                } else {
+                  handleDoPrint();
+                }
+              }}
+            >执行打印</Button>
           </Space>
         }
         destroyOnClose
@@ -26275,8 +26440,6 @@ const defaultTableColumnsFor = (type: string): string[] => type === 'bom'
   ? ['款式编码', '商品简称', '商品编码', '单位', '单价', '库存数量', '需求总数量', '需采购数量', '小计', '供应商']
   : ['库位号', '商品编码', '商品名称', '数量', '库位'];
 
-// 多模板存储：default 沿用旧键 print_template_<type>，其余 print_template_<type>_<id>
-const tplDataKey = (type: string, id: string) => id === 'default' ? `print_template_${type}` : `print_template_${type}_${id}`;
 // 旧版模板的元素坐标/尺寸以“像素(96dpi)”存储，而打印预览/出纸以毫米渲染：
 // 加载时统一 ÷3.78 迁移（字号 px→pt ×0.75），并打 mmFixed 标记保持用户在编辑器看到的视觉布局；image 的 width/height 本就是毫米，跳过。
 const migrateTplDataMm = (data: any): any => {
@@ -26325,21 +26488,10 @@ const migrateTplDataMm = (data: any): any => {
   }
   return data;
 };
-const loadTplList = (type: string, defName: string): { id: string; name: string }[] => {
-  try {
-    const l = JSON.parse(localStorage.getItem(`print_template_list_${type}`) || '');
-    if (Array.isArray(l) && l.length) return l;
-  } catch { /* ignore */ }
-  return [{ id: 'default', name: defName }];
-};
-const saveTplList = (type: string, list: { id: string; name: string }[]) => {
-  localStorage.setItem(`print_template_list_${type}`, JSON.stringify(list));
-};
-
 export interface PrintTemplateEditorProps {
   embeddedTypes?: string[];   // 嵌入模式：类型下拉仅显示这些类型并以其为初始类型（忽略 URL 参数）
   initialTplId?: string;      // 初始加载的模板实例 ID（外部已保存模板卡片“载入”用）
-  tplScope?: string;          // 模板库作用域：非空时使用独立存储键（print_template_<scope>_<type>…），
+  tplScope?: string;          // 模板库作用域：非空时使用独立存储键（仍按租户隔离），
                               // 与吊牌/条码等系统模板库完全隔离；不 seed 预设、不同步打印页选择、不做云端备份
   onSave?: (info: { type: string; id: string; name: string }) => void;  // 保存/新增/复制/删除后回调（外部刷新模板列表）
   registerDraft?: (getter: () => any) => void;  // 注册实时草稿 getter（与保存 payload 同构，供外部直接打印/预览）
@@ -26347,11 +26499,11 @@ export interface PrintTemplateEditorProps {
 export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
   // 模板库作用域：非空时全部存储键加 scope 前缀，与系统（吊牌/条码等）模板库完全隔离
   const scope = props.tplScope || '';
-  const sDataKey = (type: string, id: string) => scope
-    ? (id === 'default' ? `print_template_${scope}_${type}` : `print_template_${scope}_${type}_${id}`)
-    : tplDataKey(type, id);
-  const sListKey = (type: string) => scope ? `print_template_list_${scope}_${type}` : `print_template_list_${type}`;
-  const sLastKey = (type: string) => scope ? `print_template_last_${scope}_${type}` : `print_template_last_${type}`;
+  // 数据归属账号：与商品打印页 settings 键同源，用于租户级模板键与保存后同步选择。
+  const owner = getDataOwner();
+  const sDataKey = (type: string, id: string) => printTemplateDataKey(type, id, owner, scope);
+  const sListKey = (type: string) => printTemplateListKey(type, owner, scope);
+  const sLastKey = (type: string) => printTemplateLastKey(type, owner, scope);
   const sLoadList = (type: string, defName: string): { id: string; name: string }[] => {
     try { const l = JSON.parse(localStorage.getItem(sListKey(type)) || ''); if (Array.isArray(l) && l.length) return l; } catch { /* ignore */ }
     return [{ id: 'default', name: defName }];
@@ -26387,8 +26539,6 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
   // 同一类型下的多个模板
   const [tplList, setTplList] = useState<{ id: string; name: string }[]>(() => sLoadList(initType, TEMPLATE_DEFAULTS[initType].name));
   const [activeTplId, setActiveTplId] = useState(() => resolveInitTplId(initType, tplList, props.initialTplId || 'default'));
-    // 数据归属账号：与商品打印页 settings 键同源（pageData_product_print_settings_<owner>），用于保存时同步打印页的模板选择
-    const owner = getDataOwner();
   const templateFields = useMemo(() => getTemplateFields(activeTemplate), [activeTemplate]);
   const productFields = useMemo(() => getProductFields(), []);
   const paperRef = useRef<HTMLDivElement>(null);
@@ -26517,7 +26667,7 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
   useEffect(() => {
     // 切换模板/模板实例时：尝试从 localStorage 加载已保存的数据
     // 作用域模式（自定义打印）使用独立模板库，不注入系统预设模板
-    if (!scope) seedPresetPrintTemplates(activeTemplate);
+    if (!scope) seedPresetPrintTemplates(activeTemplate, owner);
     const list = sLoadList(activeTemplate, config.name);
     setTplList(list);
     let curId = activeTplId;
@@ -26565,8 +26715,8 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
   // 作用域模式（自定义打印）为纯本地独立模板库，不参与云端同步
   useEffect(() => {
     if (scope) return;
-    const listKey = `print_template_list_${activeTemplate}`;
-    const dataKey = tplDataKey(activeTemplate, activeTplId);
+    const listKey = sListKey(activeTemplate);
+    const dataKey = sDataKey(activeTemplate, activeTplId);
     let alive = true;
     (async () => {
       const localList = localStorage.getItem(listKey);
@@ -26920,7 +27070,7 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
       // 同步回写服务端数据库：模板随部署/换浏览器保留（系统级共享键）；作用域模式为纯本地库，不同步
       if (!scope) {
         flushDatasetUploadAsync(key, JSON.stringify(data)).catch(() => false);
-        flushDatasetUploadAsync(`print_template_list_${activeTemplate}`, JSON.stringify(nextList)).catch(() => false);
+        flushDatasetUploadAsync(sListKey(activeTemplate), JSON.stringify(nextList)).catch(() => false);
       }
       message.success('模板保存成功');
       props.onSave?.({ type: activeTemplate, id: activeTplId, name: templateName });
@@ -26965,7 +27115,7 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
       // 同步回写服务端数据库（系统级共享键，与 saveTemplate 同款）；作用域模式为纯本地库，不同步
       if (!scope) {
         flushDatasetUploadAsync(key, JSON.stringify(data)).catch(() => false);
-        flushDatasetUploadAsync(`print_template_list_${activeTemplate}`, JSON.stringify(nextList)).catch(() => false);
+        flushDatasetUploadAsync(sListKey(activeTemplate), JSON.stringify(nextList)).catch(() => false);
       }
       message.success(`已复制为「${name}」，可编辑后点击保存生效`);
       props.onSave?.({ type: activeTemplate, id, name });
