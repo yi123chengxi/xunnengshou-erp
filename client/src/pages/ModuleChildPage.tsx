@@ -99,7 +99,7 @@ import { unzipSync, zipSync } from 'fflate';
 import { copyText, readClipboardImage, clipboardImageFailureText, imageFileFromPasteEvent } from '../utils/clipboard';
 import { getFullImage, saveFullImage, deleteFullImage, batchDeleteFullImages } from '../utils/imageStore';
 import { absoluteImageUrl, registerImageRef, uploadImage, attachImageToRecord, bindImageUrl, bindImageUrls, unbindImageUrl, loadImageUrlMap, isRenderableImageValue, invalidateImageUrlMap } from '../utils/imageSpace';
-import { isImageUnloadable, markImageUnloadable } from '../utils/productImage';
+import { isImageUnloadable, markImageUnloadable, resolveProductImage } from '../utils/productImage';
 import { readScopedItem, writeScopedItem, readOwnerSuffixItem, writeOwnerSuffixItem, removeOwnerSuffixItem } from '../utils/scopedStorage';
 import BatchAddProductModal from '../components/BatchAddProductModal';
 import ScheduleBoard from '../components/ScheduleBoard';
@@ -156,13 +156,14 @@ import {
   printTemplateListKey,
   resolvePrintTemplateOwner,
 } from '../utils/printTemplateStorage';
-import { composeStyleCodeLabel, formatBomAmount, formatBomQty } from '../utils/bomDisplay';
+import { formatBomAmount, formatBomQty, joinBomLabels } from '../utils/bomDisplay';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
 import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { normBillDay } from '../utils/billDate';
+import { resolveBarcodeOrderPrefix4, resolveOutboundOrderPrefix } from '../utils/orderPrefix';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
 import { loadRoleRecords, loadRoleAll, upsertRecords } from '../utils/reconStore';
 import { resolveCustomerPrice, resolveCustomerRef } from '../utils/priceStrategy';
@@ -300,6 +301,15 @@ const PrPoImgCell = ({ productCode, owner }: { productCode: string; owner: strin
     ? <img src={src} alt="" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }} />
     : <div style={{ width: 32, height: 32, background: '#fafafa', border: '1px dashed #d9d9d9', borderRadius: 4 }} />;
 };
+
+// 研发中心六面图后缀与视角名（与 PlanDesignPage 的 SIX_VIEWS 同口径；主图后缀为空，即颜色主图）
+const SIX_VIEW_SUFFIXES: { suffix: string; label: string }[] = [
+  { suffix: '_side', label: '侧面图' },
+  { suffix: '_back', label: '后视图' },
+  { suffix: '_front2', label: '前视图' },
+  { suffix: '_top', label: '俯视视图' },
+  { suffix: '_bottom', label: '底花图' },
+];
 
 // 产品图片共享读取：与新品研发同一图片库（IndexedDB prodImages，key=产品key），
 // 优先记录里的云端地址（刚上传/已迁移）→ 共享库 → 图片空间绑定表 → 记录 image 字段
@@ -1516,7 +1526,21 @@ const ModuleChildPage: React.FC = () => {
     { key: 'color', label: '颜色' },
     { key: 'spec', label: '规格' },
   ];
-  const [detailBomNameFields, setDetailBomNameFields] = useState<string[]>(['shortName', 'styleCode', 'code']);
+  // 系统默认拼「款式编码 + 商品编码」；账号自己调过则按其落盘的字段与顺序显示
+  const DEFAULT_BOM_NAME_FIELDS = ['styleCode', 'code'];
+  const bomNameFieldsKey = `detail_bom_name_fields_${getDataOwner()}`;
+  const [detailBomNameFields, setDetailBomNameFields] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(bomNameFieldsKey) || 'null');
+      if (Array.isArray(saved) && saved.every((k: any) => typeof k === 'string')) return saved;
+    } catch { /* ignore */ }
+    return DEFAULT_BOM_NAME_FIELDS;
+  });
+  // 仅在用户主动改动时落盘，避免首帧归属账号未定时把默认值写进错误的账号桶
+  const applyDetailBomNameFields = useCallback((fields: string[]) => {
+    setDetailBomNameFields(fields);
+    try { safeSetItem(`detail_bom_name_fields_${getDataOwner()}`, JSON.stringify(fields)); } catch { /* ignore */ }
+  }, [getDataOwner]);
   // BOM编辑弹窗字段配置（与新款研发相同）
   const BOM_FIELD_OPTIONS = [
     { key: 'styleCode', label: '款式编码', defaultVisible: true },
@@ -1923,6 +1947,27 @@ const ModuleChildPage: React.FC = () => {
     // PERM_V2 字段查看（非商品族页面）：字段点键格式 field:<菜单>:<页面>.<dataIndex>:view（与扫描生成产物一致）；
     // 未扫描到字段点的页面解析为默认放行，过滤无副作用（账单明细等页的列级查看权限由此生效）
     const pageFieldViewOk = (di: string) => canField(`${moduleKey}/${childKey}`, `${childKey}.${di}`, 'view');
+    // 记录详情「基本信息」图片：颜色主图 + 研发中心六面图，没有的不显示。
+    // 归属页/权限判定在渲染期汇成一个字符串 token，避开把每次渲染新建的闭包写进依赖造成死循环
+    const detailImgToken = (detailVisible && isProductList && fieldViewOk('image')) ? String(selectedRecord?.key || '') : '';
+    const [detailImages, setDetailImages] = useState<{ src: string; label: string }[]>([]);
+    useEffect(() => {
+      if (!detailImgToken) { setDetailImages([]); return; }
+      let cancelled = false;
+      (async () => {
+        const owner = getDataOwner();
+        const out: { src: string; label: string }[] = [];
+        // 图片可能只存在本机缩略图/旧共享库/原图库/绑定表任一通道，走统一解析逐级回退
+        const main = await resolveProductImage(owner, detailImgToken);
+        if (main) out.push({ src: main, label: '颜色主图' });
+        for (const v of SIX_VIEW_SUFFIXES) {
+          const src = await resolveProductImage(owner, `${detailImgToken}${v.suffix}`);
+          if (src) out.push({ src, label: v.label });
+        }
+        if (!cancelled) setDetailImages(out);
+      })();
+      return () => { cancelled = true; };
+    }, [detailImgToken, getDataOwner]);
     // 全部商品：主仓位绑定弹窗（点击主仓位单元格选择仓位）
     const [mainLocPickVisible, setMainLocPickVisible] = useState(false);
     const [mainLocPickRecord, setMainLocPickRecord] = useState<any>(null);
@@ -8694,18 +8739,8 @@ const ModuleChildPage: React.FC = () => {
 
   // 出库单号：公司注册单号前缀-YYMMDD+序号（如 6668-2610081），序号从1开始向上递增、不补零
   const genOutboundNo = useCallback((existingIds: string[] = []) => {
-    let prefix = '0000';
-    try {
-      const username = localStorage.getItem('username');
-      if (username) {
-        const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-        const user = users.find((u: any) => u.username === username);
-        if (user?.orderPrefix) {
-          const digits = String(user.orderPrefix).replace(/\D/g, '');
-          if (digits) prefix = digits.padEnd(4, '0').slice(0, 4);
-        }
-      }
-    } catch { /* ignore */ }
+    // 子账号不单独保存前缀，必须沿 parentAccount 继承主账号的公司前缀。
+    const prefix = resolveOutboundOrderPrefix();
     const d = new Date();
     const head = `${prefix}-${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
     let seq = 0;
@@ -10112,18 +10147,7 @@ const ModuleChildPage: React.FC = () => {
 
   // 获取条形码前缀基数：69 + 订单号前缀(4位) + 0000000
   const getBarcodeBase = useCallback(() => {
-    let prefix = '0000';
-    try {
-      const username = localStorage.getItem('username');
-      if (username) {
-        const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-        const user = users.find((u: any) => u.username === username);
-        if (user?.orderPrefix) {
-          const digits = String(user.orderPrefix).replace(/\D/g, '');
-          if (digits) prefix = digits.padEnd(4, '0').slice(0, 4);
-        }
-      }
-    } catch { /* ignore */ }
+    const prefix = resolveBarcodeOrderPrefix4();
     return 6900000000000 + parseInt(prefix) * 10000000;
   }, []);
 
@@ -11485,7 +11509,7 @@ const ModuleChildPage: React.FC = () => {
     return bomCost > 0 ? bomCost : storedPrice;
   }
 
-  // 根据配置的字段构建物料名称显示（支持从产品列表回退查找）
+  // 根据配置的字段拼接物料名称显示（默认款式编码 + 商品编码，支持从产品列表回退查找）
   const buildBomItemName = useCallback((item: any) => {
     // 从产品列表中查找缺失字段
     let productRecord: any = null;
@@ -11506,37 +11530,12 @@ const ModuleChildPage: React.FC = () => {
       if (field === 'code' && productRecord?.productCode) return String(productRecord.productCode);
       return productRecord?.[field] ? String(productRecord[field]) : '';
     };
-    // 优先级回退：返回第一个非空字段值（默认 shortName → styleCode → code）
-    for (const key of detailBomNameFields) {
-      const val = getProductField(key);
-      if (val) return val;
-    }
+    // 按配置顺序收集非空字段值再拼接（默认 styleCode + code → 「款式编码 / 商品编码」）
+    // 早期为“取第一个非空”的优先级回退，会把两个编码只显示成其中一个
+    const vals = detailBomNameFields.map(getProductField);
     // 如果所有字段均为空，回退到 name
-    return item.name || '—';
+    return joinBomLabels(vals, item.name || '');
   }, [detailBomNameFields]);
-
-  // 展开的子 BOM 行按「款式编码 + 商品编码」定位货品：
-  // BOM 快照只存 {key,name,code,price,qty,level,unit}，款式编码须按 key 回查产品列表补齐。
-  const resolveSubItemStyleCode = useCallback((sub: any) => {
-    let productRecord: any = null;
-    const getField = (field: string): string => {
-      if (sub[field]) return String(sub[field]);
-      if (!productRecord) {
-        try {
-          const owner = getDataOwner();
-          const plKey = `pageData_basic-data_product-list_${owner}`;
-          const stored = localStorage.getItem(plKey);
-          if (stored) {
-            const products = JSON.parse(stored);
-            productRecord = products.find((p: any) => p.key === sub.key);
-          }
-        } catch {}
-      }
-      if (field === 'code' && productRecord?.productCode) return String(productRecord.productCode);
-      return productRecord?.[field] ? String(productRecord[field]) : '';
-    };
-    return composeStyleCodeLabel(getField('styleCode'), getField('code'), sub.name || '');
-  }, []);
 
   // 打开子BOM编辑弹窗
   const handleOpenBomSubEditor = useCallback((record: any) => {
@@ -17332,6 +17331,17 @@ const handleBatchAttrsConfirm = () => {
             }
             bodyStyle={{ padding: 0 }}
           >
+            {detailImages.length > 0 && (
+              <div style={{ padding: '10px 12px', display: 'flex', flexWrap: 'wrap', gap: 8, borderBottom: '1px solid #f0f0f0' }}>
+                {detailImages.map((im) => (
+                  <div key={im.label} style={{ width: 74, textAlign: 'center' }}>
+                    <img src={im.src} alt={im.label} onClick={() => setPreviewImgSrc(im.src)}
+                      style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee', background: '#fafafa', cursor: 'zoom-in' }} />
+                    <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2, whiteSpace: 'nowrap' }}>{im.label}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             <Descriptions column={1} bordered size="small" labelStyle={{ fontWeight: 600, width: 120, color: '#1a2b45' }}>
               {getEditableFields(selectedRecord)
                 .filter(f => !detailHiddenFields.has(f.key))
@@ -17430,14 +17440,14 @@ const handleBatchAttrsConfirm = () => {
                               const subEffPrice = getSemiEffectivePrice(sub);
                               return (
                                 <div key={`sub-semi-${j}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
-                                  <Text type="secondary">{resolveSubItemStyleCode(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
+                                  <Text type="secondary">{buildBomItemName(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
                                   <Text type="secondary">¥{subEffPrice.toFixed(2)} × {formatBomQty(sub.qty)} = ¥{(subEffPrice * (Number(sub.qty) || 1)).toFixed(2)}</Text>
                                 </div>
                               );
                             })}
                             {(subBom.rawMaterials || []).map((sub: any, j: number) => (
                               <div key={`sub-raw-${j}`} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
-                                <Text type="secondary">{resolveSubItemStyleCode(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
+                                <Text type="secondary">{buildBomItemName(sub)}{sub.unit ? ` (${sub.unit})` : ''}</Text>
                                 <Text type="secondary">¥{Number(sub.price).toFixed(2)} × {formatBomQty(sub.qty)} = ¥{(Number(sub.price) * (Number(sub.qty) || 1)).toFixed(2)}</Text>
                               </div>
                             ))}
@@ -22723,9 +22733,9 @@ const handleBatchAttrsConfirm = () => {
                       checked={isEnabled}
                       onChange={(e) => {
                         if (e.target.checked) {
-                          setDetailBomNameFields(prev => [...prev, field.key]);
+                          applyDetailBomNameFields([...detailBomNameFields, field.key]);
                         } else {
-                          setDetailBomNameFields(prev => prev.filter(k => k !== field.key));
+                          applyDetailBomNameFields(detailBomNameFields.filter(k => k !== field.key));
                         }
                       }}
                     >
@@ -22737,13 +22747,13 @@ const handleBatchAttrsConfirm = () => {
                           onClick={() => {
                             const newFields = [...detailBomNameFields];
                             [newFields[idx - 1], newFields[idx]] = [newFields[idx], newFields[idx - 1]];
-                            setDetailBomNameFields(newFields);
+                            applyDetailBomNameFields(newFields);
                           }}>↑</Button>
                         <Button size="small" type="text" disabled={idx === detailBomNameFields.length - 1} style={{ padding: '0 4px' }}
                           onClick={() => {
                             const newFields = [...detailBomNameFields];
                             [newFields[idx], newFields[idx + 1]] = [newFields[idx + 1], newFields[idx]];
-                            setDetailBomNameFields(newFields);
+                            applyDetailBomNameFields(newFields);
                           }}>↓</Button>
                       </div>
                     )}
@@ -22755,7 +22765,7 @@ const handleBatchAttrsConfirm = () => {
           <div style={{ marginTop: 16, textAlign: 'right' }}>
             <Button
               size="small"
-              onClick={() => { setDetailHiddenFields(new Set()); setDetailBomHiddenSections(new Set()); setDetailBomNameFields(['shortName']); }}
+              onClick={() => { setDetailHiddenFields(new Set()); setDetailBomHiddenSections(new Set()); applyDetailBomNameFields(DEFAULT_BOM_NAME_FIELDS); }}
             >
               全部显示
             </Button>

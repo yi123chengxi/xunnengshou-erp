@@ -1,4 +1,4 @@
-import { composeStyleCodeLabel, formatBomAmount, formatBomQty } from '../bomDisplay';
+import { formatBomAmount, formatBomQty, joinBomLabels } from '../bomDisplay';
 
 describe('bomDisplay 物料明细显示口径', () => {
   it('整数数量保持原样，不把 1 显示成 1.000000', () => {
@@ -20,18 +20,24 @@ describe('bomDisplay 物料明细显示口径', () => {
     expect(formatBomQty('abc')).toBe('1');
   });
 
-  it('展开明细名称为款式编码 + 商品编码', () => {
-    expect(composeStyleCodeLabel('1758', '1758-白灰-34')).toBe('1758 / 1758-白灰-34');
+  it('物料明细名称为款式编码 + 商品编码', () => {
+    expect(joinBomLabels(['1758', '1758-白灰-34'])).toBe('1758 / 1758-白灰-34');
   });
 
-  it('款式编码或商品编码缺失时退化为已有的一项', () => {
-    expect(composeStyleCodeLabel('', 'RAW756512')).toBe('RAW756512');
-    expect(composeStyleCodeLabel('1758', undefined)).toBe('1758');
+  it('部分字段缺失时只拼已有的一项，保持配置顺序', () => {
+    expect(joinBomLabels(['', 'RAW756512'])).toBe('RAW756512');
+    expect(joinBomLabels(['1758', undefined])).toBe('1758');
+    expect(joinBomLabels(['1758', '白灰', '1758-白灰-34'])).toBe('1758 / 白灰 / 1758-白灰-34');
   });
 
-  it('两项都缺失时回退到调用方名称，仍为空则显示占位', () => {
-    expect(composeStyleCodeLabel('', '', '小眼片')).toBe('小眼片');
-    expect(composeStyleCodeLabel(null, undefined, '  ')).toBe('—');
+  it('款式编码与商品编码相同时不重复显示', () => {
+    expect(joinBomLabels(['58232', '58232'])).toBe('58232');
+  });
+
+  it('全部缺失时回退到调用方名称，仍为空则显示占位', () => {
+    expect(joinBomLabels(['', ''], '小眼片')).toBe('小眼片');
+    expect(joinBomLabels([null, undefined], '  ')).toBe('—');
+    expect(joinBomLabels([])).toBe('—');
   });
 
   it('汇总金额固定两位小数且非数值归零', () => {
