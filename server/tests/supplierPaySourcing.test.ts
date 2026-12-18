@@ -68,3 +68,34 @@ test('目录内同名多实体：不做归属，付款保留在名称实体防�
   const byName = rows.find(row => row.identity === `n:${DUP_NAME}`);
   assert.equal(Number(byName?.paidAmount || 0), 130815);
 });
+
+test('撤销支付后的作废台账保留审计行，但不计入已付货款和付款明细', async () => {
+  const owner3 = 'paysourcing3';
+  await seedPayments(owner3);
+  await upsertSupplierDirectoryRow(owner3, 'sup-1', JSON.stringify({
+    id: 'sup-1', supplierUsername: 'xingA', supplierNo: 'AAA0001', supplierName: DUP_NAME, cooperationStatus: 'approved',
+  }), Date.now());
+  await syncGenericRecords({
+    key: `supplier_payments_${owner3}`,
+    operationId: 'seed-supplier-pay-voided',
+    upserts: [
+      {
+        key: 'pay-voided',
+        supplierName: DUP_NAME,
+        supplierUsername: 'xingA',
+        amountCents: 99900,
+        voided: true,
+        voidedAt: '2026-12-18T10:00:00.000Z',
+        voidedBy: '管理员',
+        voidReason: '操作失误',
+        payDate: '2026-12-18 18:00:00',
+      },
+    ],
+    allowBulkDelete: false,
+  });
+  const res = await supplierPaySummary(owner3);
+  const listed = (res.summary || []).find((row: any) => row.identity === 'u:xingA');
+  assert.equal(listed?.paidAmount, 130815, '作废付款不能继续扣减应付欠款');
+  assert.equal(listed?.paidCount, 1);
+  assert.equal((listed?.paymentRecords || []).some((row: any) => row.key === 'pay-voided'), false);
+});

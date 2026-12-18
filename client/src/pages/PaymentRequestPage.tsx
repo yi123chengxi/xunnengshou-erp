@@ -23,6 +23,7 @@ import { isAccountingMode, pushBankTransaction, writeAutoEntries, loadSubjectOpt
 import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMirror, refundReqKey, writeJson } from '../utils/brandAuth';
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { hydrateGenericRecord, peekGenericRecordSnapshot } from '../utils/genericRecordApi';
 
 const { Text, Title } = Typography;
@@ -238,10 +239,13 @@ const PaymentRequestPage: React.FC = () => {
         } catch { /* 保留当前页面状态 */ }
       }).catch(() => { /* 等待服务端同步或手动重试 */ });
     }
-    try {
-      const bas = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]');
-      setBankAccounts(bas.filter((b: any) => b.status !== 'disabled' || !b.status));
-    } catch { setBankAccounts([]); }
+    const bankOwner = getDataOwner();
+    const applyBanks = (list: any[]) => {
+      setBankAccounts((Array.isArray(list) ? list : []).filter((b: any) => b.status !== 'disabled' || !b.status));
+    };
+    // 先用本地镜像立即渲染，随后从服务器记录表补全；未打开过「银行账户」页也能显示付款账户。
+    applyBanks(readLocalBankAccounts(bankOwner));
+    void loadBankAccountsAsync(bankOwner).then(applyBanks).catch(() => { /* 保留本地候选 */ });
     // 加载负责人设置
     try {
       const mgrs = JSON.parse(localStorage.getItem(managersKey) || '{}');
@@ -508,6 +512,8 @@ const PaymentRequestPage: React.FC = () => {
     if (!bank) { message.error('未找到付款银行账户'); return; }
     const owner = getDataOwner();
     const payerName = getDisplayName();
+    const bookKey = `bk-pay-${payTarget.key}`;
+    const autoEntrySourceKey = `payreq-${payTarget.key}`;
     // 1. 银行出账：供应商来源走付货款原子写入（含已付货款台账+快照）；普通申请写出账流水
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const res = await recordSupplierPayment({
@@ -518,6 +524,14 @@ const PaymentRequestPage: React.FC = () => {
         // 必须带 key：同户名多账户时只传户名会被 paySummary 按 find-first 命中另一个账户
         bankAccount: bank.name, bankAccountKey: String(bank.key || ''),
         screenshot: payShot, operator: payerName,
+        // 撤销支付时据此精确回退申请、银行流水、日常记账、会计分录和供应商待登记提醒
+        paymentRequestKey: payTarget.key,
+        paymentRequestNo: payTarget.requestNo,
+        dailyBookKey: !isAccountingMode(owner) ? bookKey : '',
+        autoEntrySourceKey,
+        receiptInboxPaymentKey: payTarget.key,
+        debitSubject: (payTarget as any).debitSubject || '应付账款',
+        creditSubject: (payTarget as any).creditSubject || '银行存款',
       });
       if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
     } else {
@@ -538,7 +552,6 @@ const PaymentRequestPage: React.FC = () => {
       }
     }
     // 2. 日常记账（支出，幂等键 bk-pay-）——仅简易账薄开启时登记；会计账薄模式走会计分录联动
-    const bookKey = `bk-pay-${payTarget.key}`;
     if (!isAccountingMode(owner)) {
       try {
         const bkKey = `daily_bookkeeping_${owner}`;

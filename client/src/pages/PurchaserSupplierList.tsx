@@ -27,6 +27,7 @@ import {
   WalletOutlined,
   PictureOutlined,
   CalendarOutlined,
+  RollbackOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -65,7 +66,9 @@ import { pushPaidToSupplier } from '../utils/supplierReceiptInbox';
 import { copyText } from '../utils/clipboard';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { renameSupplierReferences, repairSupplierReferenceSnapshots } from '../utils/supplierReferenceRepair';
+import { revokeSupplierPayment } from '../utils/supplierPaymentRevoke';
 
 const { Text, Title } = Typography;
 const { Option } = Select;
@@ -159,6 +162,7 @@ interface SupplierEntry {
 
 const PurchaserSupplierList: React.FC = () => {
   const username = localStorage.getItem('username') || '';
+  const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
   // 数据归属账号：子账号使用主账号的 username，确保数据共享（与产品页面一致）
   const getDataOwner = () => {
     const isSub = localStorage.getItem('isSubAccount') === 'true';
@@ -260,6 +264,9 @@ const PurchaserSupplierList: React.FC = () => {
   // 已付货款明细弹窗（付款台账）
   const [payDetailVisible, setPayDetailVisible] = useState(false);
   const [payDetailSupplier, setPayDetailSupplier] = useState<SupplierEntry | null>(null);
+  const [revokePayTarget, setRevokePayTarget] = useState<any | null>(null);
+  const [revokeReason, setRevokeReason] = useState('');
+  const [revokeSubmitting, setRevokeSubmitting] = useState(false);
   // 订单占用明细弹窗
   const [occVisible, setOccVisible] = useState(false);
   const [occSupplier, setOccSupplier] = useState<SupplierEntry | null>(null);
@@ -748,7 +755,11 @@ const PurchaserSupplierList: React.FC = () => {
     [paySummaryRows, resolvePayStats],
   );
   const reloadBankAccounts = useCallback(() => {
-    try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]')); } catch { setBankAccounts([]); }
+    const owner = getDataOwner();
+    setBankAccounts(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
   }, []);
   // 供应商认证状态批量查询（按 supplierUsername 查）
   const [supCertMap, setSupCertMap] = useState<Record<string, CertInfo>>({});
@@ -813,6 +824,9 @@ const PurchaserSupplierList: React.FC = () => {
     const payAcc = bankAccounts.find((b: any) => String(b.key || '') === payBank);
     const payBankName = String(payAcc?.name || payAcc?.shortName || '');
     if (!payAcc) { message.error('未找到付款银行账户'); return; }
+    const payStamp = Date.now();
+    const inboxPaymentKey = `direct-${payTarget.id || payTarget.supplierName}-${payStamp}`;
+    const autoEntrySourceKey = `sup-goods-pay-${payTarget.supplierName}-${payStamp}`;
     let operator = username;
     try {
       const u = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).find(x => x.username === username);
@@ -825,6 +839,10 @@ const PurchaserSupplierList: React.FC = () => {
       // 供应商编码随台账留存：未建立合作（无平台凭证）的同名供应商靠编码区分归属
       supplierCode: payTarget.supplierCode || '',
       bankAccount: payBankName, bankAccountKey: payBank, screenshot: payShot, operator,
+      receiptInboxPaymentKey: inboxPaymentKey,
+      autoEntrySourceKey,
+      debitSubject: payDebit || '应付账款',
+      creditSubject: payCredit || '银行存款',
     });
     if (!res.ok) { message.error(res.msg || '付款写入失败'); return; }
     // 付款成功：同步投递到供应商「客户基础信息-客户列表-新增收款」待登记（与收/付申请支付链路同一口径）
@@ -839,7 +857,7 @@ const PurchaserSupplierList: React.FC = () => {
         purchaserOwner: getDataOwner(),
         supplierName: paidTarget.supplierName,
         supplierUsername: paidTarget.supplierUsername,
-        paymentKey: `direct-${paidTarget.id || paidTarget.supplierName}-${Date.now()}`,
+        paymentKey: inboxPaymentKey,
         requestNo: '',
         amount: paidAmount,
         paidAt: new Date().toLocaleString('zh-CN'),
@@ -850,7 +868,7 @@ const PurchaserSupplierList: React.FC = () => {
     // 会计账薄版本：自动生成借贷两条会计分录（摘要含供应商名称）
     if (isAccountingMode(getDataOwner())) {
       writeAutoEntries(getDataOwner(), {
-        sourceKey: `sup-goods-pay-${payTarget.supplierName}-${Date.now()}`,
+        sourceKey: autoEntrySourceKey,
         debitSubject: payDebit || '应付账款',
         creditSubject: payCredit || '银行存款',
         amount: payAmount,
@@ -861,6 +879,41 @@ const PurchaserSupplierList: React.FC = () => {
     setPayModalVisible(false);
     window.setTimeout(() => { void reloadPaySummary(); }, 800);
     message.success(`已向供应商「${payTarget.supplierName}」付款 ¥${Number(payAmount).toFixed(2)}，已写入银行账户明细与已付货款明细`);
+  };
+
+  // 管理员撤销已付货款：二次确认后联动作废银行流水、记账、台账与付款申请。
+  const handleRevokePayment = async () => {
+    if (!revokePayTarget) return;
+    if (!isAdmin) { message.error('仅主账号管理员可以撤销支付'); return; }
+    if (revokeSubmitting) return;
+    const owner = getDataOwner();
+    setRevokeSubmitting(true);
+    try {
+      const result = await revokeSupplierPayment({
+        owner,
+        paymentKey: String(revokePayTarget.key || ''),
+        reason: revokeReason.trim(),
+        operator: getCurrentUserDisplayName(),
+      });
+      if (!result.ok) {
+        message.error(result.msg || '撤销支付失败，请稍后重试');
+        return;
+      }
+      message.success('支付已撤销，银行流水、日常记账、会计分录、付款台账和付款申请已联动处理');
+      setRevokePayTarget(null);
+      setRevokeReason('');
+      await reloadPaySummary();
+      try {
+        window.dispatchEvent(new Event('sync-data-updated'));
+        window.dispatchEvent(new CustomEvent('payment-requests-updated', {
+          detail: { owner, key: `payment_requests_${owner}` },
+        }));
+      } catch { /* ignore */ }
+    } catch (err: any) {
+      message.error(err?.message || '撤销支付失败，请稍后重试');
+    } finally {
+      setRevokeSubmitting(false);
+    }
   };
 
   // ========== 申请付款（供应商货款 → 财务管理-付款申请） ==========
@@ -2785,7 +2838,7 @@ const PurchaserSupplierList: React.FC = () => {
           <Button key="repair" icon={<ReloadOutlined />} onClick={() => { void (async () => { await reloadPaySummary(); message.success('已从服务端重新加载采购付款统计'); })(); }}>刷新统计</Button>,
           <Button key="close" type="primary" onClick={() => { setPayDetailVisible(false); setPayDetailSupplier(null); }}>关闭</Button>,
         ]}
-        width={760}
+        width={isAdmin ? 860 : 760}
       >
         <Table
           bordered
@@ -2815,8 +2868,67 @@ const PurchaserSupplierList: React.FC = () => {
               } },
             { title: '操作人', dataIndex: 'operator', key: 'operator', width: 90, align: 'center' as const, render: (t: string) => t || '-' },
             { title: '付款截图', dataIndex: 'screenshot', key: 'screenshot', width: 90, align: 'center' as const, render: (t: string) => t ? <Image src={t} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '-' },
+            ...(isAdmin ? [{
+              title: '操作', key: 'actions', width: 110, align: 'center' as const,
+              render: (_: any, r: any) => (
+                <Button
+                  type="link"
+                  size="small"
+                  danger
+                  icon={<RollbackOutlined />}
+                  onClick={() => { setRevokePayTarget(r); setRevokeReason(''); }}
+                >撤销支付</Button>
+              ),
+            }] : []),
           ]}
         />
+      </Modal>
+
+      {/* 撤销支付二次确认：仅主账号管理员可操作，联动回退所有关联账目 */}
+      <Modal
+        title={<span style={{ color: '#cf1322' }}><RollbackOutlined style={{ marginRight: 8 }} />确认撤销支付</span>}
+        open={!!revokePayTarget}
+        onCancel={() => { if (!revokeSubmitting) { setRevokePayTarget(null); setRevokeReason(''); } }}
+        onOk={() => { void handleRevokePayment(); }}
+        okText="确认撤销支付"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: revokeSubmitting }}
+        cancelButtonProps={{ disabled: revokeSubmitting }}
+        maskClosable={!revokeSubmitting}
+        width={560}
+        destroyOnClose
+      >
+        {revokePayTarget && (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              message="撤销后其他账目会一起回退，请确认这是误操作记录"
+              description="银行出账流水会作废并恢复账户余额；日常记账凭证会作废；会计分录会生成反向冲红分录；供应商已付货款台账会移出统计，原付款申请恢复为“待支付”。原操作记录会保留作废痕迹，不会物理删除。"
+              style={{ marginBottom: 14 }}
+            />
+            <Descriptions bordered column={1} size="small" labelStyle={{ width: 110, fontWeight: 600 }}>
+              <Descriptions.Item label="供应商">{payDetailSupplier?.supplierName || revokePayTarget.supplierName || '—'}</Descriptions.Item>
+              <Descriptions.Item label="付款金额">
+                <Text strong type="danger">¥{Number(revokePayTarget.amount || 0).toFixed(2)}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="付款时间">{revokePayTarget.payDate || revokePayTarget.createdAt || '—'}</Descriptions.Item>
+              <Descriptions.Item label="付款账户">{revokePayTarget.bankAccount || '—'}</Descriptions.Item>
+              {revokePayTarget.requestNo && <Descriptions.Item label="付款申请">{revokePayTarget.requestNo}</Descriptions.Item>}
+            </Descriptions>
+            <div style={{ marginTop: 14 }}>
+              <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>撤销原因（选填，会记录到作废痕迹中）</Text>
+              <Input.TextArea
+                rows={3}
+                value={revokeReason}
+                onChange={e => setRevokeReason(e.target.value)}
+                placeholder="例如：误选了旧付款申请，实际应支付另一张申请"
+                maxLength={200}
+                showCount
+              />
+            </div>
+          </>
+        )}
       </Modal>
 
       {/* 订单占用明细弹窗：显示该供应商所有已推送未发货订单 */}

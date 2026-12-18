@@ -30,7 +30,7 @@ export interface SupplierReceiptInboxRow {
   payAccount?: string;          // 采购商付款账户
   screenshot?: string;          // 支付截图 dataURL（已压缩，可点开放大）
   handled?: boolean;            // 已处理墓碑：快速填充/删除后不再展示
-  handledMode?: 'fill' | 'delete';
+  handledMode?: 'fill' | 'delete' | 'revoke';
   handledAt?: string;
   handledBy?: string;
   createdAt: string;
@@ -193,7 +193,7 @@ export const pushPaidToSupplier = async (p: {
  * 本地先落盘（离线也立即生效），再与服务端并集后回传，保证另一台电脑/另一个浏览器同步消失。
  */
 export const markReceiptInboxHandled = async (
-  owner: string, rowKeys: string[], mode: 'fill' | 'delete', operator?: string,
+  owner: string, rowKeys: string[], mode: 'fill' | 'delete' | 'revoke', operator?: string,
 ): Promise<boolean> => {
   if (!owner) return false;
   const ids = new Set((rowKeys || []).map(k => String(k || '')).filter(Boolean));

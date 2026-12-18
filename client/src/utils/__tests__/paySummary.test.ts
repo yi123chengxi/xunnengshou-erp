@@ -299,6 +299,18 @@ describe('供应商侧快照同源', () => {
     expect(list).toHaveLength(2);
     expect(String(list[0].supplierName)).toBe('乙供应商');
   });
+
+  it('撤销后的作废付款保留台账但不计入已付货款和明细', () => {
+    put(K_SUP_PAY, [
+      { key: 'pay-1', supplierName: '乙供应商', amount: 500, createdAt: '2026-01-01T00:00:00.000Z' },
+      { key: 'pay-2', supplierName: '乙供应商', amount: 300, voided: true, createdAt: '2026-02-01T00:00:00.000Z' },
+    ]);
+    refreshSupplierPaid(OWNER, ['乙供应商']);
+    const e = loadSupplierSummary(OWNER)['乙供应商'];
+    expect(e.paidTotal).toBe(50000);
+    expect(e.paidCount).toBe(1);
+    expect(loadSupplierPayments(OWNER, '乙供应商').map((p: any) => p.key)).toEqual(['pay-1']);
+  });
 });
 
 describe('按凭证单主体计算（同名供应商终止/删除守卫）', () => {

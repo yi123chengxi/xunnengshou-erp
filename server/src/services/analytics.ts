@@ -807,6 +807,8 @@ export async function supplierPaySummary(owner: string) {
     }
   });
   (sources.supplierPayments || []).forEach((row: any) => {
+    // 撤销支付后的台账行保留用作审计，但不再计入已付货款与明细。
+    if (row?.voided) return;
     const codeHit = supplierCodeHit(row);
     const cred = codeHit.kind === 'none' ? directoryCredByName(row) : { username: '', no: '' };
     const anchoredPay = codeHit.kind === 'none'
@@ -834,6 +836,8 @@ export async function supplierPaySummary(owner: string) {
     paymentRecords.get(supplier.identity)!.push({
       key: textOf(row?.key || row?.id),
       supplierName: textOf(row?.supplierName || row?.supplier),
+      supplierUsername: textOf(row?.supplierUsername),
+      supplierNo: textOf(row?.supplierNo),
       supplierCode: textOf(row?.supplierCode),
       amount: paymentYuan(row),
       bankAccount: textOf(row?.bankAccount),
@@ -844,6 +848,14 @@ export async function supplierPaySummary(owner: string) {
       payDate: textOf(row?.payDate || row?.createdAt),
       operator: textOf(row?.operator),
       createdAt: textOf(row?.createdAt),
+      paymentRequestKey: textOf(row?.paymentRequestKey),
+      requestNo: textOf(row?.requestNo),
+      dailyBookKey: textOf(row?.dailyBookKey),
+      bankTxnSourceKey: textOf(row?.bankTxnSourceKey),
+      autoEntrySourceKey: textOf(row?.autoEntrySourceKey),
+      receiptInboxPaymentKey: textOf(row?.receiptInboxPaymentKey),
+      debitSubject: textOf(row?.debitSubject),
+      creditSubject: textOf(row?.creditSubject),
     });
   });
 

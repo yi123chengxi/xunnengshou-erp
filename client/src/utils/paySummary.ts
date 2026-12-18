@@ -1,6 +1,6 @@
 // 事件台账 + 增量聚合快照：采购金额/已付货款/应付欠款（采购商侧）、采购总额/已收货款（供应商侧）
 // 设计目标：数据量增长后列表读取仍为 O(1)，不做全表遍历重算；零服务器请求（全部本地 localStorage）
-// - 台账（append-only，唯一明细来源）：supplier_payments_<owner>（付货款）、customerReceipts_<owner>（收款，既有）
+// - 台账（唯一明细来源，保留原始行，撤销支付用 voided 标记）：supplier_payments_<owner>（付货款）、customerReceipts_<owner>（收款，既有）
 // - 快照（列表唯一读取来源）：supplier_pay_summary_<owner> / customer_pay_summary_<owner>
 // - 金额一律以「分」整数存储与累加，仅显示时 /100，杜绝浮点误差随数据量积累
 // - 写入原子化：台账+快照+银行明细同一函数同步完成，任一步异常整体回滚
@@ -193,6 +193,7 @@ const computeSupPaidCents = (owner: string, targets: Set<string>): Map<string, {
   const codeFor = supplierCodeTargetMap(owner, targets);
   const pays: any[] = readJson(supplierPaymentsKey(owner), []) || [];
   pays.forEach(p => {
+    if (p?.voided) return;
     const t = matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName, code: p?.supplierCode }, codeFor);
     if (!t) return;
     const e = per.get(t) || { cents: 0, count: 0 };
@@ -232,6 +233,7 @@ export const computeSupplierPartyCents = async (
   let paid = 0;
   const pays: any[] = readJson(supplierPaymentsKey(owner), []) || [];
   pays.forEach(p => {
+    if (p?.voided) return;
     if (matchTarget(idx, targetFor, { username: p?.supplierUsername, no: p?.supplierNo, name: p?.supplierName, code: p?.supplierCode }, codeFor)) paid += payCents(p);
   });
   return { purchase, paid };
@@ -319,6 +321,14 @@ export interface SupplierPaymentInput {
    *  台账行带上编码后才能归到正确的那一家（匹配侧编码优先，不在列表的编码不并入） */
   supplierCode?: string;
   screenshot?: string; operator?: string;
+  /** 关联付款申请：撤销支付时可精确回退申请状态、银行流水和记账。 */
+  paymentRequestKey?: string;
+  paymentRequestNo?: string;
+  dailyBookKey?: string;
+  autoEntrySourceKey?: string;
+  receiptInboxPaymentKey?: string;
+  debitSubject?: string;
+  creditSubject?: string;
 }
 export const recordSupplierPayment = async (
   input: SupplierPaymentInput,
@@ -353,8 +363,12 @@ export const recordSupplierPayment = async (
     // 台账展示名以命中的账户为准（调用方传户名可能与账户实名不一致）
     const shownBank = wantName || trimName(acc?.name || acc?.shortName);
     const now = new Date();
+    const paymentRecordKey = `pay-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`;
+    const bankSourceKey = trimName(input.paymentRequestKey)
+      ? `payment-request:${trimName(input.paymentRequestKey)}`
+      : `supplier-payment:${paymentRecordKey}`;
     const rec = {
-      key: `pay-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+      key: paymentRecordKey,
       supplierName: trimName(input.supplierName),
       supplierUsername: trimName(input.supplierUsername),
       supplierNo: trimName(input.supplierNo),
@@ -370,6 +384,15 @@ export const recordSupplierPayment = async (
       payDate: fmtTime(now),
       operator: input.operator || '',
       createdAt: now.toISOString(),
+      paymentRequestKey: trimName(input.paymentRequestKey),
+      requestNo: trimName(input.paymentRequestNo),
+      dailyBookKey: trimName(input.dailyBookKey),
+      bankTxnSourceKey: bankSourceKey,
+      autoEntrySourceKey: trimName(input.autoEntrySourceKey),
+      receiptInboxPaymentKey: trimName(input.receiptInboxPaymentKey),
+      debitSubject: trimName(input.debitSubject),
+      creditSubject: trimName(input.creditSubject),
+      voided: false,
     };
     pays.push(rec);
     writeJson(payKey, pays);
@@ -387,7 +410,7 @@ export const recordSupplierPayment = async (
       rec.operator || '',
       rec.payDate,
       wantKey || trimName(acc?.key),
-      `supplier-payment:${rec.key}`,
+      bankSourceKey,
     );
     if (!bankOk) throw new Error('银行流水写入未确认');
     return { ok: true, key: rec.key };
@@ -410,6 +433,7 @@ export const loadSupplierPayments = (owner: string, supplierName: string, suppli
   const ownCodes = codesOfName(supplierListKey(owner), nm, (r) => r?.supplierCode, (r) => r?.supplierName);
   return pays
     .filter(p => {
+      if (p?.voided) return false;
       const rowCode = trimName(p?.supplierCode);
       if (rowCode) {
         if (code) return rowCode === code;

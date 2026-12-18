@@ -127,15 +127,26 @@ router.post('/sync', async (req: Request, res: Response) => {
       });
       return;
     }
+    const requestedUpserts = Array.isArray(req.body?.upserts)
+      ? req.body.upserts
+      : (Array.isArray(req.body?.rows) ? req.body.rows : []);
+    // 撤销支付是主账号管理员专属：子账号即使绕过前端直接调接口，也不能将付款台账作废。
+    if (access.key.startsWith('supplier_payments_')) {
+      const user = userOf(req);
+      const isMainOrDev = user.role === 'dev' || !user.owner || user.username === user.owner;
+      const marksVoided = requestedUpserts.some((row: any) => row && row.voided === true);
+      if (!isMainOrDev && marksVoided) {
+        res.status(403).json({ code: 403, message: '仅主账号管理员可以撤销支付' });
+        return;
+      }
+    }
     const beforePayRequests = access.key.startsWith('payment_requests_')
       ? await readGenericRecordsAsLegacy(access.key)
       : null;
     const data = await syncGenericRecords({
       key: access.key,
       operationId: String(req.body?.operationId || '').trim(),
-      upserts: Array.isArray(req.body?.upserts)
-        ? req.body.upserts
-        : (Array.isArray(req.body?.rows) ? req.body.rows : []),
+      upserts: requestedUpserts,
       deletes: Array.isArray(req.body?.deletes)
         ? req.body.deletes
         : (Array.isArray(req.body?.removedIds) ? req.body.removedIds : []),
