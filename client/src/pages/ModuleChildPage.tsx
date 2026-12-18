@@ -311,6 +311,13 @@ const SIX_VIEW_SUFFIXES: { suffix: string; label: string }[] = [
   { suffix: '_bottom', label: '底花图' },
 ];
 
+// 商品族记录详情「基本信息」改展示的档案字段（取代通用的编号/名称/负责人等）。
+// 顺序即展示顺序，键与列配置 dataIndex 对齐，标题与格式化一律回取列配置，避免两处口径漂移
+const PRODUCT_DETAIL_FIELD_KEYS = [
+  'styleCode', 'productCode', 'suggestedPrice', 'costPrice', 'unit',
+  'actualStock', 'orderReserved', 'allocatableStock', 'shoeUpper', 'shoeSole',
+];
+
 // 产品图片共享读取：与新品研发同一图片库（IndexedDB prodImages，key=产品key），
 // 优先记录里的云端地址（刚上传/已迁移）→ 共享库 → 图片空间绑定表 → 记录 image 字段
 const useSharedProductImg = (recKey: string, fallback?: string) => {
@@ -1968,6 +1975,9 @@ const ModuleChildPage: React.FC = () => {
       })();
       return () => { cancelled = true; };
     }, [detailImgToken, getDataOwner]);
+    // 商品族详情的档案字段区默认折叠；每次打开详情回到折叠态（其他模块仍用通用字段表，不受影响）
+    const [detailFieldsOpen, setDetailFieldsOpen] = useState(false);
+    useEffect(() => { if (detailVisible) setDetailFieldsOpen(false); }, [detailVisible]);
     // 全部商品：主仓位绑定弹窗（点击主仓位单元格选择仓位）
     const [mainLocPickVisible, setMainLocPickVisible] = useState(false);
     const [mainLocPickRecord, setMainLocPickRecord] = useState<any>(null);
@@ -12831,11 +12841,29 @@ const handleBatchAttrsConfirm = () => {
     return fields;
   };
 
-  // 构建动态列（含操作列）
-  const buildColumns = (): ColumnsType<Record<string, any>> => {
+  // 商品族详情的字段清单：标题取列配置（与主表表头同源）；字段点(view)未放行或本页无此列（如半成品无鞋面材质）则不列出
+  const getProductDetailFieldDefs = (): { key: string; label: string }[] => {
+    const cols = effectivePageConfig?.columns || [];
+    const out: { key: string; label: string }[] = [];
+    for (const k of PRODUCT_DETAIL_FIELD_KEYS) {
+      const c = cols.find((cc: any) => String(cc.dataIndex || cc.key) === k);
+      if (c && fieldViewOk(k)) out.push({ key: k, label: c.title });
+    }
+    return out;
+  };
+  // 详情「调整显示」弹窗的候选字段：商品族列档案字段，其余模块沿用通用字段
+  const getDetailFieldChoices = (): { key: string; label: string }[] => {
+    if (!selectedRecord) return [];
+    if (isProductList) return getProductDetailFieldDefs();
+    return getEditableFields(selectedRecord).map((f: any) => ({ key: f.key, label: f.label }));
+  };
+
+  // 构建动态列（含操作列）；ignoreVisibleCols 供详情取列用：主表按「显示字段设置」隐藏的列，
+  // 详情仍要拿到同一套渲染口径（如成本价的 BOM 总成本覆写），但字段查看权限过滤照常生效
+  const buildColumns = (opts?: { ignoreVisibleCols?: boolean }): ColumnsType<Record<string, any>> => {
     let configColumns = effectivePageConfig?.columns || [];
     // 如果启用了列可见性，过滤不可见列，并按显示字段设置中保存的顺序排列（所有启用字段分组的页面）
-    if (pageConfig.columnGroups && visibleColumnKeys.length > 0) {
+    if (!opts?.ignoreVisibleCols && pageConfig.columnGroups && visibleColumnKeys.length > 0) {
       const vSet = new Set(visibleColumnKeys);
       configColumns = configColumns.filter(c => vSet.has(c.key));
       configColumns = configColumns.slice().sort((a: any, b: any) => visibleColumnKeys.indexOf(a.key) - visibleColumnKeys.indexOf(b.key));
@@ -17342,6 +17370,38 @@ const handleBatchAttrsConfirm = () => {
                 ))}
               </div>
             )}
+            {isProductList ? (
+              <>
+                <div onClick={() => setDetailFieldsOpen(v => !v)}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', cursor: 'pointer', userSelect: 'none', borderTop: '1px solid #f0f0f0' }}>
+                  <span style={{ fontWeight: 600, color: '#1a2b45', fontSize: 13 }}>商品档案信息</span>
+                  <span style={{ fontSize: 12, color: PRIMARY }}>{detailFieldsOpen ? <>收起 <DownOutlined /></> : <>展开 <RightOutlined /></>}</span>
+                </div>
+                {detailFieldsOpen && (() => {
+                  // 取值口径直接复用主表列渲染：成本价走 BOM 总成本覆写，订单占用/可配货库存按未发货订单实时算
+                  const colMap = new Map<string, any>();
+                  buildColumns({ ignoreVisibleCols: true }).forEach((c: any) => colMap.set(String(c.dataIndex || c.key), c));
+                  const rows = getProductDetailFieldDefs().filter(f => !detailHiddenFields.has(f.key));
+                  if (rows.length === 0) return <div style={{ padding: '10px 12px', color: '#8c8c8c', fontSize: 12 }}>没有可显示的字段，可在右上角「调整显示」里勾选</div>;
+                  return (
+                    <Descriptions column={2} bordered size="small" labelStyle={{ fontWeight: 600, width: 92, color: '#8c8c8c' }}>
+                      {rows.map(f => {
+                        const col = colMap.get(f.key);
+                        const raw = (selectedRecord as any)[f.key];
+                        let val: React.ReactNode = raw === undefined || raw === null || raw === '' ? '—' : String(raw);
+                        if (col && typeof col.render === 'function') {
+                          try {
+                            const r = (col.render as any)(raw, selectedRecord, 0);
+                            if (r !== null && r !== undefined && r !== false && r !== '') val = r;
+                          } catch { /* 列渲染异常时退回原值显示，不让详情整块白屏 */ }
+                        }
+                        return <Descriptions.Item key={f.key} label={f.label}>{val}</Descriptions.Item>;
+                      })}
+                    </Descriptions>
+                  );
+                })()}
+              </>
+            ) : (
             <Descriptions column={1} bordered size="small" labelStyle={{ fontWeight: 600, width: 120, color: '#1a2b45' }}>
               {getEditableFields(selectedRecord)
                 .filter(f => !detailHiddenFields.has(f.key))
@@ -17364,6 +17424,7 @@ const handleBatchAttrsConfirm = () => {
                 </Descriptions.Item>
               ))}
             </Descriptions>
+            )}
           </Card>
         )}
         {selectedRecord?.remark && (
@@ -22675,7 +22736,7 @@ const handleBatchAttrsConfirm = () => {
           <Text type="secondary" style={{ fontSize: 12, marginBottom: 12, display: 'block' }}>
             勾选需要在详情中显示的字段，取消勾选则隐藏该字段
           </Text>
-          {selectedRecord && getEditableFields(selectedRecord).map(field => (
+          {selectedRecord && getDetailFieldChoices().map(field => (
             <div key={field.key} style={{ padding: '6px 0', borderBottom: '1px solid #f0f0f0' }}>
               <Checkbox
                 checked={!detailHiddenFields.has(field.key)}
