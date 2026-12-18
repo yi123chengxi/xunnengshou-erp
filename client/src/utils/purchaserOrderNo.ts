@@ -13,6 +13,7 @@
  *   持续产出重号且全程无报错（本项目出库单号已踩过该坑）。
  */
 import dayjs from 'dayjs';
+import { resolveCompanyOrderPrefix } from './orderPrefix';
 
 /** 编号会出现在订单管理列表的两个全局订单键（跨租户共享、随同步落地，本机可见当日全部本方订单） */
 const ORDER_NO_KEYS = ['purchaser_pushed_orders', 'market_trade_orders'];
@@ -32,15 +33,8 @@ export const collectTakenOrderNos = (): string[] =>
 export const resolveOrderPrefix = (username: string): string => {
   const wanted = String(username || '').trim();
   if (!wanted) return '000';
-  try {
-    const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-    const list = Array.isArray(users) ? users : [];
-    const me = list.find((u: any) => String(u?.username || '') === wanted);
-    const parent = me?.parentAccount
-      ? list.find((u: any) => String(u?.username || '') === String(me.parentAccount)) : null;
-    const prefix = String(me?.orderPrefix || parent?.orderPrefix || '').replace(/[^0-9A-Za-z]/g, '');
-    if (prefix) return prefix;
-  } catch { /* ignore */ }
+  const prefix = resolveCompanyOrderPrefix(wanted).replace(/[^0-9A-Za-z]/g, '');
+  if (prefix) return prefix;
   return '000';
 };
 

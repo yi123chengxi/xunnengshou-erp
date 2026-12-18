@@ -8,6 +8,7 @@ import {
 import { loadProductListLatest, readProductListSync } from '../utils/dataStore';
 import { commitProductList } from '../utils/productListSync';
 import { getSessionOwner } from '../utils/dataOwner';
+import { resolveBarcodeOrderPrefix4 } from '../utils/orderPrefix';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveFullImage } from '../utils/imageStore';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
@@ -22,19 +23,7 @@ const getDataOwner = (): string => getSessionOwner();
 
 // 条形码前缀基数：69 + 订单号前缀(4位) + 0000000
 const getBarcodeBase = (): number => {
-  let prefix = '0000';
-  try {
-    const username = localStorage.getItem('username');
-    if (username) {
-      const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-      const user = users.find((u: any) => u.username === username);
-      if (user?.orderPrefix) {
-        const digits = String(user.orderPrefix).replace(/\D/g, '');
-        if (digits) prefix = digits.padEnd(4, '0').slice(0, 4);
-      }
-    }
-  } catch { /* ignore */ }
-  return 6900000000000 + parseInt(prefix) * 10000000;
+  return 6900000000000 + parseInt(resolveBarcodeOrderPrefix4()) * 10000000;
 };
 
 export interface BatchAddProductModalProps {

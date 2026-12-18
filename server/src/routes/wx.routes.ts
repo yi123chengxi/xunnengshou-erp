@@ -3572,10 +3572,9 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
 
     // 出库单号：沿用订单审核时生成的 outboundNo（无则用订单号），与既有出库单冲突才重生成
     const genOutboundNo = (existing: string[]): string => {
-      let prefix = '0000';
       const u = users.find((x: any) => x && x.username === owner);
-      const digits = String(u?.orderPrefix || '').replace(/\D/g, '');
-      if (digits) prefix = digits.padEnd(4, '0').slice(0, 4);
+      // 与 Web 同口径：直接使用主账号的公司前缀（例如 106），不能补成 1060。
+      const prefix = String(u?.orderPrefix || '').trim() || '0000';
       const d = new Date();
       const head = `${prefix}-${businessDateCompact(d).slice(2)}`;
       let seq = 0;
