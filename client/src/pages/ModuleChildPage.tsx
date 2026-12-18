@@ -8349,11 +8349,8 @@ const ModuleChildPage: React.FC = () => {
     const seqs = prList.filter((r: any) => r.requestNo?.startsWith(skPrefix)).map((r: any) => parseInt(String(r.requestNo).slice(-3), 10) || 0);
     const requestNo = `${skPrefix}${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
     let recvBankKey = '';
-    try {
-      const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-      const hit = bas.find((b: any) => (b.name || b.shortName || '') === (opts.recvBankName || ''));
-      if (hit) recvBankKey = hit.key || '';
-    } catch { /* ignore */ }
+    const hit = bankAccountList.find((b: any) => (b.name || b.shortName || '') === (opts.recvBankName || ''));
+    if (hit) recvBankKey = hit.key || '';
     const un = localStorage.getItem('username') || '';
     let applicantName = un;
     try {
@@ -8418,13 +8415,10 @@ const ModuleChildPage: React.FC = () => {
     // 收款账户：优先按订单落库的账户唯一键匹配（同户名多账户不会串号），
     // 其次按采购商填写的付款账户名称匹配，再次仅有一个启用账户时默认选中（否则由财务确认时选择）
     let recvBankKey = '';
-    try {
-      const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-      const active = (Array.isArray(bas) ? bas : []).filter((b: any) => !b.status || b.status !== 'disabled');
-      const hit = active.find((b: any) => b.key && b.key === String(order.payAccountKey || ''))
-        || active.find((b: any) => (b.name || b.shortName || '') === String(order.payAccount || ''));
-      recvBankKey = (hit || (active.length === 1 ? active[0] : null))?.key || '';
-    } catch { /* ignore */ }
+    const active = (Array.isArray(bankAccountList) ? bankAccountList : []).filter((b: any) => !b.status || b.status !== 'disabled');
+    const hit = active.find((b: any) => b.key && b.key === String(order.payAccountKey || ''))
+      || active.find((b: any) => (b.name || b.shortName || '') === String(order.payAccount || ''));
+    recvBankKey = (hit || (active.length === 1 ? active[0] : null))?.key || '';
     const un = localStorage.getItem('username') || '';
     let applicantName = un;
     try {
@@ -9988,17 +9982,14 @@ const ModuleChildPage: React.FC = () => {
         let recvName = String(record.payAccount || '');
         let recvBank = '';
         let recvKey = String(record.payAccountKey || '');
-        try {
-          const bas: any[] = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-          const hit = recvKey
-            ? bas.find((b: any) => String(b.key || b.id || '') === recvKey)
-            : bas.find((b: any) => (b.name || b.accountName || '') === recvName);
-          if (hit) {
-            recvKey = String(hit.key || hit.id || '');
-            recvName = hit.name || hit.accountName || recvName;
-            recvBank = hit.bankName || '';
-          }
-        } catch { /* ignore */ }
+        const hit = recvKey
+          ? bankAccountList.find((b: any) => String(b.key || b.id || '') === recvKey)
+          : bankAccountList.find((b: any) => (b.name || b.accountName || '') === recvName);
+        if (hit) {
+          recvKey = String(hit.key || hit.id || '');
+          recvName = hit.name || hit.accountName || recvName;
+          recvBank = hit.bankName || '';
+        }
         cleaned.unshift({
           key: `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           voucherNo,

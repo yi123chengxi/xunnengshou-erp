@@ -1,10 +1,12 @@
 /**
  * 银行账户（财务管理-银行账户）数据源统一读取。
- * 契约：本地缓存（localStorage）优先；缓存为空时回源服务器数据库并回填缓存，
- * 解决「下拉框只读 localStorage，未打开过银行账户页时缓存为空导致下拉无数据」的问题。
+ * 契约：本地缓存只作首帧兜底；异步读取先向服务器记录表增量对账并回填缓存，
+ * 解决「没打开过银行账户页导致下拉为空」及「本地是旧账户列表」两类问题。
  */
 import { fetchServerDataset } from './serverSync';
 import { readFreshDataset } from './dataStore';
+import { hydrateGenericRecord } from './genericRecordApi';
+import { getOriginalSetItem } from './storageQuota';
 
 export const bankAccountKey = (owner: string): string => `pageData_finance_bank-account_${owner}`;
 
@@ -17,18 +19,28 @@ export const readLocalBankAccounts = (owner: string): any[] => {
   return [];
 };
 
-// 本地有数据直接返回；为空则依次回源本机 IndexedDB 主存、服务器数据库，并回填缓存后返回
+// 先向记录级服务器增量核对；网络不可用或服务端尚无记录时再回退本机主存/本地缓存。
 export const loadBankAccountsAsync = async (owner: string): Promise<any[]> => {
   const local = readLocalBankAccounts(owner);
-  if (local.length) return local;
   const key = bankAccountKey(owner);
-  const backfill = (arr: any[]) => { try { localStorage.setItem(key, JSON.stringify(arr)); } catch { /* ignore */ } return arr; };
-  // 1) 本机可信副本（IndexedDB 主存，localStorage 仅为首屏缓存）
+  const backfill = (arr: any[]) => {
+    try { getOriginalSetItem()(key, JSON.stringify(arr)); } catch { /* ignore */ }
+    return arr;
+  };
+  // 1) 服务器记录级真表（自动合并其他电脑刚新增/修改的账户，并更新本地镜像）
+  try {
+    const snapshot = await hydrateGenericRecord(key, false);
+    if (Array.isArray(snapshot.list) && (snapshot.list.length > 0 || snapshot.updatedAt > 0)) {
+      return snapshot.list;
+    }
+  } catch { /* 离线时继续使用本机副本 */ }
+  // 2) 本机主存（IndexedDB，localStorage 仅为首屏缓存）
   try {
     const json = await readFreshDataset(key);
     if (json) { const arr = JSON.parse(json); if (Array.isArray(arr) && arr.length) return backfill(arr); }
   } catch { /* ignore */ }
-  // 2) 服务器数据库
+  if (local.length) return local;
+  // 3) 兼容旧数据集渠道
   try {
     const rec = await fetchServerDataset(key);
     if (rec?.json) {

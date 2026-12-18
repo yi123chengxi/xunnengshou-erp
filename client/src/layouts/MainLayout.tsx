@@ -68,6 +68,7 @@ import { isShopPersonMe } from '../utils/shopScope';
 import { showNativeNotification, isNotificationBlocked, isNotificationTypeEnabled } from '../utils/pushNotification';
 import { showTaskNotify, closeTaskNotify, pruneTaskNotifs, hasWithdrawRecordAroundLaunch, TASK_NOTIFY_RESHOW_EVENT, WITHDRAW_TASK_NOTIF_PREFIXES, INVENTORY_TASK_NOTIF_PREFIXES } from '../utils/taskNotify';
 import { getFinancePendingCounts, isFinancePendingStorageKey, FinancePending } from '../utils/financePending';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { usePinnedTabsPreference } from '../hooks/usePinnedTabsPreference';
 import { getTabsPreferenceUsername, readCachedPinnedTabs } from '../utils/pinnedTabsPreference';
 
@@ -650,13 +651,10 @@ const MainLayout: React.FC = () => {
   // 下拉选项值串（选中后用于反查原始记录回填字段）
   const composeBankValue = (b: any) =>
     `${b.bankName || ''}${b.branchName ? `（${b.branchName}）` : ''} 户名：${b.name || b.accountName || b.id || ''} 账号：${b.bankAccountNo || ''}`.trim();
-  const loadBankAcctOptions = () => {
-    const isSub = localStorage.getItem('isSubAccount') === 'true';
-    const owner = (isSub ? localStorage.getItem('parentAccount') : localStorage.getItem('username')) || localStorage.getItem('username') || '';
-    let banks: any[] = [];
-    try { banks = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]'); } catch { /* ignore */ }
-    setBankAcctRecords(banks);
-    setBankAcctOptions(banks.map((b: any) => {
+  const applyBankAcctOptions = (banks: any[]) => {
+    const list = Array.isArray(banks) ? banks : [];
+    setBankAcctRecords(list);
+    setBankAcctOptions(list.map((b: any) => {
       const name = b.name || b.accountName || b.id || '';
       const bank = `${b.bankName || ''}${b.branchName ? `（${b.branchName}）` : ''}`;
       const last4 = b.bankAccountNo ? '****' + String(b.bankAccountNo).slice(-4) : '';
@@ -675,6 +673,12 @@ const MainLayout: React.FC = () => {
         ),
       };
     }));
+  };
+  const loadBankAcctOptions = () => {
+    const isSub = localStorage.getItem('isSubAccount') === 'true';
+    const owner = (isSub ? localStorage.getItem('parentAccount') : localStorage.getItem('username')) || localStorage.getItem('username') || '';
+    applyBankAcctOptions(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(applyBankAcctOptions).catch(() => { /* 保留本地候选 */ });
   };
   // 省市区级联选项
   const editProvince = Form.useWatch('province', editProfileForm);

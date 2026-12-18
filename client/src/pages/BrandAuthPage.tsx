@@ -20,6 +20,7 @@ import {
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { isAccountingMode, pushBankTransaction, writeAutoEntries } from '../utils/accountingBridge';
 import { OwnBrandEditor, type OwnBrand } from './OwnBrandPage';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import dayjs from 'dayjs';
 
 const PRIMARY = '#1e4a7e';
@@ -92,12 +93,14 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   // 保证金信息查看弹窗（已退回/已到账/待确认状态点击查看）
   const [depositViewModal, setDepositViewModal] = useState<BrandRecord | null>(null);
 
-  useEffect(() => {
-    try {
-      const list = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-      setBrandBankAccounts(Array.isArray(list) ? list : []);
-    } catch { setBrandBankAccounts([]); }
-  }, [owner]);
+  const refreshBrandBankAccounts = () => {
+    const local = readLocalBankAccounts(owner);
+    setBrandBankAccounts(local);
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBrandBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
+  };
+  useEffect(() => { refreshBrandBankAccounts(); }, [owner]);
 
   // 品牌台账（授权品牌页独立，与自有品牌台账数据隔离）
   const authLedgerKey = `brandauth_auth_brandledger_${owner}`;
@@ -374,10 +377,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
 
   const handleDepositReturn = (r: BrandRecord) => {
-    try {
-      const list = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-      setBrandBankAccounts(Array.isArray(list) ? list : []);
-    } catch { setBrandBankAccounts([]); }
+    refreshBrandBankAccounts();
     setDepositReturnTarget(r);
     setDepositReturnImages(r.depositReturnImages || []);
     setDepositReturnBankKey('');

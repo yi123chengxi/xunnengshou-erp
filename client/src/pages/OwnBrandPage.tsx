@@ -35,6 +35,7 @@ import { loadTenantUsers } from '../utils/tenantUsers';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { useColResize } from '../utils/colResize';
 import { copyText } from '../utils/clipboard';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import useStickTableHeight from '../hooks/useStickTableHeight';
 import FieldConfigModal from '../components/FieldConfigModal';
 
@@ -213,12 +214,18 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     message.success('授权编号格式已保存，下次确认到账生成授权编号时生效');
   };
 
+  const reloadBankAccounts = () => {
+    setBankAccounts(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
+  };
   const reload = () => {
     setApps(safeJson<BrandApplication[]>(K.apps, []));
     setTpl(safeJson<BrandTemplate>(K.tpl, defaultTemplate()));
     setRecv(safeJson<RecvAccount>(K.recv, readRecvDefault(owner)));
     setOwnBrands(safeJson<OwnBrand[]>(K.own, []));
-    setBankAccounts(safeJson<any[]>(`pageData_finance_bank-account_${owner}`, []));
+    reloadBankAccounts();
     fetchRefundReqs(owner).then(setRefundReqs).catch(() => { /* ignore */ });
     fetchRenewReqs(owner).then(setRenewReqs).catch(() => { /* ignore */ });
     fetchSalesRecords(owner).then(setSalesRecords).catch(() => { /* ignore */ });
@@ -462,8 +469,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   };
   const openDeposit = (a: BrandApplication) => {
     setDepositTarget(a);
-    const bas = safeJson<any[]>(`pageData_finance_bank-account_${owner}`, []);
-    setBankAccounts(bas);
+    reloadBankAccounts();
   };
   // 收款账户快照展示：优先按确认到账所选账户（recvBankKey）实时解析（账户改名后同步更新），无匹配回退确认时快照/提交时快照
   const recvSnapshotText = (a: BrandApplication | null): string => {
@@ -1157,7 +1163,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   const columns: ColumnsType<BrandApplication> = [
     {
       title: '申请编号', dataIndex: 'appNo', key: 'appNo', width: 150, align: 'center', fixed: 'left',
-      render: (_v, r) => <Button type="link" size="small" onClick={() => { setBankAccounts(safeJson<any[]>(`pageData_finance_bank-account_${owner}`, [])); setDetailApp(r); }}>{r.appNo || '—'}</Button>,
+      render: (_v, r) => <Button type="link" size="small" onClick={() => { reloadBankAccounts(); setDetailApp(r); }}>{r.appNo || '—'}</Button>,
     },
     { title: '申请时间', dataIndex: 'appliedAt', key: 'appliedAt', width: 110, align: 'center' },
     { title: '客户名称', key: 'customerName', width: 180, ellipsis: true, render: (_v, r) => (r.agentUsername ? readCompany(r.agentUsername) : '') || '—' },

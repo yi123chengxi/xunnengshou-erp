@@ -30,6 +30,7 @@ import { escapeHtml, safeImageUrl } from '../utils/printSafe';
 import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { fetchAnalyticsSources } from '../utils/analyticsApi';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { reimByCreatedDesc, reimByCreatedAsc } from '../utils/reimbursementSort';
 import { reconcilePaidReimbursementsFromBank, reimbursementPaymentSourceKey } from '../utils/reimbursementPayment';
 
@@ -656,7 +657,11 @@ const ReimbursementPage: React.FC = () => {
   }, [records, recordsLoading, migrateLegacyImages]);
 
   const loadBankAccounts = useCallback(() => {
-    try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${getDataOwner()}`) || '[]')); } catch { setBankAccounts([]); }
+    const owner = getDataOwner();
+    setBankAccounts(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
   }, []);
   const loadReceivingAccounts = useCallback(() => {
     try { setReceivingAccounts(JSON.parse(localStorage.getItem(getRecvAccountKey()) || '[]')); } catch { setReceivingAccounts([]); }

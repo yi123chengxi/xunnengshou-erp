@@ -16,7 +16,8 @@ import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
 import RechargePaymentCountdownAlert from '../components/RechargePaymentCountdownAlert';
 import { safeSetItem } from '../utils/storageQuota';
-import { ensureDatasetFromServer, flushDatasetUploadAsync, pullDatasetsForKeys } from '../utils/serverSync';
+import { flushDatasetUploadAsync, pullDatasetsForKeys } from '../utils/serverSync';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import {
   sendPrintClientNotification,
   isNotificationBlocked,
@@ -631,7 +632,15 @@ const WithdrawalRecordPage: React.FC = () => {
       }
     })();
   }, [storageKey, serverCacheKey, shopKey, bankKey, rechargeKey, rechargeFinanceKey, owner, loadAccounts]);
-  useEffect(() => { void reload({ initial: true }); }, [reload]);
+  useEffect(() => {
+    void reload({ initial: true });
+    let cancelled = false;
+    // 银行账户以服务器记录表为准；未打开过银行账户页或本地是旧缓存时也会自动更新。
+    void loadBankAccountsAsync(owner).then(list => {
+      if (!cancelled && Array.isArray(list)) applyIfChanged(setBankAccounts, list as BankAccount[]);
+    }).catch(() => { /* 保留本地缓存 */ });
+    return () => { cancelled = true; };
+  }, [reload, owner]);
 
   // 自动触发（同步落地 / 窗口回焦 / 标签页转可见）合并成一次防抖静默回源：
   // 一次同步往往连着派发好几个事件，不合并就会连打几轮请求；防抖后的回源只在
@@ -1719,12 +1728,13 @@ const WithdrawalRecordPage: React.FC = () => {
     return buildBankAccountOptions(bankAccounts, bank => String(bank.key || ''));
   }, [bankAccounts]);
   const refreshPayBankAccounts = useCallback(async () => {
+    const local = readLocalBankAccounts(owner);
+    if (local.length) applyIfChanged(setBankAccounts, local as BankAccount[]);
     try {
-      await ensureDatasetFromServer(bankKey);
-      const fresh = await readFreshDataset(bankKey);
-      if (fresh) applyIfChanged(setBankAccounts, readList<BankAccount>(fresh));
+      const fresh = await loadBankAccountsAsync(owner);
+      if (Array.isArray(fresh)) applyIfChanged(setBankAccounts, fresh as BankAccount[]);
     } catch { /* 保留当前银行账户列表 */ }
-  }, [bankKey]);
+  }, [owner]);
   useEffect(() => {
     if (payVisible) void refreshPayBankAccounts();
   }, [payVisible, refreshPayBankAccounts]);

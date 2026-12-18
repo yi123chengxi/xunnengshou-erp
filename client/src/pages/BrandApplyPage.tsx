@@ -12,6 +12,7 @@ import {
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import DOMPurify from 'dompurify';
 
 const { Text, Title } = Typography;
@@ -80,7 +81,10 @@ const BrandApplyPage: React.FC = () => {
     const isSub = localStorage.getItem('isSubAccount') === 'true';
     const accOwner = isSub ? (localStorage.getItem('parentAccount') || username) : username;
     setMeOwner(accOwner);
-    try { setMyBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${accOwner}`) || '[]')); } catch { setMyBankAccounts([]); }
+    setMyBankAccounts(readLocalBankAccounts(accOwner));
+    void loadBankAccountsAsync(accOwner).then(list => {
+      if (Array.isArray(list)) setMyBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
     const role = localStorage.getItem('userRole') || '';
     let companyName = '';
     try {

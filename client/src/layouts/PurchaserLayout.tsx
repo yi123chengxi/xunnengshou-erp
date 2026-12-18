@@ -56,6 +56,7 @@ import { recordCompanyRename, repairCounterpartyNames } from '../utils/nameSync'
 import { getProfileUserInfo, getCertQueryUsername } from '../utils/profileInfo';
 import { usePinnedTabsPreference } from '../hooks/usePinnedTabsPreference';
 import { getTabsPreferenceUsername, readCachedPinnedTabs } from '../utils/pinnedTabsPreference';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { Result as AntResult } from 'antd';
 
 const { Header, Sider, Content } = Layout;
@@ -729,8 +730,11 @@ const PurchaserLayout: React.FC = () => {
         if (!rec) { message.warning('未找到该充值记录'); return; }
         setGlobalPayRecord(rec);
         setGlobalPayBankKey('');
-        const bankData = JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]');
-        setGlobalBankAccounts(bankData.filter((b: any) => b.status !== 'disabled' || !b.status));
+        const applyBanks = (list: any[]) => {
+          setGlobalBankAccounts((Array.isArray(list) ? list : []).filter((b: any) => b.status !== 'disabled' || !b.status));
+        };
+        applyBanks(readLocalBankAccounts(owner));
+        void loadBankAccountsAsync(owner).then(applyBanks).catch(() => { /* 保留本地候选 */ });
         setGlobalPayVisible(true);
       } catch { message.error('加载充值记录失败'); }
     };

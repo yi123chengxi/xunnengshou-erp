@@ -13,6 +13,7 @@ import { QtyTemplateManagerModal, QtyFillConfirmModal, loadQtyTemplates, saveQty
 import FieldConfigModal, { FieldConfigItem } from '../components/FieldConfigModal';
 import { getProvinceOptions, getCityOptions, getDistrictOptions } from '../utils/regions';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { upsertBusinessRecords } from '../utils/businessRecordApi';
 import {
   loadRoundSettings, loadStrategies, resolveCustomerPriceFromData,
@@ -260,7 +261,10 @@ const MarketOrdersPage: React.FC = () => {
   const reloadBankAccounts = useCallback(() => {
     const owner = localStorage.getItem('isSubAccount') === 'true'
       ? (localStorage.getItem('parentAccount') || username) : username;
-    try { setBankAccounts(JSON.parse(localStorage.getItem(`pageData_finance_bank-account_${owner}`) || '[]')); } catch { setBankAccounts([]); }
+    setBankAccounts(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
   }, [username]);
 
   useEffect(() => { reloadBankAccounts(); }, [reloadBankAccounts]);

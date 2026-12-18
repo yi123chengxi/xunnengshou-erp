@@ -9,6 +9,7 @@ import { compressImageFile } from '../utils/imageCompress';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
+import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import {
   getDataOwner, certMirrorKey, appMirrorKey, safeJson, BrandCertView, BrandAppView, printHtml,
   BrandRefundReq, fetchRefundReqs, refundReqKey, genKey, todayIso, writeJson,
@@ -63,7 +64,15 @@ const MyBrandCertsPage: React.FC = () => {
   const composeBankValue = (b: any): string =>
     [b.name || b.shortName || '', b.bankName || '', b.branchName || '', b.bankAccountNo || ''].filter(Boolean).join(' / ');
 
+  const refreshBankAccounts = () => {
+    setBankAccounts(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(list => {
+      if (Array.isArray(list)) setBankAccounts(list);
+    }).catch(() => { /* 保留本地候选 */ });
+  };
+
   const reload = () => {
+    refreshBankAccounts();
     const appsList = safeJson<BrandAppView[]>(appKey, []);
     const certsList = safeJson<BrandCertView[]>(certKey, []);
     const merged: CertRow[] = appsList.map(a => {
@@ -192,7 +201,8 @@ const MyBrandCertsPage: React.FC = () => {
     const bookedKey = `brandauth_refundbooked_${owner}`;
     const booked = safeJson<string[]>(bookedKey, []);
     const amt = Number(req.amount) || 0;
-    const bas = safeJson<any[]>(`pageData_finance_bank-account_${owner}`, []);
+    const bas = await loadBankAccountsAsync(owner).catch(() => readLocalBankAccounts(owner));
+    setBankAccounts(bas);
     const acc = req.agentBankNo ? bas.find((b: any) => (b.bankAccountNo || '') === req.agentBankNo) : undefined;
     const accName = acc ? (acc.name || acc.shortName || '') : '';
     const brandInfo = req.brandCompany || '';
@@ -272,7 +282,7 @@ const MyBrandCertsPage: React.FC = () => {
   const [reqBankNo, setReqBankNo] = useState('');
   const applyRefund = (r: CertRow) => {
     if (!r.brandOwner) { message.warning('缺少品牌方归属信息，无法发起退回'); return; }
-    setBankAccounts(safeJson<any[]>(`pageData_finance_bank-account_${owner}`, []));
+    refreshBankAccounts();
     setReqTarget(r);
     setReqImages([]);
     setReqReason('');
