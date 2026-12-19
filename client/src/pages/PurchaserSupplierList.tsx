@@ -899,7 +899,7 @@ const PurchaserSupplierList: React.FC = () => {
         message.error(result.msg || '撤销支付失败，请稍后重试');
         return;
       }
-      message.success('支付已撤销，银行流水、日常记账、会计分录、付款台账和付款申请已联动处理');
+      message.success('支付已撤销，银行流水、日常记账、会计分录、付款台账已回退，原付款申请已移入「已撤销」');
       setRevokePayTarget(null);
       setRevokeReason('');
       await reloadPaySummary();
@@ -2907,7 +2907,7 @@ const PurchaserSupplierList: React.FC = () => {
               type="warning"
               showIcon
               message="撤销后其他账目会一起回退，请确认这是误操作记录"
-              description="银行出账流水会作废并恢复账户余额；日常记账凭证会作废；会计分录会生成反向冲红分录；供应商已付货款台账会移出统计，原付款申请恢复为“待支付”。原操作记录会保留作废痕迹，不会物理删除。"
+              description="银行出账流水会作废并恢复账户余额；日常记账凭证会作废；会计分录会生成反向冲红分录；供应商已付货款台账会移出统计；原付款申请会标记为“已撤销”并移出待支付队列。原操作记录会保留作废痕迹，不会物理删除。如需重新付款，请在收/付申请的“已撤销”页签中显式恢复。"
               style={{ marginBottom: 14 }}
             />
             <Descriptions bordered column={1} size="small" labelStyle={{ width: 110, fontWeight: 600 }}>

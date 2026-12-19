@@ -123,7 +123,9 @@ describe('revokeSupplierPayment 撤销支付联动', () => {
     expect(mockState[`daily_bookkeeping_${owner}`][0].isVoided).toBe(true);
     expect(mockState[`supplier_payments_${owner}`][0].voided).toBe(true);
     expect(mockState[`supplier_payments_${owner}`][0].voidReason).toBe('误选了旧申请');
-    expect(mockState[`payment_requests_${owner}`][0].status).toBe('approved');
+    expect(mockState[`payment_requests_${owner}`][0].status).toBe('revoked');
+    expect(mockState[`payment_requests_${owner}`][0].revokeReason).toBe('误选了旧申请');
+    expect(mockState[`payment_requests_${owner}`][0].revocationHistory[0].action).toBe('revoke-paid');
     expect(mockState[`payment_requests_${owner}`][0].paidAt).toBe('');
     expect(mockMarkReceiptInboxHandled.mock.calls[0]).toEqual([
       'supplier01',

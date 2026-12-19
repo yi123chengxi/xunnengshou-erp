@@ -176,8 +176,22 @@ export const pushPaidToSupplier = async (p: {
   try { local = parseRows(localStorage.getItem(key)); } catch { local = []; }
 
   const merged = mergeRows(server, local);
-  if (merged.some(r => r.key === row.key)) return true; // 幂等：同一笔付款只投递一次
-  merged.unshift(row);
+  const existingIdx = merged.findIndex(r => r.key === row.key);
+  if (existingIdx >= 0) {
+    const existing = merged[existingIdx];
+    // 撤销支付已撤回提醒（handledMode=revoke）后，恢复待支付并重新支付时重新变为待登记。
+    if (!(existing.handled === true && existing.handledMode === 'revoke')) return true; // 其他情况幂等
+    merged[existingIdx] = {
+      ...existing,
+      ...row,
+      handled: false,
+      handledMode: undefined,
+      handledAt: '',
+      handledBy: '',
+    };
+  } else {
+    merged.unshift(row);
+  }
   const json = JSON.stringify(merged);
   try {
     const raw = getOriginalSetItem();

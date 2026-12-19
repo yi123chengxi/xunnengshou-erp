@@ -384,7 +384,7 @@ const REIMB_STATUS_TEXT: Record<string, string> = {
 };
 const PAY_STATUS_TEXT: Record<string, string> = {
   pending_review: '付款审核', approved: '待支付', rejected: '已拒绝', paid: '已支付',
-  pending_confirm: '待确认', confirmed: '已确认',
+  pending_confirm: '待确认', confirmed: '已确认', revoked: '已撤销',
 };
 
 function localYmd(d = new Date()): string {

@@ -5,7 +5,7 @@ import {
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, CheckOutlined, CloseOutlined, DollarOutlined,
-  PictureOutlined, SnippetsOutlined, BankOutlined, WalletOutlined, CheckCircleOutlined, SettingOutlined,
+  PictureOutlined, SnippetsOutlined, BankOutlined, WalletOutlined, CheckCircleOutlined, SettingOutlined, RollbackOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -25,6 +25,12 @@ import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { hydrateGenericRecord, peekGenericRecordSnapshot } from '../utils/genericRecordApi';
+import {
+  isRevocationSettled,
+  migrateLegacyRevivedPaymentRequests,
+  restoreRevokedPaymentRequest,
+  revokePendingPaymentRequest,
+} from '../utils/paymentRequestRevoke';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -44,6 +50,7 @@ const STATUS_MAP: Record<string, { color: string; text: string }> = {
   paid: { color: 'green', text: '已支付' },
   pending_confirm: { color: 'cyan', text: '待确认' },
   confirmed: { color: 'green', text: '已确认' },
+  revoked: { color: 'default', text: '已撤销' },
 };
 
 interface PaymentRequestRec {
@@ -63,7 +70,7 @@ interface PaymentRequestRec {
   source: 'manual' | 'supplier' | 'order-installment' | 'order-bank-transfer';
   supplierName?: string;
   supplierUsername?: string;   // 供应商账号（申请时落库，支付成功后据此投递待登记收件箱）
-  status: 'pending_review' | 'approved' | 'rejected' | 'paid' | 'pending_confirm' | 'confirmed';
+  status: 'pending_review' | 'approved' | 'rejected' | 'paid' | 'pending_confirm' | 'confirmed' | 'revoked';
   rejectReason?: string;
   applicant: string;
   applicantName: string;
@@ -88,6 +95,16 @@ interface PaymentRequestRec {
   brandRefundReqKey?: string;     // 退回时关联的 BrandRefundReq key
   createdAt: string;
   updatedAt: string;
+  revokedAt?: string;
+  revokedBy?: string;
+  revokeReason?: string;
+  lastRevokedAt?: string;
+  lastRevokedBy?: string;
+  lastRevocationReason?: string;
+  restoredAt?: string;
+  restoredBy?: string;
+  revocationHistory?: any[];
+  restorationHistory?: any[];
 }
 
 // 生成申请编号：FK + 日期 + 序号
@@ -143,6 +160,9 @@ const PaymentRequestPage: React.FC = () => {
   // 审核/支付弹窗
   const [rejectTarget, setRejectTarget] = useState<PaymentRequestRec | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [revokePendingTarget, setRevokePendingTarget] = useState<PaymentRequestRec | null>(null);
+  const [revokePendingReason, setRevokePendingReason] = useState('');
+  const [revokePendingSubmitting, setRevokePendingSubmitting] = useState(false);
   const [payTarget, setPayTarget] = useState<PaymentRequestRec | null>(null);
   const [payBankKey, setPayBankKey] = useState('');
   const [payShot, setPayShot] = useState('');
@@ -268,7 +288,18 @@ const PaymentRequestPage: React.FC = () => {
     if (force) setRecordsLoading(true);
     setSyncError('');
     try {
-      const snapshot = await hydrateGenericRecord(storageKey, force);
+      let snapshot = await hydrateGenericRecord(storageKey, force);
+      const ownerOfKey = storageKey.replace(/^payment_requests_/, '');
+      // 兼容旧版本：撤销已支付货款后曾被改回待支付的申请，自动收敛到“已撤销”，不再复活。
+      // 显式恢复过的申请必须排除在外，否则恢复动作会被本次水合立即收回「已撤销」。
+      const hasLegacyRevived = (Array.isArray(snapshot.list) ? snapshot.list : []).some((row: any) =>
+        row && row.recordType !== 'receipt' && row.status === 'approved'
+        && (!!row.lastRevokedAt || (Array.isArray(row.revocationHistory) && row.revocationHistory.length > 0))
+        && !isRevocationSettled(row));
+      if (hasLegacyRevived) {
+        const migrated = await migrateLegacyRevivedPaymentRequests(ownerOfKey);
+        if (migrated > 0) snapshot = await hydrateGenericRecord(storageKey, true);
+      }
       // 直接使用服务端/记录同步层返回的完整快照，不经 localStorage 二次转手，避免配额满时白屏。
       load(Array.isArray(snapshot.list) ? snapshot.list as PaymentRequestRec[] : []);
     } catch (error: any) {
@@ -352,6 +383,8 @@ const PaymentRequestPage: React.FC = () => {
       setPayTarget(rec);
       setPayBankKey('');
       setPayShot('');
+    } else if (rec.status === 'revoked') {
+      setActiveTab('revoked');
     } else {
       setActiveTab((rec as any).recordType === 'receipt' ? 'receipt' : 'pay');
     }
@@ -514,6 +547,19 @@ const PaymentRequestPage: React.FC = () => {
     const payerName = getDisplayName();
     const bookKey = `bk-pay-${payTarget.key}`;
     const autoEntrySourceKey = `payreq-${payTarget.key}`;
+    // 撤销支付会把原记账凭证连同 revokedSupplierPaymentKey 一起标记作废；重新支付要解除这份作废痕迹，
+    // 属撤销链路的反向动作，服务端 revoke 守卫一律拒绝（供应商货款流水无 sourceKey，受管辖的就是凭证这一侧）。
+    // 这里提前拦下并给出可读原因，避免先写完付款才在水合时被服务端静默打回。
+    if (!isAdmin) {
+      try {
+        const bkPrev: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${owner}`) || '[]');
+        const prevBook = bkPrev.find((b: any) => b.key === bookKey);
+        if (prevBook?.isVoided && (prevBook.revokedCustomerReceiptKey || prevBook.revokedSupplierPaymentKey)) {
+          message.error('该笔付款曾被管理员撤销，请由管理员重新支付');
+          return;
+        }
+      } catch { /* 读不到旧凭证时交由服务端守卫兜底 */ }
+    }
     // 1. 银行出账：供应商来源走付货款原子写入（含已付货款台账+快照）；普通申请写出账流水
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const res = await recordSupplierPayment({
@@ -556,7 +602,20 @@ const PaymentRequestPage: React.FC = () => {
       try {
         const bkKey = `daily_bookkeeping_${owner}`;
         const books: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
-        if (!books.some(b => b.key === bookKey)) {
+        const existedIdx = books.findIndex(b => b.key === bookKey);
+        if (existedIdx >= 0 && books[existedIdx]?.isVoided) {
+          // 撤销支付后恢复待支付并重新支付：复用原凭证并清除作废标记，避免新付款没有日常记账
+          books[existedIdx] = {
+            ...books[existedIdx],
+            isVoided: false,
+            voidedAt: '',
+            voidedBy: '',
+            voidReason: '',
+            revokedSupplierPaymentKey: '',
+            updatedAt: new Date().toISOString(),
+          };
+          safeSetItem(bkKey, JSON.stringify(books));
+        } else if (existedIdx < 0) {
           const today = new Date().toISOString().slice(0, 10);
           const prefix = `PZ-${today.replace(/-/g, '')}`;
           const seqs = books.map(b => String(b.voucherNo || '')).filter(v => v.startsWith(prefix)).map(v => parseInt(v.slice(-3), 10) || 0);
@@ -781,6 +840,63 @@ const PaymentRequestPage: React.FC = () => {
         }
       } catch { /* ignore auth record update errors */ }
     }
+  };
+
+  // ========== 付款申请撤销 / 恢复 ==========
+  const handleRevokePendingPayment = async () => {
+    if (!revokePendingTarget || revokePendingSubmitting) return;
+    const reason = revokePendingReason.trim();
+    if (!reason) { message.warning('请填写撤销原因'); return; }
+    const owner = getDataOwner();
+    setRevokePendingSubmitting(true);
+    try {
+      const result = await revokePendingPaymentRequest({
+        owner,
+        requestKey: revokePendingTarget.key,
+        reason,
+        operator: getDisplayName(),
+      });
+      if (!result.ok) { message.error(result.msg || '撤销付款失败，请重试'); return; }
+      message.success('付款申请已撤销并移入「已撤销」页签');
+      setRevokePendingTarget(null);
+      setRevokePendingReason('');
+      await hydrateFromServer(false);
+      try {
+        window.dispatchEvent(new CustomEvent('payment-requests-updated', { detail: { owner, key: storageKey } }));
+      } catch { /* ignore */ }
+    } catch (err: any) {
+      message.error(err?.message || '撤销付款失败，请重试');
+    } finally {
+      setRevokePendingSubmitting(false);
+    }
+  };
+
+  const handleRestoreRevokedPayment = (record: PaymentRequestRec) => {
+    Modal.confirm({
+      title: '恢复为待支付',
+      icon: <RollbackOutlined style={{ color: PRIMARY }} />,
+      content: `确定将付款申请「${record.requestNo}」恢复为待支付吗？恢复后原撤销记录仍会保留在审计历史中，可重新执行支付。`,
+      okText: '恢复为待支付',
+      cancelText: '取消',
+      onOk: async () => {
+        const owner = getDataOwner();
+        const result = await restoreRevokedPaymentRequest({
+          owner,
+          requestKey: record.key,
+          operator: getDisplayName(),
+          reason: '管理员手动恢复为待支付',
+        });
+        if (!result.ok) {
+          message.error(result.msg || '恢复失败，请重试');
+          return;
+        }
+        message.success('已恢复为待支付');
+        await hydrateFromServer(false);
+        try {
+          window.dispatchEvent(new CustomEvent('payment-requests-updated', { detail: { owner, key: storageKey } }));
+        } catch { /* ignore */ }
+      },
+    });
   };
 
   // ========== 收款确认 ==========
@@ -1196,6 +1312,8 @@ const PaymentRequestPage: React.FC = () => {
   const reviewRecords = useMemo(() => records.filter(r => r.status === 'pending_review'), [records]);
   const payRecords = useMemo(() => records.filter(r => r.status === 'approved'), [records]);
   const paidRecords = useMemo(() => records.filter(r => r.status === 'paid' && (r as any).recordType !== 'receipt'), [records]);
+  const revokedRecords = useMemo(() => records.filter(r => r.status === 'revoked' && (r as any).recordType !== 'receipt'), [records]);
+  const canManagePayTab = isTabManager('pay');
 
   // 收款确认列表
   const receiptPendingRecords = useMemo(() => records.filter(r => (r as any).recordType === 'receipt' && r.status === 'pending_confirm'), [records]);
@@ -1243,8 +1361,13 @@ const PaymentRequestPage: React.FC = () => {
     { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center', render: v => { const s = STATUS_MAP[v]; return s ? <Tag color={s.color}>{s.text}</Tag> : v; } },
     { title: '申请人', dataIndex: 'applicantName', key: 'applicantName', width: 90, align: 'center' },
     { title: '付款账户', dataIndex: 'payAccount', key: 'payAccount', width: 120, align: 'center', render: v => v || '—' },
+    ...(activeTab === 'revoked' ? [
+      { title: '撤销人', key: 'revokedBy', width: 100, align: 'center' as const, render: (_: any, r: PaymentRequestRec) => r.revokedBy || r.lastRevokedBy || '—' },
+      { title: '撤销时间', key: 'revokedAt', width: 150, align: 'center' as const, render: (_: any, r: PaymentRequestRec) => { const t = r.revokedAt || r.lastRevokedAt || ''; return t ? dayjs(t).format('YYYY-MM-DD HH:mm:ss') : '—'; } },
+      { title: '撤销原因', key: 'revokeReason', width: 200, ellipsis: true, render: (_: any, r: PaymentRequestRec) => r.revokeReason || r.lastRevocationReason || '—' },
+    ] : []),
     {
-      title: '操作', key: 'action', width: 150, align: 'center', fixed: 'right' as const,
+      title: '操作', key: 'action', width: 200, align: 'center', fixed: 'right' as const,
       render: (_v, r) => (
         <Space size={2} wrap>
           {activeTab === 'review' && r.status === 'pending_review' && (<>
@@ -1253,7 +1376,13 @@ const PaymentRequestPage: React.FC = () => {
             <Button type="link" size="small" danger icon={<CloseOutlined />} onClick={() => { setRejectTarget(r); setRejectReason(''); }}>拒绝</Button>
           </>)}
           {activeTab === 'pay' && r.status === 'approved' && (
-            <Button type="link" size="small" icon={<DollarOutlined />} onClick={() => { setPayTarget(r); setPayBankKey(''); setPayShot(''); load(); }}>支付</Button>
+            <>
+              <Button type="link" size="small" icon={<DollarOutlined />} onClick={() => { setPayTarget(r); setPayBankKey(''); setPayShot(''); load(); }}>支付</Button>
+              <Button type="link" size="small" danger icon={<RollbackOutlined />} onClick={() => { setRevokePendingTarget(r); setRevokePendingReason(''); }}>撤销付款</Button>
+            </>
+          )}
+          {activeTab === 'revoked' && r.status === 'revoked' && canManagePayTab && (
+            <Button type="link" size="small" icon={<RollbackOutlined />} onClick={() => handleRestoreRevokedPayment(r)}>恢复待支付</Button>
           )}
           {r.payScreenshot ? (
             <Image src={r.payScreenshot} width={28} height={28} style={{ objectFit: 'cover', borderRadius: 4 }} />
@@ -1357,6 +1486,7 @@ const PaymentRequestPage: React.FC = () => {
             ),
           },
           { key: 'paid', label: `已支付 (${paidRecords.length})`, children: <Table {...tableProps} dataSource={paidRecords} /> },
+          { key: 'revoked', label: `已撤销 (${revokedRecords.length})`, children: <Table {...tableProps} dataSource={revokedRecords} /> },
         ]} />
       </Card>
 
@@ -1490,6 +1620,50 @@ const PaymentRequestPage: React.FC = () => {
       <Modal title="拒绝付款申请" open={!!rejectTarget} onCancel={() => setRejectTarget(null)} onOk={handleRejectConfirm} okText="确认拒绝" cancelText="取消" width={420}>
         <div style={{ marginBottom: 8, fontSize: 12, color: '#5a6d85' }}>拒绝原因 <span style={{ color: '#ff4d4f' }}>*</span></div>
         <Input.TextArea rows={3} placeholder="请输入拒绝原因" value={rejectReason} onChange={e => setRejectReason(e.target.value)} />
+      </Modal>
+
+      {/* ==================== 待支付撤销付款弹窗 ==================== */}
+      <Modal
+        title={<span style={{ color: '#cf1322' }}><RollbackOutlined style={{ marginRight: 8 }} />撤销付款</span>}
+        open={!!revokePendingTarget}
+        onCancel={() => { if (!revokePendingSubmitting) { setRevokePendingTarget(null); setRevokePendingReason(''); } }}
+        onOk={() => { void handleRevokePendingPayment(); }}
+        okText="确认撤销付款"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: revokePendingSubmitting, disabled: !revokePendingReason.trim() }}
+        cancelButtonProps={{ disabled: revokePendingSubmitting }}
+        maskClosable={!revokePendingSubmitting}
+        width={520}
+        destroyOnClose
+      >
+        {revokePendingTarget && (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 14 }}
+              message="撤销后该申请将进入「已撤销」页签，不再出现在待支付列表"
+              description="该申请目前尚未支付，因此不会产生银行流水、日常记账或已付货款回退。撤销后不能继续支付；如仍需付款，需要由有权限的人员在「已撤销」页签手动恢复为待支付，或重新发起付款申请。"
+            />
+            <Descriptions bordered column={1} size="small" labelStyle={{ width: 100, fontWeight: 600 }}>
+              <Descriptions.Item label="申请编号">{revokePendingTarget.requestNo}</Descriptions.Item>
+              <Descriptions.Item label="申请金额"><Text strong type="danger">¥{Number(revokePendingTarget.amount || 0).toFixed(2)}</Text></Descriptions.Item>
+              <Descriptions.Item label="收款方">{revokePendingTarget.supplierName || revokePendingTarget.recvAccountName || '—'}</Descriptions.Item>
+              <Descriptions.Item label="付款说明">{revokePendingTarget.description || '—'}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginTop: 14 }}>
+              <Text style={{ display: 'block', marginBottom: 6 }}>撤销原因 <Text type="danger">*</Text></Text>
+              <Input.TextArea
+                rows={3}
+                value={revokePendingReason}
+                onChange={e => setRevokePendingReason(e.target.value)}
+                placeholder="请填写撤销原因，例如：重复申请、金额填写错误、收款信息有误等"
+                maxLength={300}
+                showCount
+              />
+            </div>
+          </>
+        )}
       </Modal>
 
       {/* ==================== 审核通过弹窗（会计账薄版本：申请详情 + 借/贷科目） ==================== */}

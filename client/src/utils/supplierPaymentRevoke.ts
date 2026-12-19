@@ -3,7 +3,7 @@
  *
  * 一次操作联动回退：
  * 1) 银行出账流水作废并恢复账户余额；
- * 2) 付款申请从“已支付”恢复为“待支付”，保留审核信息；
+ * 2) 原付款申请从“已支付”转为终态“已撤销”，移出待支付队列；如需重付须在已撤销页签显式恢复；
  * 3) 日常记账原凭证标记作废；
  * 4) 会计账簿原自动分录生成反向冲红分录；
  * 5) 供应商付款台账原记录标记 voided，汇总自动剔除；
@@ -334,7 +334,7 @@ export async function revokeSupplierPayment(
   actions.paymentMarked = true;
   try { refreshSupplierPaid(owner, [supplierName]); } catch { /* 服务端统计稍后刷新 */ }
 
-  // 5. 关联付款申请恢复为“待支付”，保留原审核信息，清空支付字段。
+  // 5. 关联付款申请转为终态“已撤销”，保留审批与撤销痕迹，清空支付字段；不再自动退回待支付。
   if (requestRecord && text(requestRecord.status) === 'paid') {
     const revokeLog = {
       paymentKey,
@@ -349,22 +349,28 @@ export async function revokeSupplierPayment(
       if (text(rows[idx].status) !== 'paid') return { rows, changed: false, result: null };
       rows[idx] = {
         ...rows[idx],
-        status: 'approved',
+        status: 'revoked',
         payer: '',
         payerName: '',
         paidAt: '',
         payAccount: '',
         payScreenshot: '',
         linkedBookKey: '',
+        revokedAt: now,
+        revokedBy: operator,
+        revokeReason: reason,
         updatedAt: now,
         lastRevokedAt: now,
         lastRevokedBy: operator,
         lastRevocationReason: reason,
-        revocationHistory: [...(Array.isArray(rows[idx].revocationHistory) ? rows[idx].revocationHistory : []), revokeLog],
+        revocationHistory: [
+          ...(Array.isArray(rows[idx].revocationHistory) ? rows[idx].revocationHistory : []),
+          { ...revokeLog, action: 'revoke-paid' },
+        ],
       };
       return { rows, changed: true, result: null };
     });
-    if (!reqResult.ok) return { ok: false, msg: reqResult.reason || '付款申请状态回退失败，请重试撤销' };
+    if (!reqResult.ok) return { ok: false, msg: reqResult.reason || '付款申请标记已撤销失败，请重试' };
     actions.requestReset = true;
   } else {
     actions.requestReset = true;
