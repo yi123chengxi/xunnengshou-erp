@@ -14,7 +14,8 @@ import {
   ExclamationCircleOutlined, SettingOutlined, QuestionCircleOutlined, FileTextOutlined, UpOutlined, PrinterOutlined, DownloadOutlined,
 } from '@ant-design/icons';
 import type { ChildPageConfig } from '../config/pageConfig';
-import { saveDataset, readFreshDataset, productListKey, setMemProductList } from '../utils/dataStore';
+import { saveDataset, readFreshDataset, readProductListSync, productListKey, setMemProductList } from '../utils/dataStore';
+import { enrichBomRowFromProduct, formatExpandedBomItem } from '../utils/bomProductEnrichment';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { cacheDataset } from '../utils/storageQuota';
 import { uploadDatasetNow, reconcileProductListWithServer, resetProductListReconcile } from '../utils/productListSync';
@@ -92,6 +93,18 @@ const parseListJson = (json: string | null): any[] => {
 /** 空 BOM 序列化值：清空子BOM 用它覆盖而不是 removeItem（删除语义靠整键覆盖传达给服务端） */
 const EMPTY_BOM_JSON = '{"semiProducts":[],"rawMaterials":[],"processes":[]}';
 
+/** BOM 行是商品快照：读取/保存时按商品 key 或编码用最新商品档案回填款式编码、简称和单位。 */
+const enrichBomData = <T extends { semiProducts?: any[]; rawMaterials?: any[]; processes?: any[] }>(bom: T): T => {
+  let products: any[] = [];
+  try { products = readProductListSync(getDataOwner()); } catch { products = []; }
+  return {
+    ...bom,
+    semiProducts: Array.isArray(bom?.semiProducts) ? bom.semiProducts.map(item => enrichBomRowFromProduct(item, products)) : [],
+    rawMaterials: Array.isArray(bom?.rawMaterials) ? bom.rawMaterials.map(item => enrichBomRowFromProduct(item, products)) : [],
+    processes: Array.isArray(bom?.processes) ? bom.processes : [],
+  } as T;
+};
+
 // 本机刚写过镜像的时刻：saveDataset 是异步落 IndexedDB 的，写完立刻回读主存可能还是旧副本，
 // 短时间内以镜像为准，避免本页自身的新增要等下一轮轮询才显示
 const localWriteAt = new Map<string, number>();
@@ -127,12 +140,19 @@ const persistProductListJson = (owner: string, json: string): void => {
 };
 
 /** BOM 落库（bom_ 属同步键：换电脑必须一致） */
-const persistBomJson = (productKey: string, json: string): void => persistDatasetJson(getBomKey(productKey), json);
+const persistBomJson = (productKey: string, json: string): void => {
+  try {
+    const bom = enrichBomData(JSON.parse(json));
+    persistDatasetJson(getBomKey(productKey), JSON.stringify(bom));
+  } catch {
+    persistDatasetJson(getBomKey(productKey), json);
+  }
+};
 
 /** 写入公共/颜色等独立 BOM 层（键本身已带 owner 后缀） */
 const persistBomLayerJson = (datasetKey: string, bom: BomData): void => {
   if (!datasetKey) return;
-  persistDatasetJson(datasetKey, JSON.stringify(bom));
+  persistDatasetJson(datasetKey, JSON.stringify(enrichBomData(bom)));
 };
 
 /** 读 BOM 序列化内容：localStorage 缓存 → 本机镜像 */
@@ -418,13 +438,13 @@ const removeImageFromKeys = async (keys: string[]): Promise<void> => {
 const loadBom = (productKey: string): BomData => {
   try {
     const stored = readBomRaw(productKey);
-    if (stored) return normalizeBom(stored);
+    if (stored) return enrichBomData(normalizeBom(stored));
   } catch { /* ignore */ }
   return emptyBom();
 };
 
 const readBomLayer = (datasetKey: string): BomData =>
-  datasetKey ? normalizeBom(readDatasetRaw(datasetKey)) : emptyBom();
+  datasetKey ? enrichBomData(normalizeBom(readDatasetRaw(datasetKey))) : emptyBom();
 
 const resolveGroupBomScope = (
   product: any,
@@ -1762,8 +1782,17 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                 <Button size="small" type="link" icon={batchNestedExpanded[item.key] ? <MinusSquareOutlined /> : <PlusSquareOutlined />} style={{ padding: '0 4px', minWidth: 'auto' }} onClick={() => handleToggleBatchNestedExpand(item.key)} />
               ) : <span style={{ width: 24, flexShrink: 0 }} />}
               <Tag color={category === '半成品' ? 'blue' : category === '原材料' ? 'green' : 'orange'} style={{ margin: 0, fontSize: 11 }}>{category}</Tag>
-              <span style={{ fontWeight: 500 }}>{category === '工序' ? (item.name || '—') : (item.shortName || item.styleCode || item.name || item.productCode || item.code || '—')}</span>
-              <span style={{ color: '#888' }}>{item.code || ''}</span>
+              {(() => {
+                let products: any[] = [];
+                try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
+                const label = formatExpandedBomItem(item, products, category);
+                return (
+                  <>
+                    <span style={{ fontWeight: 500 }}>{label.primary}</span>
+                    <span style={{ color: '#888' }}>{label.code}</span>
+                  </>
+                );
+              })()}
               {item.level && <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>L{item.level}</Tag>}
               <span style={{ color: '#666' }}>¥{(Number(item.price) || 0).toFixed(2)} × {Number(item.qty) || 1}</span>
               <span style={{ color: '#389e0d', fontWeight: 500 }}>= ¥{((Number(item.price) || 0) * (Number(item.qty) || 1)).toFixed(2)}</span>
@@ -3576,8 +3605,17 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                     />
                   )}
                   <Tag color={category === '半成品' ? 'blue' : category === '原材料' ? 'green' : 'orange'} style={{ margin: 0, fontSize: 11 }}>{category}</Tag>
-                  <span style={{ fontWeight: 500 }}>{item.name || '—'}</span>
-                  <span style={{ color: '#888' }}>{item.code || ''}</span>
+                  {(() => {
+                    let products: any[] = [];
+                    try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
+                    const label = formatExpandedBomItem(item, products, category);
+                    return (
+                      <>
+                        <span style={{ fontWeight: 500 }}>{label.primary}</span>
+                        <span style={{ color: '#888' }}>{label.code}</span>
+                      </>
+                    );
+                  })()}
                   {item.level && <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>L{item.level}</Tag>}
                   {(() => {
                     const effectivePrice = isSemi ? getSemiEffectivePrice(item) : (Number(item.price) || 0);
