@@ -21,6 +21,8 @@ import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { isAccountingMode, pushBankTransaction, writeAutoEntries } from '../utils/accountingBridge';
 import { OwnBrandEditor, type OwnBrand } from './OwnBrandPage';
 import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
+import { absoluteImageUrl } from '../utils/imageSpace';
+import { migrateBrandAuthImages } from '../utils/brandAuthImageMigration';
 import dayjs from 'dayjs';
 
 const PRIMARY = '#1e4a7e';
@@ -142,7 +144,31 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     return () => window.removeEventListener('sync-data-updated', onSync);
   }, [K.records]);
 
-  const save = (list: BrandRecord[]) => { setRecords(list); writeJson(K.records, list); window.dispatchEvent(new Event('sync-data-updated')); };
+  const save = async (list: BrandRecord[]) => {
+    const migrated = await migrateBrandAuthImages(owner, list, { strict: true });
+    setRecords(migrated.list);
+    writeJson(K.records, migrated.list);
+    window.dispatchEvent(new Event('sync-data-updated'));
+    return migrated;
+  };
+  // 历史授权图自动迁入图片空间“品牌管理”文件夹；字段随后只保留图片地址。
+  useEffect(() => {
+    let cancelled = false;
+    const current = safeJson<BrandRecord[]>(K.records, []);
+    const hasLegacyImage = current.some((r: any) =>
+      ['laierShot', 'brandShot', 'license', 'idcard', 'guarantee', 'image'].some(f => typeof r?.[f] === 'string' && r[f].startsWith('data:image/')) ||
+      (Array.isArray(r?.depositReturnImages) && r.depositReturnImages.some((v: any) => typeof v === 'string' && v.startsWith('data:image/')))
+    );
+    if (!hasLegacyImage) return;
+    void migrateBrandAuthImages(owner, current).then(result => {
+      if (cancelled || result.migratedRecords === 0) return;
+      setRecords(result.list);
+      writeJson(K.records, result.list);
+      window.dispatchEvent(new Event('sync-data-updated'));
+      message.success(`已将 ${result.migratedImages} 张授权图片整理到图片空间「品牌管理」`);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [K.records, owner]);
 
   const filtered = useMemo(() => records.filter(r => {
     if (fStatus && r.authStatus !== fStatus) return false;
@@ -170,8 +196,10 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
   const openAdd = () => { setEditing(null); form.setFieldsValue({ ...emptyRecord(), creator: getDisplayName() }); setVisible(true); };
   const openEdit = (r: BrandRecord) => { setEditing(r); form.setFieldsValue({ ...r }); setVisible(true); };
-  const handleSave = () => {
-    form.validateFields().then(v => {
+  const handleSave = async () => {
+    let v: any;
+    try { v = await form.validateFields(); } catch { return; }
+    try {
       const rec: BrandRecord = { ...(editing || emptyRecord()), ...v, key: editing?.key || genKey('BR') };
       if (!editing) rec.creator = rec.creator || getDisplayName();
       if (!rec.fillTime) rec.fillTime = todayIso();
@@ -188,15 +216,19 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         }
       }
       const list = editing ? records.map(x => (x.key === editing.key ? rec : x)) : [rec, ...records];
-      save(list);
+      const saved = await save(list);
       setVisible(false);
-      message.success(editing ? '已保存' : recvCreated ? '已新增：收款确认单已创建，待财务在收/付申请确认到账' : '已新增');
-    });
+      message.success(saved.migratedImages > 0
+        ? (editing ? '已保存，图片已上传到图片空间「品牌管理」' : '已新增，图片已上传到图片空间「品牌管理」')
+        : (editing ? '已保存' : recvCreated ? '已新增：收款确认单已创建，待财务在收/付申请确认到账' : '已新增'));
+    } catch (err: any) {
+      message.error(err?.message || '保存失败');
+    }
   };
-  const handleDelete = (r: BrandRecord) => save(records.filter(x => x.key !== r.key));
-  const quickSetAuthStatus = (r: BrandRecord, status: string) => {
+  const handleDelete = async (r: BrandRecord) => { await save(records.filter(x => x.key !== r.key)); };
+  const quickSetAuthStatus = async (r: BrandRecord, status: string) => {
     const list = records.map(x => x.key === r.key ? { ...x, authStatus: status } : x);
-    save(list);
+    await save(list);
     message.success(`已更新为「${status}」`);
   };
 
@@ -367,11 +399,11 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   };
 
   // ========== 保证金退回流程 ==========
-  const handleDepositApply = (r: BrandRecord) => {
+  const handleDepositApply = async (r: BrandRecord) => {
     const receiptKey = `ba-deposit-${r.key}`;
     const list = records.map(x => x.key === r.key
       ? { ...x, depositStatus: 'applied' as const, depositReceiptKey: receiptKey } : x);
-    save(list);
+    await save(list);
     message.success('保证金退回已申请，请点击单元格上传图片并确认退回');
   };
 
@@ -393,7 +425,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     }
     const list = records.map(x => x.key === r.key
       ? { ...x, depositStatus: 'returned' as const, depositReturnImages } : x);
-    save(list);
+    await save(list);
     setDepositReturnTarget(null);
     setDepositReturnBankKey('');
     message.success('保证金已标记为已退回');
@@ -406,7 +438,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     setDepositAppliedRemark(r.depositRemark || '');
   };
   // 已申请状态弹窗中点击“已退回”：创建收款确认单 + 保存图片 + 更新状态
-  const handleAppliedReturnConfirm = () => {
+  const handleAppliedReturnConfirm = async () => {
     if (!depositAppliedModal) return;
     const recOwner = getDataOwner();
     const username = localStorage.getItem('username') || '';
@@ -435,17 +467,17 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     } catch { /* ignore */ }
     const list = records.map(x => x.key === depositAppliedModal.key
       ? { ...x, depositStatus: 'pending_confirm' as const, depositReturnImages: depositAppliedImages, depositRemark: depositAppliedRemark } : x);
-    save(list);
+    await save(list);
     setDepositAppliedModal(null);
     message.success('已标记为已退回：收款确认单已创建，等待财务确认到账');
   };
   
   // 已申请弹窗中单独保存备注（不触发退回）
-  const handleSaveAppliedRemark = () => {
+  const handleSaveAppliedRemark = async () => {
     if (!depositAppliedModal) return;
     const list = records.map(x => x.key === depositAppliedModal.key
       ? { ...x, depositReturnImages: depositAppliedImages, depositRemark: depositAppliedRemark } : x);
-    save(list);
+    await save(list);
     message.success('备注已保存');
   };
 
@@ -506,7 +538,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
           shopType: String(r['单选'] || r['店铺类型'] || '分销商店铺'), transferred: String(r['单选 2'] || r['单选2'] || ''),
           deposit: String(r['保证金'] || ''),
         }));
-        save([...added, ...records]);
+        void save([...added, ...records]);
         message.success(`已导入 ${added.length} 条`);
       } catch { message.error('导入失败，请检查文件格式'); }
     };
@@ -738,7 +770,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
           <Space size={12} wrap>
             {depositReturnImages.map((img, idx) => (
               <div key={idx} style={{ position: 'relative', width: 88, height: 88 }}>
-                <AntdImage src={img} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                <AntdImage src={absoluteImageUrl(img)} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
                 <Button type="text" danger size="small" icon={<DeleteOutlined />}
                   style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', width: 20, height: 20, minWidth: 20, padding: 0, fontSize: 10 }}
                   onClick={() => setDepositReturnImages(prev => prev.filter((_, i) => i !== idx))} />
@@ -809,7 +841,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
               <Space size={12} wrap>
                 {depositAppliedImages.map((img, idx) => (
                   <div key={idx} style={{ position: 'relative', width: 88, height: 88 }}>
-                    <AntdImage src={img} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                    <AntdImage src={absoluteImageUrl(img)} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
                     <Button type="text" danger size="small" icon={<DeleteOutlined />}
                       style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', width: 20, height: 20, minWidth: 20, padding: 0, fontSize: 10 }}
                       onClick={() => setDepositAppliedImages(prev => prev.filter((_, i) => i !== idx))} />
@@ -895,7 +927,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
                   <div style={{ marginBottom: 4, fontSize: 12, color: '#888' }}>凭证图片：</div>
                   <Space size={8} wrap>
                     {images.map((img, idx) => (
-                      <AntdImage key={idx} src={img} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
+                      <AntdImage key={idx} src={absoluteImageUrl(img)} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 4 }} />
                     ))}
                   </Space>
                 </div>
