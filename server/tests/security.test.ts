@@ -1161,6 +1161,66 @@ test('6c. 仅主账号管理员可以撤销付款/收款台账，子账号直调
   assert.equal(delLongByRecKey.status, 403, '子账号按入库 rec_key 删除超长键作废行必须被拦截');
 });
 
+test('6d. 撤销守卫同时管辖整表写入入口：子账号上传整份副本也抹不掉作废痕迹', async () => {
+  const key = `daily_bookkeeping_${A}`;
+  const voidedRow = {
+    key: 'bk-ds-guard', bookType: '收入', amount: 1,
+    isVoided: true, revokedSupplierPaymentKey: 'pay-revoke-admin-only',
+  };
+  const plainRow = { key: 'bk-ds-plain', bookType: '支出', amount: 2 };
+  const adminVoid = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-dataset-guard-void-by-admin',
+    upserts: [voidedRow, plainRow],
+  }, tokA);
+  assert.equal(adminVoid.status, 200, '主账号写入撤销产生的作废凭证应成功');
+  const putTable = (rows: any[], extra: Record<string, any> = {}, token?: string) => PUT('/api/sync/dataset', {
+    key, json: JSON.stringify(rows), updatedAt: Date.now(), ...extra,
+  }, token);
+
+  // 越权一：force 整键替换时把作废标记解开
+  const unvoid = await putTable(
+    [{ ...voidedRow, isVoided: false }, plainRow],
+    { force: true },
+    tokASub,
+  );
+  assert.equal(unvoid.status, 403, '子账号不得经整表入口解除撤销产生的凭证作废标记');
+
+  // 越权二：force 整键替换时直接隐去该行（缺行即删行）
+  const dropped = await putTable([plainRow], { force: true }, tokASub);
+  assert.equal(dropped.status, 403, 'force 整键替换隐去撤销凭证同样属抹除作废痕迹');
+
+  // 越权三：非 force 但显式申报删除该行
+  const declared = await putTable(
+    [{ ...voidedRow, remark: '未改动形态' }, plainRow],
+    { removedIds: ['bk-ds-guard'] },
+    tokASub,
+  );
+  assert.equal(declared.status, 403, '显式申报删除撤销凭证必须被拦截');
+
+  // 对照组一：子账号整表同步只改自己普通行的备注，不得被误伤
+  const benign = await putTable(
+    [{ ...voidedRow, remark: '陈旧副本原样带上' }, { ...plainRow, remark: '子账号补备注' }],
+    {},
+    tokASub,
+  );
+  assert.equal(benign.status, 200, `子账号未改动作废形态的整表同步不应被拦截：${JSON.stringify(benign.json)}`);
+
+  // 对照组二：非 force 的陈旧副本缺行由并集合并保留，不等同于删除
+  const stale = await putTable([plainRow], {}, tokASub);
+  assert.equal(stale.status, 200, '非 force 的陈旧副本缺行不应被误判为删除作废行');
+
+  // 服务端形态必须未被上述越权请求改动
+  const snap = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=500`, tokA);
+  const saved = (snap.json?.data?.list || []).find((r: any) => r.key === 'bk-ds-guard');
+  assert.equal(saved?.isVoided, true, '被拒的整表写入不得改动服务端凭证形态');
+  assert.equal(saved?.revokedSupplierPaymentKey, 'pay-revoke-admin-only', '被拒的整表写入不得改动撤销溯源字段');
+
+  // 管理员走同一入口仍可收口（守卫只限非主账号）
+  const adminUnvoid = await putTable([{ ...voidedRow, isVoided: false }, plainRow], { force: true }, tokA);
+  assert.equal(adminUnvoid.status, 200, '主账号管理员可经整表入口改动作废形态');
+});
+
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {
   const convAB = makeConvId(A, B);
   const readC = await GET(`/api/chat/messages/${encodeURIComponent(convAB)}`, tokC);

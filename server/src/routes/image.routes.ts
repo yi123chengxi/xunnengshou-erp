@@ -133,6 +133,17 @@ export function normalizeImageFolder(raw: unknown): string {
   return parts.slice(0, 4).join('/') || '未分类';
 }
 
+/**
+ * 列表过滤条件用的目录名必须是「规范化后原样不变」的写法。normalizeImageFolder 会剥掉
+ * 控制符/非法文件名字符、把点段变空、截断到 4 段 40 字符，因此 `a//b`、`a\\b`、`../x`、
+ * `/a/` 与超长名称都能归一到同一个合法值；这些别名在等值比较里会被当成合法目录，
+ * 所以入口处再校一次，非规范写法不参与匹配（也不能退化成「无过滤」而多返数据）。
+ */
+function isCanonicalFolderFilter(value: string): boolean {
+  if (!value || value.includes('\\') || value.startsWith('/') || value.endsWith('/')) return false;
+  return value.split('/').every((seg) => !!seg && !seg.includes('..'));
+}
+
 /** 账号目录名：保留可读前缀 + 哈希后缀，避免中文/特殊字符与同名碰撞 */
 function ownerDir(owner: string): string {
   const safe = String(owner || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
@@ -452,7 +463,10 @@ router.get('/', async (req: Request, res: Response) => {
     const scope = String(req.query.scope || 'mine');
     const q = String(req.query.q || '').trim().toLowerCase();
     const tag = String(req.query.tag || '').trim();
-    const folderFilter = String(req.query.folder || '').trim() ? normalizeImageFolder(req.query.folder) : '';
+    const folderRaw = String(req.query.folder || '').trim();
+    const folderFilter = folderRaw ? normalizeImageFolder(folderRaw) : '';
+    // 非法/别名写法按「查无此目录」处理：不能因为规范化后不相等就当成没传过滤条件
+    const folderRejected = !!folderRaw && (folderFilter !== folderRaw || !isCanonicalFolderFilter(folderFilter));
     const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 1000);
     const offset = Math.max(Number(req.query.offset) || 0, 0);
 
@@ -474,16 +488,19 @@ router.get('/', async (req: Request, res: Response) => {
 
     let items = sortByCreatedDesc(all);
     if (q) {
+      // 目录名参与自由文本检索只用于自己的图片库；scope=all 是跨租户公开库，
+      // 不把目录名放进模糊匹配，避免用 q 去探测其他租户的目录结构（列表项本身已带 folder）
+      const matchFolder = scope !== 'all';
       items = items.filter(a =>
         String(a.name || '').toLowerCase().includes(q) ||
         String(a.id || '').toLowerCase().includes(q) ||
-        normalizeImageFolder(a.folder).toLowerCase().includes(q) ||
+        (matchFolder && normalizeImageFolder(a.folder).toLowerCase().includes(q)) ||
         (Array.isArray(a.tags) && a.tags.some(t => String(t).toLowerCase().includes(q))) ||
         (Array.isArray(a.refs) && a.refs.some(r => String(r.recordName || '').toLowerCase().includes(q)))
       );
     }
     if (tag) items = items.filter(a => Array.isArray(a.tags) && a.tags.includes(tag));
-    if (folderFilter) items = items.filter(a => normalizeImageFolder(a.folder) === folderFilter);
+    if (folderRaw) items = folderRejected ? [] : items.filter(a => normalizeImageFolder(a.folder) === folderFilter);
 
     res.json({
       code: 0,

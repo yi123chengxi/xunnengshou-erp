@@ -10,7 +10,6 @@ import { SyncUser, isKeyAllowed } from '../middleware/syncGuard';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import {
   canonicalGenericTarget,
-  explicitRecordKey,
   genericRecordChanges,
   genericRecordSnapshot,
   isCrossTenantGenericRecordKey,
@@ -19,6 +18,12 @@ import {
   readGenericRecordsAsLegacy,
   syncGenericRecords,
 } from '../services/generic-sync';
+import {
+  indexRowsForRevocation,
+  isRevocationActor,
+  isRevocationGuardedKey,
+  revocationViolation,
+} from '../services/revokeGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { notifyNewPayRequests, touchMetaCache } from './sync.routes';
 import { getGenericRecord, listGenericRecords } from '../database/generic-record-store';
@@ -136,43 +141,36 @@ router.post('/sync', async (req: Request, res: Response) => {
       : (Array.isArray(req.body?.removedIds) ? req.body.removedIds : []);
     // 撤销收/付款会联动回退资金账目，属主账号管理员专属：子账号即使绕过前端直接调接口，
     // 也不能作废或解除作废台账行、受管辖银行流水、总账冲红分录与撤销产生的记账凭证。
+    // 同一判据也被 PUT /api/sync/dataset 复用（见 services/revokeGuard），两个写入口不得只拦一个。
     if (
-      REVOKE_GUARD_PREFIXES.some((p) => access.key.startsWith(p))
+      isRevocationGuardedKey(access.key)
       && (requestedUpserts.length > 0 || requestedDeletes.length > 0)
+      && !isRevocationActor(userOf(req))
     ) {
-      const user = userOf(req);
-      const isMainOrDev = user.role === 'dev' || !user.owner || user.username === user.owner;
-      if (!isMainOrDev) {
-        const beforeRows = new Map<string, any>();
-        let baselineDegraded = false;
-        try {
-          const snap = await readGenericRecordsAsLegacy(access.key);
-          // 受管辖的键必然是通用记录键，读不到快照说明服务端状态不可知，不能当成「服务端没有行」
-          const parsed = snap ? JSON.parse(snap.json || '[]') : null;
-          if (Array.isArray(parsed)) {
-            parsed.forEach((row: any) => {
-              // 入库主键是 explicitRecordKey（长键会退化成 auto-<sha>），deletes 传的也是它，
-              // 因此基线索引必须同时挂上 rec_key 与行内原始 key/id，否则按另一种键形即可绕过
-              [explicitRecordKey(row), String(row?.key ?? '').trim(), String(row?.id ?? '').trim()]
-                .forEach((id) => { if (id) beforeRows.set(id, row); });
-            });
-          } else {
-            baselineDegraded = true;
-          }
-        } catch {
+      let beforeRows = new Map<string, any>();
+      let baselineDegraded = false;
+      try {
+        const snap = await readGenericRecordsAsLegacy(access.key);
+        // 受管辖的键必然是通用记录键，读不到快照说明服务端状态不可知，不能当成「服务端没有行」
+        const parsed = snap ? JSON.parse(snap.json || '[]') : null;
+        if (Array.isArray(parsed)) {
+          beforeRows = indexRowsForRevocation(parsed);
+        } else {
           baselineDegraded = true;
         }
-        // 基线读不到就无法判断作废标记是被清除还是被改写，一律 fail-closed：
-        // 早先只对 deletes 兜底，而「解除作废」的 upsert 在空基线前后标记集同为空，
-        // 会被判成无跃迁而放行，等于基线异常的一瞬间子账号可以静默解掉管理员的作废痕迹
-        if (baselineDegraded) {
-          res.status(403).json({ code: 403, message: '数据基线读取失败，请稍后重试；撤销类操作请由管理员执行' });
-          return;
-        }
-        if (revocationViolation(access.key, beforeRows, requestedUpserts, requestedDeletes)) {
-          res.status(403).json({ code: 403, message: '请联系管理员撤销' });
-          return;
-        }
+      } catch {
+        baselineDegraded = true;
+      }
+      // 基线读不到就无法判断作废标记是被清除还是被改写，一律 fail-closed：
+      // 早先只对 deletes 兜底，而「解除作废」的 upsert 在空基线前后标记集同为空，
+      // 会被判成无跃迁而放行，等于基线异常的一瞬间子账号可以静默解掉管理员的作废痕迹
+      if (baselineDegraded) {
+        res.status(403).json({ code: 403, message: '数据基线读取失败，请稍后重试；撤销类操作请由管理员执行' });
+        return;
+      }
+      if (revocationViolation(access.key, beforeRows, requestedUpserts, requestedDeletes)) {
+        res.status(403).json({ code: 403, message: '请联系管理员撤销' });
+        return;
       }
     }
     const beforePayRequests = access.key.startsWith('payment_requests_')
@@ -214,89 +212,6 @@ router.post('/sync', async (req: Request, res: Response) => {
 });
 
 const dailyBookkeepingKey = (owner: string) => `daily_bookkeeping_${owner}`;
-
-/**
- * 撤销/作废会联动回退资金账目，属主账号管理员专属动作。
- * 判据取「作废形态跃迁」而不是「携带作废标记」：客户端 upserts 本就是与基线的差异集，
- * 已作废行改其它字段属正常编辑，按存在性一律拒绝会误伤子账号的日常同步。
- */
-const REVOKE_GUARD_PREFIXES = [
-  'supplier_payments_',
-  'customerReceipts_',
-  'general_ledger_entries_',
-  'daily_bookkeeping_',
-  'pageData_finance_bank-account_',
-];
-// 由收/付申请确认产生的银行流水才受管理员撤销管辖；子账号自建流水仍可自查作废
-const REVOKE_BANK_SOURCE_PREFIXES = ['payment-request:', 'receipt-confirm:'];
-// 记账凭证的作废只在它本身由撤销流程产生时受管辖（子账号作废自己录入的凭证是既有功能）
-const isRevokeProducedBookRow = (row: any): boolean =>
-  !!String(row?.revokedCustomerReceiptKey ?? '').trim() || !!String(row?.revokedSupplierPaymentKey ?? '').trim();
-
-/** 取一行上受管辖的作废标记（台账行本身 / 冲红分录 / 账户内受管辖流水），用于与旧行比对得出跃迁方向 */
-function revokeMarksOf(key: string, row: any): string[] {
-  if (!row || typeof row !== 'object') return [];
-  const out: string[] = [];
-  if (key.startsWith('supplier_payments_') || key.startsWith('customerReceipts_')) {
-    if (row.voided === true) out.push('ledger-voided');
-    return out;
-  }
-  if (key.startsWith('general_ledger_entries_')) {
-    const reversal = String(row.reversesAutoSourceKey ?? '').trim();
-    if (reversal) out.push(`reversal:${reversal}`);
-    return out;
-  }
-  if (key.startsWith('daily_bookkeeping_')) {
-    if (row.isVoided === true && isRevokeProducedBookRow(row)) out.push('book-voided');
-    return out;
-  }
-  if (key.startsWith('pageData_finance_bank-account_') && Array.isArray(row.transactions)) {
-    row.transactions.forEach((txn: any, i: number) => {
-      const source = String(txn?.sourceKey ?? '');
-      const managed = REVOKE_BANK_SOURCE_PREFIXES.some((p) => source.startsWith(p));
-      if (txn && txn.voided === true && managed) out.push(`txn:${source || String(txn?.id ?? i)}`);
-    });
-  }
-  return out.sort();
-}
-
-/** 按与入库一致的口径回查旧行：rec_key 优先，再退行内 key/id，避免同一行因键形不同而匹配不到 */
-function beforeRowOf(beforeRows: Map<string, any>, row: any): any {
-  if (!row || typeof row !== 'object') return undefined;
-  for (const cand of [
-    explicitRecordKey(row),
-    String(row.key ?? '').trim(),
-    String(row.id ?? '').trim(),
-  ]) {
-    if (cand && beforeRows.has(cand)) return beforeRows.get(cand);
-  }
-  return undefined;
-}
-
-/**
- * 判定子账号的本次写入是否越权：
- * 清除或改写服务端的既有作废痕迹一律越权；引入新作废标记则仅对上面受管辖的对象越权。
- */
-function revocationViolation(
-  key: string,
-  beforeRows: Map<string, any>,
-  upserts: any[],
-  deletes: any[],
-): boolean {
-  for (const row of upserts) {
-    if (!row || typeof row !== 'object') continue;
-    const before = revokeMarksOf(key, beforeRowOf(beforeRows, row));
-    const after = revokeMarksOf(key, row);
-    if (before.some((mark) => !after.includes(mark))) return true;
-    if (after.some((mark) => !before.includes(mark))) return true;
-  }
-  return deletes.some((id) => {
-    const raw = String(id ?? '').trim();
-    if (!raw) return false;
-    // deletes 携带的是入库 rec_key，用同一个口径回查（beforeRowOf 会再兜住行内 key/id 形态）
-    return revokeMarksOf(key, beforeRows.get(raw) ?? beforeRowOf(beforeRows, { key: raw })).length > 0;
-  });
-}
 
 function parseDailyRows(rows: Array<{ record_json: string; updated_at: number }>): any[] {
   const out: any[] = [];

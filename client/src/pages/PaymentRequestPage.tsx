@@ -548,8 +548,10 @@ const PaymentRequestPage: React.FC = () => {
     const bookKey = `bk-pay-${payTarget.key}`;
     const autoEntrySourceKey = `payreq-${payTarget.key}`;
     // 撤销支付会把原记账凭证连同 revokedSupplierPaymentKey 一起标记作废；重新支付要解除这份作废痕迹，
-    // 属撤销链路的反向动作，服务端 revoke 守卫一律拒绝（供应商货款流水无 sourceKey，受管辖的就是凭证这一侧）。
-    // 这里提前拦下并给出可读原因，避免先写完付款才在水合时被服务端静默打回。
+    // 属撤销链路的反向动作（供应商货款流水无 sourceKey，受管辖的就是凭证这一侧）。
+    // 权威判定在服务端 services/revokeGuard：/api/records/sync 与 PUT /api/sync/dataset 两个写入口
+    // 都按会话身份拦成 403。下面这段只按本机镜像提前给出可读提示（仅作 UX，不是授权依据：
+    // localStorage 可被改写，绕过它仍会被服务端拒绝），别把它当成唯一的闸门。
     if (!isAdmin) {
       try {
         const bkPrev: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${owner}`) || '[]');

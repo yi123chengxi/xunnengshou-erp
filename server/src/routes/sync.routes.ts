@@ -35,6 +35,11 @@ import {
   readGenericRecordsAsLegacy,
   replaceGenericRecordsFromLegacy,
 } from '../services/generic-sync';
+import {
+  datasetRevocationViolation,
+  isRevocationActor,
+  isRevocationGuardedKey,
+} from '../services/revokeGuard';
 
 const router = Router();
 router.use(express.json({ limit: '20mb' })); // P2 任务16：普通 API 请求体 20m，与全局解析器及 Nginx client_max_body_size 一致（原 60mb 已废）
@@ -596,6 +601,40 @@ router.put('/dataset', async (req: Request, res: Response) => {
             }
           }
         }
+      }
+    }
+    // 撤销守卫（整表写入入口）：与 POST /api/records/sync 共用 services/revokeGuard 的同一判据。
+    // 该入口收的是整份副本，子账号只把管理员撤销产生的作废行从副本里改掉/隐去再上传，
+    // 就能避开记录级守卫静默抹掉作废痕迹（force=true 更是整键替换，缺行即删行），
+    // 因此两个写入入口必须同判据同拒；基线读不到时一律 fail-closed，不能当成「服务端没有行」。
+    if (isRevocationGuardedKey(key) && !isRevocationActor(user)) {
+      let baselineJson: string | null = null;
+      let baselineAvailable = true;
+      try {
+        const cur = await store.getDataset(key);
+        baselineJson = cur ? cur.dataset_json : null;
+      } catch {
+        baselineAvailable = false;
+      }
+      const verdict = baselineAvailable
+        ? datasetRevocationViolation(
+            key,
+            baselineJson,
+            json,
+            Array.isArray(req.body.removedIds) ? req.body.removedIds : [],
+            force === true,
+          )
+        : ({ ok: false, reason: 'baseline' } as const);
+      if (!verdict.ok) {
+        console.warn(`[sync] 拒绝子账号越过管理员撤销守卫写 ${key}（user=${user ? user.username : '(匿名)'}，原因=${verdict.reason}）`);
+        res.status(403).json({
+          error: 'revocation-guard',
+          code: 403,
+          message: verdict.reason === 'baseline'
+            ? '数据基线读取失败，请稍后重试；撤销类操作请由管理员执行'
+            : '请联系管理员撤销',
+        });
+        return;
       }
     }
     if (familySuffix && user) {

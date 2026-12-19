@@ -111,6 +111,12 @@ test('提现记录使用专用真表与图片空间地址，支持并发版本�
   assert.equal(folderList.json.data.items[0].folder, '提现记录');
   const folderStats = await GET('/api/images/folders', ownerToken);
   assert.ok(folderStats.json.data.some((x: any) => x.folder === '提现记录' && x.count === 1));
+  // 目录名同时用于磁盘子目录，列表的 folder 过滤只接受规范化原样写法：
+  // 别名/越界写法一律按「查无此目录」返回空集，不能退化成无过滤而多返数据
+  for (const hostile of ['../..', '提现记录/', '/提现记录', '提现..记录', '提现\\记录']) {
+    const hostileList = await GET(`/api/images?folder=${encodeURIComponent(hostile)}`, ownerToken);
+    assert.equal(hostileList.json.data.total, 0, `非法目录写法 ${hostile} 不得当作有效过滤条件`);
+  }
   const create = await POST('/api/withdrawals', {
     recordKey: 'wd-test-001',
     shopId: 'shop-1',
