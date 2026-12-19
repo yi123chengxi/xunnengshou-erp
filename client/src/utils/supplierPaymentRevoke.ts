@@ -80,7 +80,7 @@ export async function revokeSupplierPayment(
   const operator = text(params.operator) || text(localStorage.getItem('username')) || '管理员';
   if (!owner || !paymentKey) return { ok: false, msg: '缺少付款记录标识' };
   if (localStorage.getItem('isSubAccount') === 'true') {
-    return { ok: false, msg: '仅主账号管理员可以撤销支付' };
+    return { ok: false, msg: '请联系管理员撤销' };
   }
 
   const payKey = `supplier_payments_${owner}`;
@@ -289,6 +289,7 @@ export async function revokeSupplierPayment(
       const reversalSource = `revoke-supplier-payment-${paymentKey}`;
       const voucher = writeAutoEntries(owner, {
         sourceKey: reversalSource,
+        reversesAutoSourceKey: autoSourceKey,
         debitSubject: text(credit.subjectName || credit.subjectCode),
         creditSubject: text(debit.subjectName || debit.subjectCode),
         amount,

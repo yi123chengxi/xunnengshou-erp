@@ -45,6 +45,7 @@ async function seed(): Promise<void> {
     operationId: 'seed-debt-sourcing-receipts',
     upserts: [
       { key: 'rcpt-1', customerName: '在册客户甲', customerUsername: 'custactive', amount: 400, date: recentDate(1) },
+      { key: 'rcpt-voided', customerName: '在册客户甲', customerUsername: 'custactive', amount: 100, date: recentDate(1), voided: true },
     ],
   });
 }
@@ -57,6 +58,7 @@ test('在册主体进 rows：作废账单不计、已收货款冲减、无档案
   assert.equal(rows[0].purchaseAmount, 1000);
   assert.equal(rows[0].receivedAmount, 400);
   assert.equal(rows[0].dueAmount, 600);
+  assert.equal((rows[0].receiptRecords || []).some((row: any) => row.key === 'rcpt-voided'), false, '管理员撤销的收款不得出现在收款明细');
   assert.equal(res.totals.dueAmount, 600);
 });
 

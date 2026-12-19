@@ -966,7 +966,7 @@ test('6b. 打印模板按租户隔离：本租户可读写，匿名/其他租户
   assert.equal(legacyGlobal.status, 403, '旧版无租户后缀的全局模板键不可再读取');
 });
 
-test('6c. 仅主账号管理员可以撤销供应商付款台账，子账号直调接口也被拒绝', async () => {
+test('6c. 仅主账号管理员可以撤销付款/收款台账，子账号直调接口也被拒绝', async () => {
   const key = `supplier_payments_${A}`;
   const payload = {
     key,
@@ -983,6 +983,23 @@ test('6c. 仅主账号管理员可以撤销供应商付款台账，子账号直�
   assert.equal(sub.status, 403, '子账号不能把供应商付款台账标记为作废');
   const main = await POST('/api/records/sync', payload, tokA);
   assert.equal(main.status, 200, '主账号管理员可以执行撤销支付台账写入');
+
+  const receiptKey = `customerReceipts_${A}`;
+  const receiptPayload = {
+    key: receiptKey,
+    operationId: 'test-customer-receipt-revoke-admin-only',
+    upserts: [{
+      key: 'rc-revoke-admin-only',
+      customerName: '权限测试客户',
+      amount: 1,
+      voided: true,
+      voidedBy: '测试',
+    }],
+  };
+  const subReceipt = await POST('/api/records/sync', receiptPayload, tokASub);
+  assert.equal(subReceipt.status, 403, '子账号不能把客户收款台账标记为作废');
+  const mainReceipt = await POST('/api/records/sync', receiptPayload, tokA);
+  assert.equal(mainReceipt.status, 200, '主账号管理员可以执行撤销收款台账写入');
 });
 
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {

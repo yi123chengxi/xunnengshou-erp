@@ -130,13 +130,13 @@ router.post('/sync', async (req: Request, res: Response) => {
     const requestedUpserts = Array.isArray(req.body?.upserts)
       ? req.body.upserts
       : (Array.isArray(req.body?.rows) ? req.body.rows : []);
-    // 撤销支付是主账号管理员专属：子账号即使绕过前端直接调接口，也不能将付款台账作废。
-    if (access.key.startsWith('supplier_payments_')) {
+    // 撤销支付/收款是主账号管理员专属：子账号即使绕过前端直接调接口，也不能将付款/收款台账作废。
+    if (access.key.startsWith('supplier_payments_') || access.key.startsWith('customerReceipts_')) {
       const user = userOf(req);
       const isMainOrDev = user.role === 'dev' || !user.owner || user.username === user.owner;
       const marksVoided = requestedUpserts.some((row: any) => row && row.voided === true);
       if (!isMainOrDev && marksVoided) {
-        res.status(403).json({ code: 403, message: '仅主账号管理员可以撤销支付' });
+        res.status(403).json({ code: 403, message: '请联系管理员撤销' });
         return;
       }
     }

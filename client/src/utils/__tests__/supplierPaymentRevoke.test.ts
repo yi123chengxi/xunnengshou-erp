@@ -156,7 +156,7 @@ describe('revokeSupplierPayment 撤销支付联动', () => {
     localStorage.setItem('isSubAccount', 'true');
     const res = await revokeSupplierPayment({ owner, paymentKey });
     expect(res.ok).toBe(false);
-    expect(String(res.msg)).toContain('仅主账号管理员');
+    expect(String(res.msg)).toBe('请联系管理员撤销');
     expect(mockHydrateGenericRecord).not.toHaveBeenCalled();
   });
 });

@@ -483,6 +483,7 @@ const computeReceivedCents = (owner: string, targets: Set<string>, idNameMap: Re
   const codeFor = customerCodeTargetMap(owner, targets);
   const recs: any[] = readJson(receiptsKey(owner), []) || [];
   recs.forEach(r => {
+    if (r?.voided) return; // 管理员撤销后的收款仅保留作废痕迹，不计入已收货款快照
     const mappedName = r?.customerId ? trimName(idNameMap[r.customerId]) : '';
     const t = matchTarget(idx, targetFor, { username: r?.customerUsername, no: r?.customerNo, name: mappedName || trimName(r?.customerName), code: receiptCustomerCode(r) }, codeFor);
     if (!t) return;

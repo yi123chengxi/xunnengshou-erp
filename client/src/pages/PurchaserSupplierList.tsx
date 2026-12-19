@@ -884,7 +884,7 @@ const PurchaserSupplierList: React.FC = () => {
   // 管理员撤销已付货款：二次确认后联动作废银行流水、记账、台账与付款申请。
   const handleRevokePayment = async () => {
     if (!revokePayTarget) return;
-    if (!isAdmin) { message.error('仅主账号管理员可以撤销支付'); return; }
+    if (!isAdmin) { message.warning('请联系管理员撤销'); return; }
     if (revokeSubmitting) return;
     const owner = getDataOwner();
     setRevokeSubmitting(true);
@@ -2838,7 +2838,7 @@ const PurchaserSupplierList: React.FC = () => {
           <Button key="repair" icon={<ReloadOutlined />} onClick={() => { void (async () => { await reloadPaySummary(); message.success('已从服务端重新加载采购付款统计'); })(); }}>刷新统计</Button>,
           <Button key="close" type="primary" onClick={() => { setPayDetailVisible(false); setPayDetailSupplier(null); }}>关闭</Button>,
         ]}
-        width={isAdmin ? 860 : 760}
+        width={860}
       >
         <Table
           bordered
@@ -2868,7 +2868,7 @@ const PurchaserSupplierList: React.FC = () => {
               } },
             { title: '操作人', dataIndex: 'operator', key: 'operator', width: 90, align: 'center' as const, render: (t: string) => t || '-' },
             { title: '付款截图', dataIndex: 'screenshot', key: 'screenshot', width: 90, align: 'center' as const, render: (t: string) => t ? <Image src={t} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '-' },
-            ...(isAdmin ? [{
+            {
               title: '操作', key: 'actions', width: 110, align: 'center' as const,
               render: (_: any, r: any) => (
                 <Button
@@ -2876,10 +2876,13 @@ const PurchaserSupplierList: React.FC = () => {
                   size="small"
                   danger
                   icon={<RollbackOutlined />}
-                  onClick={() => { setRevokePayTarget(r); setRevokeReason(''); }}
+                  onClick={() => {
+                    if (!isAdmin) { message.warning('请联系管理员撤销'); return; }
+                    setRevokePayTarget(r); setRevokeReason('');
+                  }}
                 >撤销支付</Button>
               ),
-            }] : []),
+            },
           ]}
         />
       </Modal>

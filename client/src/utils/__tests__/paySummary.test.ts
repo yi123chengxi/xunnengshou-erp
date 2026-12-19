@@ -162,6 +162,7 @@ describe('已收货款与收款明细判定', () => {
     put(K_RECEIPTS, [
       { customerName: '甲公司旧名', amount: 500 },
       { customerId: 'c9', amount: 250 },
+      { customerName: '甲公司新名', amount: 888, voided: true },
       { customerName: '乙公司', amount: 999 },
     ]);
     const idNameMap = { c9: '甲公司新名' };

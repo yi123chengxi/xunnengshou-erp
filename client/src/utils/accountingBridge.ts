@@ -21,6 +21,7 @@ export const isAccountingMode = (owner: string): boolean => getLedgerMode(owner)
 
 interface AutoEntryOpts {
   sourceKey: string;        // 业务来源幂等键（同键重写时先删旧分录）
+  reversesAutoSourceKey?: string; // 冲红分录：标记被冲销的原业务来源键；原业务重做时自动清掉旧冲红
   debitSubject: string;     // 借方科目名称
   creditSubject: string;    // 贷方科目名称
   amount: number;
@@ -134,8 +135,11 @@ export const writeAutoEntries = (owner: string, opts: AutoEntryOpts): string => 
   ensureAutoSubject(owner, opts.creditSubject);
   const entryKey = `general_ledger_entries_${owner}`;
   const entries = loadJson(entryKey);
-  // 幂等：先移除同来源旧分录
-  const cleaned = entries.filter((e: any) => e.autoSourceKey !== opts.sourceKey);
+  // 幂等：先移除同来源旧分录；重做原业务时同时清掉它之前的冲红分录，避免重复确认后净额被旧冲红抵消
+  const cleaned = entries.filter((e: any) =>
+    e.autoSourceKey !== opts.sourceKey
+    && !(opts.reversesAutoSourceKey && e.reversesAutoSourceKey === opts.reversesAutoSourceKey)
+    && !(e.reversesAutoSourceKey && e.reversesAutoSourceKey === opts.sourceKey));
   const date = opts.date || new Date().toISOString().slice(0, 10);
   const voucherNo = nextVoucherNo(cleaned, date);
   const d = resolveSubject(owner, opts.debitSubject);
@@ -144,6 +148,7 @@ export const writeAutoEntries = (owner: string, opts: AutoEntryOpts): string => 
     date, voucherNo, description: opts.summary,
     debitAmount: 0, creditAmount: 0,
     auto: true, autoSourceKey: opts.sourceKey,
+    ...(opts.reversesAutoSourceKey ? { reversesAutoSourceKey: opts.reversesAutoSourceKey } : {}),
     bookkeeper: opts.bookkeeper || '',
     auditor: opts.auditor || '',
     cashier: opts.cashier || '',

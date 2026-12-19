@@ -25,6 +25,7 @@ import {
   CalendarOutlined,
   SettingOutlined,
   InboxOutlined,
+  RollbackOutlined,
 } from '@ant-design/icons';
 import { Popconfirm } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -72,6 +73,7 @@ import { loadSupplierReceiptInbox, markReceiptInboxHandled, inboxRowBelongsTo } 
 import type { SupplierReceiptInboxRow } from '../utils/supplierReceiptInbox';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { claimedIdentitiesOf, pickUnlistedServerRows, resolveHeaderDebt, debtGapAmount } from '../utils/customerDebtReconcile';
+import { revokeCustomerReceipt } from '../utils/customerReceiptRevoke';
 
 const { Text } = Typography;
 const { Option } = Select;
@@ -813,6 +815,7 @@ const CustomerInfo: React.FC = () => {
   const [salesmanPickVisible, setSalesmanPickVisible] = useState(false);  // 业务员选择弹窗
   const [activeTab, setActiveTab] = useState('all');
   const navigate = useNavigate();
+  const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
 
   // 表格体动态高度
   const tableCardRef = useRef<HTMLDivElement>(null);
@@ -1052,6 +1055,9 @@ const CustomerInfo: React.FC = () => {
   const [receiptDetailVisible, setReceiptDetailVisible] = useState(false);
   const [receiptDetailCustomer, setReceiptDetailCustomer] = useState<CustomerRecord | null>(null);
   const [receiptDetailSearch, setReceiptDetailSearch] = useState('');  // 收款明细弹窗搜索关键字
+  const [revokeReceiptTarget, setRevokeReceiptTarget] = useState<any | null>(null);
+  const [revokeReceiptReason, setRevokeReceiptReason] = useState('');
+  const [revokeReceiptSubmitting, setRevokeReceiptSubmitting] = useState(false);
 
   // 客户编码存量回填（幂等）：缺编码或编码重复的直接客户自动补发一个全系统不重复的编码。
   // 已有且不重复的编码一律保留：编码已随账单/收款落库，改号会让历史行失去归属
@@ -1941,6 +1947,7 @@ const CustomerInfo: React.FC = () => {
     const newPurchaseAmount = Math.round(bills.reduce((s: number, b: any) => s + (Number(b.amount) || 0), 0) * 100) / 100;
     const newPurchaseQty = bills.reduce((s: number, b: any) => s + (Number(b.qty) || 0), 0);
     const receipts = customerReceipts
+      .filter((r: any) => !r?.voided)
       .filter((r: any) => ((r.customerId && r.customerId === record.id) || (r.customerName || '') === record.name))
       .filter((r: any) => {
         const d = String(r.date || '');
@@ -2582,6 +2589,41 @@ const CustomerInfo: React.FC = () => {
     setReceiptInboxRows([]);
     setReceiptCustomer(null);
     message.success('收款已提交到「收/付申请 - 收款确认」，确认到账后将自动写入银行明细、已收货款及记账');
+  };
+
+  // 管理员撤销已收货款：二次确认后联动作废银行收入流水、记账、台账并恢复收款确认单
+  const handleRevokeReceipt = async () => {
+    if (!revokeReceiptTarget) return;
+    if (!isAdmin) { message.warning('请联系管理员撤销'); return; }
+    if (revokeReceiptSubmitting) return;
+    const owner = getDataOwner();
+    setRevokeReceiptSubmitting(true);
+    try {
+      const result = await revokeCustomerReceipt({
+        owner,
+        receiptKey: String(revokeReceiptTarget.key || ''),
+        reason: revokeReceiptReason.trim(),
+        operator: getCurrentUserDisplayName(),
+      });
+      if (!result.ok) {
+        message.error(result.msg || '撤销收款失败，请稍后重试');
+        return;
+      }
+      message.success('收款已撤销，银行流水、日常记账、会计分录、客户已收货款台账和收款确认已联动处理');
+      setRevokeReceiptTarget(null);
+      setRevokeReceiptReason('');
+      reloadCustomerReceipts();
+      await reloadCustomerServerStats();
+      try {
+        setCustSummary(loadCustomerSummary(owner));
+        window.dispatchEvent(new CustomEvent('customer-receipts-updated', { detail: { owner, key: `customerReceipts_${owner}` } }));
+        window.dispatchEvent(new Event('sync-data-updated'));
+      } catch { /* ignore */ }
+    } catch (err: any) {
+      message.error(err?.message || '撤销收款失败，请稍后重试');
+    } finally {
+      setRevokeReceiptSubmitting(false);
+    }
   };
   
   // 信用额度调整：保存后更新客户信用额度
@@ -3724,9 +3766,9 @@ const CustomerInfo: React.FC = () => {
       <Modal
         title={<span>收款明细{receiptDetailCustomer ? ` — ${receiptDetailCustomer.name}` : ''}</span>}
         open={receiptDetailVisible}
-        onCancel={() => { setReceiptDetailVisible(false); setReceiptDetailCustomer(null); setReceiptDetailSearch(''); }}
-        footer={[<Button key="close" onClick={() => { setReceiptDetailVisible(false); setReceiptDetailCustomer(null); setReceiptDetailSearch(''); }}>关闭</Button>]}
-        width={780}
+        onCancel={() => { setReceiptDetailVisible(false); setReceiptDetailCustomer(null); setReceiptDetailSearch(''); setRevokeReceiptTarget(null); setRevokeReceiptReason(''); }}
+        footer={[<Button key="close" onClick={() => { setReceiptDetailVisible(false); setReceiptDetailCustomer(null); setReceiptDetailSearch(''); setRevokeReceiptTarget(null); setRevokeReceiptReason(''); }}>关闭</Button>]}
+        width={900}
       >
         {(() => {
           const cust = receiptDetailCustomer;
@@ -3765,6 +3807,7 @@ const CustomerInfo: React.FC = () => {
                 size="small"
                 dataSource={shown}
                 pagination={false}
+                scroll={{ x: 820 }}
                 columns={[
                   { title: '编号', dataIndex: 'no', key: 'no', width: 150 },
                   { title: '日期', dataIndex: 'date', key: 'date', width: 160 },
@@ -3772,6 +3815,22 @@ const CustomerInfo: React.FC = () => {
                   { title: '收款账户', dataIndex: 'account', key: 'account', width: 150 },
                   { title: '付款凭证', dataIndex: 'voucher', key: 'voucher', width: 90, render: (v: string) => v ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '-' },
                   { title: '来源', dataIndex: 'source', key: 'source' },
+                  {
+                    title: '操作', key: 'actions', width: 110, align: 'center' as const,
+                    render: (_: any, r: any) => (
+                      <Button
+                        type="link"
+                        size="small"
+                        danger
+                        icon={<RollbackOutlined />}
+                        onClick={() => {
+                          if (!isAdmin) { message.warning('请联系管理员撤销'); return; }
+                          setRevokeReceiptTarget(r);
+                          setRevokeReceiptReason('');
+                        }}
+                      >撤销支付</Button>
+                    ),
+                  },
                 ]}
                 locale={{ emptyText: '暂无收款记录' }}
               />
@@ -3782,6 +3841,51 @@ const CustomerInfo: React.FC = () => {
             </>
           );
         })()}
+      </Modal>
+
+      {/* 撤销已收货款二次确认：仅主账号管理员可操作，联动回退所有关联账目 */}
+      <Modal
+        title={<span style={{ color: '#cf1322' }}><RollbackOutlined style={{ marginRight: 8 }} />确认撤销支付（已收货款）</span>}
+        open={!!revokeReceiptTarget}
+        onCancel={() => { if (!revokeReceiptSubmitting) { setRevokeReceiptTarget(null); setRevokeReceiptReason(''); } }}
+        onOk={() => { void handleRevokeReceipt(); }}
+        okText="确认撤销支付"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: revokeReceiptSubmitting }}
+        cancelButtonProps={{ disabled: revokeReceiptSubmitting }}
+        maskClosable={!revokeReceiptSubmitting}
+        width={560}
+        destroyOnClose
+      >
+        {revokeReceiptTarget && (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              message="撤销后其他账目会一起回退，请确认这是误操作记录"
+              description="银行入账流水会作废并扣回账户余额；日常记账原收入凭证会作废；会计分录会生成反向冲红分录；客户已收货款台账会移出统计，关联的收款确认单恢复为“待确认”。原操作记录会保留作废痕迹，不会物理删除。"
+              style={{ marginBottom: 14 }}
+            />
+            <Descriptions bordered column={1} size="small" labelStyle={{ width: 110, fontWeight: 600 }}>
+              <Descriptions.Item label="客户">{receiptDetailCustomer?.name || '—'}</Descriptions.Item>
+              <Descriptions.Item label="收款编号">{revokeReceiptTarget.no || '—'}</Descriptions.Item>
+              <Descriptions.Item label="收款金额">
+                <Text strong type="danger">¥{Number(revokeReceiptTarget.amount || 0).toFixed(2)}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="收款时间">{revokeReceiptTarget.date || '—'}</Descriptions.Item>
+              <Descriptions.Item label="收款账户">{revokeReceiptTarget.account || '—'}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginTop: 14 }}>
+              <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>撤销原因（选填，会记录到作废痕迹中）</Text>
+              <Input.TextArea
+                rows={3}
+                value={revokeReceiptReason}
+                onChange={e => setRevokeReceiptReason(e.target.value)}
+                placeholder="例如：误确认了未到账的收款记录"
+              />
+            </div>
+          </>
+        )}
       </Modal>
 
       {/* 客户对账单查看弹窗（生成后自动打开；可切换历史对账单） */}
@@ -3899,7 +4003,7 @@ const CustomerInfo: React.FC = () => {
           no: (b: any) => b?.outboundNo || b?.id || '',
         }}
         pays={{
-          list: customerReceipts,
+          list: customerReceipts.filter((r: any) => !r?.voided),
           name: (r: any) => asOfIdx.currentNameOf(String(r?.customerId ? (asOfIdName[r.customerId] || r?.customerName || '') : (r?.customerName || '')).trim()),
           date: (r: any) => String(r?.date || ''),
           amount: (r: any) => Number(r?.amount) || 0,

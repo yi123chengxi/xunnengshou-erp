@@ -512,6 +512,7 @@ export async function customerCreditSummary(owner: string) {
     add(purchase, identityOfCustomerRow(bill), num(bill?.totalAmount));
   });
   (sources.receipts || []).forEach((receipt: any) => {
+    if (receipt?.voided) return; // 管理员撤销后的收款台账行仅保留审计，不计入已收款与收款明细
     const identity = identityOfCustomerRow(receipt);
     if (!identity || !parties.has(identity)) return;
     add(received, identity, num(receipt?.amount));
@@ -1894,7 +1895,7 @@ export async function supplierDashboard(owner: string) {
   const products = sources.products || [];
   const production = sources.productionOrders || [];
   const bills = sources.customerBills || [];
-  const receipts = sources.receipts || [];
+  const receipts = (sources.receipts || []).filter((row: any) => !row?.voided);
   const nowM = currentMonth();
   const today = currentDay();
   const months = recentMonths(6);

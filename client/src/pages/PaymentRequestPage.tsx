@@ -826,6 +826,11 @@ const PaymentRequestPage: React.FC = () => {
     const today = dayjs().format('YYYY-MM-DD');
     const nowTime = `${today} ${now.toTimeString().slice(0, 8)}`;
     const customerName = r.payerName.trim();
+    // 撤销收款时据此精确回退银行流水、日常记账、会计分录和收款确认单
+    const receiptLedgerKey = `RC-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const bankTxnSourceKey = `receipt-confirm:${r.key}`;
+    const autoEntrySourceKey = `receipt-confirm-${r.key}`;
+    const bookKey = `bk-receipt-${r.key}`;
 
     // 品牌授权登记联动（授权品牌页）：区分我方收收取流程（分销商店铺+我方收）与公司内部店铺代付收回流程
     let authRec: any = null;
@@ -845,7 +850,7 @@ const PaymentRequestPage: React.FC = () => {
       getDisplayName(),
       nowTime,
       bankKey,
-      `receipt-confirm:${r.key}`,
+      bankTxnSourceKey,
     );
     if (!receiptBankOk) {
       message.error('银行明细写入未确认，本次到账未确认');
@@ -864,7 +869,7 @@ const PaymentRequestPage: React.FC = () => {
       // 第一阶段凭证铺垫：收款台账行落客户账号+公司编号（改名稳定，第二阶段 join 换轨以凭证为准）
       const crCred = resolveCompanyCred(customerName);
       crList.push({
-        key: `RC-${Date.now()}`,
+        key: receiptLedgerKey,
         receiptNo,
         customerId: r.customerId || '',
         customerName,
@@ -875,6 +880,11 @@ const PaymentRequestPage: React.FC = () => {
         voucher: '',
         date: nowTime,
         source: '收/付申请确认',
+        paymentRequestKey: r.key,
+        bankTxnSourceKey,
+        dailyBookKey: isAccountingMode(owner) ? '' : bookKey,
+        autoEntrySourceKey,
+        createdAt: nowStr,
       });
       safeSetItem(crKey, JSON.stringify(crList));
       // 同文档广播：保活的客户列表页据此重载收款台账（否则已收货款明细弹窗空白，需刷新浏览器）
@@ -887,7 +897,7 @@ const PaymentRequestPage: React.FC = () => {
     // 4a. 会计账薄模式：生成2条会计分录（品牌保证金：借银行存款 贷其他应付款；普通收款：借银行存款 贷应收账款）
     if (isAccountingMode(owner)) {
       writeAutoEntries(owner, {
-        sourceKey: `receipt-confirm-${r.key}`,
+        sourceKey: autoEntrySourceKey,
         debitSubject: r.debitSubject || '银行存款',
         creditSubject: r.creditSubject || ((r.brandAppKey || isRecvAuth) ? '其他应付款' : '其他应收款'),
         amount: r.amount,
@@ -905,11 +915,22 @@ const PaymentRequestPage: React.FC = () => {
 
     // 4b. 简易账薄模式：在日常记账中新增收入记录（品牌保证金分类=其他应付款，幂等键 bk-receipt-）
     if (!isAccountingMode(owner)) {
-      const bookKey = `bk-receipt-${r.key}`;
       try {
         const bkKey = `daily_bookkeeping_${owner}`;
         const bkList: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
-        if (!bkList.some((b: any) => b.key === bookKey)) {
+        const existedIdx = bkList.findIndex((b: any) => b.key === bookKey);
+        if (existedIdx >= 0 && bkList[existedIdx]?.isVoided) {
+          // 撤销收款后重新确认：复用原凭证并清掉作废标记，避免重复凭证/账目缺失
+          bkList[existedIdx] = {
+            ...bkList[existedIdx],
+            isVoided: false,
+            voidedAt: '',
+            voidedBy: '',
+            voidReason: '',
+            updatedAt: nowStr,
+          };
+          safeSetItem(bkKey, JSON.stringify(bkList));
+        } else if (existedIdx < 0) {
           const prefix = `PZ-${today.replace(/-/g, '')}`;
           const seqs = bkList.map((b: any) => String(b.voucherNo || '')).filter((v: string) => v.startsWith(prefix)).map((v: string) => parseInt(v.slice(-3), 10) || 0);
           const bkRec = {
@@ -924,7 +945,7 @@ const PaymentRequestPage: React.FC = () => {
             person: r.applicantName || getDisplayName(),
             recvAccount: bankAccounts.find((b: any) => b.key === bankKey)?.name || '',
             recvAccountKey: bankKey,
-            bankTxnSourceKey: `receipt-confirm:${r.key}`,
+            bankTxnSourceKey,
             recvBank: bankAccounts.find((b: any) => b.key === bankKey)?.bankName || '',
             payAccount: '',
             payBank: '',
@@ -936,6 +957,7 @@ const PaymentRequestPage: React.FC = () => {
             department: '',
             auditor: r.applicantName || getDisplayName(),
             cashier: getDisplayName(),
+            linkedPaymentRequestKey: r.key,
             createdAt: nowStr,
           };
           safeSetItem(bkKey, JSON.stringify([bkRec, ...bkList]));
@@ -1129,6 +1151,7 @@ const PaymentRequestPage: React.FC = () => {
     }
     save(records.map(rec => rec.key === r.key ? {
       ...rec, status: 'confirmed' as const, confirmedAt: nowStr, confirmedBy, updatedAt: nowStr,
+      receiptLedgerKey, bankTxnSourceKey, autoEntrySourceKey, linkedBookKey: bookKey,
     } : rec));
     setConfirmReceiptTarget(null);
     setConfirmReceiptBankKey('');
