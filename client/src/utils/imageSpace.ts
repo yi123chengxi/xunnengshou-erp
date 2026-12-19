@@ -38,6 +38,7 @@ export interface ImageAsset {
   tags: string[];
   owner: string;
   uploader: string;
+  folder?: string;
   createdAt: number;
   updatedAt: number;
   refCount?: number;
@@ -354,11 +355,12 @@ export async function hydrateImageUrlMap(owner: string): Promise<number> {
 
 // ============ API ============
 
-export async function listImages(params: { scope?: 'mine' | 'all'; q?: string; tag?: string; limit?: number; offset?: number } = {}): Promise<{ total: number; items: ImageAsset[] }> {
+export async function listImages(params: { scope?: 'mine' | 'all'; q?: string; tag?: string; folder?: string; limit?: number; offset?: number } = {}): Promise<{ total: number; items: ImageAsset[] }> {
   const qs = new URLSearchParams();
   if (params.scope === 'all') qs.set('scope', 'all');
   if (params.q) qs.set('q', params.q);
   if (params.tag) qs.set('tag', params.tag);
+  if (params.folder) qs.set('folder', params.folder);
   if (params.limit) qs.set('limit', String(params.limit));
   if (params.offset) qs.set('offset', String(params.offset));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
@@ -369,7 +371,7 @@ export async function getImageDetail(id: string): Promise<ImageAsset> {
   return call<ImageAsset>(`/${encodeURIComponent(id)}`);
 }
 
-export async function uploadImage(input: PreparedImage & { name?: string; tags?: string[]; ref?: ImageRefInput; public?: boolean }): Promise<ImageAsset> {
+export async function uploadImage(input: PreparedImage & { name?: string; tags?: string[]; folder?: string; ref?: ImageRefInput; public?: boolean }): Promise<ImageAsset> {
   return call<ImageAsset>('/', {
     method: 'POST',
     body: JSON.stringify({
@@ -377,6 +379,7 @@ export async function uploadImage(input: PreparedImage & { name?: string; tags?:
       thumbDataUrl: input.thumbDataUrl,
       name: input.name,
       tags: input.tags,
+      folder: input.folder || input.ref?.moduleLabel || input.ref?.module || '未分类',
       width: input.width,
       height: input.height,
       ref: input.ref ? toRefPayload(input.ref) : undefined,
@@ -386,7 +389,7 @@ export async function uploadImage(input: PreparedImage & { name?: string; tags?:
   }, 120000);
 }
 
-export async function updateImage(id: string, patch: { name?: string; tags?: string[]; public?: boolean }): Promise<ImageAsset> {
+export async function updateImage(id: string, patch: { name?: string; tags?: string[]; folder?: string; public?: boolean }): Promise<ImageAsset> {
   return call<ImageAsset>(`/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
 }
 
@@ -402,6 +405,15 @@ export async function deleteImage(id: string, force = false): Promise<void> {
 export async function listImageTags(): Promise<Array<{ tag: string; count: number }>> {
   return call<Array<{ tag: string; count: number }>>('/tags');
 }
+
+export async function listImageFolders(): Promise<Array<{ folder: string; count: number }>> {
+  return call<Array<{ folder: string; count: number }>>('/folders');
+}
+
+export const IMAGE_FOLDER_PRESETS = [
+  '商品列表', '品牌管理', '提现记录', '收付申请', '报销', '店铺管理',
+  '日常记账', '市场发布', '新品研发', '仓库统计', '基础数据', '未分类',
+];
 
 function toRefPayload(ref: ImageRefInput): any {
   return {
@@ -442,12 +454,13 @@ export async function lookupImages(ids: string[]): Promise<Record<string, ImageA
 
 // ============ 便捷：文件直传 + 引用登记 ============
 
-export async function uploadImageFile(file: File, opts: { name?: string; tags?: string[]; ref?: ImageRefInput; public?: boolean } = {}): Promise<ImageAsset> {
+export async function uploadImageFile(file: File, opts: { name?: string; tags?: string[]; folder?: string; ref?: ImageRefInput; public?: boolean } = {}): Promise<ImageAsset> {
   const prepared = await prepareImageFile(file);
   return uploadImage({
     ...prepared,
     name: opts.name || file.name || '未命名图片',
     tags: opts.tags,
+    folder: opts.folder,
     ref: opts.ref,
     public: opts.public === true,
   });
@@ -467,6 +480,7 @@ export async function attachImageToRecord(file: File | string, opts: {
   recordKey: string;
   recordName?: string;
   field?: string;
+  folder?: string;
   public?: boolean;
 }): Promise<{ imageId: string; url: string; thumbUrl: string; asset: ImageAsset }> {
   const prepared = typeof file === 'string' ? await prepareImageDataUrl(file) : await prepareImageFile(file);
@@ -483,6 +497,7 @@ export async function attachImageToRecord(file: File | string, opts: {
     ...prepared,
     name: opts.name || opts.recordName || '未命名图片',
     tags: opts.tags,
+    folder: opts.folder || opts.moduleLabel || opts.module || '未分类',
     ref,
     public: opts.public === true,
   });

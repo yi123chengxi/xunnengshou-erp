@@ -108,6 +108,8 @@ export interface ImageAsset {
   tags: string[];
   owner: string;
   uploader: string;
+  /** 页面文件夹（如“品牌管理”“商品列表”）；旧图片缺省归入“未分类”。 */
+  folder?: string;
   createdAt: number;
   updatedAt: number;
   refs: ImageRef[];
@@ -117,6 +119,19 @@ export interface ImageAsset {
 }
 
 const indexKeyOf = (owner: string): string => `image_assets_${owner}`;
+
+/** 页面文件夹名会同时用于逻辑分类与磁盘子目录，过滤路径穿越及非法文件名字符。 */
+export function normalizeImageFolder(raw: unknown): string {
+  const parts = String(raw ?? '')
+    .split(/[\\/]+/)
+    .map(part => part
+      .replace(/[\u0000-\u001f<>:"|?*]/g, '')
+      .replace(/^\.+$/, '')
+      .trim()
+      .slice(0, 40))
+    .filter(Boolean);
+  return parts.slice(0, 4).join('/') || '未分类';
+}
 
 /** 账号目录名：保留可读前缀 + 哈希后缀，避免中文/特殊字符与同名碰撞 */
 function ownerDir(owner: string): string {
@@ -184,10 +199,12 @@ function parseDataUrl(dataUrl: unknown): { mime: string; buf: Buffer } | null {
   return { mime, buf };
 }
 
-async function saveBinary(owner: string, id: string, suffix: string, dataUrl: unknown): Promise<{ url: string; size: number; mime: string } | null> {
+async function saveBinary(owner: string, id: string, suffix: string, dataUrl: unknown, folderInput?: unknown): Promise<{ url: string; size: number; mime: string } | null> {
   const parsed = parseDataUrl(dataUrl);
   if (!parsed) return null;
-  const dir = path.join(UPLOAD_ROOT, ownerDir(owner));
+  const folder = normalizeImageFolder(folderInput);
+  const folderParts = folder === '未分类' ? [] : folder.split('/');
+  const dir = path.join(UPLOAD_ROOT, ownerDir(owner), ...folderParts);
   // 显式模式位：nginx 静态直出用户与 node 写入用户不同时，默认 umask 可能产出不可读文件致线上 403
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o755 });
   // mkdir/writeFile 的 mode 参数会被 umask 掩码（umask 077 时落成 700/600），chmod 不受影响，补一刀保险
@@ -196,7 +213,7 @@ async function saveBinary(owner: string, id: string, suffix: string, dataUrl: un
   await fs.promises.writeFile(path.join(dir, file), parsed.buf, { mode: 0o644 });
   await fs.promises.chmod(path.join(dir, file), 0o644).catch(() => undefined);
   return {
-    url: `/uploads/images/${ownerDir(owner)}/${file}`,
+    url: `/uploads/images/${[ownerDir(owner), ...folderParts, file].join('/')}`,
     size: parsed.buf.length,
     mime: parsed.mime,
   };
@@ -324,6 +341,7 @@ export async function createImageAssetOnServer(input: {
   width?: number;
   height?: number;
   tags?: string[];
+  folder?: string;
   ref?: ServerImageReferenceInput;
 }): Promise<ImageAsset> {
   const owner = String(input.owner || '').trim();
@@ -334,12 +352,13 @@ export async function createImageAssetOnServer(input: {
     if (existing) return existing;
   }
   const id = newId();
-  const full = await saveBinary(owner, id, '', input.dataUrl);
+  const folder = normalizeImageFolder(input.folder);
+  const full = await saveBinary(owner, id, '', input.dataUrl, folder);
   if (!full) throw new Error('图片格式不支持或超过 8MB');
   const now = Date.now();
   const asset: ImageAsset = {
     id,
-    name: sanitizeName(input.name, '提现截图'),
+    name: sanitizeName(input.name, '未命名图片'),
     url: full.url,
     thumbUrl: full.url,
     mime: full.mime,
@@ -349,6 +368,7 @@ export async function createImageAssetOnServer(input: {
     tags: normalizeTags(input.tags || ['提现截图']),
     owner,
     uploader: String(input.uploader || 'system').slice(0, 191),
+    folder,
     createdAt: now,
     updatedAt: now,
     refs: ref ? [ref] : [],
@@ -411,6 +431,7 @@ function toListItem(a: ImageAsset) {
     id: a.id, name: a.name, url: a.url, thumbUrl: a.thumbUrl,
     mime: a.mime, size: a.size, width: a.width, height: a.height,
     tags: a.tags, owner: a.owner, uploader: a.uploader,
+    folder: normalizeImageFolder(a.folder),
     createdAt: a.createdAt, updatedAt: a.updatedAt,
     // 默认私有：仅显式 public===true 才算公开，存量 undefined 一律视为私有（敏感证件不外泄）
     public: a.public === true,
@@ -431,6 +452,7 @@ router.get('/', async (req: Request, res: Response) => {
     const scope = String(req.query.scope || 'mine');
     const q = String(req.query.q || '').trim().toLowerCase();
     const tag = String(req.query.tag || '').trim();
+    const folderFilter = String(req.query.folder || '').trim() ? normalizeImageFolder(req.query.folder) : '';
     const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 1000);
     const offset = Math.max(Number(req.query.offset) || 0, 0);
 
@@ -455,11 +477,13 @@ router.get('/', async (req: Request, res: Response) => {
       items = items.filter(a =>
         String(a.name || '').toLowerCase().includes(q) ||
         String(a.id || '').toLowerCase().includes(q) ||
+        normalizeImageFolder(a.folder).toLowerCase().includes(q) ||
         (Array.isArray(a.tags) && a.tags.some(t => String(t).toLowerCase().includes(q))) ||
         (Array.isArray(a.refs) && a.refs.some(r => String(r.recordName || '').toLowerCase().includes(q)))
       );
     }
     if (tag) items = items.filter(a => Array.isArray(a.tags) && a.tags.includes(tag));
+    if (folderFilter) items = items.filter(a => normalizeImageFolder(a.folder) === folderFilter);
 
     res.json({
       code: 0,
@@ -470,6 +494,25 @@ router.get('/', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片列表读取失败' });
+  }
+});
+
+/** GET /api/images/folders —— 页面文件夹及数量。 */
+router.get('/folders', async (req: Request, res: Response) => {
+  try {
+    const user = currentSyncUser(req) as SyncUser;
+    const list = await readIndex(user.owner || user.username);
+    const counter = new Map<string, number>();
+    list.forEach(a => {
+      const folder = normalizeImageFolder(a.folder);
+      counter.set(folder, (counter.get(folder) || 0) + 1);
+    });
+    const data = [...counter.entries()]
+      .sort((a, b) => (a[0] === '未分类' ? 1 : 0) - (b[0] === '未分类' ? 1 : 0) || a[0].localeCompare(b[0], 'zh-CN'))
+      .map(([folder, count]) => ({ folder, count }));
+    res.json({ code: 0, data });
+  } catch (err: any) {
+    res.status(500).json({ code: 500, message: err.message || '图片文件夹读取失败' });
   }
 });
 
@@ -510,7 +553,7 @@ router.get('/:id', async (req: Request, res: Response) => {
     const found = list.find(a => a.id === req.params.id);
     if (!found) { res.status(404).json({ code: 404, message: '图片不存在或已被删除' }); return; }
     // public 归一为布尔：存量 undefined 视为私有，前端开关状态与实际可见性一致
-    res.json({ code: 0, data: { ...found, public: found.public === true, refs: Array.isArray(found.refs) ? found.refs : [] } });
+    res.json({ code: 0, data: { ...found, folder: normalizeImageFolder(found.folder), public: found.public === true, refs: Array.isArray(found.refs) ? found.refs : [] } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message || '图片详情读取失败' });
   }
@@ -559,11 +602,12 @@ router.post('/', async (req: Request, res: Response) => {
     const user = currentSyncUser(req) as SyncUser;
     const owner = user.owner || user.username;
     const { dataUrl, thumbDataUrl, name, width, height, tags } = req.body || {};
+    const folder = normalizeImageFolder(req.body?.folder);
 
     const id = newId();
-    const full = await saveBinary(owner, id, '', dataUrl);
+    const full = await saveBinary(owner, id, '', dataUrl, folder);
     if (!full) { res.status(400).json({ code: 400, message: '图片格式不支持或超过 8MB' }); return; }
-    const thumb = await saveBinary(owner, id, '_t', thumbDataUrl).catch(() => null);
+    const thumb = await saveBinary(owner, id, '_t', thumbDataUrl, folder).catch(() => null);
 
     const now = Date.now();
     const asset: ImageAsset = {
@@ -578,6 +622,7 @@ router.post('/', async (req: Request, res: Response) => {
       tags: normalizeTags(tags),
       owner,
       uploader: user.username,
+      folder,
       createdAt: now,
       updatedAt: now,
       refs: [],

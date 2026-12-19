@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Checkbox, Drawer, Empty, Image as AntdImage, Input, message, Modal, Popconfirm, Segmented,
-  Select, Space, Spin, Statistic, Switch, Tag, Tooltip, Progress, Badge,
+  Select, Space, Spin, Statistic, Switch, Tag, Tooltip, Progress, Badge, Pagination,
 } from 'antd';
 import {
   CloudUploadOutlined, CopyOutlined, DeleteOutlined, EditOutlined, LinkOutlined, PictureOutlined,
@@ -10,7 +10,7 @@ import {
 } from '@ant-design/icons';
 import { copyText } from '../utils/clipboard';
 import {
-  absoluteImageUrl, deleteImage, getImageDetail, imageRefLink, listImages, listImageTags,
+  absoluteImageUrl, deleteImage, getImageDetail, imageRefLink, listImages, listImageTags, listImageFolders, IMAGE_FOLDER_PRESETS,
   prepareImageFile, updateImage, uploadImage, repairImage, setImagePublic, ImageAsset, ImageRef, PreparedImage,
 } from '../utils/imageSpace';
 import { migrateLocalImages, scanLocalImages, readCandidateDataUrl, LocalImageCandidate } from '../utils/imageMigration';
@@ -42,9 +42,17 @@ const ImageSpacePage: React.FC = () => {
   const [appliedKeyword, setAppliedKeyword] = useState('');
   const [tag, setTag] = useState<string>('');
   const [tags, setTags] = useState<Array<{ tag: string; count: number }>>([]);
+  const [folder, setFolder] = useState<string>('');
+  const [folders, setFolders] = useState<Array<{ folder: string; count: number }>>([]);
   const [items, setItems] = useState<ImageAsset[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(24);
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+  const [dragBox, setDragBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const suppressGridClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // 批量选择与删除
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -59,6 +67,7 @@ const ImageSpacePage: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadTags, setUploadTags] = useState<string[]>([]);
+  const [uploadFolder, setUploadFolder] = useState<string>('未分类');
   const [pendingFiles, setPendingFiles] = useState<Array<{ file: File; preview: string; name: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [tagInput, setTagInput] = useState('');
@@ -90,9 +99,23 @@ const ImageSpacePage: React.FC = () => {
     setLoading(true);
     setBrokenKeys(new Set());
     try {
-      const res = await listImages({ scope, q: appliedKeyword, tag: tag || undefined, limit: 500 });
+      const res = await listImages({
+        scope,
+        q: appliedKeyword,
+        tag: tag || undefined,
+        folder: folder || undefined,
+        limit: pageSize,
+        offset: (Math.max(1, page) - 1) * pageSize,
+      });
+      const nextTotal = Number(res.total) || 0;
+      const maxPage = Math.max(1, Math.ceil(nextTotal / pageSize));
+      if (page > maxPage) {
+        setTotal(nextTotal);
+        setPage(maxPage);
+        return;
+      }
       setItems(res.items || []);
-      setTotal(res.total || 0);
+      setTotal(nextTotal);
     } catch (err: any) {
       message.error(err?.message || '图片列表加载失败');
       setItems([]);
@@ -100,18 +123,22 @@ const ImageSpacePage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [scope, appliedKeyword, tag]);
+  }, [scope, appliedKeyword, tag, folder, page, pageSize]);
 
   const loadTags = useCallback(async () => {
     try { setTags(await listImageTags()); } catch { /* 标签失败不影响主流程 */ }
   }, []);
+  const loadFolders = useCallback(async () => {
+    try { setFolders(await listImageFolders()); } catch { /* 文件夹失败不影响主流程 */ }
+  }, []);
 
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => { void loadTags(); }, [loadTags]);
+  useEffect(() => { void loadTags(); void loadFolders(); }, [loadTags, loadFolders]);
   useEffect(() => {
     const onWake = () => {
       void load();
       void loadTags();
+      void loadFolders();
     };
     window.addEventListener('focus', onWake);
     const onVisibility = () => {
@@ -122,13 +149,14 @@ const ImageSpacePage: React.FC = () => {
       window.removeEventListener('focus', onWake);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [load, loadTags]);
+  }, [load, loadTags, loadFolders]);
   useEffect(
     () => subscribeRemoteDataset([`image_assets_${myOwner}`], () => {
       void load();
       void loadTags();
+      void loadFolders();
     }),
-    [myOwner, load, loadTags],
+    [myOwner, load, loadTags, loadFolders],
   );
 
   // 本机历史图片探测（有才显示迁移入口）
@@ -171,6 +199,7 @@ const ImageSpacePage: React.FC = () => {
       if (detail?.id === asset.id) { setDetailOpen(false); setDetail(null); }
       void load();
       void loadTags();
+      void loadFolders();
     } catch (err: any) {
       if (err?.status === 409) {
         const refs: ImageRef[] = err?.data?.refs || [];
@@ -196,10 +225,82 @@ const ImageSpacePage: React.FC = () => {
       }
       message.error(err?.message || '删除失败');
     }
-  }, [detail, load, loadTags]);
+  }, [detail, load, loadTags, loadFolders]);
 
   // ============ 批量选择与删除 ============
   const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      document.body.style.userSelect = '';
+    };
+  }, []);
+
+  /** 在图片卡片区域按住鼠标拖动形成选择框，框内可删除的图片自动进入选中状态。 */
+  const handleGridMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (!target || target.closest('button, a, input, textarea, select, .ant-checkbox-wrapper, .ant-card-actions, .ant-tooltip, .ant-popover')) return;
+    const hostRect = e.currentTarget.getBoundingClientRect();
+    if (e.clientX >= hostRect.left + e.currentTarget.clientWidth || e.clientY >= hostRect.top + e.currentTarget.clientHeight) return;
+    dragCleanupRef.current?.();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const baseSelection = (e.ctrlKey || e.metaKey || e.shiftKey) ? selectedKeys.slice() : [];
+    let active = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = Math.abs(ev.clientX - startX);
+      const dy = Math.abs(ev.clientY - startY);
+      if (!active && Math.max(dx, dy) < 6) return;
+      if (!active) {
+        active = true;
+        suppressGridClickRef.current = true;
+        document.body.style.userSelect = 'none';
+        try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
+      }
+      const left = Math.min(startX, ev.clientX);
+      const top = Math.min(startY, ev.clientY);
+      const right = Math.max(startX, ev.clientX);
+      const bottom = Math.max(startY, ev.clientY);
+      setDragBox({ left, top, width: right - left, height: bottom - top });
+      const grid = gridScrollRef.current;
+      if (!grid) return;
+      const hits: string[] = [];
+      grid.querySelectorAll<HTMLElement>('[data-asset-key][data-selectable="1"]').forEach(el => {
+        const rect = el.getBoundingClientRect();
+        if (rect.right >= left && rect.left <= right && rect.bottom >= top && rect.top <= bottom) {
+          const key = el.dataset.assetKey;
+          if (key) hits.push(key);
+        }
+      });
+      const next = Array.from(new Set([...baseSelection, ...hits]));
+      setSelectedKeys(prev => (prev.length === next.length && prev.every((k, i) => k === next[i]) ? prev : next));
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      dragCleanupRef.current = null;
+      setDragBox(null);
+      if (active) {
+        document.body.style.userSelect = '';
+        setTimeout(() => { suppressGridClickRef.current = false; }, 0);
+      }
+    };
+
+    dragCleanupRef.current = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+      suppressGridClickRef.current = false;
+      setDragBox(null);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, [selectedKeys]);
 
   // 列表刷新/筛选后剔除已不在列表中的选择，避免误删看不见的图片
   useEffect(() => {
@@ -212,7 +313,10 @@ const ImageSpacePage: React.FC = () => {
   }, [items]);
 
   // 切换视图或筛选条件时清空选择（避免把上一批筛选的图片误删）
-  useEffect(() => { setSelectedKeys([]); }, [scope, appliedKeyword, tag]);
+  useEffect(() => { setSelectedKeys([]); setPage(1); }, [scope, appliedKeyword, tag, folder]);
+  useEffect(() => {
+    if (gridScrollRef.current) gridScrollRef.current.scrollTop = 0;
+  }, [page, pageSize, scope, appliedKeyword, tag]);
 
   const selectedAssets = useMemo(() => items.filter(a => selectedKeySet.has(assetKey(a))), [items, selectedKeySet]);
   const selectedSize = useMemo(() => selectedAssets.reduce((s, a) => s + (Number(a.size) || 0), 0), [selectedAssets]);
@@ -255,7 +359,8 @@ const ImageSpacePage: React.FC = () => {
     }
     void load();
     void loadTags();
-  }, [selectedAssets, detail, load, loadTags]);
+    void loadFolders();
+  }, [selectedAssets, detail, load, loadTags, loadFolders]);
 
   const confirmBatchDelete = useCallback(() => {
     if (selectedAssets.length === 0) { message.warning('请先勾选要删除的图片'); return; }
@@ -328,6 +433,7 @@ const ImageSpacePage: React.FC = () => {
           ...prepared,
           name: item.name || '未命名图片',
           tags: uploadTags,
+          folder: uploadFolder || '未分类',
           ref: {
             module: 'basic-data', moduleLabel: '基础数据',
             childKey: 'image-space', childLabel: '图片空间',
@@ -348,7 +454,8 @@ const ImageSpacePage: React.FC = () => {
     if (ok > 0) message.success(`成功上传 ${ok} 张图片${fail > 0 ? `，失败 ${fail} 张` : ''}`);
     void load();
     void loadTags();
-  }, [pendingFiles, uploadTags, load, loadTags]);
+    void loadFolders();
+  }, [pendingFiles, uploadTags, uploadFolder, load, loadTags, loadFolders]);
 
   // ============ 迁移 ============
   const doMigrate = useCallback(async () => {
@@ -363,13 +470,14 @@ const ImageSpacePage: React.FC = () => {
       setLocalCandidates(await scanLocalImages());
       void load();
       void loadTags();
+      void loadFolders();
     } catch (err: any) {
       message.error(err?.message || '迁移失败');
     } finally {
       setMigrating(false);
       setMigrateDone(0);
     }
-  }, [load, loadTags]);
+  }, [load, loadTags, loadFolders]);
 
   const handleSaveName = useCallback(async () => {
     if (!detail) return;
@@ -442,20 +550,53 @@ const ImageSpacePage: React.FC = () => {
   const totalSize = useMemo(() => items.reduce((s, x) => s + (Number(x.size) || 0), 0), [items]);
 
   return (
-    <div style={{ padding: 16 }}>
+    <div className="image-space-page" style={{ padding: '16px 16px 8px', flex: 1, height: '100%', minHeight: 0, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <style>{`
+        .image-space-page .image-space-spin.ant-spin-nested-loading {
+          flex: 1;
+          min-height: 0;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+        }
+        .image-space-page .image-space-spin > .ant-spin-container {
+          flex: 1;
+          min-height: 0;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+        }
+        .image-space-scroll {
+          flex: 1;
+          min-height: 0;
+          overflow-y: auto;
+          overflow-x: hidden;
+          overscroll-behavior: contain;
+          padding: 2px 4px 2px 2px;
+        }
+        .image-space-scroll::-webkit-scrollbar { width: 8px; }
+        .image-space-scroll::-webkit-scrollbar-thumb { background: #c7d2e0; border-radius: 4px; }
+        .image-space-footer {
+          flex-shrink: 0;
+          display: flex;
+          justify-content: flex-end;
+          align-items: center;
+          padding-top: 10px;
+        }
+      `}</style>
       <Card
         size="small"
-        style={{ marginBottom: 12, borderRadius: 8 }}
+        style={{ marginBottom: 12, borderRadius: 8, flexShrink: 0 }}
         bodyStyle={{ padding: '12px 16px' }}
       >
         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <span style={{ fontWeight: 700, color: PRIMARY, fontSize: 16 }}>
             <PictureOutlined style={{ marginRight: 6 }} />图片空间
           </span>
-          <Tag color="blue">共 {total} 张 · {fmtSize(totalSize)}</Tag>
+          <Tag color="blue">共 {total} 张 · 本页 {fmtSize(totalSize)}</Tag>
           <Segmented
             value={scope}
-            onChange={v => setScope(v as 'mine' | 'all')}
+            onChange={v => { setScope(v as 'mine' | 'all'); setPage(1); }}
             options={[{ label: '我的图片', value: 'mine' }, { label: '全平台图片', value: 'all' }]}
           />
           <Input
@@ -465,16 +606,24 @@ const ImageSpacePage: React.FC = () => {
             style={{ width: 260 }}
             value={keyword}
             onChange={e => setKeyword(e.target.value)}
-            onPressEnter={() => setAppliedKeyword(keyword.trim())}
+            onPressEnter={() => { setAppliedKeyword(keyword.trim()); setPage(1); }}
           />
-          <Button onClick={() => setAppliedKeyword(keyword.trim())}>搜索</Button>
+          <Button onClick={() => { setAppliedKeyword(keyword.trim()); setPage(1); }}>搜索</Button>
           <Select
             allowClear
             placeholder="按标签筛选"
             style={{ minWidth: 150 }}
             value={tag || undefined}
-            onChange={v => setTag(v || '')}
+            onChange={v => { setTag(v || ''); setPage(1); }}
             options={tags.map(t => ({ label: `${t.tag}（${t.count}）`, value: t.tag }))}
+          />
+          <Select
+            allowClear
+            placeholder="按页面文件夹筛选"
+            style={{ minWidth: 170 }}
+            value={folder || undefined}
+            onChange={v => { setFolder(v || ''); setPage(1); }}
+            options={folders.map(item => ({ label: `${item.folder}（${item.count}）`, value: item.folder }))}
           />
           <div style={{ flex: 1 }} />
           {localCandidates.length > 0 && (
@@ -490,80 +639,98 @@ const ImageSpacePage: React.FC = () => {
               <Button icon={<ToolOutlined />} loading={repairing} onClick={() => void runRepair()}>修复缺失图片（{brokenKeys.size}）</Button>
             </Tooltip>
           )}
-          <Button icon={<ReloadOutlined />} onClick={() => { void load(); void loadTags(); }}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={() => { void load(); void loadTags(); void loadFolders(); }}>刷新</Button>
         </div>
       </Card>
 
-      {/* ============ 批量操作条（勾选后出现） ============ */}
-      {(selectedAssets.length > 0 || batchDeleting) && (
-        <Card
-          size="small"
-          style={{ marginBottom: 12, borderRadius: 8, background: '#f0f5ff', borderColor: '#adc6ff' }}
-          bodyStyle={{ padding: '8px 16px' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <Checkbox
-              checked={selectableAssets.length > 0 && selectedAssets.length >= selectableAssets.length}
-              indeterminate={selectedAssets.length > 0 && selectedAssets.length < selectableAssets.length}
-              onChange={e => (e.target.checked ? selectAll() : setSelectedKeys([]))}
-            >
-              全选当前列表
-            </Checkbox>
-            <span style={{ fontSize: 13 }}>
-              已选 <b style={{ color: PRIMARY }}>{selectedAssets.length}</b> 张 · {fmtSize(selectedSize)}
-            </span>
-            <Button size="small" onClick={() => setSelectedKeys([])}>取消选择</Button>
-            <div style={{ flex: 1 }} />
-            <Button
-              danger
-              icon={<DeleteOutlined />}
-              loading={batchDeleting}
-              disabled={selectedAssets.length === 0}
-              onClick={confirmBatchDelete}
-            >
-              批量删除{selectedAssets.length > 0 ? `（${selectedAssets.length}）` : ''}
-            </Button>
-          </div>
-        </Card>
-      )}
+      {/* ============ 批量操作条：支持全选当前页与图片区域拖动框选 ============ */}
+      <Card
+        size="small"
+        style={{
+          marginBottom: 12, borderRadius: 8, flexShrink: 0,
+          background: selectedAssets.length > 0 ? '#f0f5ff' : '#fff',
+          borderColor: selectedAssets.length > 0 ? '#adc6ff' : undefined,
+        }}
+        bodyStyle={{ padding: '8px 16px' }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <Checkbox
+            checked={selectableAssets.length > 0 && selectedAssets.length >= selectableAssets.length}
+            indeterminate={selectedAssets.length > 0 && selectedAssets.length < selectableAssets.length}
+            onChange={e => (e.target.checked ? selectAll() : setSelectedKeys([]))}
+          >
+            全选当前页
+          </Checkbox>
+          <span style={{ fontSize: 13 }}>
+            已选 <b style={{ color: PRIMARY }}>{selectedAssets.length}</b> 张 · {fmtSize(selectedSize)}
+          </span>
+          <span style={{ fontSize: 12, color: '#8c8c8c' }}>也可以在图片上按住鼠标拖动框选多张</span>
+          <div style={{ flex: 1 }} />
+          <Button size="small" disabled={selectedAssets.length === 0} onClick={() => setSelectedKeys([])}>取消选择</Button>
+          <Button
+            danger
+            icon={<DeleteOutlined />}
+            loading={batchDeleting}
+            disabled={selectedAssets.length === 0}
+            onClick={confirmBatchDelete}
+          >
+            批量删除{selectedAssets.length > 0 ? `（${selectedAssets.length}）` : ''}
+          </Button>
+        </div>
+      </Card>
 
-      <Spin spinning={loading}>
-        {brokenKeys.size > 0 && items.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 12 }}
-            message={`有 ${brokenKeys.size} 张图片的服务端文件加载失败（缺失或不可读），元信息仍在、数据未丢`}
-            description="点击右上方「修复缺失图片」可用本机原图一键补传恢复；本机没有原图的请在最初上传/迁移的电脑上重试或重新上传。"
-          />
-        )}
-        {items.length === 0 && !loading ? (
-          <Card style={{ borderRadius: 8 }}>
-            <Empty description={appliedKeyword || tag ? '没有符合条件的图片' : '图片空间还是空的，上传第一张图片吧'}>
-              <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setUploadVisible(true)}>上传图片</Button>
-            </Empty>
-          </Card>
-        ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))', gap: 12 }}>
-            {items.map(asset => {
-              const k = assetKey(asset);
-              const checked = selectedKeySet.has(k);
-              const deletable = canDelete(asset);
-              return (
-              <Card
-                key={k}
-                hoverable
-                size="small"
-                style={{ borderRadius: 8, overflow: 'hidden', boxShadow: checked ? `0 0 0 2px ${PRIMARY}` : undefined }}
-                bodyStyle={{ padding: 8 }}
-                cover={
-                  <div style={{ position: 'relative', height: 132, background: '#f5f6f8', cursor: 'pointer' }} onClick={() => openDetail(asset.id)}>
-                    <img
-                      src={`${absoluteImageUrl(asset.thumbUrl || asset.url)}${repairTick > 0 ? `${absoluteImageUrl(asset.thumbUrl || asset.url).includes('?') ? '&' : '?'}r=${repairTick}` : ''}`}
-                      alt={asset.name}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                      onError={e => { (e.currentTarget as HTMLImageElement).style.opacity = '0.15'; markBroken(k); }}
-                    />
+      <Spin spinning={loading} wrapperClassName="image-space-spin">
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          {brokenKeys.size > 0 && items.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12, flexShrink: 0 }}
+              message={`有 ${brokenKeys.size} 张图片的服务端文件加载失败（缺失或不可读），元信息仍在、数据未丢`}
+              description="点击右上方「修复缺失图片」可用本机原图一键补传恢复；本机没有原图的请在最初上传/迁移的电脑上重试或重新上传。"
+            />
+          )}
+          <div
+            ref={gridScrollRef}
+            className="image-space-scroll"
+            onMouseDown={handleGridMouseDown}
+            onClickCapture={e => {
+              if (!suppressGridClickRef.current) return;
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onDragStart={e => e.preventDefault()}
+          >
+            {items.length === 0 && !loading ? (
+              <Card style={{ borderRadius: 8 }}>
+                <Empty description={appliedKeyword || tag ? '没有符合条件的图片' : '图片空间还是空的，上传第一张图片吧'}>
+                  <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setUploadVisible(true)}>上传图片</Button>
+                </Empty>
+              </Card>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))', gap: 12, alignContent: 'start' }}>
+                {items.map(asset => {
+                  const k = assetKey(asset);
+                  const checked = selectedKeySet.has(k);
+                  const deletable = canDelete(asset);
+                  return (
+                  <Card
+                    key={k}
+                    data-asset-key={k}
+                    data-selectable={deletable ? '1' : '0'}
+                    hoverable
+                    size="small"
+                    style={{ borderRadius: 8, overflow: 'hidden', boxShadow: checked ? `0 0 0 2px ${PRIMARY}` : undefined }}
+                    bodyStyle={{ padding: 8 }}
+                    cover={
+                      <div style={{ position: 'relative', height: 132, background: '#f5f6f8', cursor: 'pointer' }} onClick={() => openDetail(asset.id)}>
+                        <img
+                          src={`${absoluteImageUrl(asset.thumbUrl || asset.url)}${repairTick > 0 ? `${absoluteImageUrl(asset.thumbUrl || asset.url).includes('?') ? '&' : '?'}r=${repairTick}` : ''}`}
+                          alt={asset.name}
+                          draggable={false}
+                          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', userSelect: 'none' }}
+                          onError={e => { (e.currentTarget as HTMLImageElement).style.opacity = '0.15'; markBroken(k); }}
+                        />
                     {/* 批量勾选复选框：仅本账号上传的图片可删（全平台视图会混排其他租户图片） */}
                     <div
                       style={{
@@ -609,12 +776,53 @@ const ImageSpacePage: React.FC = () => {
                   <div style={{ fontSize: 12, color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{asset.name}</div>
                 </Tooltip>
                 <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>{fmtSize(asset.size)} · {fmtTime(asset.createdAt).slice(0, 10)}</div>
+                <Tag color="cyan" style={{ marginTop: 5, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {asset.folder || '未分类'}
+                </Tag>
               </Card>
               );
             })}
           </div>
         )}
+          </div>
+          {total > 0 && (
+            <div className="image-space-footer">
+              <Pagination
+                current={page}
+                pageSize={pageSize}
+                total={total}
+                showSizeChanger
+                pageSizeOptions={[12, 24, 36, 48, 60]}
+                showTotal={t => `共 ${t} 张`}
+                onChange={(nextPage, nextSize) => {
+                  if (nextSize !== pageSize) {
+                    setPageSize(nextSize);
+                    setPage(1);
+                  } else {
+                    setPage(nextPage);
+                  }
+                }}
+              />
+            </div>
+          )}
+        </div>
       </Spin>
+      {dragBox && (
+        <div
+          style={{
+            position: 'fixed',
+            left: dragBox.left,
+            top: dragBox.top,
+            width: dragBox.width,
+            height: dragBox.height,
+            zIndex: 2000,
+            pointerEvents: 'none',
+            border: '1px solid #1677ff',
+            background: 'rgba(22, 119, 255, 0.12)',
+            borderRadius: 2,
+          }}
+        />
+      )}
 
       {/* ============ 上传弹窗 ============ */}
       <Modal
@@ -647,6 +855,22 @@ const ImageSpacePage: React.FC = () => {
           onChange={e => { if (e.target.files) void addFiles(e.target.files); e.target.value = ''; }}
         />
 
+        <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <PictureOutlined style={{ color: PRIMARY }} />
+          <span style={{ fontSize: 13 }}>页面文件夹：</span>
+          <Select
+            size="small"
+            style={{ width: 190 }}
+            value={uploadFolder}
+            onChange={setUploadFolder}
+            options={Array.from(new Set([
+              ...IMAGE_FOLDER_PRESETS,
+              ...folders.map(item => item.folder),
+              uploadFolder || '未分类',
+            ])).map(item => ({ label: item, value: item }))}
+          />
+          <span style={{ fontSize: 11, color: '#999' }}>服务器按该文件夹分目录保存</span>
+        </div>
         <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
           <TagsOutlined style={{ color: PRIMARY }} />
           <span style={{ fontSize: 13 }}>统一标签：</span>

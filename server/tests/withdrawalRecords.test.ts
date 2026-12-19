@@ -63,13 +63,14 @@ async function login(username: string): Promise<string> {
   return String(response.json.data.token);
 }
 
-async function uploadImage(token: string, name: string): Promise<any> {
+async function uploadImage(token: string, name: string, folder?: string): Promise<any> {
   const response = await POST('/api/images', {
     dataUrl: PNG,
     thumbDataUrl: PNG,
     name,
     width: 1,
     height: 1,
+    folder,
     public: false,
   }, token);
   assert.equal(response.status, 200, JSON.stringify(response.json));
@@ -102,7 +103,14 @@ after(async () => {
 });
 
 test('提现记录使用专用真表与图片空间地址，支持并发版本、确认撤回和租户隔离', async () => {
-  const imageA = await uploadImage(ownerToken, '提现截图A');
+  const imageA = await uploadImage(ownerToken, '提现截图A', '提现记录');
+  assert.equal(imageA.folder, '提现记录');
+  assert.ok(imageA.url.includes('/提现记录/'), '新图片应落入页面文件夹子目录');
+  const folderList = await GET(`/api/images?folder=${encodeURIComponent('提现记录')}`, ownerToken);
+  assert.equal(folderList.json.data.total, 1);
+  assert.equal(folderList.json.data.items[0].folder, '提现记录');
+  const folderStats = await GET('/api/images/folders', ownerToken);
+  assert.ok(folderStats.json.data.some((x: any) => x.folder === '提现记录' && x.count === 1));
   const create = await POST('/api/withdrawals', {
     recordKey: 'wd-test-001',
     shopId: 'shop-1',

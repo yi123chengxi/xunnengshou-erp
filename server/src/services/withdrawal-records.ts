@@ -150,7 +150,7 @@ function refOf(recordKey: string, recordName = ''): ServerImageReferenceInput {
 function imageIdFromLegacyUrl(value: unknown): string {
   const raw = String(value || '').trim();
   if (!raw || /^data:image\//i.test(raw)) return '';
-  const match = /\/(?:uploads\/images|api\/images\/file)\/[^/]+\/(img_[a-zA-Z0-9_-]+)(?:_t)?(?:\.[a-z0-9]+)?/i.exec(raw);
+  const match = /\/(?:uploads\/images|api\/images\/file)\/[^/]+\/(?:[^/]+\/)*(img_[a-zA-Z0-9_-]+)(?:_t)?(?:\.[a-z0-9]+)?/i.exec(raw);
   return match ? match[1] : '';
 }
 
@@ -277,6 +277,7 @@ export async function migrateLegacyWithdrawalRecords(owner: string, actor = 'sys
           dataUrl,
           name: recordName,
           tags: ['提现截图', '存量迁移'],
+          folder: '提现记录',
           ref,
         });
         imageId = asset.id;
