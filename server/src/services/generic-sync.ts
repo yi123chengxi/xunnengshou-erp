@@ -171,7 +171,8 @@ function sha256(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-function explicitRecordKey(record: any): string {
+/** 行主键口径（导出供权限守卫复用）：任何按行匹配的逻辑都必须用它，否则长键会被静默绕过 */
+export function explicitRecordKey(record: any): string {
   for (const value of [record?.key, record?.id, record?.applicationId]) {
     const key = String(value == null ? '' : value).trim();
     if (!key || RESERVED_RECORD_KEYS.has(key)) continue;

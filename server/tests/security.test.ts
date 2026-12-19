@@ -12,6 +12,7 @@
 import { test, before, after } from 'node:test';
 import http from 'node:http';
 import assert from 'node:assert';
+import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import bcrypt from 'bcryptjs';
 
@@ -1107,6 +1108,57 @@ test('6c. 仅主账号管理员可以撤销付款/收款台账，子账号直调
     }],
   }, tokASub);
   assert.equal(bankOwnAdd.status, 200, '子账号作废非申请确认产生的自建流水不应被拦截');
+
+  // 键形一致性：入库主键与 deletes 口径不一致会绕过「删除即抹痕迹」的判定
+  // 客户端申报删除时同时带 key 与 id，服务端必须两种键形都能回查到同一条作废行
+  const altShapeKey = 'pay-guard-alt-shape';
+  const altShapeId = 'pay-guard-alt-shape-legacy-id';
+  const altAdminVoid = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-void-alt-shape',
+    upserts: [{ key: altShapeKey, id: altShapeId, supplierName: '键形测试', amount: 1, voided: true }],
+  }, tokA);
+  assert.equal(altAdminVoid.status, 200, '主账号写入带双键形态的作废行应成功');
+  const delByAltId = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-delete-voided-by-alt-id',
+    upserts: [],
+    deletes: [altShapeId],
+  }, tokASub);
+  assert.equal(delByAltId.status, 403, '子账号改用行内 id 申报删除同样不得抹掉作废痕迹');
+  // 对照组：非作废行的双键删除申报属既有合法功能，不得被撤销守卫误伤
+  const ownPlain = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-plain-row-by-sub',
+    upserts: [{ key: 'pay-plain-sub', id: 'pay-plain-sub-alt', supplierName: '键形测试', amount: 5 }],
+  }, tokASub);
+  assert.equal(ownPlain.status, 200, '子账号写入未作废行应成功');
+  const delPlainByAlt = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-delete-plain-by-alt-id',
+    upserts: [],
+    deletes: ['pay-plain-sub-alt'],
+  }, tokASub);
+  assert.equal(delPlainByAlt.status, 200, '子账号删除自己未作废的行不应被拦截');
+
+  // 超长键（>191 字符）在库里被改写成 auto-<sha>，deletes 传的正是该 rec_key，
+  // 基线若只按行内原始 key 建索引就会匹配不到而放行删除
+  const longKey = `pay-long-${'L'.repeat(200)}`;
+  const longRecKey = `auto-${createHash('sha256').update(longKey).digest('hex').slice(0, 40)}`;
+  assert.notEqual(longRecKey, longKey, '超长键的入库主键必须已被改写，否则本用例无意义');
+  const longVoid = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-void-long-key',
+    upserts: [{ key: longKey, supplierName: '长键测试', amount: 1, voided: true }],
+  }, tokA);
+  assert.equal(longVoid.status, 200, '主账号写入超长键的作废行应成功');
+  const delLongByRecKey = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-delete-long-by-rec-key',
+    upserts: [],
+    deletes: [longRecKey],
+  }, tokASub);
+  assert.equal(delLongByRecKey.status, 403, '子账号按入库 rec_key 删除超长键作废行必须被拦截');
 });
 
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {
