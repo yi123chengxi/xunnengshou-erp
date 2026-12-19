@@ -115,7 +115,7 @@ const SYNC_PREFIXES = [
   // 合作邀约单令牌（cooperation_token_<token>）：合作链接常由对方在自己电脑打开，
   // 令牌列表本身不同步（避免任意登录用户枚举全部邀请），只按 URL 里的 token 精确取用
   'cooperation_token_',
-  // 产品 BOM（成品/半成品/原材料/工序，键为 bom_<货品key>_<账号>）——换电脑后 BOM 必须一致
+  // 产品 BOM（规格 bom_<货品key>_<账号>，成品公共/颜色层 bom_scope_*_<账号>）——换电脑后 BOM 必须一致
   'bom_',
   // BOM/款式设计图片的云端 URL 绑定表（prodImgUrl_<账号>）：本机图片键 → 图片空间 URL
   'prodImgUrl_',

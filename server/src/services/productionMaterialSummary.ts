@@ -3,12 +3,13 @@ import { listBusinessRecords } from '../database/business-record-store';
 import { store } from '../database/store';
 import { ensureBusinessRecordsMigrated } from './business-records';
 import { ensureGenericRecordsMigrated } from './generic-sync';
-
-interface BomData {
-  semiProducts?: any[];
-  rawMaterials?: any[];
-  processes?: any[];
-}
+import {
+  BomData,
+  emptyBom,
+  mergeBomLayers,
+  normalizeBom,
+  productBomDatasetKeys,
+} from './bomLayers';
 
 export interface ProductionMaterialSummary {
   orderKey: string;
@@ -260,24 +261,37 @@ export async function productionMaterialSummary(
     throw Object.assign(new Error('生产订单数据格式错误'), { status: 422 });
   }
   const products = await loadProductRows(owner);
-  const bomCache = new Map<string, Promise<BomData>>();
-  const getBom = (productKey: string): Promise<BomData> => {
-    const key = textOf(productKey);
-    if (!key) return Promise.resolve({ semiProducts: [], rawMaterials: [], processes: [] });
-    if (!bomCache.has(key)) {
-      bomCache.set(key, (async () => {
+  const productsByKey = new Map<string, any>();
+  products.forEach(product => {
+    const key = textOf(product?.key);
+    if (key) productsByKey.set(key, product);
+  });
+  const datasetBomCache = new Map<string, Promise<BomData>>();
+  const getDatasetBom = (datasetKey: string): Promise<BomData> => {
+    if (!datasetKey) return Promise.resolve(emptyBom());
+    if (!datasetBomCache.has(datasetKey)) {
+      datasetBomCache.set(datasetKey, (async () => {
         try {
-          const stored = await store.getDataset(`bom_${key}_${owner}`);
-          const parsed = stored?.dataset_json ? JSON.parse(stored.dataset_json) : null;
-          return parsed && typeof parsed === 'object'
-            ? parsed as BomData
-            : { semiProducts: [], rawMaterials: [], processes: [] };
+          const stored = await store.getDataset(datasetKey);
+          return stored?.dataset_json ? normalizeBom(stored.dataset_json) : emptyBom();
         } catch {
-          return { semiProducts: [], rawMaterials: [], processes: [] };
+          return emptyBom();
         }
       })());
     }
-    return bomCache.get(key)!;
+    return datasetBomCache.get(datasetKey)!;
+  };
+  const getBom = (productKey: string): Promise<BomData> => {
+    const key = textOf(productKey);
+    if (!key) return Promise.resolve(emptyBom());
+    const product = productsByKey.get(key);
+    const keys = productBomDatasetKeys(product || { key }, owner);
+    if (!product || !keys.scoped) return getDatasetBom(keys.specKey);
+    return Promise.all([
+      getDatasetBom(keys.commonKey),
+      getDatasetBom(keys.colorKey),
+      getDatasetBom(keys.specKey),
+    ]).then(([common, color, spec]) => mergeBomLayers(common, color, spec));
   };
   return calculateProductionMaterialSummary(rec, products, getBom);
 }

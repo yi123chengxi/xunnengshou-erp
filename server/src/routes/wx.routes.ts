@@ -33,6 +33,7 @@ import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS, PURCHASER_MENU_KEYS a
 import { loadPendingStats, loadSalesMetrics, loadBankMetrics } from '../services/wxDashboard';
 import { supplierPaySummary, customerCreditSummary } from '../services/analytics';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
+import { mergeBomLayers, normalizeBom, productBomDatasetKeys } from '../services/bomLayers';
 
 dotenv.config();
 
@@ -1610,7 +1611,7 @@ router.get('/inventory-checks', verifyJWT, async (req: Request, res: Response) =
 });
 
 /** GET /api/wx/product-cost/:key —— 商品成本明细（与 Web ModuleChildPage「物料明细」同口径）
- *  BOM 键 bom_<货品key>_<owner> 经 serverSync 白名单同步上云，服务端可直接读；
+ *  规格层 bom_<货品key>_<owner> 与成品公共/颜色层 bom_scope_* 经 serverSync 白名单同步上云，服务端可直接读；
  *  半成品有效价递归口径照抄 Web getSemiEffectivePrice：子BOM成本>0 则用子BOM成本，否则回落 stored price，visited 防环 */
 router.get('/product-cost/:key', verifyJWT, async (req: Request, res: Response) => {
   try {
@@ -1618,12 +1619,32 @@ router.get('/product-cost/:key', verifyJWT, async (req: Request, res: Response) 
     const owner = await ownerOf(user.username);
     const key = String(req.params.key || '');
     if (!key) { res.status(400).json({ code: 400, message: '缺少商品 key' }); return; }
-    const loadBom = (k: string) => readMap(`bom_${k}_${owner}`);
+    // 名称/单位回查产品列表（与 Web buildBomItemName 同口径：item 自带字段优先）
+    const products = await readRows(`pageData_basic-data_product-list_${owner}`);
+    const prodOf = new Map(products.map((p: any) => [String(p.key), p]));
+    const loadStoredBom = async (datasetKey: string) => {
+      if (!datasetKey) return normalizeBom(null);
+      return normalizeBom(await readMap(datasetKey));
+    };
+    const loadBom = async (k: string) => {
+      const product = prodOf.get(String(k));
+      const keys = productBomDatasetKeys(product || { key: k }, owner);
+      if (!product || !keys.scoped) return loadStoredBom(keys.specKey);
+      const [common, color, spec] = await Promise.all([
+        loadStoredBom(keys.commonKey),
+        loadStoredBom(keys.colorKey),
+        loadStoredBom(keys.specKey),
+      ]);
+      return mergeBomLayers(common, color, spec);
+    };
     const effPrice = async (item: any, visited: Set<string>): Promise<number> => {
       if (!item || !item.key || visited.has(item.key)) return 0;
       visited.add(item.key);
       const stored = Number(item.price) || 0;
-      const sub = await loadBom(item.key);
+      // 半成品/原材料的有效成本只看其自身的直接 BOM，不把成品货号公共层套进去
+      const subProduct = prodOf.get(String(item.key));
+      const subKeys = productBomDatasetKeys(subProduct || { key: item.key }, owner);
+      const sub = await loadStoredBom(subKeys.specKey);
       const semis = Array.isArray(sub.semiProducts) ? sub.semiProducts : [];
       const raws = Array.isArray(sub.rawMaterials) ? sub.rawMaterials : [];
       const procs = Array.isArray(sub.processes) ? sub.processes : [];
@@ -1636,9 +1657,6 @@ router.get('/product-cost/:key', verifyJWT, async (req: Request, res: Response) 
       const bomCost = s + line(raws) + line(procs);
       return bomCost > 0 ? bomCost : stored;
     };
-    // 名称/单位回查产品列表（与 Web buildBomItemName 同口径：item 自带字段优先）
-    const products = await readRows(`pageData_basic-data_product-list_${owner}`);
-    const prodOf = new Map(products.map((p: any) => [String(p.key), p]));
     const nameOf = (i: any): string => String(i.name || i.shortName || i.productCode || prodOf.get(String(i.key))?.shortName || prodOf.get(String(i.key))?.productCode || i.key || '—');
     const bom = await loadBom(key);
     const semis = Array.isArray(bom.semiProducts) ? bom.semiProducts : [];

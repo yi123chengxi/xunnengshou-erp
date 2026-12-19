@@ -30,6 +30,11 @@ import {
   attachImageToRecord, absoluteImageUrl, loadImageUrlMap, bindImageUrls, unbindImageUrl, registerImageRef,
 } from '../utils/imageSpace';
 import { recompressDataUrl } from '../utils/imageCompress';
+import {
+  bomColorDatasetKey, bomColorValue, bomStyleDatasetKey, bomStyleValue,
+  emptyBom, getProductBomKeys, isScopedBomProduct, loadProductBomLayers, mergeBomLayers, normalizeBom, planBomMigration,
+} from '../utils/bomLayers';
+import type { BomData, BomMigrationPlan } from '../utils/bomLayers';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -124,13 +129,25 @@ const persistProductListJson = (owner: string, json: string): void => {
 /** BOM 落库（bom_ 属同步键：换电脑必须一致） */
 const persistBomJson = (productKey: string, json: string): void => persistDatasetJson(getBomKey(productKey), json);
 
+/** 写入公共/颜色等独立 BOM 层（键本身已带 owner 后缀） */
+const persistBomLayerJson = (datasetKey: string, bom: BomData): void => {
+  if (!datasetKey) return;
+  persistDatasetJson(datasetKey, JSON.stringify(bom));
+};
+
 /** 读 BOM 序列化内容：localStorage 缓存 → 本机镜像 */
 const readBomRaw = (productKey: string): string | null => readDatasetRaw(getBomKey(productKey));
 
-/** 按当前清单批量构建 BOM 映射（右侧成本明细与树形汇总都吃这份） */
+/** 读取某成品当前实际生效的 BOM（公共 + 颜色 + 规格）；半成品/原材料只读自身直接 BOM */
+const loadEffectiveProductBom = (product: any): BomData => {
+  if (!product) return emptyBom();
+  return loadProductBomLayers(product, getDataOwner(), readDatasetRaw).effective;
+};
+
+/** 按当前清单批量构建“生效 BOM”映射（右侧成本明细、树形汇总和报表都吃这份） */
 const buildBomMap = (list: any[]): Record<string, any> => {
   const map: Record<string, any> = {};
-  (list || []).forEach((p: any) => { if (p && p.key) map[p.key] = loadBom(p.key); });
+  (list || []).forEach((p: any) => { if (p && p.key) map[p.key] = loadEffectiveProductBom(p); });
   return map;
 };
 
@@ -143,23 +160,26 @@ const bomProbed = new Set<string>();
  * 返回填充条数，调用方据此决定是否重建 BOM 映射。
  */
 const warmMissingBoms = async (list: any[]): Promise<number> => {
-  const missing: string[] = [];
+  const owner = getDataOwner();
+  const keys = new Set<string>();
   (list || []).forEach((p: any) => {
     if (!p || !p.key) return;
-    const bk = getBomKey(p.key);
-    if (readDatasetRaw(bk) !== null || bomProbed.has(bk)) return;
-    bomProbed.add(bk);
-    missing.push(p.key);
+    const layerKeys = getProductBomKeys(p, owner);
+    [layerKeys.specKey, layerKeys.commonKey, layerKeys.colorKey].forEach((key) => {
+      if (key) keys.add(key);
+    });
   });
+  const missing = Array.from(keys).filter(key => readDatasetRaw(key) === null && !bomProbed.has(key));
+  missing.forEach(key => bomProbed.add(key));
   let filled = 0;
   for (let i = 0; i < missing.length; i += 25) {
     const chunk = missing.slice(i, i + 25);
     const vals = await Promise.all(chunk.map(async (k: string) => {
-      try { return await readFreshDataset(getBomKey(k)); } catch { return null; }
+      try { return await readFreshDataset(k); } catch { return null; }
     }));
     vals.forEach((v: string | null, idx: number) => {
       if (!v) return;
-      dsMirror.set(getBomKey(chunk[idx]), v);
+      dsMirror.set(chunk[idx], v);
       filled += 1;
     });
   }
@@ -395,12 +415,42 @@ const removeImageFromKeys = async (keys: string[]): Promise<void> => {
 };
 
 // 加载 BOM：localStorage 缓存与本机镜像任一命中即可（镜像由挂载时从 IndexedDB/服务端预热）
-const loadBom = (productKey: string): { semiProducts: any[]; rawMaterials: any[]; processes: any[] } => {
+const loadBom = (productKey: string): BomData => {
   try {
     const stored = readBomRaw(productKey);
-    if (stored) return JSON.parse(stored);
+    if (stored) return normalizeBom(stored);
   } catch { /* ignore */ }
-  return { semiProducts: [], rawMaterials: [], processes: [] };
+  return emptyBom();
+};
+
+const readBomLayer = (datasetKey: string): BomData =>
+  datasetKey ? normalizeBom(readDatasetRaw(datasetKey)) : emptyBom();
+
+const resolveGroupBomScope = (
+  product: any,
+  owner: string,
+): { scope: 'common' | 'color'; datasetKey: string; label: string; styleCode: string; color: string } | null => {
+  if (!product || !product._isGroup) return null;
+  const styleCode = bomStyleValue(product.styleCode);
+  if (!styleCode) return null;
+  if (product._colorGroup) {
+    const color = bomColorValue(product._colorGroup);
+    if (!color) return null;
+    return {
+      scope: 'color',
+      datasetKey: bomColorDatasetKey(styleCode, color, owner),
+      label: `颜色专属 BOM（${color}）`,
+      styleCode,
+      color,
+    };
+  }
+  return {
+    scope: 'common',
+    datasetKey: bomStyleDatasetKey(styleCode, owner),
+    label: `货号公共 BOM（${styleCode}）`,
+    styleCode,
+    color: '',
+  };
 };
 
 // 计算半成品有效价格（递归，支持循环引用检测）
@@ -481,7 +531,9 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const [bomSemiProducts, setBomSemiProducts] = useState<any[]>([]);
   const [bomRawMaterials, setBomRawMaterials] = useState<any[]>([]);
   const [bomProcesses, setBomProcesses] = useState<any[]>([]);
+  const [bomShowOwnOnly, setBomShowOwnOnly] = useState(false);
   const bomLoadingRef = useRef(false); // 加载BOM时抑制自动保存
+  const [bomMigrationPreview, setBomMigrationPreview] = useState<{ styleCode: string; plan: BomMigrationPlan } | null>(null);
 
   // BOM 选择弹窗
   const [bomSelectVisible, setBomSelectVisible] = useState(false);
@@ -844,6 +896,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     if (loadedOwnerRef.current !== owner) {
       loadedOwnerRef.current = owner;
       loadedJsonRef.current = null;
+      bomProbed.clear();
       setFinishedProducts([]);
       setBomMap({});
     }
@@ -987,7 +1040,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
 
   // 后台同步拉回新数据后即时刷新，不等轮询
   useEffect(() => {
-    const onUpdated = () => { loadedJsonRef.current = null; void loadProducts(); };
+    const onUpdated = () => { bomProbed.clear(); loadedJsonRef.current = null; void loadProducts(); };
     window.addEventListener('sync-data-updated', onUpdated);
     return () => window.removeEventListener('sync-data-updated', onUpdated);
   }, [loadProducts]);
@@ -996,7 +1049,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const styleGroups = useMemo(() => {
     const groups: Record<string, any[]> = {};
     finishedProducts.forEach(p => {
-      const sc = p.styleCode || '未分类';
+      const sc = bomStyleValue(p) || '未分类';
       if (!groups[sc]) groups[sc] = [];
       groups[sc].push(p);
     });
@@ -1015,7 +1068,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       // 按颜色分组
       const colorGroups: Record<string, any[]> = {};
       variants.forEach((v: any) => {
-        const color = v.color || '未分类';
+        const color = bomColorValue(v) || '未分类';
         if (!colorGroups[color]) colorGroups[color] = [];
         colorGroups[color].push(v);
       });
@@ -1152,11 +1205,13 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       // 选中颜色子项：加载其 BOM 到编辑面板
       const product = node.data;
       setSelectedProduct(product);
-      const bom = bomMap[product.key] || { semiProducts: [], rawMaterials: [], processes: [] };
+      // 编辑区只编辑“规格专属”层；公共/颜色层只读叠加，保存时不会回写覆盖
+      const bom = loadBom(product.key);
       bomLoadingRef.current = true;
       setBomSemiProducts(bom.semiProducts || []);
       setBomRawMaterials(bom.rawMaterials || []);
       setBomProcesses(bom.processes || []);
+      setBomShowOwnOnly(false);
       setBomActiveTab('semi');
     } else if (node.type === 'style' || node.type === 'color-group') {
       // 选中款式组或颜色组：显示款式组总览，不进入 BOM 编辑
@@ -1174,11 +1229,12 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       if (parent) {
         setSelectedProduct(parent);
         setSelectedKey(parentKey);
-        const bom = bomMap[parentKey] || { semiProducts: [], rawMaterials: [], processes: [] };
+        const bom = loadBom(parentKey);
         bomLoadingRef.current = true;
         setBomSemiProducts(bom.semiProducts || []);
         setBomRawMaterials(bom.rawMaterials || []);
         setBomProcesses(bom.processes || []);
+        setBomShowOwnOnly(false);
         if (node.type === 'bom-semi') setBomActiveTab('semi');
         else if (node.type === 'bom-raw') setBomActiveTab('raw');
         else setBomActiveTab('proc');
@@ -1194,7 +1250,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     if (selectedProduct._isGroup) {
       const variants = selectedProduct.variants || [];
       targets = selectedProduct._colorGroup
-        ? variants.filter((v: any) => (v.color || '') === selectedProduct._colorGroup)
+        ? variants.filter((v: any) => bomColorValue(v) === bomColorValue(selectedProduct._colorGroup))
         : variants;
     } else {
       targets = [selectedProduct];
@@ -1223,8 +1279,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     // 加载BOM数据
     const getBomForTarget = (t: any) => {
       if (bomMap[t.key]) return bomMap[t.key];
-      try { const raw = readBomRaw(t.key); if (raw) return JSON.parse(raw); } catch {}
-      return { semiProducts: [], rawMaterials: [], processes: [] };
+      return loadEffectiveProductBom(t);
     };
     // 半成品汇总
     const semiAgg = new Map<string, any>();
@@ -1292,10 +1347,11 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const handleSaveBom = useCallback((silent?: boolean) => {
     if (!selectedProduct || selectedProduct._isGroup) return;
     const bom = { semiProducts: bomSemiProducts, rawMaterials: bomRawMaterials, processes: bomProcesses };
-    // 统一落库（本机主存 + 镜像 + 服务端）
+    // 只保存“规格专属”层：公共 BOM、颜色专属 BOM 位于独立数据集，绝不被这里覆盖
     persistBomJson(selectedProduct.key, JSON.stringify(bom));
-    // 计算成本
-    const cost = calcBomCost(bom);
+    // 计算当前规格真正生效的成本 = 公共层 + 颜色层 + 规格层
+    const effectiveBom = loadEffectiveProductBom(selectedProduct);
+    const cost = calcBomCost(effectiveBom);
     // 更新产品列表中的成本价（成品 + BOM中的半成品）
     const owner = getDataOwner();
     const plKey = productListKey(owner);
@@ -1319,10 +1375,86 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       }
     } catch { /* ignore */ }
     // 刷新本地状态
-    setBomMap(prev => ({ ...prev, [selectedProduct.key]: bom }));
+    setBomMap(prev => ({ ...prev, [selectedProduct.key]: effectiveBom }));
     setFinishedProducts(prev => prev.map(p => p.key === selectedProduct.key ? { ...p, costPrice: cost.toFixed(2) } : p));
     if (!silent) message.success(`BOM 已保存，成本价：¥${cost.toFixed(2)}`);
   }, [selectedProduct, bomSemiProducts, bomRawMaterials, bomProcesses]);
+
+  // 生成历史 BOM 分层整理预览（不直接改数据，必须管理员确认后才写入）
+  const handleOpenBomMigrationPreview = useCallback(() => {
+    if (!selectedProduct?._isGroup || selectedProduct._colorGroup) return;
+    const styleCode = bomStyleValue(selectedProduct.styleCode);
+    const variants = finishedProducts.filter(p => bomStyleValue(p) === styleCode);
+    if (!styleCode || variants.length === 0) { message.warning('当前货号没有可整理的规格'); return; }
+    const plan = planBomMigration(variants.map(product => ({
+      product,
+      bom: loadEffectiveProductBom(product),
+    })));
+    if (!plan.valid) {
+      message.error(plan.warnings[0] || '迁移前后校验不一致，已阻止整理');
+      return;
+    }
+    setBomMigrationPreview({ styleCode, plan });
+  }, [selectedProduct, finishedProducts]);
+
+  // 确认历史 BOM 分层：公共/颜色/规格三份数据先全部按计划写入，再重算每个规格成本
+  const handleConfirmBomMigration = useCallback(() => {
+    if (!bomMigrationPreview || !bomMigrationPreview.plan.valid) return;
+    const { styleCode, plan } = bomMigrationPreview;
+    const owner = getDataOwner();
+    const variants = finishedProducts.filter(p => bomStyleValue(p) === styleCode);
+    if (variants.length === 0) { setBomMigrationPreview(null); return; }
+    try {
+      const commonKey = bomStyleDatasetKey(styleCode, owner);
+      // 首次整理前保留一份原始分层快照（随账号同步），用于异常时人工回退；重复整理不覆盖最早备份
+      const backupKey = commonKey.replace('bom_scope_style_', 'bom_backup_style_');
+      if (backupKey && readDatasetRaw(backupKey) === null) {
+        const activeColors = Array.from(new Set(variants.map(v => bomColorValue(v)).filter(Boolean)));
+        const backup = {
+          version: 1,
+          styleCode,
+          createdAt: new Date().toISOString(),
+          common: readBomLayer(commonKey),
+          colors: Object.fromEntries(activeColors.map(color => [
+            color,
+            readBomLayer(bomColorDatasetKey(styleCode, color, owner)),
+          ])),
+          specs: Object.fromEntries(variants.map(product => [product.key, loadBom(product.key)])),
+        };
+        persistDatasetJson(backupKey, JSON.stringify(backup));
+      }
+      if (commonKey) persistBomLayerJson(commonKey, plan.common);
+      Object.entries(plan.colors).forEach(([color, colorBom]) => {
+        const colorKey = bomColorDatasetKey(styleCode, color, owner);
+        if (colorKey) persistBomLayerJson(colorKey, colorBom);
+      });
+      variants.forEach((product) => {
+        persistBomJson(product.key, JSON.stringify(plan.specs[product.key] || emptyBom()));
+      });
+
+      const variantKeys = new Set(variants.map(v => v.key));
+      const mergedBomMap: Record<string, any> = {};
+      const plKey = productListKey(owner);
+      let all: any[] = [];
+      try { all = parseListJson(readDatasetRaw(plKey)); } catch { all = []; }
+      const updated = (all.length ? all : variants).map((p: any) => {
+        if (!variantKeys.has(p.key)) return p;
+        const effective = loadEffectiveProductBom(p);
+        mergedBomMap[p.key] = effective;
+        return { ...p, costPrice: calcBomCost(effective).toFixed(2) };
+      });
+      persistProductListJson(owner, JSON.stringify(updated));
+      setBomMap(prev => ({ ...prev, ...mergedBomMap }));
+      setFinishedProducts(prev => prev.map(p => {
+        const merged = mergedBomMap[p.key];
+        return merged ? { ...p, costPrice: calcBomCost(merged).toFixed(2) } : p;
+      }));
+      setBomMigrationPreview(null);
+      message.success(`货号 ${styleCode} 已整理：公共 ${plan.stats.commonItems} 项、颜色专属 ${plan.stats.colorItems} 项、规格专属 ${plan.stats.specItems} 项；每个规格生效结果保持不变`);
+    } catch {
+      message.error('分层整理过程中发生异常，请刷新页面并核对各规格成本后再重试');
+    }
+  }, [bomMigrationPreview, finishedProducts]);
 
   // 自动保存：BOM 数据变化后延迟 800ms 自动保存（加载时抑制）
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1645,19 +1777,18 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   };
 
   // 切换展开/收起子BOM明细（右侧面板）
-  const handleToggleExpand = useCallback((key: string) => {
+  const handleToggleExpand = useCallback((keyOrRecord: string | any) => {
+    const record = typeof keyOrRecord === 'string' ? { key: keyOrRecord } : (keyOrRecord || {});
+    const productKey = String(record.key || '');
+    const cacheKey = String(record._bomRowKey || productKey);
     setBatchExpandedBom(prev => {
-      if (prev[key]) {
-        const { [key]: _, ...rest } = prev;
+      if (prev[cacheKey]) {
+        const { [cacheKey]: _, ...rest } = prev;
         return rest;
       }
       // 加载子BOM数据
-      let bom = { semiProducts: [] as any[], rawMaterials: [] as any[], processes: [] as any[] };
-      try {
-        const raw = readBomRaw(key);
-        if (raw) bom = JSON.parse(raw);
-      } catch {}
-      return { ...prev, [key]: bom };
+      const bom = loadBom(productKey);
+      return { ...prev, [cacheKey]: bom };
     });
   }, []);
 
@@ -2232,60 +2363,52 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     } catch { message.error('创建失败'); }
   }, [newProcId, newProcName, newProcType, newProcLaborPrice, newProcTimeQuota, newProcSetupTime, newProcEquipment, newProcStatus, newProcPerson, newProcRemark]);
 
-  // 批量添加 BOM 确认：当前弹窗中的清单是最终结果，应用到目标规格时完整覆盖原有 BOM。
+  // 货号/颜色组 BOM 保存：只写公共层或颜色专属层一次，不复制、不覆盖任何规格的既有专属 BOM。
   const handleBatchBomConfirm = useCallback(() => {
     if (!selectedProduct || !selectedProduct._isGroup) return;
-    const newSemi = bomSemiProducts;
-    const newRaw = bomRawMaterials;
-    const newProc = bomProcesses;
-    const totalItems = newSemi.length + newRaw.length + newProc.length;
-    if (totalItems === 0) { message.warning('请先添加 BOM 项目'); return; }
-    // 确定目标变体
-    const variants = selectedProduct.variants || [];
-    const targets = selectedProduct._colorGroup
-      ? variants.filter((v: any) => (v.color || '') === selectedProduct._colorGroup)
-      : variants;
-    if (targets.length === 0) { message.warning('没有找到目标变体'); return; }
-    // 覆盖 BOM 到每个变体：删除的物料、半成品和工序自然从目标规格中移除。
     const owner = getDataOwner();
+    const scope = resolveGroupBomScope(selectedProduct, owner);
+    if (!scope) { message.warning('当前货号或颜色缺少有效范围，无法保存分层 BOM'); return; }
     const plKey = productListKey(owner);
-    let savedCount = 0;
-    const mergedBomMap: Record<string, any> = {};
     try {
       const stored = readDatasetRaw(plKey);
       const all = stored ? JSON.parse(stored) : [];
+      const affected = all.filter((p: any) =>
+        isScopedBomProduct(p)
+        && bomStyleValue(p) === scope.styleCode
+        && (scope.scope === 'common' || bomColorValue(p) === scope.color));
+      if (affected.length === 0) { message.warning('没有找到受此次分层 BOM 影响的规格'); return; }
+
+      const layerBom = normalizeBom({
+        semiProducts: bomSemiProducts,
+        rawMaterials: bomRawMaterials,
+        processes: bomProcesses,
+      });
+      persistBomLayerJson(scope.datasetKey, layerBom);
+
+      const mergedBomMap: Record<string, any> = {};
+      const affectedKeys = new Set(affected.map((p: any) => p.key));
       const updated = all.map((p: any) => {
-        const isTarget = targets.some((t: any) => t.key === p.key);
-        if (!isTarget) return p;
-        const replacement = {
-          semiProducts: newSemi.map((item: any) => ({ ...item })),
-          rawMaterials: newRaw.map((item: any) => ({ ...item })),
-          processes: newProc.map((item: any) => ({ ...item })),
-        };
-        persistBomJson(p.key, JSON.stringify(replacement));
-        const cost = calcBomCost(replacement);
-        mergedBomMap[p.key] = replacement;
-        savedCount++;
-        return { ...p, costPrice: cost.toFixed(2) };
+        if (!affectedKeys.has(p.key)) return p;
+        const effective = loadEffectiveProductBom(p);
+        mergedBomMap[p.key] = effective;
+        return { ...p, costPrice: calcBomCost(effective).toFixed(2) };
       });
       persistProductListJson(owner, JSON.stringify(updated));
+
+      setBomMap(prev => ({ ...prev, ...mergedBomMap }));
+      setFinishedProducts(prev => prev.map(p => {
+        const merged = mergedBomMap[p.key];
+        if (!merged) return p;
+        return { ...p, costPrice: calcBomCost(merged).toFixed(2) };
+      }));
+      setBatchBomVisible(false);
+      message.success(scope.scope === 'common'
+        ? `公共 BOM 已保存，已重算 ${affected.length} 个规格的成本；颜色专属、规格专属项均未改动`
+        : `「${scope.color}」颜色专属 BOM 已保存，已重算 ${affected.length} 个规格的成本；公共层和其他颜色未受影响`);
     } catch {
-      message.error('应用到所有规格失败，请刷新页面后重试');
-      return;
+      message.error('分层 BOM 保存失败，请刷新页面后重试');
     }
-    if (savedCount === 0) {
-      message.error('未找到需要更新的规格，请刷新页面后重试');
-      return;
-    }
-    // 更新状态
-    setBomMap(prev => ({ ...prev, ...mergedBomMap }));
-    setFinishedProducts(prev => prev.map(p => {
-      const merged = mergedBomMap[p.key];
-      if (!merged) return p;
-      return { ...p, costPrice: calcBomCost(merged).toFixed(2) };
-    }));
-    setBatchBomVisible(false);
-    message.success(`BOM 已覆盖应用到 ${savedCount} 个规格，已删除的项目不再保留`);
   }, [selectedProduct, bomSemiProducts, bomRawMaterials, bomProcesses]);
 
 
@@ -2302,7 +2425,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     const variants = selectedProduct.variants || [];
     const groups: Record<string, any[]> = {};
     variants.forEach((v: any) => {
-      const c = v.color || '未分类';
+      const c = bomColorValue(v) || '未分类';
       if (!groups[c]) groups[c] = [];
       groups[c].push(v);
     });
@@ -2381,15 +2504,75 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     return bomCost > 0 ? bomCost : storedPrice;
   }
 
-  const totalCost = useMemo(() => {
-    const calc = (items: any[]) => items.reduce((s, i) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
-    const semiCalc = bomSemiProducts.reduce((s, i) => s + getSemiEffectivePrice(i) * (Number(i.qty) || 1), 0);
-    return semiCalc + calc(bomRawMaterials) + calc(bomProcesses);
-  }, [bomSemiProducts, bomRawMaterials, bomProcesses]);
+  // 当前选中成品的继承层（公共 BOM + 颜色专属 BOM）；规格专属层使用编辑区实时 state
+  const inheritedBomLayers = useMemo(() => {
+    if (!selectedProduct || selectedProduct._isGroup) return { common: emptyBom(), color: emptyBom() };
+    const layers = loadProductBomLayers(selectedProduct, getDataOwner(), readDatasetRaw);
+    return { common: layers.common, color: layers.color };
+  }, [selectedProduct, bomMap]);
+
+  // 当前规格实际生效的 BOM：公共 + 颜色 + 规格，同物料数量自动累加
+  const effectiveLiveBom = useMemo(() => mergeBomLayers([
+    { scope: 'common', bom: inheritedBomLayers.common, label: '公共 BOM' },
+    { scope: 'color', bom: inheritedBomLayers.color, label: '颜色专属' },
+    { scope: 'spec', bom: { semiProducts: bomSemiProducts, rawMaterials: bomRawMaterials, processes: bomProcesses }, label: '规格专属' },
+  ]), [inheritedBomLayers, bomSemiProducts, bomRawMaterials, bomProcesses]);
+
+  // 规格编辑面板的“分层明细”：继承行只读、规格专属行可编辑，同一物料在两层出现时各展示一行，计算时再累加
+  const layeredBomRows = useMemo(() => {
+    const annotate = (category: 'semi' | 'raw' | 'process', items: any[], scope: 'common' | 'color' | 'spec', label: string, readOnly: boolean) =>
+      (items || []).map((item: any, index: number) => ({
+        ...item,
+        _bomScope: scope,
+        _bomScopeLabel: label,
+        _bomReadOnly: readOnly,
+        _bomRowKey: `${scope}:${category}:${item?.key || item?.id || index}:${index}`,
+      }));
+    if (!selectedProduct || selectedProduct._isGroup) {
+      return { semi: [] as any[], raw: [] as any[], proc: [] as any[] };
+    }
+    const scoped = isScopedBomProduct(selectedProduct);
+    const colorName = bomColorValue(selectedProduct.color);
+    const colorLabel = colorName ? `${colorName}专属` : '颜色专属';
+    const common = scoped ? inheritedBomLayers.common : emptyBom();
+    const color = scoped ? inheritedBomLayers.color : emptyBom();
+    if (bomShowOwnOnly) {
+      return {
+        semi: annotate('semi', bomSemiProducts, 'spec', '规格专属', false),
+        raw: annotate('raw', bomRawMaterials, 'spec', '规格专属', false),
+        proc: annotate('process', bomProcesses, 'spec', '规格专属', false),
+      };
+    }
+    return {
+      semi: [
+        ...annotate('semi', common.semiProducts, 'common', '公共 BOM', true),
+        ...annotate('semi', color.semiProducts, 'color', colorLabel, true),
+        ...annotate('semi', bomSemiProducts, 'spec', '规格专属', false),
+      ],
+      raw: [
+        ...annotate('raw', common.rawMaterials, 'common', '公共 BOM', true),
+        ...annotate('raw', color.rawMaterials, 'color', colorLabel, true),
+        ...annotate('raw', bomRawMaterials, 'spec', '规格专属', false),
+      ],
+      proc: [
+        ...annotate('process', common.processes, 'common', '公共 BOM', true),
+        ...annotate('process', color.processes, 'color', colorLabel, true),
+        ...annotate('process', bomProcesses, 'spec', '规格专属', false),
+      ],
+    };
+  }, [selectedProduct, inheritedBomLayers, bomShowOwnOnly, bomSemiProducts, bomRawMaterials, bomProcesses]);
+
+  const totalCost = useMemo(() => calcBomCost(effectiveLiveBom), [effectiveLiveBom]);
 
   // BOM 表格列（customSetters 供嵌套子BOM编辑弹窗复用，绑定各自的列表 state；customOpCol 供子BOM编辑器栈使用不同的操作列）
-  const bomColumns = (type: 'semi' | 'raw' | 'process', customSetters?: Record<'semi' | 'raw' | 'process', (fn: any) => void>, customOpCol?: any) => {
+  const bomColumns = (
+    type: 'semi' | 'raw' | 'process',
+    customSetters?: Record<'semi' | 'raw' | 'process', (fn: any) => void>,
+    customOpCol?: any,
+    options?: { readOnlyRow?: (row: any) => boolean; showScope?: boolean },
+  ) => {
     const setter = customSetters ? customSetters[type] : (type === 'semi' ? setBomSemiProducts : type === 'raw' ? setBomRawMaterials : setBomProcesses);
+    const isReadOnly = (r: any): boolean => Boolean(options?.readOnlyRow?.(r));
     // 加载完整产品列表（包含成品+半成品+原材料）用于字段回退查找
     const getProductField = (key: string, field: string): string => {
       try {
@@ -2446,6 +2629,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       price: { title: type === 'semi' ? '成本价' : '单价', dataIndex: 'price', width: 90, render: (v: any, r: any) => {
         if (type === 'semi') return `¥${getSemiEffectivePrice(r).toFixed(2)}`;
         if (type === 'process') {
+          if (isReadOnly(r)) return `¥${(Number(v) || 0).toFixed(2)}`;
           // 工序单价可编辑：仅修改当前BOM条目的价格，不影响生产工序列表中的单价
           return (
             <InputNumber size="small" min={0} step={0.01} precision={2} value={Number(v) || 0} style={{ width: 80 }}
@@ -2457,6 +2641,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       perMeterQty: type === 'raw' ? {
         title: <Tooltip title="输入每单位可以生产的数量。比如皮料每米可以裁剪出50片，那就输入50即可自动计算本商品需要的数量">单位/生产数量 <QuestionCircleOutlined style={{ color: '#1890ff' }} /></Tooltip>, dataIndex: 'perMeterQty', width: 140,
         render: (v: any, r: any) => {
+          if (isReadOnly(r)) return v || '—';
           return <InputNumber size="small" min={0} step={0.1} precision={5} value={v || undefined} style={{ width: 100 }} placeholder="选填"
             onChange={val => {
               const perMeter = val || 0;
@@ -2468,6 +2653,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       qty: {
         title: '数量', dataIndex: 'qty', width: 100,
         render: (v: any, r: any) => {
+          if (isReadOnly(r)) return Number(v) || 1;
           return <InputNumber size="small" min={0.00001} step={0.1} precision={5} value={v} style={{ width: 80 }}
             onChange={val => setter((prev: any[]) => prev.map(i => i.key === r.key ? { ...i, qty: val || 0.00001 } : i))} />;
         },
@@ -2479,14 +2665,29 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     };
     // 序号列（固定在最前面）
     const indexCol = { title: '序号', width: 50, align: 'center' as const, render: (_: any, __: any, index: number) => index + 1 };
+    const scopeCol = {
+      title: '来源', dataIndex: '_bomScopeLabel', width: 110,
+      render: (v: string, r: any) => {
+        const color = r._bomScope === 'common' ? 'blue' : r._bomScope === 'color' ? 'cyan' : 'purple';
+        return <Tag color={color} style={{ margin: 0 }}>{v || '规格专属'}</Tag>;
+      },
+    };
     // 操作列（添加BOM、展开、删除）- 优先使用自定义操作列
     const opCol = customOpCol || {
       title: '操作', width: 150, fixed: 'right' as const,
       render: (_: any, r: any) => {
+        if (isReadOnly(r)) {
+          return (
+            <Space size={4}>
+              <Button type="link" size="small" icon={batchExpandedBom[r._bomRowKey || r.key] ? <MinusSquareOutlined /> : <PlusSquareOutlined />} onClick={() => handleToggleExpand(r)}>展开</Button>
+              <Tag style={{ margin: 0 }}>继承只读</Tag>
+            </Space>
+          );
+        }
         return (
           <Space size={4}>
             <Button type="link" size="small" icon={<PlusOutlined />} onClick={() => handleOpenSubBomEditor(r)}>添加BOM</Button>
-            <Button type="link" size="small" icon={batchExpandedBom[r.key] ? <MinusSquareOutlined /> : <PlusSquareOutlined />} onClick={() => handleToggleExpand(r.key)}>展开</Button>
+            <Button type="link" size="small" icon={batchExpandedBom[r._bomRowKey || r.key] ? <MinusSquareOutlined /> : <PlusSquareOutlined />} onClick={() => handleToggleExpand(r)}>展开</Button>
             <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => setter((prev: any[]) => prev.filter(i => i.key !== r.key))}>删除</Button>
           </Space>
         );
@@ -2497,25 +2698,27 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       const cols = bomFieldOrder
         .filter(key => !bomFieldHidden.has(key) && allCols[key])
         .map(key => ({ ...allCols[key], key }));
-      return [indexCol, ...cols, opCol];
+      return [indexCol, ...(options?.showScope ? [scopeCol] : []), ...cols, opCol];
     }
     // 原材料使用配置的字段顺序和可见性（与半成品相同配置）
     if (type === 'raw') {
       const cols = rawFieldOrder
         .filter(key => !rawFieldHidden.has(key) && allCols[key])
         .map(key => ({ ...allCols[key], key }));
-      return [indexCol, ...cols, opCol];
+      return [indexCol, ...(options?.showScope ? [scopeCol] : []), ...cols, opCol];
     }
     // 工艺使用固定列（工序名称/工序编号：匹配生产工序列表对应工序内容）
     const procNameCol = { title: '工序名称', dataIndex: 'name', width: 100, render: (v: string, r: any) => v || getProcRecord(r)?.name || r.shortName || '—' };
     const processCodeCol = { title: '工序编号', dataIndex: 'code', width: 100, render: (v: string, r: any) => { const p = getProcRecord(r); if (p?.id) return p.id; if (v && !String(v).startsWith('proc-')) return v; return '—'; } };
     // 优先级：1-99可编辑，99最低；同一对象多个工序按此排序
     const priorityCol = { title: <Tooltip title="优先级1-99，数字越小越靠前，99最低；未设置按99处理">优先级 <QuestionCircleOutlined style={{ color: '#1890ff' }} /></Tooltip>, dataIndex: 'priority', width: 80, align: 'center' as const, render: (v: any, r: any) => (
-      <InputNumber size="small" min={1} max={99} precision={0} value={v ?? undefined} placeholder="1-99" style={{ width: 60 }}
-        onChange={val => setter((prev: any[]) => prev.map(i => i.key === r.key ? { ...i, priority: val ?? undefined } : i))} />
+      isReadOnly(r)
+        ? (v ?? '—')
+        : <InputNumber size="small" min={1} max={99} precision={0} value={v ?? undefined} placeholder="1-99" style={{ width: 60 }}
+          onChange={val => setter((prev: any[]) => prev.map(i => i.key === r.key ? { ...i, priority: val ?? undefined } : i))} />
     ) };
     const result: any[] = [
-      indexCol, procNameCol, processCodeCol, priorityCol,
+      indexCol, ...(options?.showScope ? [scopeCol] : []), procNameCol, processCodeCol, priorityCol,
       ...(allCols.level ? [allCols.level] : []),
       ...(allCols.unit ? [allCols.unit] : []),
       allCols.price,
@@ -2670,7 +2873,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
               if (seenColors.has(v.color)) return;
               seenColors.add(v.color);
               const img = prodImgCache[v.key];
-              if (img) localColorImages.push({ color: v.color || '未分类', img });
+              if (img) localColorImages.push({ color: bomColorValue(v) || '未分类', img });
             });
             if (localColorImages.length === 0) return null;
             return (
@@ -2721,50 +2924,22 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                 <Button type="link" size="small" icon={<PlusOutlined />} onClick={() => handleOpenAddColor(selectedProduct.styleCode)}>添加颜色</Button>
                 {selectedProduct._isGroup && (
                   <Button type="link" size="small" icon={<ApartmentOutlined />} onClick={() => {
-                    // 回显已添加的 BOM：只加载所有目标变体中共同的BOM项（交集）
-                    const variants = selectedProduct.variants || [];
-                    const targets = selectedProduct._colorGroup
-                      ? variants.filter((v: any) => (v.color || '') === selectedProduct._colorGroup)
-                      : variants;
-                    // 计算所有目标变体的BOM交集
-                    const getBomForTarget = (t: any) => {
-                      if (bomMap[t.key]) return bomMap[t.key];
-                      try {
-                        const raw = readBomRaw(t.key);
-                        if (raw) return JSON.parse(raw);
-                      } catch {}
-                      return { semiProducts: [], rawMaterials: [], processes: [] };
-                    };
-                    if (targets.length > 0) {
-                      const firstBom = getBomForTarget(targets[0]);
-                      const commonSemi = (firstBom.semiProducts || []).filter((item: any) =>
-                        targets.slice(1).every((t: any) => {
-                          const bom = getBomForTarget(t);
-                          return (bom.semiProducts || []).some((e: any) => e.key === item.key);
-                        })
-                      );
-                      const commonRaw = (firstBom.rawMaterials || []).filter((item: any) =>
-                        targets.slice(1).every((t: any) => {
-                          const bom = getBomForTarget(t);
-                          return (bom.rawMaterials || []).some((e: any) => e.key === item.key);
-                        })
-                      );
-                      const commonProc = (firstBom.processes || []).filter((item: any) =>
-                        targets.slice(1).every((t: any) => {
-                          const bom = getBomForTarget(t);
-                          return (bom.processes || []).some((e: any) => e.key === item.key);
-                        })
-                      );
-                      setBomSemiProducts(commonSemi);
-                      setBomRawMaterials(commonRaw);
-                      setBomProcesses(commonProc);
-                    } else {
-                      setBomSemiProducts([]);
-                      setBomRawMaterials([]);
-                      setBomProcesses([]);
-                    }
-                    setBatchBomActiveTab('semi'); setBatchBomVisible(true);
-                  }}>添加BOM</Button>
+                    const scope = resolveGroupBomScope(selectedProduct, getDataOwner());
+                    if (!scope) { message.warning('当前货号或颜色缺少有效范围，无法编辑分层 BOM'); return; }
+                    // 这里只回显对应层的独立数据，绝不把各规格专属项合并进来
+                    const layer = readBomLayer(scope.datasetKey);
+                    setBomSemiProducts(layer.semiProducts);
+                    setBomRawMaterials(layer.rawMaterials);
+                    setBomProcesses(layer.processes);
+                    setBatchExpandedBom({});
+                    setBatchBomActiveTab('semi');
+                    setBatchBomVisible(true);
+                  }}>{selectedProduct._colorGroup ? '编辑颜色专属 BOM' : '编辑公共 BOM'}</Button>
+                )}
+                {selectedProduct._isGroup && !selectedProduct._colorGroup && (
+                  <Tooltip title="把历史按规格保存的 BOM 自动整理为公共、颜色专属、规格专属三层，先预览再确认写入">
+                    <Button type="link" size="small" icon={<ApartmentOutlined />} onClick={handleOpenBomMigrationPreview}>整理历史 BOM</Button>
+                  </Tooltip>
                 )}
                 {selectedProduct._isGroup && (
                   <Button type="link" size="small" icon={<FileTextOutlined />} onClick={handleOpenMaterialList}>物料清单</Button>
@@ -2983,24 +3158,41 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                   { title: '规格', dataIndex: 'spec', width: 80 },
                   { title: '商品编码', dataIndex: 'productCode', width: 140 },
                   { title: '成本价', dataIndex: 'costPrice', width: 100, render: (_: any, r: any) => {
-                    const subBom = loadBom(r.key);
-                    const dynamicCost = calcBomCost(subBom);
+                    const effectiveBom = bomMap[r.key] || loadEffectiveProductBom(r);
+                    const dynamicCost = calcBomCost(effectiveBom);
                     const displayCost = dynamicCost > 0 ? dynamicCost : (Number(r.costPrice) || 0);
                     return `¥${displayCost.toFixed(2)}`;
                   } },
                   { title: 'BOM', width: 80, render: (_: any, r: any) => { const b = bomMap[r.key]; const c = b ? (b.semiProducts?.length || 0) + (b.rawMaterials?.length || 0) + (b.processes?.length || 0) : 0; return c > 0 ? <Tag color="purple">{c} 项</Tag> : <Tag>无</Tag>; }},
-                  { title: '操作', width: 80, render: (_: any, r: any) => <Button type="link" size="small" onClick={() => { setSelectedProduct(r); setSelectedKey(r.key); const bom = bomMap[r.key] || { semiProducts: [], rawMaterials: [], processes: [] }; setBomSemiProducts(bom.semiProducts || []); setBomRawMaterials(bom.rawMaterials || []); setBomProcesses(bom.processes || []); }}>编辑 BOM</Button> },
+                  { title: '操作', width: 80, render: (_: any, r: any) => <Button type="link" size="small" onClick={() => {
+                    setSelectedProduct(r); setSelectedKey(r.key);
+                    const bom = loadBom(r.key);
+                    bomLoadingRef.current = true;
+                    setBomSemiProducts(bom.semiProducts || []);
+                    setBomRawMaterials(bom.rawMaterials || []);
+                    setBomProcesses(bom.processes || []);
+                    setBomShowOwnOnly(false);
+                  }}>编辑 BOM</Button> },
                 ]}
               />
             </div>
           ) : (
             // 变体 BOM 编辑面板
             <div style={{ flex: 1, minHeight: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>{selectedProduct.shortName || selectedProduct.name} - {selectedProduct.color} {selectedProduct.spec}</div>
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 12, gap: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>{selectedProduct.shortName || selectedProduct.name} - {selectedProduct.color} {selectedProduct.spec}</div>
+                  <Space size={4} wrap style={{ marginTop: 6 }}>
+                    <Tag color="blue" style={{ margin: 0 }}>公共 BOM {isScopedBomProduct(selectedProduct) ? inheritedBomLayers.common.semiProducts.length + inheritedBomLayers.common.rawMaterials.length + inheritedBomLayers.common.processes.length : 0} 项</Tag>
+                    <Tag color="cyan" style={{ margin: 0 }}>{bomColorValue(selectedProduct.color) ? `${bomColorValue(selectedProduct.color)}专属` : '颜色专属'} {isScopedBomProduct(selectedProduct) ? inheritedBomLayers.color.semiProducts.length + inheritedBomLayers.color.rawMaterials.length + inheritedBomLayers.color.processes.length : 0} 项</Tag>
+                    <Tag color="purple" style={{ margin: 0 }}>规格专属 {bomSemiProducts.length + bomRawMaterials.length + bomProcesses.length} 项</Tag>
+                    <Checkbox checked={bomShowOwnOnly} onChange={e => setBomShowOwnOnly(e.target.checked)}>仅看规格专属</Checkbox>
+                  </Space>
+                  <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 4 }}>公共和颜色层自动参与计算，在这里只能查看；当前窗口添加或修改的项目只保存到本规格专属 BOM。</div>
+                </div>
                 <Space>
                   <Button size="small" icon={<FileTextOutlined />} onClick={handleOpenMaterialList}>物料清单</Button>
-                  <Button type="primary" size="small" onClick={() => { handleSaveBom(); message.success('BOM 已保存'); }}>保存 BOM</Button>
+                  <Button type="primary" size="small" onClick={() => handleSaveBom()}>保存规格专属 BOM</Button>
                 </Space>
               </div>
               <Tabs
@@ -3008,26 +3200,27 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                 onChange={setBatchBomActiveTab}
                 items={[
                   {
-                    key: 'semi', label: `半成品 (${bomSemiProducts.length})`,
+                    key: 'semi', label: `半成品 (${layeredBomRows.semi.length})`,
                     children: (
                       <div onContextMenu={e => e.preventDefault()}>
                         <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('semi')}>添加半成品</Button>
+                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('semi')}>添加规格专属半成品</Button>
                           <Button size="small" icon={<SettingOutlined />} onClick={() => setBomFieldConfigVisible(true)}>字段</Button>
                         </div>
                         <Table
-                          bordered size="small" rowKey="key"
-                          dataSource={bomSemiProducts}
-                          columns={bomColumns('semi')}
+                          bordered size="small" rowKey={(r: any) => r._bomRowKey || r.key}
+                          dataSource={layeredBomRows.semi}
+                          columns={bomColumns('semi', undefined, undefined, { readOnlyRow: (r: any) => Boolean(r._bomReadOnly), showScope: true })}
                           pagination={false}
                           scroll={{ y: 360 }}
                           rowClassName={() => 'bom-row'}
                           expandable={{
                             expandedRowKeys: Object.keys(batchExpandedBom),
                             expandedRowRender: (record: any) => {
-                              const sub = batchExpandedBom[record.key];
+                              const cacheKey = record._bomRowKey || record.key;
+                              const sub = batchExpandedBom[cacheKey];
                               if (!sub) return null;
-                              return renderBatchExpandedItems(sub, 0, (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
+                              return renderBatchExpandedItems(sub, 0, record._bomReadOnly ? undefined : (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
                             },
                             expandIcon: () => null,
                             expandIconColumnIndex: -1,
@@ -3037,26 +3230,27 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                     ),
                   },
                   {
-                    key: 'raw', label: `原材料 (${bomRawMaterials.length})`,
+                    key: 'raw', label: `原材料 (${layeredBomRows.raw.length})`,
                     children: (
                       <div onContextMenu={e => e.preventDefault()}>
                         <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('raw')}>添加原材料</Button>
+                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('raw')}>添加规格专属原材料</Button>
                           <Button size="small" icon={<SettingOutlined />} onClick={() => setBomFieldConfigVisible(true)}>字段</Button>
                         </div>
                         <Table
-                          bordered size="small" rowKey="key"
-                          dataSource={bomRawMaterials}
-                          columns={bomColumns('raw')}
+                          bordered size="small" rowKey={(r: any) => r._bomRowKey || r.key}
+                          dataSource={layeredBomRows.raw}
+                          columns={bomColumns('raw', undefined, undefined, { readOnlyRow: (r: any) => Boolean(r._bomReadOnly), showScope: true })}
                           pagination={false}
                           scroll={{ y: 360 }}
                           rowClassName={() => 'bom-row'}
                           expandable={{
                             expandedRowKeys: Object.keys(batchExpandedBom),
                             expandedRowRender: (record: any) => {
-                              const sub = batchExpandedBom[record.key];
+                              const cacheKey = record._bomRowKey || record.key;
+                              const sub = batchExpandedBom[cacheKey];
                               if (!sub) return null;
-                              return renderBatchExpandedItems(sub, 0, (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
+                              return renderBatchExpandedItems(sub, 0, record._bomReadOnly ? undefined : (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
                             },
                             expandIcon: () => null,
                             expandIconColumnIndex: -1,
@@ -3066,26 +3260,27 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                     ),
                   },
                   {
-                    key: 'proc', label: `工序 (${bomProcesses.length})`,
+                    key: 'proc', label: `工序 (${layeredBomRows.proc.length})`,
                     children: (
                       <div onContextMenu={e => e.preventDefault()}>
                         <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('process')}>添加工序</Button>
+                          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenBomSelect('process')}>添加规格专属工序</Button>
                           <Button size="small" icon={<SettingOutlined />} onClick={() => setBomFieldConfigVisible(true)}>字段</Button>
                         </div>
                         <Table
-                          bordered size="small" rowKey="key"
-                          dataSource={sortProcs(bomProcesses)}
-                          columns={bomColumns('process')}
+                          bordered size="small" rowKey={(r: any) => r._bomRowKey || r.key}
+                          dataSource={sortProcs(layeredBomRows.proc)}
+                          columns={bomColumns('process', undefined, undefined, { readOnlyRow: (r: any) => Boolean(r._bomReadOnly), showScope: true })}
                           pagination={false}
                           scroll={{ y: 360 }}
                           rowClassName={() => 'bom-row'}
                           expandable={{
                             expandedRowKeys: Object.keys(batchExpandedBom),
                             expandedRowRender: (record: any) => {
-                              const sub = batchExpandedBom[record.key];
+                              const cacheKey = record._bomRowKey || record.key;
+                              const sub = batchExpandedBom[cacheKey];
                               if (!sub) return null;
-                              return renderBatchExpandedItems(sub, 0, (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
+                              return renderBatchExpandedItems(sub, 0, record._bomReadOnly ? undefined : (category, itemKey) => handleDeleteBatchExpandedItem(record.key, category, itemKey));
                             },
                             expandIcon: () => null,
                             expandIconColumnIndex: -1,
@@ -3103,19 +3298,41 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
 
       {/* 批量添加 BOM 弹窗 */}
       <Modal
-        title={`批量添加 BOM${selectedProduct?._colorGroup ? ` — ${selectedProduct._colorGroup}` : ''}`}
+        title={(() => {
+          const scope = selectedProduct ? resolveGroupBomScope(selectedProduct, getDataOwner()) : null;
+          return scope ? `编辑${scope.label}` : '编辑分层 BOM';
+        })()}
         open={batchBomVisible}
-        onCancel={() => { setBatchBomVisible(false); setBatchContextMenu(null); }}
+        onCancel={() => { setBatchBomVisible(false); setBatchContextMenu(null); setBatchExpandedBom({}); }}
         onOk={handleBatchBomConfirm}
-        okText="应用到所有规格"
+        okText={selectedProduct?._colorGroup ? '保存颜色专属 BOM' : '保存公共 BOM'}
         width={1440}
         destroyOnClose
       >
-        <div style={{ marginBottom: 8, padding: '6px 12px', background: '#e6f7ff', border: '1px solid #91d5ff', borderRadius: 6, fontSize: 12 }}>
-          {selectedProduct?._colorGroup
-            ? `将覆盖应用到「${selectedProduct._colorGroup}」的 ${(selectedProduct.variants || []).filter((v: any) => (v.color || '') === selectedProduct._colorGroup).length} 个规格；当前清单中已删除的项目会同步移除`
-            : `将覆盖应用到所有 ${(selectedProduct?.variants || []).length} 个规格；当前清单中已删除的项目会同步移除`}
-        </div>
+        {(() => {
+          const owner = getDataOwner();
+          const scope = selectedProduct ? resolveGroupBomScope(selectedProduct, owner) : null;
+          if (!scope) {
+            return <div style={{ marginBottom: 8, padding: '6px 12px', background: '#fff2f0', border: '1px solid #ffccc7', borderRadius: 6, fontSize: 12, color: '#cf1322' }}>当前范围无效，无法保存分层 BOM。</div>;
+          }
+          const styleVariants = finishedProducts.filter(p => bomStyleValue(p) === scope.styleCode);
+          if (scope.scope === 'common') {
+            return (
+              <div style={{ marginBottom: 8, padding: '6px 12px', background: '#e6f7ff', border: '1px solid #91d5ff', borderRadius: 6, fontSize: 12 }}>
+                保存到「{scope.styleCode}」的<strong>货号公共 BOM</strong>，只保存一份并自动应用到该货号全部 {styleVariants.length} 个规格。这里只修改公共层，<strong>不会修改各颜色、各规格已有的专属物料和工序</strong>。
+              </div>
+            );
+          }
+          const colorVariants = styleVariants.filter(p => bomColorValue(p) === scope.color);
+          const commonKey = bomStyleDatasetKey(scope.styleCode, owner);
+          const commonBom = readBomLayer(commonKey);
+          const commonCount = commonBom.semiProducts.length + commonBom.rawMaterials.length + commonBom.processes.length;
+          return (
+            <div style={{ marginBottom: 8, padding: '6px 12px', background: '#e6fffb', border: '1px solid #87e8de', borderRadius: 6, fontSize: 12 }}>
+              保存到「{scope.styleCode} / {scope.color}」的<strong>颜色专属 BOM</strong>，只保存一份并自动应用到该颜色全部 {colorVariants.length} 个规格。这里只修改这个颜色的专属层，<strong>不会修改公共 BOM、其他颜色或规格专属项</strong>；公共 BOM 的 {commonCount} 项仍会自动叠加参与计算。
+            </div>
+          );
+        })()}
         <Tabs
           activeKey={batchBomActiveTab}
           onChange={setBatchBomActiveTab}
@@ -3171,8 +3388,88 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
           ]}
         />
         <div style={{ marginTop: 8, textAlign: 'right' }}>
-          <Text strong>成本合计：¥{totalCost.toFixed(2)}</Text>
+          <Text strong>本层成本合计：¥{totalCost.toFixed(2)}</Text>
         </div>
+      </Modal>
+
+      {/* 历史 BOM 分层整理预览：只预览，确认后才写入公共/颜色/规格三层 */}
+      <Modal
+        title={`整理历史 BOM — ${bomMigrationPreview?.styleCode || ''}`}
+        open={Boolean(bomMigrationPreview)}
+        onCancel={() => setBomMigrationPreview(null)}
+        onOk={handleConfirmBomMigration}
+        okText="确认整理为三层 BOM"
+        cancelText="暂不整理"
+        okButtonProps={{ disabled: !bomMigrationPreview?.plan?.valid }}
+        width={860}
+        destroyOnClose
+      >
+        {bomMigrationPreview && (() => {
+          const { plan } = bomMigrationPreview;
+          const itemNames = (bom: BomData) => [
+            ...(bom.semiProducts || []).map((i: any) => i.shortName || i.name || i.code || i.key || '半成品'),
+            ...(bom.rawMaterials || []).map((i: any) => i.shortName || i.name || i.code || i.key || '原材料'),
+            ...(bom.processes || []).map((i: any) => i.name || i.code || i.key || '工序'),
+          ];
+          const rows: any[] = [
+            {
+              key: 'common',
+              scope: '货号公共 BOM',
+              applies: '全部规格共用',
+              count: plan.stats.commonItems,
+              names: itemNames(plan.common),
+            },
+            ...Object.entries(plan.colors).map(([color, bom]) => ({
+              key: `color-${color}`,
+              scope: `${color} 颜色专属 BOM`,
+              applies: `仅 ${color} 的所有尺码`,
+              count: itemNames(bom).length,
+              names: itemNames(bom),
+            })),
+            {
+              key: 'spec',
+              scope: '规格专属 BOM',
+              applies: '只属于单个尺码/规格的差异项',
+              count: plan.stats.specItems,
+              names: [],
+            },
+          ];
+          return (
+            <div>
+              <div style={{ marginBottom: 12, padding: '8px 12px', background: '#fffbe6', border: '1px solid #ffe58f', borderRadius: 6, fontSize: 12, lineHeight: 1.8 }}>
+                共检查 <strong>{plan.stats.variantCount}</strong> 个规格、<strong>{plan.stats.colorCount}</strong> 个颜色。整理规则：全部规格完全相同的项目放进公共层；同一颜色所有尺码相同但其他颜色不同的项目放进颜色专属层；其余留在各自规格专属层。数量不同的项目不会强行提取。
+                <br />确认前系统已逐个规格核对“迁移前后生效 BOM 一致”，任何规格不一致都会禁止写入。
+              </div>
+              <Table
+                size="small"
+                bordered
+                pagination={false}
+                dataSource={rows}
+                columns={[
+                  { title: '保存层级', dataIndex: 'scope', width: 180 },
+                  { title: '适用范围', dataIndex: 'applies', width: 210 },
+                  { title: '项目数', dataIndex: 'count', width: 80, align: 'center' as const },
+                  {
+                    title: '提取/保留内容',
+                    dataIndex: 'names',
+                    render: (names: string[]) => {
+                      if (!names.length) return <Text type="secondary">各规格自己的特殊、数量不同项目留在原规格，详见各规格 BOM</Text>;
+                      return names.join('、');
+                    },
+                  },
+                ]}
+              />
+              <div style={{ marginTop: 10, fontSize: 12, color: '#8c8c8c' }}>
+                确认后只重组 BOM 的归属层，各规格实际物料、数量、价格和成本保持原值；原规格专属 BOM 中有移出到公共/颜色层的项目时会从该规格层移除，避免重复计算。
+              </div>
+              {plan.warnings.length > 0 && (
+                <div style={{ marginTop: 8, color: '#cf1322', fontSize: 12 }}>
+                  {plan.warnings.map((warning, index) => <div key={index}>{warning}</div>)}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </Modal>
 
       {/* 子BOM编辑弹窗栈：复用批量添加BOM组件布局，每层位置错开以区分上下层弹窗，操作列可继续下钻 */}

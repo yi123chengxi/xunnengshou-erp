@@ -157,6 +157,9 @@ import {
   resolvePrintTemplateOwner,
 } from '../utils/printTemplateStorage';
 import { formatBomAmount, formatBomQty, joinBomLabels } from '../utils/bomDisplay';
+import {
+  emptyBom, getProductBomKeys, isScopedBomProduct, loadProductBomLayers, normalizeBom,
+} from '../utils/bomLayers';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
 import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
@@ -201,6 +204,44 @@ import { compressImageFile, recompressDataUrl, OVERSIZE_DATAURL_CHARS } from '..
 
 const { Title, Text, Paragraph } = Typography;
 const { RangePicker } = DatePicker;
+
+const readLocalBomDataset = (key: string): string | null => {
+  try { return key ? localStorage.getItem(key) : null; } catch { return null; }
+};
+
+/** 读取商品记录（用于把旧版单规格 BOM 解析成公共 + 颜色 + 规格生效结果） */
+const resolveBomProductSync = (key: string, owner: string, products?: any[]): any => {
+  const list = Array.isArray(products) ? products : (() => {
+    try { return JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { return []; }
+  })();
+  return (list || []).find((p: any) => String(p?.key || '') === String(key || '')) || { key };
+};
+
+interface EffectiveBomCacheEntry {
+  signature: string;
+  bom: ReturnType<typeof loadProductBomLayers>['effective'];
+}
+const effectiveBomSyncCache = new Map<string, EffectiveBomCacheEntry>();
+
+/**
+ * 商品列表每个成本单元格都会读取 BOM。缓存按“三层原始字符串”校验：
+ * 内容没变直接复用解析结果；任一层被修改（本机写入/同步拉取）签名变化立即重新合并。
+ */
+const loadEffectiveBomSync = (product: any, owner: string) => {
+  const record = product || {};
+  const keys = getProductBomKeys(record, owner);
+  const specRaw = readLocalBomDataset(keys.specKey) || '';
+  const commonRaw = readLocalBomDataset(keys.commonKey) || '';
+  const colorRaw = readLocalBomDataset(keys.colorKey) || '';
+  const signature = `${specRaw}\u0001${commonRaw}\u0001${colorRaw}`;
+  const cacheKey = `${owner}\u0000${keys.specKey}\u0000${keys.commonKey}\u0000${keys.colorKey}`;
+  const hit = effectiveBomSyncCache.get(cacheKey);
+  if (hit && hit.signature === signature) return hit.bom;
+  const bom = loadProductBomLayers(record, owner, readLocalBomDataset).effective;
+  if (effectiveBomSyncCache.size > 5000) effectiveBomSyncCache.clear();
+  effectiveBomSyncCache.set(cacheKey, { signature, bom });
+  return bom;
+};
 
 /** 本机图片库没有图片时，用图片空间绑定表（prodImgUrl_<账号>）里的云端地址回退：换电脑后本地库为空 */
 export const cloudImageOf = (key: string, owner?: string): string => {
@@ -4086,9 +4127,7 @@ const ModuleChildPage: React.FC = () => {
     const prod = products.find((p: any) => p.productCode === record.productCode);
     if (prod?.key) {
       try {
-        const stored = localStorage.getItem(`bom_${prod.key}_${owner}`);
-        if (stored) setJgDetailBom(JSON.parse(stored));
-        else setJgDetailBom({ semiProducts: [], rawMaterials: [], processes: [] });
+        setJgDetailBom(loadEffectiveBomSync(prod, owner));
       } catch { setJgDetailBom({ semiProducts: [], rawMaterials: [], processes: [] }); }
       // 从 IndexedDB 加载半成品图片，本机没有时用图片空间的云端地址回退
       (async () => {
@@ -4385,17 +4424,19 @@ const ModuleChildPage: React.FC = () => {
       }
       const allKeys = await listDatasetKeys();
       const bomKeys = allKeys.filter(key => key.startsWith('bom_') && key.endsWith(`_${owner}`));
-      const bomMap = new Map<string, any>();
+      const bomDatasetMap = new Map<string, string>();
       await Promise.all(bomKeys.map(async key => {
         try {
           const stored = await loadDataset(key);
           if (!stored?.json) return;
-          const productKeyPart = key.slice(4, key.length - (`_${owner}`).length);
-          bomMap.set(productKeyPart, JSON.parse(stored.json));
+          bomDatasetMap.set(key, stored.json);
         } catch { /* 单个 BOM 损坏不阻断其他数据 */ }
       }));
-      const getBom = (pKey: string): any =>
-        bomMap.get(pKey) || { semiProducts: [], rawMaterials: [], processes: [] };
+      const getBom = (pKey: string): any => {
+        const product = resolveBomProductSync(pKey, owner, products);
+        // 成品会读取“公共 + 颜色 + 规格”三层；半成品/原材料只读自身直接 BOM
+        return loadProductBomLayers(product, owner, key => bomDatasetMap.get(key) ?? null).effective;
+      };
       const { semiAgg, rawAgg, procAgg } = buildPoBomAggs(rec, products, getBom);
       const planQty = Number(rec.planQuantity) || (Array.isArray(rec.planItems) ? rec.planItems : [])
         .reduce((s: number, it: any) => s + (Number(it.productionQty) || Number(it.quantity) || 0), 0) || 0;
@@ -4483,8 +4524,8 @@ const ModuleChildPage: React.FC = () => {
     // 订单占用数：可配货库存 = 实际库存 - 未发货订单占用
     const occupiedMap = buildOrderOccupiedMap(owner);
     const getBom = (pKey: string): any => {
-      try { const raw = localStorage.getItem(`bom_${pKey}_${owner}`); if (raw) return JSON.parse(raw); } catch { /* ignore */ }
-      return { semiProducts: [], rawMaterials: [], processes: [] };
+      const product = resolveBomProductSync(pKey, owner, products);
+      return loadProductBomLayers(product, owner, readLocalBomDataset).effective;
     };
     let rows: any[] = [];
     if (Array.isArray(rec.items) && rec.items.length > 0) {
@@ -4880,8 +4921,8 @@ const ModuleChildPage: React.FC = () => {
     let products: any[] = [];
     try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
     const getBom = (pKey: string): any => {
-      try { const raw = localStorage.getItem(`bom_${pKey}_${owner}`); if (raw) return JSON.parse(raw); } catch { /* ignore */ }
-      return { semiProducts: [], rawMaterials: [], processes: [] };
+      const product = resolveBomProductSync(pKey, owner, products);
+      return loadProductBomLayers(product, owner, readLocalBomDataset).effective;
     };
     const now = new Date().toLocaleString('zh-CN');
     const allNewRows: any[] = [];
@@ -11416,9 +11457,9 @@ const ModuleChildPage: React.FC = () => {
   const loadBom = useCallback((productKey: string) => {
     try {
       const stored = localStorage.getItem(getBomKey(productKey));
-      if (stored) return JSON.parse(stored);
+      if (stored) return normalizeBom(stored);
     } catch { /* ignore */ }
-    return { semiProducts: [], rawMaterials: [], processes: [] };
+    return emptyBom();
   }, [getBomKey]);
 
   // BOM 展开明细递归渲染器：半成品支持嵌套展开，每层缩进42px（约3个中文字）
@@ -11465,6 +11506,10 @@ const ModuleChildPage: React.FC = () => {
     try {
       localStorage.setItem(getBomKey(productKey), JSON.stringify(bom));
     } catch { /* ignore */ }
+    // 成品成本必须按“公共 + 颜色 + 规格”分层后的生效 BOM 计算；半成品/原材料仍只读自身直接 BOM
+    const owner = getDataOwner();
+    const product = resolveBomProductSync(productKey, owner);
+    const effectiveBom = loadEffectiveBomSync(product, owner);
     // 计算成本价：半成品使用递归计算有效价格
     const calcSemiEffective = (r: any, visited: Set<string> = new Set()): number => {
       if (visited.has(r.key)) return 0;
@@ -11480,9 +11525,9 @@ const ModuleChildPage: React.FC = () => {
       const bomCost = sCost + rCost + pCost;
       return bomCost > 0 ? bomCost : storedPrice;
     };
-    const semiTotal = (bom.semiProducts || []).reduce((s: number, i: any) => s + calcSemiEffective(i) * (Number(i.qty) || 1), 0);
-    const rawTotal = (bom.rawMaterials || []).reduce((s: number, i: any) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
-    const procTotal = (bom.processes || []).reduce((s: number, i: any) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
+    const semiTotal = (effectiveBom.semiProducts || []).reduce((s: number, i: any) => s + calcSemiEffective(i) * (Number(i.qty) || 1), 0);
+    const rawTotal = (effectiveBom.rawMaterials || []).reduce((s: number, i: any) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
+    const procTotal = (effectiveBom.processes || []).reduce((s: number, i: any) => s + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
     let totalCost = semiTotal + rawTotal + procTotal;
     // 成品自动计入生产管理费
     if (pageConfig?.productTypeFilter === '成品') {
@@ -11682,14 +11727,12 @@ const ModuleChildPage: React.FC = () => {
     const bom = { semiProducts: bomSemiProducts, rawMaterials: bomRawMaterials, processes: bomProcesses };
 
     if (batchBomMode) {
-      // 批量模式：添加到所有勾选的产品 BOM 中
-      const calcCost = (items: any[]) => items.reduce((sum, item) =>
-        sum + (Number(item.price) || 0) * (Number(item.qty) || 1), 0);
+      // 批量模式：仅追加到勾选商品的“规格专属”层，已继承的公共/颜色层继续参与成本计算
       let updatedCount = 0;
       selectedRowKeys.forEach(productKey => {
         try {
           const stored = localStorage.getItem(getBomKey(String(productKey)));
-          const existingBom = stored ? JSON.parse(stored) : { semiProducts: [], rawMaterials: [], processes: [] };
+          const existingBom = normalizeBom(stored);
           // 合并半成品
           bomSemiProducts.forEach(item => {
             if (!(existingBom.semiProducts || []).some((p: any) => p.key === item.key)) {
@@ -11708,15 +11751,7 @@ const ModuleChildPage: React.FC = () => {
               existingBom.processes = [...(existingBom.processes || []), item];
             }
           });
-          localStorage.setItem(getBomKey(String(productKey)), JSON.stringify(existingBom));
-          let totalCost = calcCost(existingBom.semiProducts || []) + calcCost(existingBom.rawMaterials || []) + calcCost(existingBom.processes || []);
-          // 成品自动计入生产管理费
-          if (pageConfig?.productTypeFilter === '成品') {
-            totalCost += calcProductionFees();
-          }
-          setDataSource(prev => prev.map(item =>
-            item.key === productKey ? { ...item, costPrice: totalCost.toFixed(2) } : item
-          ));
+          saveBom(String(productKey), existingBom);
           updatedCount++;
         } catch { /* ignore */ }
       });
@@ -12969,7 +13004,7 @@ const handleBatchAttrsConfirm = () => {
       // 产品列表（成品/半成品）：成本价显示BOM总成本（半成品使用递归计算）；无BOM成本时回退显示记录成本价（如复制供应商货品写入的基础售价）
       if (isProductList && hasBomFeature && col.dataIndex === 'costPrice') {
         baseCol.render = (_: any, record: any) => {
-          const bom = loadBom(record.key);
+          const bom = loadEffectiveBomSync(record, getDataOwner());
           const semi = bom.semiProducts || [];
           const raw = bom.rawMaterials || [];
           const proc = bom.processes || [];
@@ -17426,7 +17461,7 @@ const handleBatchAttrsConfirm = () => {
 
         {/* BOM 成本明细 - 仅成品/半成品页面显示 */}
         {hasBomFeature && selectedRecord && (() => {
-          const bom = loadBom(selectedRecord.key);
+          const bom = loadEffectiveBomSync(selectedRecord, getDataOwner());
           const semiProducts = bom.semiProducts || [];
           const rawMaterials = bom.rawMaterials || [];
           const processes = bom.processes || [];
@@ -21293,6 +21328,15 @@ const handleBatchAttrsConfirm = () => {
             </div>
           </div>
         ) : null}
+        {!batchBomMode && bomProduct && isScopedBomProduct(bomProduct) && (() => {
+          const layers = loadProductBomLayers(bomProduct, getDataOwner(), readLocalBomDataset);
+          const count = (bom: any) => (bom.semiProducts?.length || 0) + (bom.rawMaterials?.length || 0) + (bom.processes?.length || 0);
+          return (
+            <div style={{ marginBottom: 12, padding: '7px 12px', background: '#e6f7ff', border: '1px solid #91d5ff', borderRadius: 6, fontSize: 12 }}>
+              此窗口只编辑当前规格的<strong>规格专属 BOM</strong>。成本与物料明细会自动叠加货号公共 BOM（{count(layers.common)} 项）和颜色专属 BOM（{count(layers.color)} 项），保存不会覆盖公共层或颜色层。
+            </div>
+          );
+        })()}
         <Tabs
           activeKey={bomActiveTab}
           onChange={setBomActiveTab}

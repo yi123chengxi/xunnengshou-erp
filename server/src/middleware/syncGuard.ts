@@ -157,7 +157,7 @@ const STRICT_PRIVATE_PREFIXES = [
   'batchAddTemplates_', 'orderQtyTemplates_', 'billQtyTemplates_', 'addColorSpecTemplates_',
   'order_tags_', 'tax_rate_templates_', 'productionFeeQty_', 'production_schedule_lines_',
   'sb_deferred_', 'account_groups_', 'customBanks_', 'picking_reject_reasons_', 'prBomManualQty_',
-  // 产品 BOM 与列/字段配置（键末段为账号，不得跨租户读取）
+  // 产品 BOM（规格层 + 成品公共/颜色层 bom_scope_*）与列/字段配置（键末段为账号，不得跨租户读取）
   'bom_', 'mainTablePageSize_', 'bomPrintCols_', 'billDetailColConfig_', 'prBomFieldConfig_',
   'billAddColConfig_', 'pickListFields_',
   // 表格列显隐 / 列排序合并标记
