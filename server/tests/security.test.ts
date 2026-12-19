@@ -1000,6 +1000,113 @@ test('6c. 仅主账号管理员可以撤销付款/收款台账，子账号直调
   assert.equal(subReceipt.status, 403, '子账号不能把客户收款台账标记为作废');
   const mainReceipt = await POST('/api/records/sync', receiptPayload, tokA);
   assert.equal(mainReceipt.status, 200, '主账号管理员可以执行撤销收款台账写入');
+
+  // 反向越权：子账号不得擅自解除管理员留下的作废标记（撤销后“复活”台账）
+  const unvoid = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-unvoid-by-sub',
+    upserts: [{ key: 'pay-revoke-admin-only', supplierName: '权限测试供应商', amount: 1, voided: false }],
+  }, tokASub);
+  assert.equal(unvoid.status, 403, '子账号不能解除管理员留下的付款作废标记');
+
+  // 删除已作废行同样会抹掉撤销痕迹
+  const delVoided = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-delete-voided-by-sub',
+    upserts: [],
+    deletes: ['pay-revoke-admin-only'],
+  }, tokASub);
+  assert.equal(delVoided.status, 403, '子账号不能删除已作废的付款台账行');
+
+  // 已作废行只改其它字段属正常编辑，不得被撤销守卫误伤
+  const editVoided = await POST('/api/records/sync', {
+    key,
+    operationId: 'test-supplier-payment-edit-voided-by-sub',
+    upserts: [{
+      key: 'pay-revoke-admin-only', supplierName: '权限测试供应商', amount: 1,
+      voided: true, voidedBy: '测试', remark: '子账号补充备注',
+    }],
+  }, tokASub);
+  assert.equal(editVoided.status, 200, '子账号编辑已作废行的其它字段不应被撤销守卫拦截');
+
+  // 总账冲红分录：子账号不得新增，也不得删除管理员写入的冲红
+  const gleKey = `general_ledger_entries_${A}`;
+  const gleAdd = await POST('/api/records/sync', {
+    key: gleKey,
+    operationId: 'test-ledger-reversal-by-sub',
+    upserts: [{ key: 'gle-reversal-sub', reversesAutoSourceKey: 'receipt-confirm-recvreq-sub', amount: 1 }],
+  }, tokASub);
+  assert.equal(gleAdd.status, 403, '子账号不能写入撤销产生的总账冲红分录');
+  const gleMain = await POST('/api/records/sync', {
+    key: gleKey,
+    operationId: 'test-ledger-reversal-by-admin',
+    upserts: [{ key: 'gle-reversal-admin', reversesAutoSourceKey: 'receipt-confirm-recvreq-admin', amount: 1 }],
+  }, tokA);
+  assert.equal(gleMain.status, 200, '主账号管理员可以写入冲红分录');
+  const gleDel = await POST('/api/records/sync', {
+    key: gleKey,
+    operationId: 'test-ledger-reversal-delete-by-sub',
+    upserts: [],
+    deletes: ['gle-reversal-admin'],
+  }, tokASub);
+  assert.equal(gleDel.status, 403, '子账号不能删除管理员写入的冲红分录');
+
+  // 记账凭证：子账号作废自己录入的凭证仍属既有功能，只有撤销产生的凭证受管辖
+  const bkKey = `daily_bookkeeping_${A}`;
+  const bkMainVoid = await POST('/api/records/sync', {
+    key: bkKey,
+    operationId: 'test-daily-book-revoke-void-by-admin',
+    upserts: [{
+      key: 'bk-revoke-guard', bookType: '收入', amount: 1,
+      isVoided: true, revokedCustomerReceiptKey: 'rc-revoke-admin-only',
+    }],
+  }, tokA);
+  assert.equal(bkMainVoid.status, 200, '主账号管理员可作废撤销关联的记账凭证');
+  const bkUnvoid = await POST('/api/records/sync', {
+    key: bkKey,
+    operationId: 'test-daily-book-unvoid-by-sub',
+    upserts: [{ key: 'bk-revoke-guard', bookType: '收入', amount: 1, isVoided: false }],
+  }, tokASub);
+  assert.equal(bkUnvoid.status, 403, '子账号不能解除管理员撤销产生的凭证作废标记');
+  const bkOwnVoid = await POST('/api/records/sync', {
+    key: bkKey,
+    operationId: 'test-daily-book-own-void-by-sub',
+    upserts: [{ key: 'bk-sub-own', bookType: '支出', amount: 2, isVoided: true }],
+  }, tokASub);
+  assert.equal(bkOwnVoid.status, 200, '子账号作废自己录入的凭证不应被拦截');
+
+  // 银行流水：由收/付申请确认产生的流水受管理员撤销管辖，子账号自建流水仍可自查作废
+  const bankKey = `pageData_finance_bank-account_${A}`;
+  const bankAdminVoid = await POST('/api/records/sync', {
+    key: bankKey,
+    operationId: 'test-bank-txn-void-by-admin',
+    upserts: [{
+      key: 'bank-revoke-guard', name: '权限测试账户', balance: 0,
+      transactions: [
+        { id: 'txn-1', type: 'in', amount: 1, sourceKey: 'receipt-confirm:recvreq-guard', voided: true },
+        { id: 'txn-2', type: 'out', amount: 2, sourceKey: 'manual:own', voided: true },
+      ],
+    }],
+  }, tokA);
+  assert.equal(bankAdminVoid.status, 200, '主账号管理员可作废申请确认产生的银行流水');
+  const bankUnvoid = await POST('/api/records/sync', {
+    key: bankKey,
+    operationId: 'test-bank-txn-unvoid-by-sub',
+    upserts: [{
+      key: 'bank-revoke-guard', name: '权限测试账户', balance: 0,
+      transactions: [{ id: 'txn-1', type: 'in', amount: 1, sourceKey: 'receipt-confirm:recvreq-guard', voided: false }],
+    }],
+  }, tokASub);
+  assert.equal(bankUnvoid.status, 403, '子账号不能解除申请确认产生流水的作废标记');
+  const bankOwnAdd = await POST('/api/records/sync', {
+    key: bankKey,
+    operationId: 'test-bank-txn-own-add-by-sub',
+    upserts: [{
+      key: 'bank-sub-own', name: '子账号自建账户', balance: 0,
+      transactions: [{ id: 'txn-9', type: 'out', amount: 3, sourceKey: 'manual:sub', voided: true }],
+    }],
+  }, tokASub);
+  assert.equal(bankOwnAdd.status, 200, '子账号作废非申请确认产生的自建流水不应被拦截');
 });
 
 test('7. 非聊天参与者不能读历史/标记已读（403），分流池不可全站枚举', async () => {

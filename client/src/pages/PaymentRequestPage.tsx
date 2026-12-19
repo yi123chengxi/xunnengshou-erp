@@ -832,6 +832,19 @@ const PaymentRequestPage: React.FC = () => {
     const autoEntrySourceKey = `receipt-confirm-${r.key}`;
     const bookKey = `bk-receipt-${r.key}`;
 
+    // 撤销收款后的重新确认会解除管理员留下的作废凭证，属撤销链路的反向动作，仅主账号管理员可执行
+    // （服务端 revoke 守卫同样会拦，这里只是提前给出可读提示，避免写完银行流水才被拒）
+    if (!isAdmin) {
+      try {
+        const bkPrev: any[] = JSON.parse(localStorage.getItem(`daily_bookkeeping_${owner}`) || '[]');
+        const prevBook = bkPrev.find((b: any) => b.key === bookKey);
+        if (prevBook?.isVoided && (prevBook.revokedCustomerReceiptKey || prevBook.revokedSupplierPaymentKey)) {
+          message.error('该笔收款曾被管理员撤销，请由管理员重新确认到账');
+          return;
+        }
+      } catch { /* 读不到旧凭证时交由服务端守卫兜底 */ }
+    }
+
     // 品牌授权登记联动（授权品牌页）：区分我方收收取流程（分销商店铺+我方收）与公司内部店铺代付收回流程
     let authRec: any = null;
     if (r.brandAuthKey) {
@@ -920,13 +933,32 @@ const PaymentRequestPage: React.FC = () => {
         const bkList: any[] = JSON.parse(localStorage.getItem(bkKey) || '[]');
         const existedIdx = bkList.findIndex((b: any) => b.key === bookKey);
         if (existedIdx >= 0 && bkList[existedIdx]?.isVoided) {
-          // 撤销收款后重新确认：复用原凭证并清掉作废标记，避免重复凭证/账目缺失
+          // 撤销收款后重新确认：复用原凭证并解除作废标记，避免重复凭证/账目缺失；
+          // 作废审计不丢弃，转存进 voidHistory 并记录恢复人，保留撤销痕迹可追溯
+          const prevBook = bkList[existedIdx];
+          const voidHistory: any[] = Array.isArray(prevBook.voidHistory) ? prevBook.voidHistory : [];
+          if (prevBook.voidedAt || prevBook.voidedBy || prevBook.voidReason) {
+            voidHistory.push({
+              voidedAt: prevBook.voidedAt || '',
+              voidedBy: prevBook.voidedBy || '',
+              voidReason: prevBook.voidReason || '',
+              revokedCustomerReceiptKey: prevBook.revokedCustomerReceiptKey || '',
+              revokedSupplierPaymentKey: prevBook.revokedSupplierPaymentKey || '',
+              revivedAt: nowStr,
+              revivedBy: getDisplayName(),
+            });
+          }
           bkList[existedIdx] = {
-            ...bkList[existedIdx],
+            ...prevBook,
             isVoided: false,
             voidedAt: '',
             voidedBy: '',
             voidReason: '',
+            revokedCustomerReceiptKey: '',
+            revokedSupplierPaymentKey: '',
+            voidHistory,
+            revivedAt: nowStr,
+            revivedBy: getDisplayName(),
             updatedAt: nowStr,
           };
           safeSetItem(bkKey, JSON.stringify(bkList));
