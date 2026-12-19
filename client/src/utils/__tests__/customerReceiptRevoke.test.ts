@@ -19,6 +19,13 @@ jest.mock('../paySummary', () => ({
 
 import { revokeCustomerReceipt } from '../customerReceiptRevoke';
 
+/**
+ * naive 本地时间串（页面上的收款时间）与带 Z 的 ISO 瞬时只在同一时区才等价：
+ * 直接把 UTC+8 换算出的字面瞬时写死，在 UTC 的 CI runner 上会差整 8 小时而超出时间窗，
+ * 因此成对的时间必须按「同一本地时刻」派生，保证用例与运行时区无关。
+ */
+const isoAtLocal = (local: string): string => new Date(local.replace(' ', 'T')).toISOString();
+
 describe('revokeCustomerReceipt 撤销已收货款联动', () => {
   const owner = 'supplier01';
   const receiptKey = 'RC-1';
@@ -53,7 +60,7 @@ describe('revokeCustomerReceipt 撤销已收货款联动', () => {
       amount: 12222,
       account: '基本户',
       date: '2026-12-19 14:17:08',
-      createdAt: '2026-12-19T06:17:08.000Z',
+      createdAt: isoAtLocal('2026-12-19 14:17:08'),
       paymentRequestKey: requestKey,
       bankTxnSourceKey: `receipt-confirm:${requestKey}`,
       dailyBookKey: `bk-receipt-${requestKey}`,
@@ -68,7 +75,7 @@ describe('revokeCustomerReceipt 撤销已收货款联动', () => {
       payerName: '测试客户',
       customerId: 'cust-1',
       amount: 12222,
-      confirmedAt: '2026-12-19T06:17:08.000Z',
+      confirmedAt: isoAtLocal('2026-12-19 14:17:08'),
       linkedBookKey: `bk-receipt-${requestKey}`,
       bankTxnSourceKey: `receipt-confirm:${requestKey}`,
       autoEntrySourceKey: `receipt-confirm-${requestKey}`,
@@ -130,7 +137,7 @@ describe('revokeCustomerReceipt 撤销已收货款联动', () => {
       ...mockState[`payment_requests_${owner}`][0],
       key: 'recvreq-old',
       requestNo: 'SK-OLD',
-      confirmedAt: '2026-12-19T06:17:08.000Z',
+      confirmedAt: isoAtLocal('2026-12-19 14:17:08'),
     };
     mockState[`customerReceipts_${owner}`][0] = {
       ...mockState[`customerReceipts_${owner}`][0],
