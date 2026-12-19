@@ -1,16 +1,507 @@
-src/utils/__tests__/productListReconcile.test.ts(22,6): error TS2339: Property 'mock' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(24,21): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(25,23): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(26,21): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(27,26): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(28,27): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(29,26): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(35,6): error TS2339: Property 'mock' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(36,25): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(37,28): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(38,33): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(42,27): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(45,6): error TS2339: Property 'mock' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(46,22): error TS2339: Property 'fn' does not exist on type '{ resetModules(): void; isolateModules(fn: () => void): void; }'.
-src/utils/__tests__/productListReconcile.test.ts(158,67): error TS2503: Cannot find namespace 'jest'.
-src/utils/__tests__/productListReconcile.test.ts(160,60): error TS2503: Cannot find namespace 'jest'.
+PASS src/utils/__tests__/customerArchive.test.ts
+PASS src/utils/__tests__/cooperationCred.test.ts
+PASS src/utils/__tests__/reconState.test.ts
+PASS src/utils/__tests__/entityCode.test.ts
+PASS src/utils/__tests__/customerApi.test.ts
+PASS src/utils/__tests__/bankBalanceCorrection.test.ts
+PASS src/utils/__tests__/bankTransactionVoid.test.ts
+PASS src/utils/__tests__/dataOwner.test.ts
+PASS src/utils/__tests__/nameSync.test.ts
+PASS src/utils/__tests__/genericRecordApi.test.ts
+PASS src/utils/__tests__/customerDelTomb.test.ts
+PASS src/utils/__tests__/cooperationSafety.test.ts
+PASS src/utils/__tests__/paySummary.test.ts
+PASS src/utils/__tests__/businessRecordApi.test.ts
+  ● Console
+
+    console.log
+      [bizdata] 跨租户追加命中已有记录，已幂等跳过: [ 'pb-ord-O1' ]
+
+      at Object.upsertBusinessRecords (src/utils/businessRecordApi.ts:819:17)
+
+    console.warn
+      [bizdata] 显式删除未命中任何记录: [ 'NO-KEY-1' ]
+
+    [0m [90m 732 |[39m       [90m// 此时服务器会照样回答“已删 N 条”，绝不能把它当成成功从正式列表移除。[39m
+     [90m 733 |[39m       [36mif[39m (out[33m.[39mdeleteMisses[33m.[39mlength [33m>=[39m chunk[33m.[39mlength) {
+    [31m[1m>[22m[39m[90m 734 |[39m         console[33m.[39mwarn([32m'[bizdata] 显式删除未命中任何记录:'[39m[33m,[39m chunk[33m.[39mslice([35m0[39m[33m,[39m [35m5[39m))[33m;[39m
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 735 |[39m         [36mreturn[39m [36mfalse[39m[33m;[39m
+     [90m 736 |[39m       }
+     [90m 737 |[39m     }[0m
+
+      at Object.deleteBusinessRecordsExplicit (src/utils/businessRecordApi.ts:734:17)
+      at Object.<anonymous> (src/utils/__tests__/businessRecordApi.test.ts:335:16)
+
+    console.warn
+      [bizdata] 已阻止未确认的整表清空 pageData_basic-data_product-list_bizowner1
+
+    [0m [90m 609 |[39m       [36mif[39m (queued) pending[33m.[39m[36mdelete[39m(key)[33m;[39m
+     [90m 610 |[39m       clearDirty(key)[33m;[39m
+    [31m[1m>[22m[39m[90m 611 |[39m       console[33m.[39mwarn([32m'[bizdata] 已阻止未确认的整表清空'[39m[33m,[39m key)[33m;[39m
+     [90m     |[39m               [31m[1m^[22m[39m
+     [90m 612 |[39m       [36mreturn[39m [36mfalse[39m[33m;[39m
+     [90m 613 |[39m     }
+     [90m 614 |[39m     [36mconst[39m nextSignature [33m=[39m orderSignature(kind[33m,[39m list)[33m;[39m[0m
+
+      at src/utils/businessRecordApi.ts:611:15
+      at pushValue (src/utils/businessRecordApi.ts:679:4)
+      at Object.flushBusinessRecordUploadAsync (src/utils/businessRecordApi.ts:1067:16)
+      at Object.<anonymous> (src/utils/__tests__/businessRecordApi.test.ts:390:26)
+
+PASS src/utils/__tests__/bomLayers.test.ts
+FAIL src/utils/__tests__/customerReceiptRevoke.test.ts
+  ● revokeCustomerReceipt 撤销已收货款联动 › 旧台账没有申请/流水键时可按客户、金额、时间唯一关联并撤销
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "pending_confirm"
+    Received: "confirmed"
+
+    [0m [90m 152 |[39m     expect(res[33m.[39mok)[33m.[39mtoBe([36mtrue[39m)[33m;[39m
+     [90m 153 |[39m     expect(mockState[[32m`customerReceipts_${owner}`[39m][[35m0[39m][33m.[39mvoided)[33m.[39mtoBe([36mtrue[39m)[33m;[39m
+    [31m[1m>[22m[39m[90m 154 |[39m     expect(mockState[[32m`payment_requests_${owner}`[39m][[35m0[39m][33m.[39mstatus)[33m.[39mtoBe([32m'pending_confirm'[39m)[33m;[39m
+     [90m     |[39m                                                              [31m[1m^[22m[39m
+     [90m 155 |[39m   })[33m;[39m
+     [90m 156 |[39m
+     [90m 157 |[39m   it([32m'子账号直接调用也会被拒绝并提示联系管理员'[39m[33m,[39m [36masync[39m () [33m=>[39m {[0m
+
+      at Object.<anonymous> (src/utils/__tests__/customerReceiptRevoke.test.ts:154:62)
+
+PASS src/utils/__tests__/orderOccupied.test.ts
+PASS src/utils/__tests__/productListReconcile.test.ts
+PASS src/utils/__tests__/supplierPaymentRevoke.test.ts
+PASS src/utils/__tests__/permSaveRace.test.tsx
+  ● Console
+
+    console.error
+      Warning: `ReactDOMTestUtils.act` is deprecated in favor of `React.act`. Import `act` from `react` instead of `react-dom/test-utils`. See https://react.dev/warnings/react-dom-test-utils for more info.
+
+    [0m [90m 104 |[39m     document[33m.[39mbody[33m.[39mappendChild(host)[33m;[39m
+     [90m 105 |[39m     root [33m=[39m createRoot(host)[33m;[39m
+    [31m[1m>[22m[39m[90m 106 |[39m     act(() [33m=>[39m { root[33m.[39mrender(el)[33m;[39m })[33m;[39m
+     [90m     |[39m        [31m[1m^[22m[39m
+     [90m 107 |[39m   }[33m;[39m
+     [90m 108 |[39m   [36mconst[39m unmount [33m=[39m () [33m=>[39m { act(() [33m=>[39m root[33m.[39munmount())[33m;[39m host[33m.[39mremove()[33m;[39m }[33m;[39m
+     [90m 109 |[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:71:30)
+      at error (node_modules/react-dom/cjs/react-dom-test-utils.development.js:45:7)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1736:7)
+      at mount (src/utils/__tests__/permSaveRace.test.tsx:106:8)
+      at Object.<anonymous> (src/utils/__tests__/permSaveRace.test.tsx:112:5)
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 104 |[39m     document[33m.[39mbody[33m.[39mappendChild(host)[33m;[39m
+     [90m 105 |[39m     root [33m=[39m createRoot(host)[33m;[39m
+    [31m[1m>[22m[39m[90m 106 |[39m     act(() [33m=>[39m { root[33m.[39mrender(el)[33m;[39m })[33m;[39m
+     [90m     |[39m                      [31m[1m^[22m[39m
+     [90m 107 |[39m   }[33m;[39m
+     [90m 108 |[39m   [36mconst[39m unmount [33m=[39m () [33m=>[39m { act(() [33m=>[39m root[33m.[39munmount())[33m;[39m host[33m.[39mremove()[33m;[39m }[33m;[39m
+     [90m 109 |[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at updateContainer (node_modules/react-dom/cjs/react-dom.development.js:28897:5)
+      at ReactDOMRoot.render (node_modules/react-dom/cjs/react-dom.development.js:29353:3)
+      at src/utils/__tests__/permSaveRace.test.tsx:106:22
+      at act (node_modules/react/cjs/react.development.js:2512:16)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1740:10)
+      at mount (src/utils/__tests__/permSaveRace.test.tsx:106:8)
+      at Object.<anonymous> (src/utils/__tests__/permSaveRace.test.tsx:112:5)
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 48 |[39m   [36mconst[39m save [33m=[39m () [33m=>[39m {
+     [90m 49 |[39m     [33mPromise[39m[33m.[39mresolve({})[33m.[39mthen(() [33m=>[39m {
+    [31m[1m>[22m[39m[90m 50 |[39m       setRows(prev [33m=>[39m {
+     [90m    |[39m       [31m[1m^[22m[39m
+     [90m 51 |[39m         [90m// updater 内的副作用：写「注册表」（AccountManage 里是 persistRegisteredUsers）[39m
+     [90m 52 |[39m         probe[33m.[39mregistry [33m=[39m [[33mNEW_ROW[39m[33m.[39mcustomPermissions][33m;[39m
+     [90m 53 |[39m         [36mreturn[39m prev[33m.[39mmap(r [33m=>[39m ({ [33m...[39mr[33m,[39m customPermissions[33m:[39m [33mNEW_ROW[39m[33m.[39mcustomPermissions }))[33m;[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at setRows (node_modules/react-dom/cjs/react-dom.development.js:16708:7)
+      at src/utils/__tests__/permSaveRace.test.tsx:50:7
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 47 |[39m [90m */[39m
+     [90m 48 |[39m [36mexport[39m [36mfunction[39m applyIfChanged[33m<[39m[33mT[39m[33m>[39m(setter[33m:[39m (updater[33m:[39m (prev[33m:[39m [33mT[39m) [33m=>[39m [33mT[39m) [33m=>[39m [36mvoid[39m[33m,[39m next[33m:[39m [33mT[39m)[33m:[39m [36mvoid[39m {
+    [31m[1m>[22m[39m[90m 49 |[39m   setter(prev [33m=>[39m ([33mJSON[39m[33m.[39mstringify(prev) [33m===[39m [33mJSON[39m[33m.[39mstringify(next) [33m?[39m prev [33m:[39m next))[33m;[39m
+     [90m    |[39m   [31m[1m^[22m[39m
+     [90m 50 |[39m }
+     [90m 51 |[39m
+     [90m 52 |[39m [90m/**[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at setter (node_modules/react-dom/cjs/react-dom.development.js:16708:7)
+      at applyIfChanged (src/utils/useDatasetSyncReload.ts:49:3)
+      at reload (src/utils/__tests__/permSaveRace.test.tsx:31:21)
+      at callTheUserObjectsOperation (node_modules/jsdom/lib/jsdom/living/generated/EventListener.js:26:30)
+      at innerInvokeEventListeners (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:338:25)
+      at invokeEventListeners (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:274:3)
+      at EventTargetImpl._dispatch (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:221:9)
+      at EventTargetImpl.dispatchEvent (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:94:17)
+      at dispatchEvent (node_modules/jsdom/lib/jsdom/living/generated/EventTarget.js:231:34)
+      at src/utils/__tests__/permSaveRace.test.tsx:56:14
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 106 |[39m     act(() [33m=>[39m { root[33m.[39mrender(el)[33m;[39m })[33m;[39m
+     [90m 107 |[39m   }[33m;[39m
+    [31m[1m>[22m[39m[90m 108 |[39m   [36mconst[39m unmount [33m=[39m () [33m=>[39m { act(() [33m=>[39m root[33m.[39munmount())[33m;[39m host[33m.[39mremove()[33m;[39m }[33m;[39m
+     [90m     |[39m                                          [31m[1m^[22m[39m
+     [90m 109 |[39m
+     [90m 110 |[39m   it([32m'旧写法复现缺陷：注册表副作用已执行，但落盘的账号行仍是旧权限'[39m[33m,[39m [36masync[39m () [33m=>[39m {
+     [90m 111 |[39m     [36mconst[39m probe[33m:[39m { registry[33m:[39m string[][] } [33m=[39m { registry[33m:[39m [] }[33m;[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at updateContainer (node_modules/react-dom/cjs/react-dom.development.js:28897:5)
+      at node_modules/react-dom/cjs/react-dom.development.js:29376:7
+      at flushSync (node_modules/react-dom/cjs/react-dom.development.js:26228:14)
+      at ReactDOMRoot.unmount (node_modules/react-dom/cjs/react-dom.development.js:29375:5)
+      at src/utils/__tests__/permSaveRace.test.tsx:108:42
+      at act (node_modules/react/cjs/react.development.js:2512:16)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1740:10)
+      at unmount (src/utils/__tests__/permSaveRace.test.tsx:108:30)
+      at Object.<anonymous> (src/utils/__tests__/permSaveRace.test.tsx:119:5)
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 104 |[39m     document[33m.[39mbody[33m.[39mappendChild(host)[33m;[39m
+     [90m 105 |[39m     root [33m=[39m createRoot(host)[33m;[39m
+    [31m[1m>[22m[39m[90m 106 |[39m     act(() [33m=>[39m { root[33m.[39mrender(el)[33m;[39m })[33m;[39m
+     [90m     |[39m                      [31m[1m^[22m[39m
+     [90m 107 |[39m   }[33m;[39m
+     [90m 108 |[39m   [36mconst[39m unmount [33m=[39m () [33m=>[39m { act(() [33m=>[39m root[33m.[39munmount())[33m;[39m host[33m.[39mremove()[33m;[39m }[33m;[39m
+     [90m 109 |[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at updateContainer (node_modules/react-dom/cjs/react-dom.development.js:28897:5)
+      at ReactDOMRoot.render (node_modules/react-dom/cjs/react-dom.development.js:29353:3)
+      at src/utils/__tests__/permSaveRace.test.tsx:106:22
+      at act (node_modules/react/cjs/react.development.js:2512:16)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1740:10)
+      at mount (src/utils/__tests__/permSaveRace.test.tsx:106:8)
+      at Object.<anonymous> (src/utils/__tests__/permSaveRace.test.tsx:125:5)
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 72 |[39m     [36mif[39m (localStorage[33m.[39mgetItem([33mSTORAGE_KEY[39m) [33m!==[39m json) [36mreturn[39m [36mfalse[39m[33m;[39m
+     [90m 73 |[39m     rowsRef[33m.[39mcur [33m=[39m next[33m;[39m
+    [31m[1m>[22m[39m[90m 74 |[39m     setRows(next)[33m;[39m
+     [90m    |[39m     [31m[1m^[22m[39m
+     [90m 75 |[39m     [36mreturn[39m [36mtrue[39m[33m;[39m
+     [90m 76 |[39m   }[33m;[39m
+     [90m 77 |[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at setRows (node_modules/react-dom/cjs/react-dom.development.js:16708:7)
+      at commitRows (src/utils/__tests__/permSaveRace.test.tsx:74:5)
+      at src/utils/__tests__/permSaveRace.test.tsx:81:12
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 47 |[39m [90m */[39m
+     [90m 48 |[39m [36mexport[39m [36mfunction[39m applyIfChanged[33m<[39m[33mT[39m[33m>[39m(setter[33m:[39m (updater[33m:[39m (prev[33m:[39m [33mT[39m) [33m=>[39m [33mT[39m) [33m=>[39m [36mvoid[39m[33m,[39m next[33m:[39m [33mT[39m)[33m:[39m [36mvoid[39m {
+    [31m[1m>[22m[39m[90m 49 |[39m   setter(prev [33m=>[39m ([33mJSON[39m[33m.[39mstringify(prev) [33m===[39m [33mJSON[39m[33m.[39mstringify(next) [33m?[39m prev [33m:[39m next))[33m;[39m
+     [90m    |[39m   [31m[1m^[22m[39m
+     [90m 50 |[39m }
+     [90m 51 |[39m
+     [90m 52 |[39m [90m/**[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at setter (node_modules/react-dom/cjs/react-dom.development.js:16708:7)
+      at applyIfChanged (src/utils/useDatasetSyncReload.ts:49:3)
+      at reload (src/utils/__tests__/permSaveRace.test.tsx:31:21)
+      at callTheUserObjectsOperation (node_modules/jsdom/lib/jsdom/living/generated/EventListener.js:26:30)
+      at innerInvokeEventListeners (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:338:25)
+      at invokeEventListeners (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:274:3)
+      at EventTargetImpl._dispatch (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:221:9)
+      at EventTargetImpl.dispatchEvent (node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:94:17)
+      at dispatchEvent (node_modules/jsdom/lib/jsdom/living/generated/EventTarget.js:231:34)
+      at src/utils/__tests__/permSaveRace.test.tsx:83:14
+
+    console.error
+      Warning: The current testing environment is not configured to support act(...)
+
+    [0m [90m 106 |[39m     act(() [33m=>[39m { root[33m.[39mrender(el)[33m;[39m })[33m;[39m
+     [90m 107 |[39m   }[33m;[39m
+    [31m[1m>[22m[39m[90m 108 |[39m   [36mconst[39m unmount [33m=[39m () [33m=>[39m { act(() [33m=>[39m root[33m.[39munmount())[33m;[39m host[33m.[39mremove()[33m;[39m }[33m;[39m
+     [90m     |[39m                                          [31m[1m^[22m[39m
+     [90m 109 |[39m
+     [90m 110 |[39m   it([32m'旧写法复现缺陷：注册表副作用已执行，但落盘的账号行仍是旧权限'[39m[33m,[39m [36masync[39m () [33m=>[39m {
+     [90m 111 |[39m     [36mconst[39m probe[33m:[39m { registry[33m:[39m string[][] } [33m=[39m { registry[33m:[39m [] }[33m;[39m[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom.development.js:86:30)
+      at error (node_modules/react-dom/cjs/react-dom.development.js:60:7)
+      at isConcurrentActEnvironment (node_modules/react-dom/cjs/react-dom.development.js:25299:7)
+      at warnIfUpdatesNotWrappedWithActDEV (node_modules/react-dom/cjs/react-dom.development.js:27598:12)
+      at scheduleUpdateOnFiber (node_modules/react-dom/cjs/react-dom.development.js:25547:5)
+      at updateContainer (node_modules/react-dom/cjs/react-dom.development.js:28897:5)
+      at node_modules/react-dom/cjs/react-dom.development.js:29376:7
+      at flushSync (node_modules/react-dom/cjs/react-dom.development.js:26228:14)
+      at ReactDOMRoot.unmount (node_modules/react-dom/cjs/react-dom.development.js:29375:5)
+      at src/utils/__tests__/permSaveRace.test.tsx:108:42
+      at act (node_modules/react/cjs/react.development.js:2512:16)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1740:10)
+      at unmount (src/utils/__tests__/permSaveRace.test.tsx:108:30)
+      at Object.<anonymous> (src/utils/__tests__/permSaveRace.test.tsx:131:5)
+
+PASS src/utils/__tests__/syncWhitelist.test.ts
+PASS src/utils/__tests__/taskNotify.test.ts
+PASS src/utils/__tests__/supplierReferenceRepair.test.ts
+PASS src/utils/__tests__/productImage.test.ts
+PASS src/utils/__tests__/deviceTrust.test.ts
+  ● Console
+
+    console.warn
+      [storageQuota] 数据写入失败，本次修改未保存 {
+        key: 'login_device_token_alice',
+        size: 64,
+        stage: 'safeSetItem(重试后仍失败;首次:QuotaExceededError: simulated)',
+        msg: 'QuotaExceededError: simulated'
+      }
+
+    [0m [90m 283 |[39m   [36mconst[39m msg [33m=[39m [33mString[39m((err [33m&&[39m err[33m.[39mmessage) [33m||[39m err [33m||[39m [32m'QuotaExceededError'[39m)[33m.[39mslice([35m0[39m[33m,[39m [35m200[39m)[33m;[39m
+     [90m 284 |[39m   appendWriteFailRecord({ ts[33m:[39m [33mDate[39m[33m.[39mnow()[33m,[39m key[33m:[39m [33mString[39m(key [33m||[39m [32m''[39m)[33m,[39m size[33m:[39m [33mNumber[39m(size) [33m||[39m [35m0[39m[33m,[39m stage[33m,[39m msg })[33m;[39m
+    [31m[1m>[22m[39m[90m 285 |[39m   [36mtry[39m { console[33m.[39mwarn([32m'[storageQuota] 数据写入失败，本次修改未保存'[39m[33m,[39m { key[33m,[39m size[33m,[39m stage[33m,[39m msg })[33m;[39m } [36mcatch[39m { [90m/* ignore */[39m }
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 286 |[39m   [36mconst[39m now [33m=[39m [33mDate[39m[33m.[39mnow()[33m;[39m
+     [90m 287 |[39m   [36mif[39m (lastWriteFailNotify[33m.[39mkey [33m===[39m key [33m&&[39m now [33m-[39m lastWriteFailNotify[33m.[39mts [33m<[39m [35m60000[39m) [36mreturn[39m[33m;[39m
+     [90m 288 |[39m   lastWriteFailNotify [33m=[39m { key[33m,[39m ts[33m:[39m now }[33m;[39m[0m
+
+      at reportWriteFailure (src/utils/storageQuota.ts:285:17)
+      at safeSetItem (src/utils/storageQuota.ts:314:7)
+      at saveDeviceToken (src/utils/deviceTrust.ts:58:25)
+      at Object.<anonymous> (src/utils/__tests__/deviceTrust.test.ts:61:12)
+
+    console.warn
+      [storageQuota] 数据写入失败，本次修改未保存 {
+        key: 'login_device_token_alice',
+        size: 64,
+        stage: 'safeSetItem(重试后仍失败;首次:QuotaExceededError: simulated)',
+        msg: 'QuotaExceededError: simulated'
+      }
+
+    [0m [90m 283 |[39m   [36mconst[39m msg [33m=[39m [33mString[39m((err [33m&&[39m err[33m.[39mmessage) [33m||[39m err [33m||[39m [32m'QuotaExceededError'[39m)[33m.[39mslice([35m0[39m[33m,[39m [35m200[39m)[33m;[39m
+     [90m 284 |[39m   appendWriteFailRecord({ ts[33m:[39m [33mDate[39m[33m.[39mnow()[33m,[39m key[33m:[39m [33mString[39m(key [33m||[39m [32m''[39m)[33m,[39m size[33m:[39m [33mNumber[39m(size) [33m||[39m [35m0[39m[33m,[39m stage[33m,[39m msg })[33m;[39m
+    [31m[1m>[22m[39m[90m 285 |[39m   [36mtry[39m { console[33m.[39mwarn([32m'[storageQuota] 数据写入失败，本次修改未保存'[39m[33m,[39m { key[33m,[39m size[33m,[39m stage[33m,[39m msg })[33m;[39m } [36mcatch[39m { [90m/* ignore */[39m }
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 286 |[39m   [36mconst[39m now [33m=[39m [33mDate[39m[33m.[39mnow()[33m;[39m
+     [90m 287 |[39m   [36mif[39m (lastWriteFailNotify[33m.[39mkey [33m===[39m key [33m&&[39m now [33m-[39m lastWriteFailNotify[33m.[39mts [33m<[39m [35m60000[39m) [36mreturn[39m[33m;[39m
+     [90m 288 |[39m   lastWriteFailNotify [33m=[39m { key[33m,[39m ts[33m:[39m now }[33m;[39m[0m
+
+      at reportWriteFailure (src/utils/storageQuota.ts:285:17)
+      at safeSetItem (src/utils/storageQuota.ts:314:7)
+      at saveDeviceToken (src/utils/deviceTrust.ts:58:25)
+      at Object.<anonymous> (src/utils/__tests__/deviceTrust.test.ts:70:12)
+
+PASS src/utils/__tests__/syncScope.test.ts
+PASS src/utils/__tests__/storageQuota.test.ts
+  ● Console
+
+    console.warn
+      [storageQuota] 数据写入失败，本次修改未保存 {
+        key: 'big_dataset',
+        size: 3000,
+        stage: 'safeSetItem(重试后仍失败;首次:QuotaExceededError: simulated)',
+        msg: 'QuotaExceededError: simulated'
+      }
+
+    [0m [90m 283 |[39m   [36mconst[39m msg [33m=[39m [33mString[39m((err [33m&&[39m err[33m.[39mmessage) [33m||[39m err [33m||[39m [32m'QuotaExceededError'[39m)[33m.[39mslice([35m0[39m[33m,[39m [35m200[39m)[33m;[39m
+     [90m 284 |[39m   appendWriteFailRecord({ ts[33m:[39m [33mDate[39m[33m.[39mnow()[33m,[39m key[33m:[39m [33mString[39m(key [33m||[39m [32m''[39m)[33m,[39m size[33m:[39m [33mNumber[39m(size) [33m||[39m [35m0[39m[33m,[39m stage[33m,[39m msg })[33m;[39m
+    [31m[1m>[22m[39m[90m 285 |[39m   [36mtry[39m { console[33m.[39mwarn([32m'[storageQuota] 数据写入失败，本次修改未保存'[39m[33m,[39m { key[33m,[39m size[33m,[39m stage[33m,[39m msg })[33m;[39m } [36mcatch[39m { [90m/* ignore */[39m }
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 286 |[39m   [36mconst[39m now [33m=[39m [33mDate[39m[33m.[39mnow()[33m;[39m
+     [90m 287 |[39m   [36mif[39m (lastWriteFailNotify[33m.[39mkey [33m===[39m key [33m&&[39m now [33m-[39m lastWriteFailNotify[33m.[39mts [33m<[39m [35m60000[39m) [36mreturn[39m[33m;[39m
+     [90m 288 |[39m   lastWriteFailNotify [33m=[39m { key[33m,[39m ts[33m:[39m now }[33m;[39m[0m
+
+      at reportWriteFailure (src/utils/storageQuota.ts:285:17)
+      at safeSetItem (src/utils/storageQuota.ts:314:7)
+      at Object.<anonymous> (src/utils/__tests__/storageQuota.test.ts:29:16)
+
+    console.warn
+      [storageQuota] 数据写入失败，本次修改未保存 {
+        key: 'guarded_dataset',
+        size: 3000,
+        stage: 'setItem(重试后仍失败;首次:QuotaExceededError: simulated)',
+        msg: 'QuotaExceededError: simulated'
+      }
+
+    [0m [90m 283 |[39m   [36mconst[39m msg [33m=[39m [33mString[39m((err [33m&&[39m err[33m.[39mmessage) [33m||[39m err [33m||[39m [32m'QuotaExceededError'[39m)[33m.[39mslice([35m0[39m[33m,[39m [35m200[39m)[33m;[39m
+     [90m 284 |[39m   appendWriteFailRecord({ ts[33m:[39m [33mDate[39m[33m.[39mnow()[33m,[39m key[33m:[39m [33mString[39m(key [33m||[39m [32m''[39m)[33m,[39m size[33m:[39m [33mNumber[39m(size) [33m||[39m [35m0[39m[33m,[39m stage[33m,[39m msg })[33m;[39m
+    [31m[1m>[22m[39m[90m 285 |[39m   [36mtry[39m { console[33m.[39mwarn([32m'[storageQuota] 数据写入失败，本次修改未保存'[39m[33m,[39m { key[33m,[39m size[33m,[39m stage[33m,[39m msg })[33m;[39m } [36mcatch[39m { [90m/* ignore */[39m }
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 286 |[39m   [36mconst[39m now [33m=[39m [33mDate[39m[33m.[39mnow()[33m;[39m
+     [90m 287 |[39m   [36mif[39m (lastWriteFailNotify[33m.[39mkey [33m===[39m key [33m&&[39m now [33m-[39m lastWriteFailNotify[33m.[39mts [33m<[39m [35m60000[39m) [36mreturn[39m[33m;[39m
+     [90m 288 |[39m   lastWriteFailNotify [33m=[39m { key[33m,[39m ts[33m:[39m now }[33m;[39m[0m
+
+      at reportWriteFailure (src/utils/storageQuota.ts:285:17)
+      at Proxy.setItem (src/utils/storageQuota.ts:473:11)
+      at Object.<anonymous> (src/utils/__tests__/storageQuota.test.ts:55:20)
+
+    console.warn
+      [storageQuota] 数据写入失败，本次修改未保存 {
+        key: 'guarded_dataset',
+        size: 3000,
+        stage: 'setItem(重试后仍失败;首次:QuotaExceededError: simulated)',
+        msg: 'QuotaExceededError: simulated'
+      }
+
+    [0m [90m 283 |[39m   [36mconst[39m msg [33m=[39m [33mString[39m((err [33m&&[39m err[33m.[39mmessage) [33m||[39m err [33m||[39m [32m'QuotaExceededError'[39m)[33m.[39mslice([35m0[39m[33m,[39m [35m200[39m)[33m;[39m
+     [90m 284 |[39m   appendWriteFailRecord({ ts[33m:[39m [33mDate[39m[33m.[39mnow()[33m,[39m key[33m:[39m [33mString[39m(key [33m||[39m [32m''[39m)[33m,[39m size[33m:[39m [33mNumber[39m(size) [33m||[39m [35m0[39m[33m,[39m stage[33m,[39m msg })[33m;[39m
+    [31m[1m>[22m[39m[90m 285 |[39m   [36mtry[39m { console[33m.[39mwarn([32m'[storageQuota] 数据写入失败，本次修改未保存'[39m[33m,[39m { key[33m,[39m size[33m,[39m stage[33m,[39m msg })[33m;[39m } [36mcatch[39m { [90m/* ignore */[39m }
+     [90m     |[39m                 [31m[1m^[22m[39m
+     [90m 286 |[39m   [36mconst[39m now [33m=[39m [33mDate[39m[33m.[39mnow()[33m;[39m
+     [90m 287 |[39m   [36mif[39m (lastWriteFailNotify[33m.[39mkey [33m===[39m key [33m&&[39m now [33m-[39m lastWriteFailNotify[33m.[39mts [33m<[39m [35m60000[39m) [36mreturn[39m[33m;[39m
+     [90m 288 |[39m   lastWriteFailNotify [33m=[39m { key[33m,[39m ts[33m:[39m now }[33m;[39m[0m
+
+      at reportWriteFailure (src/utils/storageQuota.ts:285:17)
+      at Proxy.setItem (src/utils/storageQuota.ts:473:11)
+      at Object.<anonymous> (src/utils/__tests__/storageQuota.test.ts:68:24)
+
+PASS src/utils/__tests__/shrinkTombstone.test.ts
+PASS src/utils/__tests__/orderPayAccountSearch.test.tsx
+  ● Console
+
+    console.error
+      Warning: `ReactDOMTestUtils.act` is deprecated in favor of `React.act`. Import `act` from `react` instead of `react-dom/test-utils`. See https://react.dev/warnings/react-dom-test-utils for more info.
+
+    [0m [90m 110 |[39m     document[33m.[39mbody[33m.[39mappendChild(container)[33m;[39m
+     [90m 111 |[39m     root [33m=[39m createRoot(container)[33m;[39m
+    [31m[1m>[22m[39m[90m 112 |[39m     act(() [33m=>[39m { root[33m.[39mrender([33m<[39m[33mHost[39m probe[33m=[39m{probe} [33m/[39m[33m>[39m)[33m;[39m })[33m;[39m
+     [90m     |[39m        [31m[1m^[22m[39m
+     [90m 113 |[39m   }[33m;[39m
+     [90m 114 |[39m
+     [90m 115 |[39m   afterEach(() [33m=>[39m {[0m
+
+      at printWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:71:30)
+      at error (node_modules/react-dom/cjs/react-dom-test-utils.development.js:45:7)
+      at actWithWarning (node_modules/react-dom/cjs/react-dom-test-utils.development.js:1736:7)
+      at mount (src/utils/__tests__/orderPayAccountSearch.test.tsx:112:8)
+      at Object.<anonymous> (src/utils/__tests__/orderPayAccountSearch.test.tsx:121:5)
+
+PASS src/utils/__tests__/presetGroups.test.ts
+PASS src/utils/__tests__/cooperationPrune.test.ts
+PASS src/utils/__tests__/datasetUploadCoordinator.test.ts
+PASS src/utils/__tests__/boundPurchaserDedupe.test.ts
+PASS src/utils/__tests__/sessionIdentity.test.ts
+PASS src/utils/__tests__/printSafe.test.ts
+PASS src/utils/__tests__/pinnedTabsPreference.test.ts
+PASS src/utils/__tests__/tombstonePrune.test.ts
+PASS src/utils/__tests__/bankAccountSearch.test.ts
+PASS src/utils/__tests__/accountGroupStamp.test.ts
+PASS src/utils/__tests__/personNameResolver.test.ts
+PASS src/utils/__tests__/reimbursementSort.test.ts
+PASS src/utils/__tests__/printTemplateStorage.test.ts
+PASS src/utils/__tests__/customerDebtReconcile.test.ts
+PASS src/utils/__tests__/orderIntegrity.test.ts
+PASS src/utils/__tests__/shopScope.test.ts
+PASS src/utils/__tests__/productRecycleBin.test.ts
+PASS src/utils/__tests__/storageOwnerConsistency.test.ts
+PASS src/utils/__tests__/bankAccountSource.test.ts
+PASS src/utils/__tests__/printClient.test.ts
+PASS src/utils/__tests__/imageUrl.test.ts
+PASS src/utils/__tests__/reconDedupe.test.ts
+PASS src/utils/__tests__/dailyVoucherNo.test.ts
+PASS src/utils/__tests__/receivingAccountImage.test.ts
+PASS src/utils/__tests__/otherReceivableReceipts.test.ts
+PASS src/utils/__tests__/purchaserOrderNo.test.ts
+PASS src/utils/__tests__/reimbursementPayment.test.ts
+PASS src/utils/__tests__/rechargeFinanceManager.test.ts
+PASS src/utils/__tests__/orderRepair.test.ts
+PASS src/utils/__tests__/applyIfChanged.test.ts
+PASS src/utils/__tests__/resolveByNo.test.ts
+PASS src/utils/__tests__/imageValueResolve.test.ts
+PASS src/utils/__tests__/businessLicenseCompanies.test.ts
+PASS src/utils/__tests__/bomDisplay.test.ts
+PASS src/utils/__tests__/permGroupInheritance.test.ts
+PASS src/utils/__tests__/userPermOverrides.test.ts
+PASS src/utils/__tests__/businessLicenseImport.test.ts
+PASS src/utils/__tests__/deStore.test.ts
+PASS src/utils/__tests__/accountingBridgeReversal.test.ts
+PASS src/utils/__tests__/shopPhoneList.test.ts
+PASS src/utils/__tests__/productPrintPicker.test.ts
+PASS src/utils/__tests__/accountGroupPermissions.test.ts
+PASS src/utils/__tests__/clipboard.test.ts
+PASS src/utils/__tests__/bankPasswordPrivacy.test.ts
+PASS src/utils/__tests__/brandDeposit.test.ts
+PASS src/utils/__tests__/orderPrefix.test.ts
+PASS src/utils/__tests__/broadbandAccount.test.ts
+PASS src/utils/__tests__/rechargeCountdown.test.ts
+PASS src/utils/__tests__/remoteRefresh.test.ts
+PASS src/utils/__tests__/priceStrategy.test.ts
+PASS src/utils/__tests__/warehousePermission.test.ts
+PASS src/utils/__tests__/dailyBookkeepingImages.test.ts
+PASS src/pages/hr/__tests__/addedEmployeesStore.test.ts
+PASS src/utils/__tests__/billDate.test.ts
+PASS src/utils/__tests__/chatAuth.test.ts
+PASS src/utils/__tests__/recentSalesProgress.test.ts
+PASS src/utils/__tests__/tenantUsername.test.ts
+PASS src/utils/__tests__/purchaseBillAutoSync.test.ts
+PASS src/config/__tests__/presetPrintTemplates.test.ts
+PASS src/utils/__tests__/productShortName.test.ts
+PASS src/utils/__tests__/safeText.test.ts
+
+Summary of all failing tests
+FAIL src/utils/__tests__/customerReceiptRevoke.test.ts
+  ● revokeCustomerReceipt 撤销已收货款联动 › 旧台账没有申请/流水键时可按客户、金额、时间唯一关联并撤销
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "pending_confirm"
+    Received: "confirmed"
+
+    [0m [90m 152 |[39m     expect(res[33m.[39mok)[33m.[39mtoBe([36mtrue[39m)[33m;[39m
+     [90m 153 |[39m     expect(mockState[[32m`customerReceipts_${owner}`[39m][[35m0[39m][33m.[39mvoided)[33m.[39mtoBe([36mtrue[39m)[33m;[39m
+    [31m[1m>[22m[39m[90m 154 |[39m     expect(mockState[[32m`payment_requests_${owner}`[39m][[35m0[39m][33m.[39mstatus)[33m.[39mtoBe([32m'pending_confirm'[39m)[33m;[39m
+     [90m     |[39m                                                              [31m[1m^[22m[39m
+     [90m 155 |[39m   })[33m;[39m
+     [90m 156 |[39m
+     [90m 157 |[39m   it([32m'子账号直接调用也会被拒绝并提示联系管理员'[39m[33m,[39m [36masync[39m () [33m=>[39m {[0m
+
+      at Object.<anonymous> (src/utils/__tests__/customerReceiptRevoke.test.ts:154:62)
+
+
+Test Suites: 1 failed, 89 passed, 90 total
+Tests:       1 failed, 623 passed, 624 total
+Snapshots:   0 total
+Time:        8.65 s
+Ran all test suites.
