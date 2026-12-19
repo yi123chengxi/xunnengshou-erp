@@ -112,7 +112,8 @@ import { escapeHtml } from '../utils/printSafe';
 import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { safeSearchText } from '../utils/safeText';
-import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest } from '../utils/dataStore';
+import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest, readProductListSync } from '../utils/dataStore';
+import { enrichBomRowFromProduct, findProductForBomRow, moveOrderedItem } from '../utils/bomProductEnrichment';
 import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
@@ -141,6 +142,7 @@ import { runProductMutation, waitForProductMutations } from '../utils/productMut
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
+import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
@@ -260,6 +262,7 @@ export const uploadProductImageToCloud = async (key: string, dataUrl: string, re
       module: 'basic-data', moduleLabel: '基础数据', childKey: 'product-list', childLabel: '全部商品',
       name: recordName ? `${recordName}-图` : key,
       tags: ['产品图'],
+      folder: '商品列表',
       recordKey: key, recordName: recordName || key, field: 'semiImage',
     });
     bindImageUrl(getDataOwner(), key, asset.url);
@@ -1422,10 +1425,23 @@ const ModuleChildPage: React.FC = () => {
   const [bomPrintCols, setBomPrintCols] = useState<string[]>(() => {
     try {
       const saved = readScopedItem('bomPrintCols');
-      if (saved) { const arr = JSON.parse(saved); if (Array.isArray(arr) && arr.length) return arr; }
+      if (saved) {
+        const arr = JSON.parse(saved);
+        if (Array.isArray(arr) && arr.length) {
+          const clean = arr.filter((v: any, i: number, all: any[]) =>
+            typeof v === 'string' && BOM_PRINT_ALL_COLS.includes(v) && all.indexOf(v) === i
+          );
+          if (clean.length) return clean;
+        }
+      }
     } catch { /* ignore */ }
     return ['款式编码', '商品简称', '商品编码', '单位', '单价', '库存数量', '需求总数量', '需采购数量', '小计', '供应商'];
   });
+  const applyBomPrintCols = useCallback((cols: string[]) => {
+    const clean = cols.filter((v, i, all) => BOM_PRINT_ALL_COLS.includes(v) && all.indexOf(v) === i);
+    setBomPrintCols(clean);
+    try { writeScopedItem('bomPrintCols', JSON.stringify(clean)); } catch { /* ignore */ }
+  }, [BOM_PRINT_ALL_COLS]);
 
   // 订单商品选择弹窗（从产品库选择成品）
   const [productSelectVisible, setProductSelectVisible] = useState(false);
@@ -4104,6 +4120,8 @@ const ModuleChildPage: React.FC = () => {
   const [poBomPlanQty, setPoBomPlanQty] = useState(0);
   const [poBomSemi, setPoBomSemi] = useState<any[]>([]);
   const [poBomLoading, setPoBomLoading] = useState(false);
+  const poBomRequestRef = useRef(0);
+  const poBomAbortRef = useRef<AbortController | null>(null);
   const [poBomWarnings, setPoBomWarnings] = useState<string[]>([]);
   // 生产订单：物料清单/加工清单生成状态列刷新版本号（生成清单后递增触发表格重渲染）
   const [poListGenVersion, setPoListGenVersion] = useState(0);
@@ -4216,6 +4234,8 @@ const ModuleChildPage: React.FC = () => {
   // 账单明细新增-客户选择弹窗：按客户编码/名称/联系人/电话关键字过滤
   const [billAddCustomerSearch, setBillAddCustomerSearch] = useState('');
   const [billAddEditKey, setBillAddEditKey] = useState<string>(''); // 非空时为编辑模式（复用新增弹窗）
+  // 当前编辑的是否为退货登记生成的负数账单（决定数量是否允许/归一为负数）
+  const [billAddIsReturn, setBillAddIsReturn] = useState(false);
   // 货品明细复选框 + 批量填充
   const [billAddCheckedRows, setBillAddCheckedRows] = useState<Set<number>>(new Set());
   const [billAddBatchQty, setBillAddBatchQty] = useState<number | null>(null);
@@ -4394,12 +4414,18 @@ const ModuleChildPage: React.FC = () => {
     const rec: any = dataSource.find(r => selectedRowKeys.includes(r.key));
     if (!rec) { message.warning('未找到选中的生产订单'); return; }
     const owner = getDataOwner();
+    const requestId = ++poBomRequestRef.current;
+    poBomAbortRef.current?.abort();
+    const controller = new AbortController();
+    poBomAbortRef.current = controller;
+    const isCurrentRequest = () => poBomRequestRef.current === requestId && !controller.signal.aborted;
     setPoBomLoading(true);
     setPoBomWarnings([]);
     let serverError: any = null;
     try {
       // 首选服务端权威数据，不再等待或依赖浏览器商品/BOM缓存。
-      const summary = await fetchProductionMaterialSummary(String(rec.key || rec.id || ''));
+      const summary = await fetchProductionMaterialSummary(String(rec.key || rec.id || ''), { signal: controller.signal });
+      if (!isCurrentRequest()) return;
       setPoBomTitle(String(summary.orderTitle || rec.id || ''));
       setPoBomPlanQty(Number(summary.planQty) || 0);
       setPoBomSemi(Array.isArray(summary.semiProducts) ? summary.semiProducts : []);
@@ -4410,6 +4436,7 @@ const ModuleChildPage: React.FC = () => {
       if (summary.warnings?.length) message.warning(summary.warnings[0]);
       return;
     } catch (error: any) {
+      if (!isCurrentRequest()) return;
       serverError = error;
     }
 
@@ -4417,6 +4444,7 @@ const ModuleChildPage: React.FC = () => {
     try {
       const productKey = `pageData_basic-data_product-list_${owner}`;
       const productStored = await loadDataset(productKey);
+      if (!isCurrentRequest()) return;
       let products: any[] = [];
       try { products = JSON.parse(productStored?.json || '[]'); } catch { products = []; }
       if (!Array.isArray(products) || products.length === 0) {
@@ -4432,6 +4460,7 @@ const ModuleChildPage: React.FC = () => {
           bomDatasetMap.set(key, stored.json);
         } catch { /* 单个 BOM 损坏不阻断其他数据 */ }
       }));
+      if (!isCurrentRequest()) return;
       const getBom = (pKey: string): any => {
         const product = resolveBomProductSync(pKey, owner, products);
         // 成品会读取“公共 + 颜色 + 规格”三层；半成品/原材料只读自身直接 BOM
@@ -4485,11 +4514,29 @@ const ModuleChildPage: React.FC = () => {
       setPoBomVisible(true);
       message.warning(warnings[0]);
     } catch (fallbackError: any) {
+      if (!isCurrentRequest()) return;
       message.error(`物料清单生成失败：${serverError?.message || fallbackError?.message || '服务端和本机数据均不可用'}`);
     } finally {
-      setPoBomLoading(false);
+      if (poBomRequestRef.current === requestId) {
+        setPoBomLoading(false);
+        if (poBomAbortRef.current === controller) poBomAbortRef.current = null;
+      }
     }
   }, [selectedRowKeys, dataSource, getDataOwner]);
+
+  const closePoBom = useCallback(() => {
+    // 关闭弹窗即作废当前请求并立刻复位按钮，避免网络慢时生成按钮持续转圈。
+    poBomRequestRef.current += 1;
+    poBomAbortRef.current?.abort();
+    poBomAbortRef.current = null;
+    setPoBomLoading(false);
+    setPoBomVisible(false);
+  }, []);
+  useEffect(() => () => {
+    poBomRequestRef.current += 1;
+    poBomAbortRef.current?.abort();
+    poBomAbortRef.current = null;
+  }, []);
 
   // 采购申请单：物料清单窗口状态（对应生产订单的原材料清单+图片+供应商，按供应商排序）
   const [prBomViewVisible, setPrBomViewVisible] = useState(false);
@@ -4517,7 +4564,7 @@ const ModuleChildPage: React.FC = () => {
   const computePrBomRows = useCallback((rec: any): any[] => {
     const owner = getDataOwner();
     let products: any[] = [];
-    try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
+    try { products = readProductListSync(owner); } catch { products = []; }
     let pos: any[] = [];
     try { pos = JSON.parse(localStorage.getItem(`pageData_production_production-order_${owner}`) || '[]'); } catch { /* ignore */ }
     const po = pos.find((p: any) => String(p.id || '') === String(rec.poId || ''));
@@ -4546,13 +4593,14 @@ const ModuleChildPage: React.FC = () => {
       });
     }
     rows = rows.map((r: any) => {
-      const prod = products.find((p: any) => p.productCode === r.code || p.key === r.key);
+      const enriched = enrichBomRowFromProduct(r, products);
+      const prod = findProductForBomRow(products, enriched);
       const actualStock = Number(prod?.actualStock) || 0;
       const orderOccupied = prod?.productCode ? (occupiedMap[prod.productCode] || 0) : 0;
       const stock = actualStock - orderOccupied;  // 可配货库存 = 实际库存 - 订单占用数
       const totalQty = Number(r.totalQty) || 0;
       const purchaseQty = Math.max(0, Math.round((totalQty - stock) * 100000) / 100000);
-      return { ...r, supplierName: r.supplierName || prod?.supplierName || '', stock, purchaseQty };
+      return { ...enriched, stock, purchaseQty };
     });
     // 表单中按照供应商名称排序（无供应商排最后）
     rows.sort((a: any, b: any) => (a.supplierName || '\uffff').localeCompare(b.supplierName || '\uffff', 'zh-Hans-CN'));
@@ -4642,16 +4690,19 @@ const ModuleChildPage: React.FC = () => {
     const docNo = `${idPrefix}-${String(maxSeq + 1).padStart(6, '0')}`;
     // 供应商信息：行上已有则复用，否则按商品编码/键从产品档案回填（供按供应商拆分使用）
     let products: any[] = [];
-    try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
+    try { products = readProductListSync(owner); } catch { products = []; }
     // 合并模式：全部明细写入同一条采购申请单记录
     if (merged) {
-      const items = rows.map((r, i) => ({
-        key: `${idPrefix.toLowerCase()}-it-${Date.now()}-${i}`,
-        styleCode: r.styleCode || '', shortName: r.shortName || '', productCode: r.code || '',
-        unit: r.unit || '', perPairQty: r.perPair, planQty: r.planQty, totalQty: r.totalQty,
-        price: r.price || 0, subtotal: r.subtotal || 0,
-        supplierName: r.supplierName || products.find((p: any) => p.productCode === r.code || p.key === r.key)?.supplierName || '',
-      }));
+      const items = rows.map((r, i) => {
+        const enriched = enrichBomRowFromProduct(r, products);
+        return {
+          key: `${idPrefix.toLowerCase()}-it-${Date.now()}-${i}`,
+          styleCode: enriched.styleCode || '', shortName: enriched.shortName || '', productCode: enriched.code || enriched.productCode || '',
+          unit: enriched.unit || '', perPairQty: enriched.perPair, planQty: enriched.planQty, totalQty: enriched.totalQty,
+          price: enriched.price || 0, subtotal: enriched.subtotal || 0,
+          supplierName: enriched.supplierName || '',
+        };
+      });
       list = [...list, makeMergedRecord(idPrefix, docNo, poBomTitle, items, statusText)];
       const jsonM = JSON.stringify(list);
       safeSetItem(key, jsonM);
@@ -4661,14 +4712,15 @@ const ModuleChildPage: React.FC = () => {
     const newRows = rows.map((r, i) => {
       maxSeq += 1;
       const rowDocNo = `${idPrefix}-${String(maxSeq).padStart(6, '0')}`;
+      const enriched = enrichBomRowFromProduct(r, products);
       return {
       key: `${idPrefix.toLowerCase()}-${Date.now()}-${i}`,
       id: rowDocNo,
       poId: poBomTitle,
-      styleCode: r.styleCode || '', shortName: r.shortName || '', productCode: r.code || '',
-      unit: r.unit || '', perPairQty: r.perPair, planQty: r.planQty, totalQty: r.totalQty,
-      price: r.price || 0, subtotal: r.subtotal || 0, status: statusText,
-      supplierName: r.supplierName || products.find((p: any) => p.productCode === r.code || p.key === r.key)?.supplierName || '',
+      styleCode: enriched.styleCode || '', shortName: enriched.shortName || '', productCode: enriched.code || enriched.productCode || '',
+      unit: enriched.unit || '', perPairQty: enriched.perPair, planQty: enriched.planQty, totalQty: enriched.totalQty,
+      price: enriched.price || 0, subtotal: enriched.subtotal || 0, status: statusText,
+      supplierName: enriched.supplierName || '',
       createTime: now, operator: getCurrentUserDisplayName(),
     };});
     // 返回所有生成的单号（用于日志和成功弹窗显示）
@@ -5560,9 +5612,13 @@ const ModuleChildPage: React.FC = () => {
     const no = billAddNo.trim();
     if (!no) { message.warning('请填写单据编号'); return; }
     if (!billAddCustomer) { message.warning('请点击选择客户名称'); return; }
-    const valid = billAddItems.filter((it: any) => (it.styleCode || '').trim() || (it.productCode || '').trim() || (Number(it.quantity) || 0) > 0 || (Number(it.unitPrice) || 0) > 0);
+    const valid = billAddItems.filter((it: any) => hasBillItemData(it)).map((it: any) => {
+      const quantity = normalizeEditableBillQuantity(it.quantity, billAddIsReturn);
+      const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
+      return { ...it, quantity, unitPrice };
+    });
     const totalQty = valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
-    const totalAmount = valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0);
+    const totalAmount = Math.round(valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100;
     const itemsOut = valid.map((it: any) => ({
       styleCode: it.styleCode || '', productCode: it.productCode || '',
       shortName: it.shortName || '', productType: it.productType || '', color: it.color || '', spec: it.spec || '',
@@ -5651,7 +5707,7 @@ const ModuleChildPage: React.FC = () => {
           }
         }
       } catch { /* ignore */ }
-      setBillAddVisible(false);
+      setBillAddVisible(false); setBillAddIsReturn(false);
       setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null);
       message.success(`单据 ${no} 已保存修改`);
       return;
@@ -5715,10 +5771,10 @@ const ModuleChildPage: React.FC = () => {
       flushDatasetUploadAsync(sk, j).catch(() => false);
     } catch { /* ignore */ }
     setDataSource(prev => [record, ...prev]);
-    setBillAddVisible(false);
+    setBillAddVisible(false); setBillAddIsReturn(false);
     setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null);
     message.success(`单据 ${no} 已保存`);
-  }, [billAddNo, billAddCustomer, billAddDate, billAddItems, billAddEditKey, billAddImage]);
+  }, [billAddNo, billAddCustomer, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn]);
 
   // 账单明细：对账库存活记录（未撤销）的单据编号集合——行状态滞后时作为「已发出去」的兜底真值源
   // 行内撤回/作废判据与批量撤回共用同一取数源，避免多处各写一套
@@ -10200,6 +10256,7 @@ const ModuleChildPage: React.FC = () => {
     // 双重门控：按键隐藏之外，直接调用也拦截（防旧会话/快捷键绕过）
     if (!fnOk('add')) { message.warning('无新增权限'); return; }
     setBillAddEditKey('');
+    setBillAddIsReturn(false);
     setBillAddNo('');
     setBillAddCustomer('');
     setBillAddDate(dayjs());
@@ -10503,6 +10560,8 @@ const ModuleChildPage: React.FC = () => {
     const orderCtx = pageConfig?.title === '订单管理' || !!asOrderDetail;
     // 账单明细：编辑直接复用自定义新增弹窗（编辑模式回填数据）
     if (pageConfig?.title === '账单明细') {
+      const returnBill = isReturnBill(record);
+      setBillAddIsReturn(returnBill);
       setBillAddEditKey(record.key || '');
       setBillAddNo(record.outboundNo || '');
       setBillAddCustomer(record.customerName || '');
@@ -10518,7 +10577,7 @@ const ModuleChildPage: React.FC = () => {
             shortName: it.shortName || cs.productName || '',
             productType: it.productType || prod?.productType || '',
             color: it.color || cs.color || '', spec: it.spec || cs.spec || '',
-            quantity: Number(it.quantity) || 0, unitPrice: Number(it.price ?? it.unitPrice) || 0,
+            quantity: normalizeEditableBillQuantity(it.quantity, returnBill), unitPrice: Math.max(0, Number(it.price ?? it.unitPrice) || 0),
           };
         })
         : [];
@@ -12410,6 +12469,7 @@ const ModuleChildPage: React.FC = () => {
             height: 0,
             name: first.label || `产品图-${first.key}`,
             tags: ['产品图'],
+            folder: moduleLabel === '商品列表' ? '商品列表' : moduleLabel,
             ref: {
               module: moduleKey, moduleLabel,
               childKey, childLabel: pageConfig?.title || childKey,
@@ -21114,15 +21174,15 @@ const handleBatchAttrsConfirm = () => {
               type="primary"
               icon={<PrinterOutlined />}
               loading={printDialogSubmitting}
-              disabled={printDialogPrintersLoading || printDialogClientCount <= 0 || printDialogPrinters.length === 0}
+              disabled={printDialogPrintersLoading}
               onClick={() => {
-                if (printDialogClientCount <= 0 || printDialogPrinters.length === 0) {
-                  message.warning(printDialogClientCount <= 0
-                    ? '未检测到在线打印客户端，请先启动并登录讯能手打印客户端'
-                    : '打印客户端已在线，但没有检测到可用打印机，请检查电脑的打印机设置');
-                  return;
+                const clientReady = printDialogClientCount > 0 && printDialogPrinters.length > 0;
+                if (!clientReady) {
+                  message.info(printDialogClientCount <= 0
+                    ? '未检测到在线打印客户端，将先打开预览并可使用浏览器打印'
+                    : '打印客户端没有可用打印机，将先打开预览并可使用浏览器打印');
                 }
-                pendingPrintClientRef.current = true;
+                pendingPrintClientRef.current = clientReady;
                 if (!previewPrintButtonRef.current?.click) {
                   pendingPrintClientRef.current = false;
                   message.error('打印内容生成失败，请重试');
@@ -21205,18 +21265,50 @@ const handleBatchAttrsConfirm = () => {
             <div>
               <div style={{ fontSize: 13, color: '#5a6d85', marginBottom: 6 }}>打印字段：</div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                <Button size="small" type="link" onClick={() => { setBomPrintCols(BOM_PRINT_ALL_COLS.slice()); }}>全选</Button>
-                <Button size="small" type="link" onClick={() => { const def = ['款式编码', '商品简称', '商品编码', '单位', '单价', '库存数量', '需求总数量', '需采购数量', '小计', '供应商']; setBomPrintCols(def); }}>默认</Button>
+                <Button size="small" type="link" onClick={() => applyBomPrintCols(BOM_PRINT_ALL_COLS.slice())}>全选</Button>
+                <Button size="small" type="link" onClick={() => applyBomPrintCols(['款式编码', '商品简称', '商品编码', '单位', '单价', '库存数量', '需求总数量', '需采购数量', '小计', '供应商'])}>默认</Button>
               </div>
-              <Checkbox.Group
-                value={bomPrintCols}
-                onChange={(vals) => { const arr = vals as string[]; setBomPrintCols(arr); try { writeScopedItem('bomPrintCols', JSON.stringify(arr)); } catch { /* ignore */ } }}
-                style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}
-              >
-                {BOM_PRINT_ALL_COLS.map(c => (
-                  <Checkbox key={c} value={c} style={{ fontSize: 12 }}>{c}</Checkbox>
-                ))}
-              </Checkbox.Group>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {[...bomPrintCols, ...BOM_PRINT_ALL_COLS.filter(c => !bomPrintCols.includes(c))].map((col) => {
+                  const selectedIndex = bomPrintCols.indexOf(col);
+                  const checked = selectedIndex >= 0;
+                  return (
+                    <div key={col} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 6px', borderRadius: 4, background: checked ? '#f0f7ff' : '#fafafa' }}>
+                      <Checkbox
+                        checked={checked}
+                        onChange={e => {
+                          if (e.target.checked) applyBomPrintCols([...bomPrintCols, col]);
+                          else applyBomPrintCols(bomPrintCols.filter(c => c !== col));
+                        }}
+                      />
+                      <span style={{ flex: 1, fontSize: 12 }}>{col}</span>
+                      {checked && (
+                        <>
+                          <Button
+                            size="small"
+                            type="text"
+                            title="上移"
+                            disabled={selectedIndex <= 0}
+                            onClick={() => {
+                              applyBomPrintCols(moveOrderedItem(bomPrintCols, selectedIndex, 'up'));
+                            }}
+                          >↑</Button>
+                          <Button
+                            size="small"
+                            type="text"
+                            title="下移"
+                            disabled={selectedIndex >= bomPrintCols.length - 1}
+                            onClick={() => {
+                              applyBomPrintCols(moveOrderedItem(bomPrintCols, selectedIndex, 'down'));
+                            }}
+                          >↓</Button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={{ fontSize: 11, color: '#999', marginTop: 5 }}>已选字段按以上顺序打印，可用 ↑ / ↓ 调整顺序。</div>
             </div>
           )}
         </div>
@@ -24030,7 +24122,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
       <Modal
         title={<span style={{ color: PRIMARY }}><FileTextOutlined style={{ marginRight: 8 }} />{billAddEditKey ? '编辑账单单据' : '新建账单单据'}</span>}
         open={billAddVisible}
-        onCancel={() => { setBillAddVisible(false); setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null); }}
+        onCancel={() => { setBillAddVisible(false); setBillAddIsReturn(false); setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null); }}
         onOk={handleBillAddSave}
         okText={billAddEditKey ? '保存修改' : '保存单据'}
         cancelText="取消"
@@ -24063,7 +24155,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     shortName: prod?.shortName || prod?.name || cs.productName || '',
                     productType: prod?.productType || '',
                     color: cs.color || '', spec: cs.spec || '',
-                    quantity: Number(d.theirQty) || 0,
+                    quantity: normalizeEditableBillQuantity(d.theirQty, billAddIsReturn),
                     unitPrice: Number(d.theirPrice) || 0,
                   };
                 });
@@ -24126,7 +24218,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               },
               quantity: {
                 title: '数量', dataIndex: 'quantity', width: 100,
-                render: (_: any, r: any) => <InputNumber size="small" controls={false} min={0} value={r.quantity} style={{ width: '100%' }} onChange={v => setBillAddItems(prev => prev.map((row, i) => i === r._i ? { ...row, quantity: Number(v) || 0 } : row))} />,
+                render: (_: any, r: any) => <InputNumber size="small" controls={false} min={billAddIsReturn ? undefined : 0} value={r.quantity} style={{ width: '100%' }} onChange={v => setBillAddItems(prev => prev.map((row, i) => i === r._i ? { ...row, quantity: normalizeEditableBillQuantity(v, billAddIsReturn) } : row))} />,
               },
               unitPrice: {
                 title: '单价', dataIndex: 'unitPrice', width: 110,
@@ -24159,12 +24251,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           })() as any}
         />
         <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Space size={4}><Text style={{ fontSize: 12 }}>批量数量</Text><InputNumber size="small" controls={false} min={0} placeholder="数量" value={billAddBatchQty ?? undefined} onChange={v => setBillAddBatchQty(v != null ? Number(v) : null)} style={{ width: 80 }} /></Space>
+          <Space size={4}><Text style={{ fontSize: 12 }}>批量数量</Text><InputNumber size="small" controls={false} min={billAddIsReturn ? undefined : 0} placeholder="数量" value={billAddBatchQty ?? undefined} onChange={v => setBillAddBatchQty(v != null ? normalizeEditableBillQuantity(v, billAddIsReturn) : null)} style={{ width: 80 }} /></Space>
           <Space size={4}><Text style={{ fontSize: 12 }}>批量单价</Text><InputNumber size="small" controls={false} min={0} precision={2} placeholder="单价" value={billAddBatchPrice ?? undefined} onChange={v => setBillAddBatchPrice(v != null ? Number(v) : null)} style={{ width: 90 }} /></Space>
           <Button size="small" type="primary" style={{ color: '#fff' }} disabled={billAddCheckedRows.size === 0 || (billAddBatchQty == null && billAddBatchPrice == null)} onClick={() => {
             setBillAddItems(prev => prev.map((it, idx) => {
               if (!billAddCheckedRows.has(idx)) return it;
-              const q = billAddBatchQty != null ? billAddBatchQty : it.quantity;
+              const q = billAddBatchQty != null ? normalizeEditableBillQuantity(billAddBatchQty, billAddIsReturn) : it.quantity;
               const p = billAddBatchPrice != null ? billAddBatchPrice : it.unitPrice;
               return { ...it, quantity: q, unitPrice: p };
             }));
@@ -24473,8 +24565,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           </span>
         }
         open={poBomVisible}
-        onCancel={() => setPoBomVisible(false)}
-        footer={<Button onClick={() => setPoBomVisible(false)}>关闭</Button>}
+        onCancel={closePoBom}
+        footer={<Button onClick={closePoBom}>关闭</Button>}
         width={1100}
         zIndex={1000}
         destroyOnClose
@@ -25277,7 +25369,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   shortName: p.shortName || p.name || cs.productName || '',
                   productType: p.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
-                  quantity: 1, unitPrice: Number(p.suggestedPrice) || 0,
+                  quantity: normalizeEditableBillQuantity(1, billAddIsReturn), unitPrice: Number(p.suggestedPrice) || 0,
                 };
               });
               setBillAddItems(prev => {
@@ -25807,7 +25899,10 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             setBillAddItems(prev => prev.map((it, idx) => {
               if (!billAddCheckedRows.has(idx)) return it;
               const match = findMatch(it);
-              if (match) { filled++; return { ...it, quantity: match.qty * mult }; }
+              if (match) {
+                filled++;
+                return { ...it, quantity: normalizeEditableBillQuantity(match.qty * mult, billAddIsReturn) };
+              }
               return it;
             }));
           }
@@ -25899,7 +25994,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   shortName: prod?.shortName || prod?.name || cs.productName || '',
                   productType: prod?.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
-                  quantity: it.quantity, unitPrice: it.price,
+                  quantity: normalizeEditableBillQuantity(it.quantity, billAddIsReturn), unitPrice: it.price,
                 };
               })]);
             } else if (manualAddTarget === 'orderAdd') {
@@ -26280,9 +26375,9 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               type="primary"
               icon={<PrinterOutlined />}
               loading={printPreviewUsePrintClient ? printDialogSubmitting : false}
-              disabled={printPreviewUsePrintClient && (printDialogPrintersLoading || printDialogClientCount <= 0 || printDialogPrinters.length === 0)}
+              disabled={printPreviewUsePrintClient && printDialogPrintersLoading}
               onClick={() => {
-                if (printPreviewUsePrintClient) {
+                if (printPreviewUsePrintClient && printDialogClientCount > 0 && printDialogPrinters.length > 0) {
                   void sendPrintDialogToClient(printPreviewHtml);
                 } else {
                   handleDoPrint();
@@ -26293,6 +26388,17 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
         }
         destroyOnClose
       >
+        {printPreviewUsePrintClient && !printDialogPrintersLoading && (printDialogClientCount <= 0 || printDialogPrinters.length === 0) && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message="打印客户端当前不可用，将使用浏览器打印"
+            description={printDialogClientCount <= 0
+              ? '未检测到在线打印客户端。点击“执行打印”会打开系统浏览器的打印窗口。'
+              : '打印客户端已在线，但没有检测到可用打印机。点击“执行打印”会使用浏览器打印。'}
+          />
+        )}
         <div style={{ border: '1px solid #e8e8e8', borderRadius: 4, overflow: 'hidden' }}>
           <iframe
             title="print-preview"

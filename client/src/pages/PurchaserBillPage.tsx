@@ -23,6 +23,7 @@ import BillExportFieldModal from '../components/BillExportFieldModal';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
+import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
@@ -38,8 +39,8 @@ import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 const { Text } = Typography;
 const PRIMARY = '#1890ff';
 
-// 明细行是否有效（有编码/数量/单价任一即保留，避免丢失数据）
-const hasData = (it: BillItem) => (it.styleCode || '').trim() || (it.productCode || '').trim() || (Number(it.quantity) || 0) > 0 || (Number(it.unitPrice) || 0) > 0;
+// 明细行是否有效（有编码/数量/单价任一即保留，避免负数的退货行被误过滤）
+const hasData = (it: BillItem) => hasBillItemData(it);
 
 // 对账终态（对账完成/已对账/按供方入账）与本端单方确认档（确认无误）：
 // 判据与供应商平台账单明细同一真值源（utils/reconState 采购商套），页面不再内联字符串比较。
@@ -377,6 +378,8 @@ const PurchaserBillPage: React.FC = () => {
   // 编辑弹窗
   const [editVisible, setEditVisible] = useState(false);
   const [editKey, setEditKey] = useState('');
+  // 当前编辑的是否为退货登记生成的负数账单（决定数量是否允许/归一为负数）
+  const [editingReturnBill, setEditingReturnBill] = useState(false);
   const [eOutboundNo, setEOutboundNo] = useState('');
   const [ePrefix, setEPrefix] = useState('');
   const [eSupplier, setESupplier] = useState('');
@@ -490,19 +493,20 @@ const PurchaserBillPage: React.FC = () => {
       if (createVisible) {
         setItems(prev => prev.map(it => {
           const match = t.rows.find(r => r.spec && it.spec && String(it.spec).trim() === String(r.spec).trim());
-          if (match) { filled++; const amt = Math.round(match.qty * it.unitPrice * 100) / 100; return { ...it, quantity: match.qty, amount: amt }; }
+          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, false); const amt = Math.round(qty * it.unitPrice * 100) / 100; return { ...it, quantity: qty, amount: amt }; }
           return it;
         }));
       } else if (editKey) {
+        // 退货单的模版数量同样按退货口径转负数
         setEItems(prev => prev.map(it => {
           const match = t.rows.find(r => r.spec && it.spec && String(it.spec).trim() === String(r.spec).trim());
-          if (match) { filled++; const amt = Math.round(match.qty * it.unitPrice * 100) / 100; return { ...it, quantity: match.qty, amount: amt }; }
+          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, editingReturnBill); const amt = Math.round(qty * it.unitPrice * 100) / 100; return { ...it, quantity: qty, amount: amt }; }
           return it;
         }));
       }
     }
     message.success(`已应用模版「${t.name}」，填充 ${filled} 条`);
-  }, [addProductVisible, addCheckedKeys, addProductTab, addQtyMap, createVisible, editKey]);
+  }, [addProductVisible, addCheckedKeys, addProductTab, addQtyMap, createVisible, editKey, editingReturnBill]);
 
   /** 模版拖拽排序 */
   const handleTplReorder = useCallback((fromIdx: number, toIdx: number) => {
@@ -1416,11 +1420,16 @@ const PurchaserBillPage: React.FC = () => {
 
   // ============ 编辑 ============
   const openEdit = (r: BillRecord) => {
+    const returnBill = isReturnBill(r);
+    setEditingReturnBill(returnBill);
     setEditKey(r.key);
     setEOutboundNo(r.outboundNo); setEPrefix(r.prefix); setESupplier(r.supplier);
     setESupCred({ username: String((r as any).supplierUsername || ''), no: String((r as any).supplierNo || ''), code: String((r as any).supplierCode || '') });
     setEDate(r.date ? dayjs(r.date) : dayjs());
-    setEItems(r.items && r.items.length ? r.items.map(x => ({ ...x })) : emptyRows());
+    setEItems(r.items && r.items.length
+      ? r.items.map(x => ({ ...x, quantity: normalizeEditableBillQuantity(x.quantity, returnBill) }))
+      : emptyRows());
+    setECheckedRows(new Set()); setEBatchQty(null); setEBatchPrice(null);
     setEditImage(r.purchaserImages?.[0] || '');
     setEditVisible(true);
   };
@@ -1437,21 +1446,29 @@ const PurchaserBillPage: React.FC = () => {
       if (i !== idx) return it;
       const next = { ...it, ...patch };
       if (patch.productCode !== undefined) next.unit = productUnitMap.get(String(patch.productCode || '').trim()) || '';
+      if (patch.quantity !== undefined) next.quantity = normalizeEditableBillQuantity(patch.quantity, editingReturnBill);
+      if (patch.unitPrice !== undefined) next.unitPrice = Math.max(0, Number(patch.unitPrice) || 0);
       next.amount = Math.round((Number(next.quantity) || 0) * (Number(next.unitPrice) || 0) * 100) / 100;
       return next;
     }));
   };
   const eTotalQty = useMemo(() => eItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0), [eItems]);
-  const eTotalAmount = useMemo(() => Math.round(eItems.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100, [eItems]);
+  const eTotalAmount = useMemo(() => Math.round(eItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100, [eItems]);
   const handleEditSave = () => {
     if (!eOutboundNo.trim()) { message.warning('请填写出库单号'); return; }
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    const validItems = mergeDuplicateItems(eItems.filter(hasData).map(withUnitFromMaster));
+    const validItems = mergeDuplicateItems(eItems.filter(hasData).map(withUnitFromMaster).map(it => {
+      const quantity = normalizeEditableBillQuantity(it.quantity, editingReturnBill);
+      const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
+      return { ...it, quantity, unitPrice, amount: Math.round(quantity * unitPrice * 100) / 100 };
+    }));
+    const savedTotalQty = validItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
+    const savedTotalAmount = Math.round(validItems.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100;
     const oldRec = all.find(b => b.key === editKey);
     const newFields: any = {
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
       date: eDate ? eDate.format('YYYY-MM-DD') : oldRec?.date,
-      items: validItems, totalQty: eTotalQty, totalAmount: eTotalAmount,
+      items: validItems, totalQty: savedTotalQty, totalAmount: savedTotalAmount,
     };
     const diffDetail = oldRec ? diffBillRecords(oldRec, newFields, PURCHASER_BILL_FIELD_MAP, ['key', 'images', 'purchaserImages']) : '';
     // 换供应商时重解析凭据：残留旧 supplierUsername 会被名称自愈（repairCounterpartyNames）
@@ -1493,7 +1510,7 @@ const PurchaserBillPage: React.FC = () => {
       ...b,
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
       date: eDate ? eDate.format('YYYY-MM-DD') : b.date,
-      items: validItems, totalQty: eTotalQty, totalAmount: eTotalAmount,
+      items: validItems, totalQty: savedTotalQty, totalAmount: savedTotalAmount,
       // 换供应商：凭据重解析 + 人工编辑标记（名称自愈跳过该行供应商名改写）
       ...(supChanged ? { supplierUsername: supUsername, supplierNo: supNo, _supEdited: true } : {}),
       supplierCode: supCode,
@@ -1505,7 +1522,10 @@ const PurchaserBillPage: React.FC = () => {
     commitBills(updated); // 落盘+主存+立即上传并等服务端确认（账单明细记录级通道同口径）
     // 供应商采购金额快照：编辑可能改供应商/金额，新旧供应商均单对象重算
     refreshSupplierPurchase(getDataOwner(), Array.from(new Set([oldRec?.supplier, eSupplier].filter((s): s is string => !!s))));
-    reload(); setEditVisible(false); setHighlightCodes(new Set()); message.success('采购账单已更新');
+    reload();
+    setEditVisible(false); setEditingReturnBill(false);
+    setECheckedRows(new Set()); setEBatchQty(null); setEBatchPrice(null);
+    setHighlightCodes(new Set()); message.success('采购账单已更新');
   };
   const openDetail = (r: BillRecord) => { setDetailBill(r); setDetailItemView('productCode'); setDetailVisible(true); };
 
@@ -2282,7 +2302,10 @@ const PurchaserBillPage: React.FC = () => {
 
       {/* 编辑采购账单弹窗 */}
       <Modal title={<span style={{ color: PRIMARY }}><EditOutlined style={{ marginRight: 8 }} />编辑采购账单</span>}
-        open={editVisible} onCancel={() => setEditVisible(false)} onOk={handleEditSave}
+        open={editVisible} onCancel={() => {
+          setEditVisible(false); setEditingReturnBill(false);
+          setECheckedRows(new Set()); setEBatchQty(null); setEBatchPrice(null);
+        }} onOk={handleEditSave}
         okText="保存修改" cancelText="取消" width={900} destroyOnClose>
         <Row gutter={16} style={{ marginBottom: 12 }}>
           <Col span={7}><Text style={{ fontSize: 12 }}>出库单号</Text><Input value={eOutboundNo} onChange={e => handleEditOutboundChange(e.target.value)} /></Col>
@@ -2301,7 +2324,7 @@ const PurchaserBillPage: React.FC = () => {
               billDisplay.showUnit && { title: '单位', key: 'un', width: 70, render: (_: any, __: any, i: number) => <Input size="small" placeholder="单位" value={eItems[i].unit || productUnitMap.get((eItems[i].productCode || '').trim()) || ''} onChange={e => updateEditItem(i, { unit: e.target.value })} /> },
               billDisplay.showColor && { title: '颜色', key: 'c', width: 80, render: (_: any, __: any, i: number) => <Input size="small" value={eItems[i].color} onChange={e => updateEditItem(i, { color: e.target.value })} /> },
               billDisplay.showSpec && { title: '规格', key: 'sp', width: 90, render: (_: any, __: any, i: number) => <Input size="small" value={eItems[i].spec} onChange={e => updateEditItem(i, { spec: e.target.value })} /> },
-              billDisplay.showQty && { title: '数量', key: 'q', width: 80, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={0} value={eItems[i].quantity} onChange={v => updateEditItem(i, { quantity: Number(v) || 0 })} style={{ width: '100%' }} /> },
+              billDisplay.showQty && { title: '数量', key: 'q', width: 80, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={editingReturnBill ? undefined : 0} value={eItems[i].quantity} onChange={v => updateEditItem(i, { quantity: normalizeEditableBillQuantity(v, editingReturnBill) })} style={{ width: '100%' }} /> },
               billDisplay.showPrice && { title: '单价', key: 'u', width: 90, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={0} precision={2} value={eItems[i].unitPrice} onChange={v => updateEditItem(i, { unitPrice: Number(v) || 0 })} style={{ width: '100%' }} /> },
               billDisplay.showAmount && { title: '金额', key: 'a', width: 90, render: (_: any, __: any, i: number) => <Text style={{ color: '#f5222d' }}>{Number(eItems[i].amount || 0).toFixed(2)}</Text> },
               { title: '', key: 'op', width: 40, render: (_: any, __: any, i: number) => <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => { setEItems(prev => prev.length > 1 ? prev.filter((_, x) => x !== i) : prev); setECheckedRows(prev => { const s = new Set<number>(); prev.forEach(v => { if (v < i) s.add(v); else if (v > i) s.add(v - 1); }); return s; }); }} /> },
@@ -2311,7 +2334,7 @@ const PurchaserBillPage: React.FC = () => {
             <Text style={{ fontSize: 12, color: '#888' }}>勾选 {eCheckedRows.size} 行</Text>
             <Space size={4}>
               <Text style={{ fontSize: 12 }}>批量数量</Text>
-              <InputNumber size="small" controls={false} min={0} placeholder="数量" value={eBatchQty ?? undefined} onChange={v => setEBatchQty(v != null ? Number(v) : null)} style={{ width: 80 }} />
+              <InputNumber size="small" controls={false} min={editingReturnBill ? undefined : 0} placeholder="数量" value={eBatchQty ?? undefined} onChange={v => setEBatchQty(v != null ? normalizeEditableBillQuantity(v, editingReturnBill) : null)} style={{ width: 80 }} />
             </Space>
             <Space size={4}>
               <Text style={{ fontSize: 12 }}>批量单价</Text>
@@ -2320,7 +2343,7 @@ const PurchaserBillPage: React.FC = () => {
             <Button size="small" type="primary" disabled={eCheckedRows.size === 0 || (eBatchQty == null && eBatchPrice == null)} style={{ color: '#fff' }} onClick={() => {
               setEItems(prev => prev.map((it, idx) => {
                 if (!eCheckedRows.has(idx)) return it;
-                const q = eBatchQty != null ? eBatchQty : it.quantity;
+                const q = eBatchQty != null ? normalizeEditableBillQuantity(eBatchQty, editingReturnBill) : it.quantity;
                 const p = eBatchPrice != null ? eBatchPrice : it.unitPrice;
                 return { ...it, quantity: q, unitPrice: p, amount: Math.round(q * p * 100) / 100 };
               }));
@@ -2594,7 +2617,7 @@ const PurchaserBillPage: React.FC = () => {
               addCheckedKeys.forEach(k => {
                 const prod = currentList.find((p: any) => p.key === k);
                 if (!prod) return;
-                const qty = Number(addQtyMap[k]) || 1;
+                const qty = normalizeEditableBillQuantity(Number(addQtyMap[k]) || 1, addProductTarget === 'edit' && editingReturnBill);
                 const price = (addProductTab === 'own' || addProductTab === 'raw')
                   ? (Number(prod.costPrice) || Number(prod.basePrice) || 0)
                   : (Number(prod.suggestedPrice) || Number(prod.basePrice) || 0);
