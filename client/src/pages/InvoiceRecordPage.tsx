@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber,
   Row, Col, Popconfirm, Tag, Image, Select, DatePicker, AutoComplete,
@@ -11,10 +11,15 @@ import type { ColumnsType } from 'antd/es/table';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import { safeSetItem } from '../utils/storageQuota';
-import { saveDataset } from '../utils/dataStore';
+import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { updateInboxStatus, readInbox, upsertInboxEntry, normInvoiceStatus, resolveSupplier, resolveApplicantCompany } from '../utils/invoiceApply';
 import { getSessionOwner } from '../utils/dataOwner';
+import {
+  extractBusinessLicenseCompanyNames,
+  loadFreshBusinessLicenseCompanyNames,
+  parseDatasetArray,
+} from '../utils/businessLicenseCompanies';
 import dayjs from 'dayjs';
 
 const { Text, Title } = Typography;
@@ -133,25 +138,54 @@ const InvoiceRecordPage: React.FC = () => {
 
   // 从营业执照中获取公司名称列表
   const [companyNames, setCompanyNames] = useState<string[]>([]);
+  const [companyLoading, setCompanyLoading] = useState(false);
+  const [companyRefreshing, setCompanyRefreshing] = useState(false);
+  const reloadSeq = useRef(0);
   // 供应商合作状态映射（采购商平台供应商列表，按名称/简称索引）
   const [supplierCoop, setSupplierCoop] = useState<Record<string, any>>({});
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
-    try { setRecords(JSON.parse(localStorage.getItem(storageKey) || '[]')); } catch { setRecords([]); }
-    try {
-      const licenses = JSON.parse(localStorage.getItem(`business_license_${owner}`) || '[]');
-      setCompanyNames(licenses.map((l: any) => l.companyName).filter(Boolean));
-    } catch { setCompanyNames([]); }
-    try {
-      const sup = JSON.parse(localStorage.getItem(`purchaser_suppliers_${owner}`) || '[]');
+    const seq = ++reloadSeq.current;
+    const readLocal = (key: string): string | null => {
+      try { return localStorage.getItem(key); } catch { return null; }
+    };
+    const applySupplierCoop = (raw: string | null) => {
+      const sup = parseDatasetArray(raw);
       const m: Record<string, any> = {};
       sup.forEach((s: any) => {
         if (s.supplierName) m[s.supplierName] = s;
         if (s.shortName && !m[s.shortName]) m[s.shortName] = s;
       });
       setSupplierCoop(m);
-    } catch { setSupplierCoop({}); }
+    };
+
+    // 先同步渲染本机缓存，避免弹窗首帧空白
+    setRecords(parseDatasetArray(readLocal(storageKey)) as InvoiceRecord[]);
+    setCompanyNames(extractBusinessLicenseCompanyNames(readLocal(`business_license_${owner}`)));
+    applySupplierCoop(readLocal(`purchaser_suppliers_${owner}`));
+
+    // 营业执照可能因配额只保存在 IndexedDB 或由服务端同步落地，必须再从新鲜数据源补读
+    setCompanyLoading(true);
+    const recordKey = storageKey;
+    const suppliersKey = `purchaser_suppliers_${owner}`;
+    const readResult = (key: string) => readFreshDataset(key)
+      .then(raw => ({ ok: true as const, raw }))
+      .catch(() => ({ ok: false as const, raw: null }));
+    void Promise.all([
+      readResult(recordKey),
+      loadFreshBusinessLicenseCompanyNames(owner, readFreshDataset),
+      readResult(suppliersKey),
+    ]).then(([freshRecords, freshCompanyNames, freshSuppliers]) => {
+      if (seq !== reloadSeq.current) return;
+      if (freshRecords.ok) setRecords(parseDatasetArray(freshRecords.raw) as InvoiceRecord[]);
+      if (freshCompanyNames !== null) setCompanyNames(freshCompanyNames);
+      if (freshSuppliers.ok) applySupplierCoop(freshSuppliers.raw);
+    }).catch(() => {
+      // 保留本机同步缓存结果，不让异步读取异常清空已显示的数据
+    }).finally(() => {
+      if (seq === reloadSeq.current) setCompanyLoading(false);
+    });
   }, [storageKey, owner]);
   useEffect(() => { reload(); }, [reload]);
   // 服务器同步落地（供应商侧开票完成回写拉取后）自动刷新，避免状态停留旧值
@@ -180,6 +214,9 @@ const InvoiceRecordPage: React.FC = () => {
     setEditingRecord(null);
     resetForm();
     setEditVisible(true);
+    // 弹窗打开时再向服务端强制拉一次营业执照/开票记录，兼顾其他电脑刚维护的公司
+    setCompanyRefreshing(true);
+    void reloadAfterPull(reload, refreshKeys).finally(() => setCompanyRefreshing(false));
   };
 
   const openEdit = (r: InvoiceRecord) => {
@@ -455,6 +492,8 @@ const InvoiceRecordPage: React.FC = () => {
           <div style={{ marginBottom: 6 }}><Text>公司名称 <Text type="danger">*</Text></Text></div>
           <Select value={formCompany || undefined} onChange={v => setFormCompany(v || '')} placeholder="请选择公司名称"
             allowClear showSearch style={{ width: '100%' }}
+            loading={companyLoading || companyRefreshing}
+            notFoundContent={companyLoading || companyRefreshing ? '正在加载营业执照列表...' : '营业执照列表中暂无公司'}
             filterOption={(input, option) =>
               String((option as any)?.label || '').toLowerCase().includes(input.toLowerCase())
             }
