@@ -43,6 +43,9 @@ export interface BrandRecord {
   depositRejectReason?: string;    // 收款确认单被驳回的原因
   depositRejectedAt?: string;      // 收款确认单驳回时间
   depositRejectedBy?: string;      // 收款确认单驳回人
+  archived?: boolean;              // 已归档（从授权品牌主列表移入归档数据）
+  archivedAt?: string;             // 归档时间
+  archivedBy?: string;             // 归档操作人
   depositReturnImages?: string[];
   depositRemark?: string;
 }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Table, Button, Space, Input, Select, Modal, Form, Row, Col, Tag, message, Statistic, Image as AntdImage, Upload, Dropdown, AutoComplete, Popover, Tooltip,
+  Table, Button, Space, Input, Select, Modal, Form, Row, Col, Tag, message, Statistic, Image as AntdImage, Upload, Dropdown, AutoComplete, Popover, Tooltip, Typography,
 } from 'antd';
 import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { safeSetItem } from '../utils/storageQuota';
@@ -8,7 +8,7 @@ import { saveDataset } from '../utils/dataStore';
 import type { ColumnsType } from 'antd/es/table';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, FileExcelOutlined, SearchOutlined, QuestionCircleOutlined, SettingOutlined,
-  BookOutlined,
+  BookOutlined, InboxOutlined, ArrowLeftOutlined,
 } from '@ant-design/icons';
 import * as XLSX from 'xlsx';
 import ImageSlot from '../components/ImageSlot';
@@ -28,6 +28,7 @@ import { migrateBrandAuthImages } from '../utils/brandAuthImageMigration';
 import dayjs from 'dayjs';
 
 const PRIMARY = '#1e4a7e';
+const { Text } = Typography;
 
 const getDisplayName = (): string => {
   const username = localStorage.getItem('username') || '';
@@ -99,6 +100,8 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   const [depositAppliedRemark, setDepositAppliedRemark] = useState('');
   // 保证金信息查看弹窗（已退回/已到账/待确认状态点击查看）
   const [depositViewModal, setDepositViewModal] = useState<BrandRecord | null>(null);
+  // 归档数据子页
+  const [showArchive, setShowArchive] = useState(false);
 
   const refreshBrandBankAccounts = () => {
     const local = readLocalBankAccounts(owner);
@@ -209,7 +212,13 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     return () => { cancelled = true; };
   }, [K.records, owner]);
 
-  const filtered = useMemo(() => records.filter(r => {
+  const activeRecords = useMemo(() => records.filter(r => !r.archived), [records]);
+  const archivedRecords = useMemo(
+    () => records.filter(r => r.archived).sort((a, b) => String(b.archivedAt || '').localeCompare(String(a.archivedAt || ''))),
+    [records],
+  );
+
+  const filtered = useMemo(() => activeRecords.filter(r => {
     if (fStatus && r.authStatus !== fStatus) return false;
     if (fDepositTo && r.depositTo !== fDepositTo) return false;
     if (fDepStatus && (fDepStatus === 'none' ? !!r.depositStatus : (r.depositStatus || '') !== fDepStatus)) return false;
@@ -223,15 +232,15 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     if (!hit(r.phone, kw(bApplied.phone))) return false;
     if (!hit(r.platform, kw(bApplied.platform))) return false;
     return true;
-  }).sort((a, b) => (b.fillTime || '').localeCompare(a.fillTime || '')), [records, bApplied, fStatus, fDepositTo, fDepStatus, fShopType]);
+  }).sort((a, b) => (b.fillTime || '').localeCompare(a.fillTime || '')), [activeRecords, bApplied, fStatus, fDepositTo, fDepStatus, fShopType]);
 
   const stats = useMemo(() => ({
-    total: records.length,
-    sent: records.filter(r => r.authStatus === '授权已发').length,
-    submitted: records.filter(r => r.authStatus === '已经提交给品牌方').length,
-    quit: records.filter(r => r.authStatus === '已退店').length,
-    distributor: records.filter(r => r.shopType === '分销商店铺').length,
-  }), [records]);
+    total: activeRecords.length,
+    sent: activeRecords.filter(r => r.authStatus === '授权已发').length,
+    submitted: activeRecords.filter(r => r.authStatus === '已经提交给品牌方').length,
+    quit: activeRecords.filter(r => r.authStatus === '已退店').length,
+    distributor: activeRecords.filter(r => r.shopType === '分销商店铺').length,
+  }), [activeRecords]);
 
   const openAdd = () => { setEditing(null); form.setFieldsValue({ ...emptyRecord(), creator: getDisplayName() }); setVisible(true); };
   const openEdit = (r: BrandRecord) => { setEditing(r); form.setFieldsValue({ ...r }); setVisible(true); };
@@ -265,7 +274,27 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       message.error(err?.message || '保存失败');
     }
   };
-  const handleDelete = async (r: BrandRecord) => { await save(records.filter(x => x.key !== r.key)); };
+  // 归档不设业务条件：仅保留原记录并标记归档，避免“永不缩水”数据集物理删除后被服务器并集复活
+  const handleArchive = (r: BrandRecord) => {
+    Modal.confirm({
+      title: '确定归档该授权记录？',
+      content: `${r.companyName || r.brandName || r.shopName || '该记录'}：归档后将移入「归档数据」，不再显示在授权品牌主列表。`,
+      okText: '归档',
+      cancelText: '取消',
+      onOk: async () => {
+        const latestRecords = safeJson<BrandRecord[]>(K.records, records);
+        const archived: BrandRecord = {
+          ...r,
+          archived: true,
+          archivedAt: new Date().toISOString(),
+          archivedBy: getDisplayName(),
+        };
+        const list = latestRecords.map(x => x.key === r.key ? archived : x);
+        const saved = await save(list);
+        if (saved.synced) message.success('已归档，可在「归档数据」中查看');
+      },
+    });
+  };
   const quickSetAuthStatus = async (r: BrandRecord, status: string) => {
     const list = records.map(x => x.key === r.key ? { ...x, authStatus: status } : x);
     await save(list);
@@ -695,8 +724,8 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       render: (_v, r) => (
         <Space size={0}>
           <Button type="link" size="small" style={{ padding: '0 4px' }} icon={<EditOutlined />} onClick={() => openEdit(r)}>编辑</Button>
-          <Button type="link" size="small" style={{ padding: '0 4px' }} danger icon={<DeleteOutlined />}
-            onClick={() => Modal.confirm({ title: '确定删除该授权记录？', content: r.companyName || r.brandName, onOk: () => handleDelete(r) })}>删除</Button>
+          <Button type="link" size="small" style={{ padding: '0 4px' }} icon={<InboxOutlined />}
+            onClick={() => handleArchive(r)}>归档</Button>
         </Space>
       ),
     },
@@ -725,6 +754,27 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     setFieldCfgVisible(false);
     message.success('字段设置已保存');
   };
+
+  if (showArchive) {
+    const archiveColumns = [
+      ...visibleColumns.filter((c: any) => c.key !== 'action'),
+      { title: '归档时间', dataIndex: 'archivedAt', key: 'archivedAt', width: 150, align: 'center' as const, render: (v: string) => v ? dayjs(v).format('YYYY-MM-DD HH:mm') : '—' },
+      { title: '归档人', dataIndex: 'archivedBy', key: 'archivedBy', width: 100, align: 'center' as const, render: (v: string) => v || '—' },
+    ];
+    return (
+      <div style={embedded ? { height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' } : { padding: 12 }}>
+        <Space wrap style={{ marginBottom: 12, flexShrink: 0 }}>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => setShowArchive(false)}>返回列表</Button>
+          <Text strong style={{ fontSize: 16 }}>归档数据</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>授权品牌记录归档后在此查看，共 {archivedRecords.length} 条</Text>
+        </Space>
+        <div style={{ flex: 1, minHeight: 0 }}>
+          <Table rowKey="key" size="small" bordered columns={sized(archiveColumns as any)} dataSource={archivedRecords}
+            scroll={{ x: 2400 }} pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条` }} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={embedded ? { height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' } : { padding: 12 }}>
@@ -763,6 +813,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         </Upload>
         <Button icon={<FileExcelOutlined />} onClick={handleExport}>导出Excel</Button>
         <Button icon={<SettingOutlined />} onClick={() => setFieldCfgVisible(true)}>显示字段</Button>
+        <Button icon={<InboxOutlined />} onClick={() => setShowArchive(true)}>归档数据{archivedRecords.length ? ` (${archivedRecords.length})` : ''}</Button>
         <Button icon={<ReloadOutlined />} onClick={() => { void pullLatest(); }}>刷新</Button>
       </Space>
 
