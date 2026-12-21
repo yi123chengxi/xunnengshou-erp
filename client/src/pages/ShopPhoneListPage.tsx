@@ -8,6 +8,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import useDataOwner from '../hooks/useDataOwner';
 import useFillTableHeight from '../hooks/useFillTableHeight';
+import { PlatformBadge, type PlatformOption } from '../components/PlatformBadge';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
@@ -16,6 +17,7 @@ import { resolveShopPersonDisplayName } from '../utils/shopScope';
 import {
   normalizeShopPhone,
   parseShopPhoneList,
+  platformsByShopPhone,
   readShopPhoneList,
   shopPhoneListKey,
   type ShopPhoneRecord,
@@ -42,6 +44,17 @@ const parseShops = (raw: string | null): ShopUsageInfo[] => {
   }
 };
 
+const parsePlatforms = (raw: string | null): PlatformOption[] => {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed)
+      ? parsed.filter((item: any) => item && String(item.name || '').trim())
+      : [];
+  } catch {
+    return [];
+  }
+};
+
 const countPhoneUsage = (shops: ShopUsageInfo[], phone: string): number => {
   const normalized = normalizeShopPhone(phone);
   if (!normalized) return 0;
@@ -53,10 +66,12 @@ const ShopPhoneListPage: React.FC = () => {
   const owner = useDataOwner();
   const phoneKey = shopPhoneListKey(owner);
   const shopKey = `shop_info_${owner}`;
+  const platformKey = `custom_platforms_${owner}`;
   const { ref: tableRef, scrollY: tableScrollY } = useFillTableHeight<HTMLDivElement>();
 
   const [records, setRecords] = useState<ShopPhoneRecord[]>([]);
   const [shops, setShops] = useState<ShopUsageInfo[]>([]);
+  const [customPlatforms, setCustomPlatforms] = useState<PlatformOption[]>([]);
   const [searchInput, setSearchInput] = useState('');
   const [searchApplied, setSearchApplied] = useState('');
 
@@ -72,18 +87,26 @@ const ShopPhoneListPage: React.FC = () => {
   const reload = useCallback(() => {
     applyIfChanged(setRecords, readShopPhoneList(owner));
     applyIfChanged(setShops, parseShops(localStorage.getItem(shopKey)));
+    applyIfChanged(setCustomPlatforms, parsePlatforms(localStorage.getItem(platformKey)));
     void readFreshDataset(phoneKey).then(raw => {
       if (raw) applyIfChanged(setRecords, parseShopPhoneList(raw));
     }).catch(() => { /* 保留本地缓存 */ });
     void readFreshDataset(shopKey).then(raw => {
       if (raw) applyIfChanged(setShops, parseShops(raw));
     }).catch(() => { /* 保留本地缓存 */ });
-  }, [owner, phoneKey, shopKey]);
+    void readFreshDataset(platformKey).then(raw => {
+      if (raw) applyIfChanged(setCustomPlatforms, parsePlatforms(raw));
+    }).catch(() => { /* 保留本地自定义平台缓存 */ });
+  }, [owner, phoneKey, shopKey, platformKey]);
 
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (!e.key || e.key === phoneKey || e.key === shopKey || e.key === `${phoneKey}_ts` || e.key === `${shopKey}_ts`) {
+      if (
+        !e.key
+        || e.key === phoneKey || e.key === shopKey || e.key === platformKey
+        || e.key === `${phoneKey}_ts` || e.key === `${shopKey}_ts` || e.key === `${platformKey}_ts`
+      ) {
         reload();
       }
     };
@@ -100,7 +123,7 @@ const ShopPhoneListPage: React.FC = () => {
       window.removeEventListener('storage', onStorage);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [reload, phoneKey, shopKey]);
+  }, [reload, phoneKey, shopKey, platformKey]);
 
   const usageByPhone = useMemo(() => {
     const map = new Map<string, ShopUsageInfo[]>();
@@ -129,6 +152,9 @@ const ShopPhoneListPage: React.FC = () => {
     if (!usageRecord) return [];
     return usageByPhone.get(normalizeShopPhone(usageRecord.phone)) || [];
   }, [usageByPhone, usageRecord]);
+
+  /** 每个手机号在店铺列表中被引用的平台（去重后用于“使用平台”列）。 */
+  const platformsByPhone = useMemo(() => platformsByShopPhone(shops), [shops]);
 
   const savePhoneRecords = async (list: ShopPhoneRecord[]): Promise<boolean> => {
     const json = JSON.stringify(list);
@@ -259,6 +285,20 @@ const ShopPhoneListPage: React.FC = () => {
       render: (value: string) => value || <Text type="secondary">—</Text>,
     },
     {
+      title: '使用平台', key: 'platforms', width: 230,
+      render: (_: unknown, record: ShopPhoneRecord) => {
+        const platforms = platformsByPhone.get(normalizeShopPhone(record.phone)) || [];
+        if (platforms.length === 0) return <Text type="secondary">—</Text>;
+        return (
+          <Space size={[10, 4]} wrap>
+            {platforms.map(name => (
+              <PlatformBadge key={name} name={name} extraPlatforms={customPlatforms} />
+            ))}
+          </Space>
+        );
+      },
+    },
+    {
       title: '店铺数量', key: 'shopCount', width: 120, align: 'center',
       render: (_: unknown, record: ShopPhoneRecord) => {
         const count = (usageByPhone.get(normalizeShopPhone(record.phone)) || []).length;
@@ -309,7 +349,9 @@ const ShopPhoneListPage: React.FC = () => {
     { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', ellipsis: true },
     {
       title: '所属平台', dataIndex: 'platform', key: 'platform', width: 150,
-      render: (value: string) => value || <Text type="secondary">—</Text>,
+      render: (value: string) => value
+        ? <PlatformBadge name={value} extraPlatforms={customPlatforms} />
+        : <Text type="secondary">—</Text>,
     },
     {
       title: '负责人', dataIndex: 'person', key: 'person', width: 150,
@@ -361,7 +403,7 @@ const ShopPhoneListPage: React.FC = () => {
             rowKey="key"
             columns={columns}
             dataSource={filteredRecords}
-            scroll={{ x: 1000, y: tableScrollY }}
+            scroll={{ x: 1240, y: tableScrollY }}
             pagination={{ pageSize: 20, showTotal: total => `共 ${total} 条` }}
             locale={{ emptyText: '暂无手机号资料，点击“新增手机号”添加' }}
           />

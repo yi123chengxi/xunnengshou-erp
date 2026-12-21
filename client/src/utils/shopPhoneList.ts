@@ -60,3 +60,22 @@ export const readShopPhoneList = (owner: string): ShopPhoneRecord[] => {
     return [];
   }
 };
+
+/**
+ * 按手机号汇总店铺列表引用的平台（去重、保持店铺列表顺序）。
+ * 用于“手机号列表 → 使用平台”列，号码格式与店铺数量统计保持同一归一化口径。
+ */
+export const platformsByShopPhone = (
+  shops: Array<{ shopPhone?: unknown; platform?: unknown }>,
+): Map<string, string[]> => {
+  const map = new Map<string, string[]>();
+  (Array.isArray(shops) ? shops : []).forEach(shop => {
+    const phone = normalizeShopPhone(shop?.shopPhone);
+    const platform = textOf(shop?.platform);
+    if (!phone || !platform) return;
+    const list = map.get(phone) || [];
+    if (!list.includes(platform)) list.push(platform);
+    map.set(phone, list);
+  });
+  return map;
+};

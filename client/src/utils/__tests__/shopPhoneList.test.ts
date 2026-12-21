@@ -1,6 +1,7 @@
 import {
   normalizeShopPhone,
   parseShopPhoneList,
+  platformsByShopPhone,
   readShopPhoneList,
   shopPhoneListKey,
 } from '../shopPhoneList';
@@ -36,5 +37,17 @@ describe('店铺手机号列表 JSON 数据', () => {
     localStorage.setItem(key, json);
     expect(key).toBe(`shop_phone_list_${owner}`);
     expect(readShopPhoneList(owner)).toHaveLength(1);
+  });
+
+  it('按手机号汇总店铺引用平台，自动去重并保持店铺顺序', () => {
+    const map = platformsByShopPhone([
+      { shopPhone: '138-0013-8000', platform: '淘宝' },
+      { shopPhone: '13800138000（主号）', platform: '拼多多' },
+      { shopPhone: '13800138000', platform: '淘宝' },
+      { shopPhone: '13900139000', platform: '' },
+      { shopPhone: '', platform: '抖音' },
+    ]);
+    expect(map.get('13800138000')).toEqual(['淘宝', '拼多多']);
+    expect(map.has('13900139000')).toBe(false);
   });
 });
