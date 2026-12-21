@@ -1,4 +1,4 @@
-import { isBootstrapSyncKey, isKeyInPathScope } from '../syncScope';
+import { isBootstrapSyncKey, isKeyInPathScope, shouldAutoPollPath } from '../syncScope';
 
 describe('syncScope', () => {
   it('启动只加载账号、权限和菜单必需数据', () => {
@@ -67,6 +67,14 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('shop_info_main001', path)).toBe(true);
     expect(isKeyInPathScope('sales_stats_main001', path)).toBe(true);
     expect(isKeyInPathScope('platform_labor_pricing_main001', path)).toBe(true);
+  });
+
+  it('营业执照页关闭定时/回焦自动轮询，其他页面保持自动轮询', () => {
+    expect(shouldAutoPollPath('/finance/shop-management/business-license')).toBe(false);
+    expect(shouldAutoPollPath('/ecommerce/shop-management/business-license/')).toBe(false);
+    expect(shouldAutoPollPath('/purchaser/finance/shop-management/business-license?tab=license')).toBe(false);
+    expect(shouldAutoPollPath('/finance/shop-management/withdrawal')).toBe(true);
+    expect(shouldAutoPollPath('/purchaser/ecommerce/manage')).toBe(true);
   });
 
   it('设置页仍可加载服务端允许的成员权限覆写', () => {

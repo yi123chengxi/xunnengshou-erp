@@ -16,7 +16,7 @@ import {
   isBusinessRecordKey,
 } from './utils/businessRecordApi';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
-import { isKeyInPathScope } from './utils/syncScope';
+import { isKeyInPathScope, shouldAutoPollPath } from './utils/syncScope';
 import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
 import { startNewVersionWatch } from './utils/newVersionWatch';
 import { lazyRouteWithRetry } from './utils/lazyRoute';
@@ -206,6 +206,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (!startedRef.current) { startedRef.current = true; gatedPull(); }
       if (!intervalRef.current) {
         intervalRef.current = setInterval(() => {
+          if (!shouldAutoPollPath(routeRef.current)) return;
           void pullDatasetsForPath(routeRef.current);
           void hydrateBusinessRecordsForPath(routeRef.current);
         }, 60000);
@@ -261,6 +262,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       const now = Date.now();
       if (now - lastPullTs < 30000) return; // 30秒冷却
       lastPullTs = now;
+      if (!shouldAutoPollPath(routeRef.current)) return;
       void pullDatasetsForPath(routeRef.current);
       void hydrateBusinessRecordsForPath(routeRef.current);
     };

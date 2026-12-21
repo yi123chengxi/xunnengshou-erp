@@ -18,7 +18,7 @@ import FieldConfigModal from '../components/FieldConfigModal';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
-import { applyIfChanged } from '../utils/useDatasetSyncReload';
+import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPrintClientNotification } from '../utils/pushNotification';
@@ -104,6 +104,7 @@ const BusinessLicensePage: React.FC = () => {
   const [searchText, setSearchText] = useState('');
   const [searchLegalPerson, setSearchLegalPerson] = useState('');
   const [searchRegisteredAddress, setSearchRegisteredAddress] = useState('');
+  const [searchCompanyType, setSearchCompanyType] = useState('');
   const [invoiceRecords, setInvoiceRecords] = useState<any[]>([]);
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]); // 支持多月（季度）
   const [shops, setShops] = useState<any[]>([]);
@@ -217,6 +218,7 @@ const BusinessLicensePage: React.FC = () => {
   const [appliedSearchText, setAppliedSearchText] = useState('');
   const [appliedSearchLegalPerson, setAppliedSearchLegalPerson] = useState('');
   const [appliedSearchRegisteredAddress, setAppliedSearchRegisteredAddress] = useState('');
+  const [appliedSearchCompanyType, setAppliedSearchCompanyType] = useState('');
   const [appliedSearchAcCompany, setAppliedSearchAcCompany] = useState('');
   const refreshKeys = useMemo(() => [
     storageKey,
@@ -233,17 +235,20 @@ const BusinessLicensePage: React.FC = () => {
     setAppliedSearchText(searchText);
     setAppliedSearchLegalPerson(searchLegalPerson);
     setAppliedSearchRegisteredAddress(searchRegisteredAddress);
+    setAppliedSearchCompanyType(searchCompanyType);
     setAppliedSearchAcCompany(searchAcCompany);
-  }, [searchText, searchLegalPerson, searchRegisteredAddress, searchAcCompany, reload, refreshKeys]);
+  }, [searchText, searchLegalPerson, searchRegisteredAddress, searchCompanyType, searchAcCompany, reload, refreshKeys]);
   const handleReset = useCallback(() => {
     setSearchText('');
     setSearchLegalPerson('');
     setSearchRegisteredAddress('');
+    setSearchCompanyType('');
     setSearchAcCompany('');
     setSelectedMonths([]);
     setAppliedSearchText('');
     setAppliedSearchLegalPerson('');
     setAppliedSearchRegisteredAddress('');
+    setAppliedSearchCompanyType('');
     setAppliedSearchAcCompany('');
   }, []);
   // 店铺明细弹窗
@@ -322,22 +327,17 @@ const BusinessLicensePage: React.FC = () => {
     previousTabRef.current = activeTab;
     if (switchedBack) reload();
   }, [activeTab, reload]);
-  // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧快照整表回写，抹掉别端刚新增的记录
+  // 本页不做定时刷新/回焦自动拉取；仅响应保存后的广播与手动“查询/刷新”。
   useEffect(() => {
     let timer = 0;
     const scheduleReload = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(reload, 80);
     };
-    const onVisible = () => { if (document.visibilityState === 'visible') scheduleReload(); };
     window.addEventListener('sync-data-updated', scheduleReload);
-    window.addEventListener('focus', scheduleReload);
-    document.addEventListener('visibilitychange', onVisible);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('sync-data-updated', scheduleReload);
-      window.removeEventListener('focus', scheduleReload);
-      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [reload]);
 
@@ -758,6 +758,7 @@ const BusinessLicensePage: React.FC = () => {
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setRecords(list);
+    broadcastLocalDataChange();
     void flushDatasetUploadAsync(storageKey, json).catch(() => false);
   }, [storageKey]);
 
@@ -972,6 +973,15 @@ const BusinessLicensePage: React.FC = () => {
   }, []);
 
   // ===================== 过滤 =====================
+  const companyTypeOptions = useMemo(() => {
+    const values = new Set<string>(['小规模纳税人', '一般纳税人']);
+    records.forEach(r => {
+      const value = String(r.companyType || '').trim();
+      if (value) values.add(value);
+    });
+    return Array.from(values).map(value => ({ value, label: value }));
+  }, [records]);
+
   const filtered = useMemo(() => {
     let list = records;
     if (appliedSearchText.trim()) {
@@ -989,11 +999,14 @@ const BusinessLicensePage: React.FC = () => {
       const q = appliedSearchRegisteredAddress.trim().toLowerCase();
       list = list.filter(r => (r.registeredAddress || '').toLowerCase().includes(q));
     }
+    if (appliedSearchCompanyType) {
+      list = list.filter(r => String(r.companyType || '').trim() === appliedSearchCompanyType);
+    }
     if (appliedSearchAcCompany) {
       list = list.filter(r => r.accountingCompany === appliedSearchAcCompany);
     }
     return list;
-  }, [records, appliedSearchText, appliedSearchLegalPerson, appliedSearchRegisteredAddress, appliedSearchAcCompany]);
+  }, [records, appliedSearchText, appliedSearchLegalPerson, appliedSearchRegisteredAddress, appliedSearchCompanyType, appliedSearchAcCompany]);
 
   // 列宽拖拽
   const { wrapColumns } = useResizableColumns<BusinessLicense>(`colWidths_bizLicense_${owner}`);
@@ -1248,6 +1261,10 @@ const BusinessLicensePage: React.FC = () => {
                 onChange={e => setSearchRegisteredAddress(e.target.value)}
                 onPressEnter={handleSearch}
                 allowClear style={{ width: 170 }} />
+              <Select placeholder="公司类型" allowClear style={{ width: 140 }}
+                value={searchCompanyType || undefined}
+                onChange={v => setSearchCompanyType(v || '')}
+                options={companyTypeOptions} />
               <Input
                 readOnly value={searchAcCompany} placeholder="代账公司筛选"
                 suffix={<SearchOutlined style={{ color: PRIMARY, cursor: 'pointer' }} />}

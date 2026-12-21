@@ -1155,6 +1155,9 @@ const STRANDED_REPAIR_FAMILIES = [
   'shop_info_', 'shop_phone_list_', 'shop_profit_', 'business_license_', 'accounting_companies_',
   'sales_stats_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_',
+  // 授权品牌记录/台账按企业主账号共享：旧会话曾把子账号新增写进子账号自己的桶，
+  // 主账号不会拉取这些键，必须纳入错桶归并，否则表现为“子账号新增后主账号时有时无”。
+  'brandauth_records_', 'brandauth_auth_brandledger_', 'brandauth_own_',
 ];
 let strandedRepairRunning = false;
 
@@ -1721,7 +1724,8 @@ export function pullDatasetsForPath(path: string): Promise<number> {
   const identity = { username: getSessionUsername(), owner: getSessionOwner() };
   const task = pullAllDatasets({
     keyFilter: key => isKeyInPathScope(key, scopePath, identity),
-    maintenance: false,
+    // 每会话延时跑一次存量迁移/错桶归并（内部有幂等开关），否则错桶修复永远不会被触发
+    maintenance: true,
     runRepairs: false,
     uploadMissing: false,
   }).finally(() => {

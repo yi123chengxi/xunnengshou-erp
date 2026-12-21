@@ -410,3 +410,13 @@ export function isKeyInPathScope(key: string, rawPath: string, identity?: SyncSc
   }
   return true;
 }
+
+/**
+ * 是否允许该路由参与全局定时/回焦自动拉取。
+ * 营业执照列表页改为仅在进入页面、点击查询或点击刷新时从服务器拉取，且保存后主动广播，
+ * 因此跳过这里的周期轮询与回焦拉取；初始进入页面的一次拉取和手动刷新仍正常执行。
+ */
+export function shouldAutoPollPath(rawPath: string): boolean {
+  const path = String(rawPath || '').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  return !/(?:^|\/)shop-management\/business-license$/.test(path);
+}
