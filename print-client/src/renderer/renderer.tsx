@@ -28,6 +28,18 @@ declare global {
       installUpdate(): Promise<{ ok: boolean; message?: string }>;
       setSharedPrinters(names: string[]): Promise<{ ok: boolean }>;
       getNotifications(status?: string): Promise<{ ok: boolean; list?: any[]; message?: string }>;
+      getNotificationSettings(): Promise<{
+        ok: boolean;
+        items?: { key: string; label: string; description: string; group: string }[];
+        settings?: Record<string, boolean>;
+        message?: string;
+      }>;
+      saveNotificationSettings(settings: Record<string, boolean>): Promise<{
+        ok: boolean;
+        items?: { key: string; label: string; description: string; group: string }[];
+        settings?: Record<string, boolean>;
+        message?: string;
+      }>;
       getNotificationDetail(id: string): Promise<{ ok: boolean; data?: any; message?: string }>;
       confirmRechargeNotification(id: string, payload: { bankAccountKey: string; debitSubject?: string; creditSubject?: string }): Promise<{ ok: boolean; data?: any; message?: string }>;
       dismissNotification(id: string): Promise<{ ok: boolean; message?: string }>;
@@ -135,6 +147,11 @@ const NOTICE_TYPE_LABELS: Record<string, string> = {
   'withdraw-task': '提现任务',
   'inventory-task': '盘点任务',
   'sales-task': '销售额任务',
+  'reimbursement-review': '报销待审核',
+  'reimbursement-pay': '报销待支付',
+  'payment-request-receipt': '收款确认',
+  'payment-request-review': '付款审核',
+  'payment-request-pay': '待支付申请',
 };
 
 const noticeTypeLabel = (type: unknown): string => NOTICE_TYPE_LABELS[String(type || '')] || '业务提醒';
@@ -524,11 +541,143 @@ function NotificationsPage() {
   );
 }
 
+// ============ 弹窗设置 ============
+type PrintNotificationSettingItem = {
+  key: string;
+  label: string;
+  description: string;
+  group: string;
+};
+
+function NotificationSettingsPage() {
+  const [items, setItems] = useState<PrintNotificationSettingItem[]>([]);
+  const [settings, setSettings] = useState<Record<string, boolean>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const result = await api.getNotificationSettings();
+      if (!result.ok) {
+        setError(result.message || '弹窗设置加载失败');
+        return;
+      }
+      setItems(Array.isArray(result.items) ? result.items : []);
+      setSettings(result.settings && typeof result.settings === 'object' ? result.settings : {});
+    } catch (err: any) {
+      setError(err?.message || '弹窗设置加载失败，请检查网络');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const persist = async (next: Record<string, boolean>) => {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    const previous = settings;
+    setSettings(next);
+    try {
+      const result = await api.saveNotificationSettings(next);
+      if (!result.ok) {
+        setSettings(previous);
+        setError(result.message || '弹窗设置保存失败');
+        return;
+      }
+      if (Array.isArray(result.items) && result.items.length > 0) setItems(result.items);
+      setSettings(result.settings && typeof result.settings === 'object' ? result.settings : next);
+    } catch (err: any) {
+      setSettings(previous);
+      setError(err?.message || '弹窗设置保存失败，请检查网络');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const groups = Array.from(new Set(items.map(item => item.group || '其他通知')));
+  const enabledCount = items.filter(item => settings[item.key] !== false).length;
+
+  return (
+    <div className="main-body">
+      <div className="settings-hero">
+        <div>
+          <div className="settings-title">弹窗设置</div>
+          <div className="settings-subtitle">按当前登录账号保存，换电脑登录后仍然生效。关闭后对应事项不再弹窗，也不会进入待处理事项。</div>
+        </div>
+        <div className="settings-actions">
+          <span className="settings-count">{enabledCount}/{items.length} 项已开启</span>
+          <button type="button" className="tab-btn" disabled={loading || saving} onClick={() => {
+            const next: Record<string, boolean> = {};
+            items.forEach(item => { next[item.key] = true; });
+            void persist(next);
+          }}>全部开启</button>
+          <button type="button" className="tab-btn" disabled={loading || saving} onClick={() => {
+            const next: Record<string, boolean> = {};
+            items.forEach(item => { next[item.key] = false; });
+            void persist(next);
+          }}>全部关闭</button>
+          <button type="button" className="tab-btn" disabled={loading || saving} onClick={() => {
+            const next: Record<string, boolean> = {};
+            items.forEach(item => { next[item.key] = true; });
+            void persist(next);
+          }}>恢复默认</button>
+          <button type="button" className="tab-btn" disabled={loading || saving} onClick={() => { void loadSettings(); }}>刷新</button>
+        </div>
+      </div>
+
+      {error && <div className="settings-error">{error}</div>}
+      {loading ? (
+        <div className="settings-empty">正在读取弹窗设置…</div>
+      ) : items.length === 0 ? (
+        <div className="settings-empty">暂无可配置的弹窗通知</div>
+      ) : (
+        groups.map(group => (
+          <div key={group} className="settings-group">
+            <div className="settings-group-title">{group}</div>
+            <div className="settings-list">
+              {items.filter(item => (item.group || '其他通知') === group).map(item => {
+                const checked = settings[item.key] !== false;
+                return (
+                  <div key={item.key} className={`settings-item ${checked ? '' : 'off'}`}>
+                    <div className="settings-item-copy">
+                      <div className="settings-item-title">{item.label}</div>
+                      <div className="settings-item-desc">{item.description}</div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      aria-label={item.label}
+                      className={`setting-switch ${checked ? 'on' : ''}`}
+                      disabled={saving}
+                      onClick={() => { void persist({ ...settings, [item.key]: !checked }); }}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))
+      )}
+      <div className="settings-tip">网页端「系统设置 → 弹窗设置」与这里使用的是同一份账号配置。</div>
+    </div>
+  );
+}
+
 // ============ 主界面 ============
 function MainPage() {
   const [status, setStatus] = useState('connecting');
   const [username, setUsername] = useState('');
-  const [page, setPage] = useState<'printers' | 'notifications'>('printers');
+  const [page, setPage] = useState<'printers' | 'notifications' | 'settings'>('printers');
   const [printers, setPrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
   const [sharedPrinters, setSharedPrinters] = useState<any[]>([]);
   const [sharedNames, setSharedNames] = useState<string[]>([]);
@@ -609,6 +758,7 @@ function MainPage() {
           <div className="main-nav">
             <button className={page === 'printers' ? 'active' : ''} onClick={() => setPage('printers')}>打印机与任务</button>
             <button className={page === 'notifications' ? 'active' : ''} onClick={() => setPage('notifications')}>待处理事项</button>
+            <button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}>弹窗设置</button>
           </div>
         </div>
         <span className="status">
@@ -645,7 +795,7 @@ function MainPage() {
         </div>
       )}
 
-      {page === 'notifications' ? <NotificationsPage /> : <div className="main-body">
+      {page === 'notifications' ? <NotificationsPage /> : page === 'settings' ? <NotificationSettingsPage /> : <div className="main-body">
         <div className="section">
           <div className="section-title">本机打印机 ({printers.length}) · 点“共享”才加入同租户共享池</div>
           {printers.length === 0 ? (

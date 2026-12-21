@@ -469,11 +469,11 @@ async function fetchNotifications(status = 'pending', keepApiId = ''): Promise<a
       const win = erpToastWindows.get(toastId);
       if (win && !win.isDestroyed()) win.close();
     }
-    // 离线期间进入收件箱的充值审批/支付提醒：客户端上线后补弹一次。
+    // 离线期间进入收件箱的充值/报销提醒：客户端上线后补弹一次。
     // 只补弹 recipient 明确等于当前登录账号的提醒，避免主账号替子账号接口人弹窗。
     next.forEach((item: any) => {
       const type = String(item?.data?.type || '').trim();
-      if (type !== 'recharge' && type !== 'recharge-paid') return;
+      if (!['recharge', 'recharge-paid', 'reimbursement-review', 'reimbursement-pay'].includes(type)) return;
       if (String(item?.recipient || '') !== username) return;
       if (item?.status && item.status !== 'pending') return;
       showErpNotification({ notification: item }, { skipRefresh: true });
@@ -544,8 +544,8 @@ function removeJobLog(jobId: string) {
 
 function openSafeServerUrl(rawUrl: unknown): boolean {
   try {
-    const target = new URL(String(rawUrl || ''));
     const base = new URL(serverUrl || DEFAULT_SERVER_URL);
+    const target = new URL(String(rawUrl || ''), base);
     if ((target.protocol === 'https:' || target.protocol === 'http:') && target.host === base.host) {
       void shell.openExternal(target.toString());
       return true;
@@ -1643,6 +1643,27 @@ function setupIPC() {
       return { ok: true, list };
     } catch (err: any) {
       return { ok: false, list: [], message: err?.message || '提醒加载失败' };
+    }
+  });
+
+  ipcMain.handle('get-notification-settings', async () => {
+    try {
+      const data = await callServerApi('/api/print/settings');
+      return { ok: true, items: data?.items || [], settings: data?.settings || {} };
+    } catch (err: any) {
+      return { ok: false, items: [], settings: {}, message: err?.message || '弹窗设置加载失败' };
+    }
+  });
+
+  ipcMain.handle('save-notification-settings', async (_event: any, settings: Record<string, unknown>) => {
+    try {
+      const data = await callServerApi('/api/print/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ settings: settings && typeof settings === 'object' ? settings : {} }),
+      });
+      return { ok: true, items: data?.items || [], settings: data?.settings || {} };
+    } catch (err: any) {
+      return { ok: false, items: [], settings: {}, message: err?.message || '弹窗设置保存失败' };
     }
   });
 

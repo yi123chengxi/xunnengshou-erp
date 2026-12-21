@@ -24,11 +24,20 @@ export interface PrintAPI {
   installUpdate(): Promise<{ ok: boolean; message?: string }>;
   setSharedPrinters(names: string[]): Promise<{ ok: boolean }>;
   getNotifications(status?: string): Promise<{ ok: boolean; list?: any[]; message?: string }>;
+  getNotificationSettings(): Promise<{ ok: boolean; items?: PrintNotificationSettingItem[]; settings?: Record<string, boolean>; message?: string }>;
+  saveNotificationSettings(settings: Record<string, boolean>): Promise<{ ok: boolean; items?: PrintNotificationSettingItem[]; settings?: Record<string, boolean>; message?: string }>;
   getNotificationDetail(id: string): Promise<{ ok: boolean; data?: any; message?: string }>;
   confirmRechargeNotification(id: string, payload: { bankAccountKey: string; debitSubject?: string; creditSubject?: string }): Promise<{ ok: boolean; data?: any; message?: string }>;
   dismissNotification(id: string): Promise<{ ok: boolean; message?: string }>;
   openNotificationUrl(url: string): Promise<{ ok: boolean; message?: string }>;
   onNotificationsUpdated(callback: (list: any[]) => void): () => void;
+}
+
+export interface PrintNotificationSettingItem {
+  key: string;
+  label: string;
+  description: string;
+  group: string;
 }
 
 contextBridge.exposeInMainWorld('printAPI', {
@@ -88,6 +97,8 @@ contextBridge.exposeInMainWorld('printAPI', {
   setSharedPrinters: (names: string[]) => ipcRenderer.invoke('set-shared-printers', names),
 
   getNotifications: (status = 'pending') => ipcRenderer.invoke('get-notifications', status),
+  getNotificationSettings: () => ipcRenderer.invoke('get-notification-settings'),
+  saveNotificationSettings: (settings: Record<string, boolean>) => ipcRenderer.invoke('save-notification-settings', settings),
   getNotificationDetail: (id: string) => ipcRenderer.invoke('get-notification-detail', id),
   confirmRechargeNotification: (id: string, payload: any) => ipcRenderer.invoke('confirm-recharge-notification', id, payload),
   dismissNotification: (id: string) => ipcRenderer.invoke('dismiss-notification', id),
