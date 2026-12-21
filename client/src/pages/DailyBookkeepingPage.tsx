@@ -24,6 +24,11 @@ import {
 } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync } from '../utils/bankAccountSource';
+import {
+  buildDailyBookkeepingBankFilterTarget,
+  matchesDailyBookkeepingBankFilter,
+  type DailyBookkeepingBankFilterTarget,
+} from '../utils/dailyBookkeepingBankFilter';
 import { syncGenericRecordChanges } from '../utils/genericRecordApi';
 import { absoluteImageUrl, attachImageToRecord, resolveImageValue } from '../utils/imageSpace';
 import {
@@ -497,20 +502,9 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
   // antd 按 value 反查首个匹配项回显，表现为「选任意银行，框里显示的都是同一个账号」。
   // 声明必须早于 filtered（渲染期求值的 useMemo 引用后置 const 会 TDZ 报错）。
   const bankFilterTargets = useMemo(() => {
-    const lower = (v: unknown) => String(v || '').trim().toLowerCase();
-    const map = new Map<string, { names: string[]; banks: string[] }>();
+    const map = new Map<string, DailyBookkeepingBankFilterTarget>();
     (Array.isArray(bankAccounts) ? bankAccounts : []).forEach((bank: any, index: number) => {
-      const bankName = lower(bank?.bankName);
-      const branch = lower(bank?.branchName);
-      map.set(bankAccountOptionValue(bank, index), {
-        names: Array.from(new Set([lower(bank?.name), lower(bank?.shortName)].filter(Boolean))),
-        banks: Array.from(new Set([
-          bankName,
-          bankName && branch ? `${bankName}(${branch})` : '',
-          bankName && branch ? `${bankName} ${branch}` : '',
-          branch,
-        ].filter(Boolean))),
-      });
+      map.set(bankAccountOptionValue(bank, index), buildDailyBookkeepingBankFilterTarget(bank));
     });
     return map;
   }, [bankAccounts]);
@@ -521,20 +515,13 @@ const DailyBookkeepingPage: React.FC<{ flush?: boolean }> = ({ flush = false }) 
     accountKey: string | undefined,
     accountName: string | undefined,
     recordBank: string | undefined,
-  ): boolean => {
-    if (!value) return true;
-    if (accountKey && accountKey === value) return true;
-    const name = String(accountName || '').trim().toLowerCase();
-    const bank = String(recordBank || '').trim().toLowerCase();
-    const target = bankFilterTargets.get(value);
-    if (target) {
-      if (name && target.names.includes(name)) return true;
-      if (bank && target.banks.some(t => bank === t || bank.includes(t))) return true;
-      return false;
-    }
-    // 已删除账户或旧版本持久化的筛选值（旧值就是账户名称串）：按名称包含匹配兜底
-    return `${name} ${bank}`.includes(value.trim().toLowerCase());
-  }, [bankFilterTargets]);
+  ): boolean => matchesDailyBookkeepingBankFilter({
+    selectedValue: value,
+    accountKey,
+    accountName,
+    recordBank,
+    target: bankFilterTargets.get(value),
+  }), [bankFilterTargets]);
 
   // 组合筛选
   const filtered = useMemo(() => {
