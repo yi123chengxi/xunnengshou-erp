@@ -19,7 +19,12 @@ const WEEKDAYS = [
 const PRIMARY_BTN = { height: 38, lineHeight: '38px', padding: '0 22px', fontSize: 15, color: '#ffffff', background: '#1677ff', borderRadius: 0, textAlign: 'center' as const, flexShrink: 0 }
 const CARD = { background: '#ffffff', borderRadius: 0, padding: '14px 18px', marginTop: 8, boxShadow: '0 2px 8px rgba(31,39,51,0.04)' }
 const MASK = { position: 'fixed' as const, left: 0, top: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.45)', zIndex: 1000 }
-const SHEET = { position: 'fixed' as const, left: 0, right: 0, bottom: 0, background: '#ffffff', zIndex: 1001, maxHeight: '86%', boxSizing: 'border-box' as const, display: 'flex', flexDirection: 'column' as const }
+const SHEET = { position: 'fixed' as const, left: 0, right: 0, bottom: 0, background: '#ffffff', zIndex: 1001, boxSizing: 'border-box' as const, display: 'flex', flexDirection: 'column' as const }
+/** 弹层高度按窗口实测计算：小程序 scroll-view 必须有明确 px 高度才能滚动，
+ *  用 maxHeight 百分比 + flex:1 会被内容撑开，导致底部保存栏被顶出屏幕、内容无法滑动 */
+const windowHeightPx = (() => { try { return Taro.getWindowInfo().windowHeight || 667 } catch { return 667 } })()
+const SHEET_H = Math.round(windowHeightPx * 0.86)
+const SCROLL_H = Math.max(120, SHEET_H - 124)
 const LABEL = { flexShrink: 0, width: 92, fontSize: 14, color: '#4d6b8a', lineHeight: '38px' }
 const INPUT = { flex: 1, height: 38, lineHeight: '38px', fontSize: 14, padding: '0 10px', background: '#ffffff', border: '1px solid #c9d4e3', borderRadius: 0, boxSizing: 'border-box' as const, marginBottom: 0 }
 const ROW = { display: 'flex', alignItems: 'center', padding: '5px 0' }
@@ -52,6 +57,7 @@ const ShiftSettingsView = ({ tick = 0 }: { tick?: number }) => {
   const [draft, setDraft] = useState<ShiftSetting | null>(null)
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [locating, setLocating] = useState(false)
 
   const load = () => {
     setLoaded(false)
@@ -79,6 +85,34 @@ const ShiftSettingsView = ({ tick = 0 }: { tick?: number }) => {
     if (!draft) return
     const cur = draft.holidays || []
     upd({ holidays: cur.includes(date) ? cur.filter(x => x !== date) : [...cur, date].sort() })
+  }
+
+  /** 获取当前位置作为打卡中心点（wgs84 坐标系，与网页端/小程序打卡页同口径） */
+  const locate = async () => {
+    if (locating) return
+    setLocating(true)
+    try {
+      const r = await Taro.getLocation({ type: 'wgs84', isHighAccuracy: true })
+      upd({ punchLat: Number(r.latitude.toFixed(6)), punchLng: Number(r.longitude.toFixed(6)) })
+      Taro.showToast({ title: '已填入当前位置坐标', icon: 'success' })
+    } catch (e: any) {
+      const msg = String(e?.errMsg || '')
+      // 用户拒绝授权时引导去设置页打开，否则只提示失败
+      if (/auth deny|authorize no response|permission denied|auth denied/i.test(msg)) {
+        Taro.showModal({
+          title: '需要位置权限',
+          content: '请在设置中允许获取你的位置信息，才能定位打卡点。',
+          confirmText: '去设置',
+          success: async res => {
+            if (res.confirm) {
+              try { await Taro.openSetting() } catch { /* 用户取消或平台不支持 */ }
+            }
+          },
+        })
+      } else {
+        Taro.showToast({ title: '定位失败，请检查定位服务或手动填写', icon: 'none' })
+      }
+    } finally { setLocating(false) }
   }
 
   /** 保存：校验名称 + 打卡人员重复分配（与网页端 handleSave 同口径），成功后整表提交 */
@@ -183,12 +217,12 @@ const ShiftSettingsView = ({ tick = 0 }: { tick?: number }) => {
       {draft && (
         <View>
           <View style={MASK} onClick={() => setDraft(null)} />
-          <View style={SHEET}>
+          <View style={{ ...SHEET, height: `${SHEET_H}px` }}>
             <View style={{ display: 'flex', alignItems: 'center', padding: '14px 18px', borderBottom: '1px solid #f2f4f7', flexShrink: 0 }}>
               <Text style={{ flex: 1, fontSize: 16, fontWeight: 600 }}>{editing ? '编辑班次' : '新增班次'}</Text>
               <Text style={{ fontSize: 22, color: '#86909c' }} onClick={() => setDraft(null)}>×</Text>
             </View>
-            <ScrollView scrollY style={{ flex: 1, padding: '4px 18px' }}>
+            <ScrollView scrollY style={{ height: `${SCROLL_H}px`, padding: '4px 18px', flexShrink: 0 }}>
               {/* 班次类型 */}
               <View style={SECTION}>班次类型</View>
               <View style={{ display: 'flex' }}>
@@ -306,9 +340,25 @@ const ShiftSettingsView = ({ tick = 0 }: { tick?: number }) => {
                 <Text style={LABEL}>打卡需拍照</Text>
                 <Switch checked={!!draft.requirePhoto} color='#1677ff' onChange={e => upd({ requirePhoto: e.detail.value })} />
               </View>
+              {/* 打卡中心坐标：小程序可直接定位获取，也支持手动填写（与网页端同口径） */}
+              <View style={{ display: 'flex', alignItems: 'center', margin: '8px 0 4px' }}>
+                <Text style={LABEL}>打卡中心坐标</Text>
+                <View
+                  onClick={locate}
+                  style={{ flex: 1, height: 38, lineHeight: '38px', textAlign: 'center', fontSize: 14, color: '#fff', background: locating ? '#8ab4f0' : '#1677ff', boxSizing: 'border-box' }}
+                >
+                  {locating ? '定位中…' : '📍 获取当前位置'}
+                </View>
+              </View>
+              <View style={ROW}>
+                <Text style={LABEL}>纬度 / 经度</Text>
+                <Input style={{ ...INPUT, marginRight: 6 }} type='digit' placeholder='纬度' value={draft.punchLat != null ? String(draft.punchLat) : ''} onInput={e => upd({ punchLat: e.detail.value ? Number(e.detail.value) : undefined })} />
+                <Input style={INPUT} type='digit' placeholder='经度' value={draft.punchLng != null ? String(draft.punchLng) : ''} onInput={e => upd({ punchLng: e.detail.value ? Number(e.detail.value) : undefined })} />
+              </View>
               <View style={{ fontSize: 12, color: '#8a94a6', margin: '2px 0 6px' }}>
-                打卡中心坐标（经纬度）请在网页端班次设置中定位填写；未设置则任意地点可打卡。
-                {(draft.punchLat != null || draft.punchLng != null) && `\n当前：${draft.punchLat ?? '—'}, ${draft.punchLng ?? '—'}`}
+                {(draft.punchLat != null || draft.punchLng != null)
+                  ? `当前打卡中心：${draft.punchLat ?? '—'}, ${draft.punchLng ?? '—'}；员工需在 ${draft.punchRadius || 300} 米内打卡。`
+                  : '未设置坐标则任意地点可打卡；可点上方按钮定位，或手动填写经纬度（wgs84）。'}
               </View>
 
               {/* 加班规则 */}
