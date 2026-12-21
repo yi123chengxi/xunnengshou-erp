@@ -41,9 +41,13 @@ import { appendBillLogEntry } from '../utils/billLog';
 import { compressImageFile } from '../utils/imageCompress';
 import { resolveLatestCompanyName } from '../utils/nameSync';
 import { reconDbKey, loadRoleAll, loadRoleRecords, upsertRecords, migrateLegacyReconRecords, dedupeLiveRecords, setRegistryCache } from '../utils/reconStore';
-import { readFreshDataset, saveDataset } from '../utils/dataStore';
+import { readFreshDataset, saveDataset, productListKey, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { safeSetItem } from '../utils/storageQuota';
 import { buildSupplierReturnRow, buildPurchaserReturnBill } from '../utils/returnRegister';
+import { hydrateBusinessRecord } from '../utils/businessRecordApi';
+import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
+import { buildReconStyleCompare } from '../utils/reconciliationStyle';
+import { loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 
 const { Title, Text, Paragraph } = Typography;
 const { Option } = Select;
@@ -128,7 +132,13 @@ interface ReconRecord {
   customerUsername?: string;  // 采购商账号
   delisted?: boolean;         // 完成墓碑：对账完成后记录不再展示且不可被旧端并集合并复活
   delistedAt?: string;        // 墓碑时间
-  styleCompare?: { styleCode: string; ourQty: number; theirQty: number }[]; // 款式编码汇总核对
+  styleCompare?: {
+    styleCode: string;
+    ourQty: number;
+    theirQty: number;
+    ourPrice?: number;
+    theirPrice?: number;
+  }[];
   matchedBillKey?: string;    // 已关联的采购账单 key
   orderNo?: string;           // 供应商账单明细行 id
   initiator?: 'supplier' | 'purchaser'; // 发起人：供应商 / 采购商
@@ -298,6 +308,32 @@ const ReconciliationManage: React.FC = () => {
     const isSub = localStorage.getItem('isSubAccount') === 'true';
     return isSub ? (localStorage.getItem('parentAccount') || u) : u;
   }, []);
+
+  // 供应商侧对账明细以本方商品主数据为准回填款式/名称/规格；先从记录表水合，避免仅依赖旧缓存。
+  const [productMaster, setProductMaster] = useState<Map<string, any>>(() => buildProductMasterIndex(readProductListSync(getOwner())));
+  useEffect(() => {
+    if (isPurchaser) return;
+    let alive = true;
+    const owner = getOwner();
+    const reloadProductMaster = () => {
+      if (alive) setProductMaster(buildProductMasterIndex(readProductListSync(owner)));
+    };
+    reloadProductMaster();
+    void loadProductListLatest(owner)
+      .then(list => { if (alive) setProductMaster(buildProductMasterIndex(list)); })
+      .catch(() => {});
+    void hydrateBusinessRecord(productListKey(owner))
+      .then(reloadProductMaster)
+      .catch(() => { /* 离线时继续使用本机缓存 */ });
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === productListKey(owner)) reloadProductMaster();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      alive = false;
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [isPurchaser, getOwner]);
 
   // 供应商对账人取值规则：优先记录上供方发起/对账人姓名；系统自动发起或存量缺失时回退供应商法人→主账号姓名
   const resolveSupplierPerson = useCallback((r: any): string => {
@@ -718,6 +754,36 @@ const ReconciliationManage: React.FC = () => {
     return false;
   }, [myProfile.username, myProfile.no, myProfile.name, latestNameOf]);
 
+  // 采购商侧对账同样按供应商真实商品档案回填，历史记录无需依赖供应商先打开页面。
+  const [supplierProductMasters, setSupplierProductMasters] = useState<Record<string, Map<string, any>>>({});
+  const loadingSupplierProductsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isPurchaser) return;
+    const owners = new Set<string>();
+    dataSource.forEach(r => {
+      if (!r || !isMineAsPurchaser(r) || r.source !== 'bill') return;
+      const supplierOwner = String(r.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(r);
+      if (supplierOwner) owners.add(supplierOwner);
+    });
+    owners.forEach(supplierOwner => {
+      if (supplierProductMasters[supplierOwner] || loadingSupplierProductsRef.current.has(supplierOwner)) return;
+      loadingSupplierProductsRef.current.add(supplierOwner);
+      void loadSupplierProducts(supplierOwner)
+        .then(list => {
+          if (Array.isArray(list) && list.length > 0) {
+            setSupplierProductMasters(prev => ({
+              ...prev,
+              [supplierOwner]: buildProductMasterIndex(list),
+            }));
+          }
+        })
+        .catch(() => { /* 无权读取/离线时继续使用对账记录自带字段 */ })
+        .finally(() => {
+          loadingSupplierProductsRef.current.delete(supplierOwner);
+        });
+    });
+  }, [isPurchaser, dataSource, isMineAsPurchaser, registryUsers, supplierProductMasters]);
+
   const roleData = useMemo(() => dataSource.filter(r => (isPurchaser ? isMineAsPurchaser(r) : isMineAsSupplier(r))), [dataSource, isPurchaser, isMineAsPurchaser, isMineAsSupplier]);
 
   // 对方名称取值口径（与表格「对方名称」列一致）：采购商平台对方=供应商；供应商平台对方=客户（采购商发起的请求显示采购商公司）
@@ -799,43 +865,88 @@ const ReconciliationManage: React.FC = () => {
       const bill = byCredential
         || (docHits.length === 1 ? docHits[0] : undefined)
         || (auxHits.length === 1 ? auxHits[0] : undefined);
+      const supplierOwner = String(r.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(r);
+      const supplierMaster = supplierOwner ? supplierProductMasters[supplierOwner] : undefined;
       if (!bill) {
-        const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: undefined, theirAmount: 0, theirEntryDate: '-', reconResult: 'pending', diffDesc: '未匹配到采购账单，可手动关联单据' };
+        const details = (r.details || []).map(d => {
+          const meta = resolveProductItemMeta({
+            ...d,
+            productCode: d.itemNo || '',
+            styleCode: d.styleCode || '',
+            shortName: d.itemName || '',
+          }, supplierMaster);
+          return { ...d, styleCode: meta.styleCode, itemName: meta.productName };
+        });
+        const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: undefined, theirAmount: 0, theirEntryDate: '-', details, reconResult: 'pending', diffDesc: '未匹配到采购账单，可手动关联单据' };
         if (JSON.stringify(upd) !== JSON.stringify(r)) { changed = true; return upd; }
         return r;
       }
       const billItems: any[] = Array.isArray(bill.items) ? bill.items : [];
       const theirAmount = Number(bill.totalAmount) || billItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0);
       // 商品级明细核对
-      const theirByCode = new Map<string, { qty: number; price: number }>();
+      const theirByCode = new Map<string, { qty: number; price: number; styleCode: string; productName: string }>();
       billItems.forEach(it => {
         const code = String(it.productCode || '').trim() || String(it.styleCode || '').trim();
         if (!code) return;
-        const cur = theirByCode.get(code) || { qty: 0, price: Number(it.unitPrice) || 0 };
+        const meta = resolveProductItemMeta({
+          ...it,
+          productCode: code,
+          styleCode: it.styleCode || '',
+          shortName: it.productName || it.shortName || '',
+        }, supplierMaster);
+        const cur = theirByCode.get(code) || {
+          qty: 0,
+          price: Number(it.unitPrice ?? it.price) || 0,
+          styleCode: meta.styleCode,
+          productName: meta.productName,
+        };
         cur.qty += Number(it.quantity) || 0;
+        if (!cur.styleCode) cur.styleCode = meta.styleCode;
+        if (!cur.productName) cur.productName = meta.productName;
         theirByCode.set(code, cur);
       });
       const details: ReconDetailItem[] = (r.details || []).map(d => {
         const t = theirByCode.get(d.itemNo);
         const theirQty = t?.qty || 0;
         const theirPrice = t?.price || 0;
-        return { ...d, theirQty, theirPrice, theirSubTotal: theirQty * theirPrice, match: theirQty === d.ourQty && theirPrice === d.ourPrice };
+        const existingName = String(d.itemName || '').trim();
+        const sourceName = existingName && existingName !== d.itemNo ? existingName : (t?.productName || '');
+        const meta = resolveProductItemMeta({
+          productCode: d.itemNo,
+          styleCode: d.styleCode || t?.styleCode || '',
+          shortName: sourceName,
+        }, supplierMaster);
+        return {
+          ...d,
+          styleCode: meta.styleCode,
+          itemName: meta.productName,
+          theirQty,
+          theirPrice,
+          theirSubTotal: theirQty * theirPrice,
+          match: theirQty === d.ourQty && theirPrice === d.ourPrice,
+        };
       });
       theirByCode.forEach((t, code) => {
         if (!(r.details || []).some(d => d.itemNo === code)) {
-          details.push({ itemNo: code, itemName: '', styleCode: String(code).split('-')[0], ourQty: 0, theirQty: t.qty, ourPrice: 0, theirPrice: t.price, ourSubTotal: 0, theirSubTotal: t.qty * t.price, match: false });
+          details.push({
+            itemNo: code,
+            itemName: t.productName,
+            styleCode: t.styleCode,
+            ourQty: 0,
+            theirQty: t.qty,
+            ourPrice: 0,
+            theirPrice: t.price,
+            ourSubTotal: 0,
+            theirSubTotal: t.qty * t.price,
+            match: false,
+          });
         }
       });
-      // 款式编码汇总核对：双方按款式汇总数量比对
-      const ourStyle = new Map<string, number>();
-      (r.styleCompare || []).forEach(s => ourStyle.set(s.styleCode, s.ourQty));
-      const theirStyle = new Map<string, number>();
-      billItems.forEach(it => {
-        const sc = String(it.styleCode || '').trim() || String(it.productCode || '').split('-')[0] || '未知款式';
-        theirStyle.set(sc, (theirStyle.get(sc) || 0) + (Number(it.quantity) || 0));
-      });
-      const styleUnion = new Set<string>(Array.from(ourStyle.keys()).concat(Array.from(theirStyle.keys())));
-      const styleCompare = Array.from(styleUnion).map(sc => ({ styleCode: sc, ourQty: ourStyle.get(sc) || 0, theirQty: theirStyle.get(sc) || 0 }));
+      // 款式编码汇总核对：双方按款式汇总数量与加权平均单价
+      const styleCompare = buildReconStyleCompare(
+        details.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
+        details.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
+      );
       const styleEqual = styleCompare.every(s => s.ourQty === s.theirQty);
       const amountEqual = Math.abs((r.ourAmount || 0) - theirAmount) < 0.01;
       const prodEqual = details.every(d => d.match);
@@ -873,9 +984,9 @@ const ReconciliationManage: React.FC = () => {
       } catch { /* ignore */ }
     }
     if (changed) setDataSource(prev => prev.map(x => updMap.get(x.key) || x));
-  }, [isPurchaser, dataSource, getOwner, myCompanyName, isMineAsPurchaser]);
+  }, [isPurchaser, dataSource, getOwner, myCompanyName, isMineAsPurchaser, supplierProductMasters]);
 
-  // 供应商平台：采购商发起的对账请求，按单据编号匹配供应商账单明细自动回填供方数据并核对
+  // 供应商平台：按账单凭据回填本方数据并核验；同时修正历史记录里按编码前缀误判的款式/名称
   useEffect(() => {
     if (isPurchaser) return;
     const owner = getOwner();
@@ -887,7 +998,7 @@ const ReconciliationManage: React.FC = () => {
     // 逐键更新映射：函数式应用，保留同提交内自动对账的删除结果
     const updMap = new Map<string, ReconRecord>();
     dataSource.forEach(r => {
-      if (r.initiator !== 'purchaser' || !isMineAsSupplier(r)) return r;
+      if (r.source !== 'bill' || !isMineAsSupplier(r)) return r;
       // 对方校验：供应商账单明细的采购商须与本对账记录的采购商一致，避免同号跨采购商误匹配
       // （凭证优先：账号/公司编号一致即通过，名称按改名链归一后比较）
       const cpCustomer = String(r.customerName || '').trim();
@@ -904,39 +1015,79 @@ const ReconciliationManage: React.FC = () => {
         || (docHits.length === 1 ? docHits[0] : undefined)
         || (auxHits.length === 1 ? auxHits[0] : undefined);
       if (!row) return r;
-      const rowItems: any[] = Array.isArray(row.items) ? row.items : [];
-      const ourByCode = new Map<string, { qty: number; price: number }>();
+      const rowItems: any[] = (Array.isArray(row.items) ? row.items : []).map((it: any) => {
+        const meta = resolveProductItemMeta({
+          ...it,
+          productCode: it.productCode || it.code || '',
+          shortName: it.productName || it.shortName || '',
+        }, productMaster);
+        return {
+          ...it,
+          productCode: meta.productCode,
+          styleCode: meta.styleCode,
+          productName: meta.productName,
+          shortName: meta.productName,
+          color: meta.color,
+          spec: meta.spec,
+          unit: meta.unit,
+        };
+      });
+      const ourByCode = new Map<string, { qty: number; price: number; styleCode: string; productName: string }>();
       rowItems.forEach(it => {
         const code = String(it.productCode || '').trim() || String(it.styleCode || '').trim();
         if (!code) return;
-        const cur = ourByCode.get(code) || { qty: 0, price: Number(it.price) || 0 };
+        const cur = ourByCode.get(code) || {
+          qty: 0,
+          price: Number(it.price ?? it.unitPrice) || 0,
+          styleCode: String(it.styleCode || ''),
+          productName: String(it.productName || ''),
+        };
         cur.qty += Number(it.quantity) || 0;
+        if (!cur.styleCode) cur.styleCode = String(it.styleCode || '');
+        if (!cur.productName) cur.productName = String(it.productName || '');
         ourByCode.set(code, cur);
       });
       const details: ReconDetailItem[] = (r.details || []).map(d => {
         const o = ourByCode.get(d.itemNo);
         const ourQty = o?.qty || 0;
         const ourPrice = o?.price || 0;
-        return { ...d, ourQty, ourPrice, ourSubTotal: ourQty * ourPrice, match: ourQty === d.theirQty && ourPrice === d.theirPrice };
+        const meta = resolveProductItemMeta({
+          ...d,
+          productCode: d.itemNo || '',
+          styleCode: d.styleCode || o?.styleCode || '',
+          shortName: o?.productName || d.itemName || '',
+        }, productMaster);
+        return {
+          ...d,
+          styleCode: meta.styleCode,
+          itemName: meta.productName,
+          ourQty,
+          ourPrice,
+          ourSubTotal: ourQty * ourPrice,
+          match: ourQty === d.theirQty && ourPrice === d.theirPrice,
+        };
       });
       ourByCode.forEach((o, code) => {
         if (!(r.details || []).some(d => d.itemNo === code)) {
-          details.push({ itemNo: code, styleCode: String(code).split('-')[0], itemName: '', ourQty: o.qty, theirQty: 0, ourPrice: o.price, theirPrice: 0, ourSubTotal: o.qty * o.price, theirSubTotal: 0, match: false });
+          details.push({
+            itemNo: code,
+            styleCode: o.styleCode,
+            itemName: o.productName,
+            ourQty: o.qty,
+            theirQty: 0,
+            ourPrice: o.price,
+            theirPrice: 0,
+            ourSubTotal: o.qty * o.price,
+            theirSubTotal: 0,
+            match: false,
+          });
         }
       });
-      const ourAmount = Math.round((Number(row.totalAmount) || rowItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.price) || 0), 0)) * 100) / 100;
-      const ourStyle = new Map<string, number>();
-      rowItems.forEach(it => {
-        const sc = String(it.styleCode || '').trim() || String(it.productCode || '').split('-')[0] || '未知款式';
-        ourStyle.set(sc, (ourStyle.get(sc) || 0) + (Number(it.quantity) || 0));
-      });
-      const theirStyle = new Map<string, number>();
-      details.forEach(d => {
-        const sc = d.styleCode || String(d.itemNo || '').split('-')[0] || '未知款式';
-        theirStyle.set(sc, (theirStyle.get(sc) || 0) + (Number(d.theirQty) || 0));
-      });
-      const styleUnion = new Set<string>(Array.from(ourStyle.keys()).concat(Array.from(theirStyle.keys())));
-      const styleCompare = Array.from(styleUnion).map(sc => ({ styleCode: sc, ourQty: ourStyle.get(sc) || 0, theirQty: theirStyle.get(sc) || 0 }));
+      const ourAmount = Math.round((Number(row.totalAmount) || rowItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.price ?? it.unitPrice) || 0), 0)) * 100) / 100;
+      const styleCompare = buildReconStyleCompare(
+        details.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
+        details.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
+      );
       const styleEqual = styleCompare.every(s => s.ourQty === s.theirQty);
       const amountEqual = Math.abs(ourAmount - (Number(r.theirAmount) || 0)) < 0.01;
       const prodEqual = details.every(d => d.match);
@@ -964,7 +1115,7 @@ const ReconciliationManage: React.FC = () => {
       } catch { /* ignore */ }
     }
     if (changed) setDataSource(prev => prev.map(x => updMap.get(x.key) || x));
-  }, [isPurchaser, dataSource, getOwner, isMineAsSupplier, latestNameOf]);
+  }, [isPurchaser, dataSource, getOwner, isMineAsSupplier, latestNameOf, productMaster]);
 
   // ==================== 操作函数 ====================
 
@@ -973,6 +1124,13 @@ const ReconciliationManage: React.FC = () => {
     setSelectedRecord(record);
     setDetailVisible(true);
   }, []);
+
+  // 自动核对/主数据回填会更新 dataSource；弹窗已打开时同步最新记录，避免继续显示旧的款式和名称。
+  useEffect(() => {
+    if (!detailVisible || !selectedRecord) return;
+    const latest = dataSource.find(r => r.key === selectedRecord.key);
+    if (latest && latest !== selectedRecord) setSelectedRecord(latest);
+  }, [dataSource, detailVisible, selectedRecord]);
 
   /** 采购商：确认入账（仅金额一致可确认；确认后采购账单对账结果→已对账） */
   const handleConfirmEntry = useCallback((r: ReconRecord) => {
@@ -1801,10 +1959,33 @@ const ReconciliationManage: React.FC = () => {
   // ==================== 明细对账表格列 ====================
   const ourBg = '#e6f7ff'; // 本方列蓝色底色
   const theirBg = '#fff0f6'; // 对方列浅粉色底色
+  // 弹窗明细实时用商品主数据校验字段（供应商侧有主数据；采购商侧保留供应商传来的正确值）。
+  const selectedDetails = useMemo<ReconDetailItem[]>(() => {
+    const source = Array.isArray(selectedRecord?.details) ? selectedRecord!.details : [];
+    const selectedSupplierOwner = selectedRecord
+      ? (String(selectedRecord.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(selectedRecord))
+      : '';
+    const master = isPurchaser
+      ? (selectedSupplierOwner ? supplierProductMasters[selectedSupplierOwner] : undefined)
+      : productMaster;
+    return source.map(d => {
+      const meta = resolveProductItemMeta({
+        ...d,
+        productCode: d.itemNo || '',
+        styleCode: d.styleCode || '',
+        shortName: d.itemName || '',
+      }, master);
+      return { ...d, styleCode: meta.styleCode, itemName: meta.productName };
+    });
+  }, [selectedRecord, isPurchaser, productMaster, supplierProductMasters]);
+  const selectedStyleCompare = useMemo(() => buildReconStyleCompare(
+    selectedDetails.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
+    selectedDetails.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
+  ), [selectedDetails]);
   const detailColumns: ColumnsType<ReconDetailItem> = [
-    { title: '货号', dataIndex: 'itemNo', key: 'itemNo', width: 100, align: 'center', render: (_v: string, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.styleCode || String(d.itemNo || '').split('-')[0]}</Text> },
+    { title: '货号', dataIndex: 'itemNo', key: 'itemNo', width: 120, align: 'center', render: (_v: string, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.styleCode || String(d.itemNo || '').split('-')[0]}</Text> },
     { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 120, align: 'center', render: (_v: unknown, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.itemNo}</Text> },
-    { title: '货品名称', dataIndex: 'itemName', key: 'itemName', width: 130, align: 'center', render: (v: string, d: ReconDetailItem) => v || d.itemNo || '-' },
+    { title: '货品名称', dataIndex: 'itemName', key: 'itemName', width: 130, align: 'center', render: (v: string) => v || '' },
     {
       title: `${lblOur}数量`, dataIndex: 'ourQty', key: 'ourQty', width: 90, align: 'center',
       onCell: () => ({ style: { background: ourBg } }),
@@ -2389,26 +2570,26 @@ const ReconciliationManage: React.FC = () => {
               <Table
                 bordered
                 columns={detailColumns.filter(c => detailFields[String(c.key)] !== false)}
-                dataSource={selectedRecord.details}
+                dataSource={selectedDetails}
                 rowKey="itemNo"
                 size="small"
                 scroll={{ x: 800 }}
                 pagination={false}
                 summary={() => {
-                  const ourTotal = selectedRecord.details.reduce((s, d) => s + d.ourSubTotal, 0);
-                  const theirTotal = selectedRecord.details.reduce((s, d) => s + d.theirSubTotal, 0);
+                  const ourTotal = selectedDetails.reduce((s, d) => s + d.ourSubTotal, 0);
+                  const theirTotal = selectedDetails.reduce((s, d) => s + d.theirSubTotal, 0);
                   return (
                     <Table.Summary fixed>
                       <Table.Summary.Row style={{ fontWeight: 'bold' }}>
                         <Table.Summary.Cell index={0} colSpan={3} align="center">合计</Table.Summary.Cell>
                         <Table.Summary.Cell index={3} align="center">
                           <div style={{ background: ourBg, padding: '4px 8px' }}>
-                            <Text strong style={{ fontFamily: 'monospace' }}>{selectedRecord.details.reduce((s, d) => s + d.ourQty, 0)}</Text>
+                            <Text strong style={{ fontFamily: 'monospace' }}>{selectedDetails.reduce((s, d) => s + d.ourQty, 0)}</Text>
                           </div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={4} align="center">
                           <div style={{ background: theirBg, padding: '4px 8px' }}>
-                            <Text strong style={{ fontFamily: 'monospace' }}>{selectedRecord.details.reduce((s, d) => s + d.theirQty, 0)}</Text>
+                            <Text strong style={{ fontFamily: 'monospace' }}>{selectedDetails.reduce((s, d) => s + d.theirQty, 0)}</Text>
                           </div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={5} align="center">
@@ -2447,27 +2628,33 @@ const ReconciliationManage: React.FC = () => {
               />
             </Card>
 
-            {/* 款式编码汇总核对：双方按款式汇总数量比对 */}
-            {selectedRecord.styleCompare && selectedRecord.styleCompare.length > 0 && (
+            {/* 款式编码汇总核对：双方按款式汇总数量与单价比对 */}
+            {selectedStyleCompare.length > 0 && (
               <Card size="small" style={{ marginTop: 16 }} title={
                 <Space>
                   <DiffOutlined />
                   <span>款式编码汇总核对</span>
-                  {selectedRecord.styleCompare.some(s => s.ourQty !== s.theirQty)
+                  {selectedStyleCompare.some(s => s.ourQty !== s.theirQty)
                     ? <Tag color="red">款式数量不相等</Tag>
-                    : selectedRecord.reconResult !== 'pending' ? <Tag color="green">数量一致</Tag> : null}
+                    : selectedStyleCompare.some(s => s.ourPrice !== s.theirPrice)
+                      ? <Tag color="orange">款式单价不一致</Tag>
+                      : selectedRecord.reconResult !== 'pending' ? <Tag color="green">数量及单价一致</Tag> : null}
                 </Space>
               }>
                 <Table
                   size="small"
                   pagination={false}
                   rowKey="styleCode"
-                  dataSource={selectedRecord.styleCompare}
+                  dataSource={selectedStyleCompare}
                   columns={[
                     { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode' },
                     {
                       title: '供应商数量', dataIndex: 'ourQty', key: 'ourQty', align: 'right' as const,
                       render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v}</Text>,
+                    },
+                    {
+                      title: '供应商单价', dataIndex: 'ourPrice', key: 'ourPrice', align: 'right' as const,
+                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{Number(v || 0).toFixed(2)}</Text>,
                     },
                     {
                       title: isPurchaser ? '本方数量' : '采购商数量', dataIndex: 'theirQty', key: 'theirQty', align: 'right' as const,
@@ -2482,13 +2669,27 @@ const ReconciliationManage: React.FC = () => {
                       ),
                     },
                     {
+                      title: isPurchaser ? '本方单价' : '采购商单价', dataIndex: 'theirPrice', key: 'theirPrice', align: 'right' as const,
+                      render: (v: number, s: any) => (
+                        <Text style={{
+                          fontFamily: 'monospace',
+                          color: selectedRecord.reconResult === 'pending' ? undefined : v === s.ourPrice ? '#52c41a' : '#ff4d4f',
+                          fontWeight: v === s.ourPrice ? undefined : 'bold',
+                        }}>
+                          ¥{Number(v || 0).toFixed(2)}
+                        </Text>
+                      ),
+                    },
+                    {
                       title: '核对结果', key: 'res', align: 'center' as const,
                       render: (_: any, s: any) => (
                         selectedRecord.reconResult === 'pending'
                           ? <Tag>待入账</Tag>
-                          : s.ourQty === s.theirQty
-                            ? <Tag color="green" icon={<CheckCircleOutlined />}>一致</Tag>
-                            : <Tag color="red" icon={<CloseCircleOutlined />}>不相等</Tag>
+                          : s.ourQty !== s.theirQty
+                            ? <Tag color="red" icon={<CloseCircleOutlined />}>数量不一致</Tag>
+                            : s.ourPrice !== s.theirPrice
+                              ? <Tag color="red" icon={<CloseCircleOutlined />}>单价不一致</Tag>
+                              : <Tag color="green" icon={<CheckCircleOutlined />}>一致</Tag>
                       ),
                     },
                   ]}

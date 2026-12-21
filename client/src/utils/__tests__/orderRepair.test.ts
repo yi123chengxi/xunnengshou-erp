@@ -1,4 +1,21 @@
-import { repairOrderBucket } from '../orderRepair';
+import { isTerminalOrderStatus, normalizeOrderRecord, repairOrderBucket } from '../orderRepair';
+
+describe('orderRepair.normalizeOrderRecord', () => {
+  it('已完成/已发货订单清除残留的已审核状态', () => {
+    expect(normalizeOrderRecord({
+      key: 'MC000003', orderStatus: '已完成', auditStatus: '已审核',
+    }).auditStatus).toBe('');
+    expect(normalizeOrderRecord({
+      key: 'MC000004', orderStatus: '已发货', auditStatus: '已审核',
+    }).auditStatus).toBe('');
+  });
+
+  it('未完成订单的审核状态保持不变', () => {
+    const pending = { key: 'MC000005', orderStatus: '已付款', auditStatus: '已审核' };
+    expect(normalizeOrderRecord(pending)).toBe(pending);
+    expect(isTerminalOrderStatus('已付款')).toBe(false);
+  });
+});
 
 describe('orderRepair.repairOrderBucket', () => {
   it('完全重复行（同 key）去重并申报移除', () => {

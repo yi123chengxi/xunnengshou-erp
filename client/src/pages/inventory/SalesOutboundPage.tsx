@@ -6,6 +6,9 @@ import {
 import { ExportOutlined, EyeOutlined, SettingOutlined, ReloadOutlined, DownOutlined } from '@ant-design/icons';
 import useResizableColumns from '../../hooks/useResizableColumns';
 import { useDatasetSyncReload } from '../../utils/useDatasetSyncReload';
+import { productListKey, readProductListSync, loadProductListLatest } from '../../utils/dataStore';
+import { hydrateBusinessRecord } from '../../utils/businessRecordApi';
+import { buildProductMasterIndex, resolveProductItemMeta } from '../../utils/productItemEnrichment';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -67,6 +70,24 @@ const SalesOutboundPage: React.FC = () => {
   const [dataSource, setDataSource] = useState<SoRecord[]>(() => {
     try { return JSON.parse(localStorage.getItem(STORAGE_KEY(owner)) || '[]'); } catch { return []; }
   });
+  const [productList, setProductList] = useState<any[]>(() => readProductListSync(owner));
+  const productMaster = useMemo(() => buildProductMasterIndex(productList), [productList]);
+  useEffect(() => {
+    let alive = true;
+    const reloadProducts = () => {
+      if (!alive) return;
+      const next = readProductListSync(owner);
+      setProductList(prev => prev === next ? prev : next);
+    };
+    reloadProducts();
+    void loadProductListLatest(owner).then(reloadProducts).catch(() => {});
+    void hydrateBusinessRecord(productListKey(owner)).then(reloadProducts).catch(reloadProducts);
+    window.addEventListener('sync-data-updated', reloadProducts);
+    return () => {
+      alive = false;
+      window.removeEventListener('sync-data-updated', reloadProducts);
+    };
+  }, [owner]);
   // 搜索栏（常用字段）
   const [sDocNo, setSDocNo] = useState('');
   const [sOrderId, setSOrderId] = useState('');
@@ -151,19 +172,35 @@ const SalesOutboundPage: React.FC = () => {
     });
   }, [owner]);
 
+  // 历史出库单可能没有保存款式/名称，展示和导出时按商品主数据回填，不改动原库存数量。
+  const enrichedData = useMemo(() => dataSource.map((record) => ({
+    ...record,
+    items: (Array.isArray(record.items) ? record.items : []).map((item) => {
+      const meta = resolveProductItemMeta({ ...item, productCode: item.code }, productMaster);
+      return {
+        ...item,
+        productName: meta.productName,
+        styleCode: meta.styleCode,
+        color: meta.color,
+        spec: meta.spec,
+        unit: meta.unit,
+      };
+    }),
+  })), [dataSource, productMaster]);
+
   const filteredData = useMemo(() => {
     const q1 = sDocNo.trim().toLowerCase();
     const q2 = sOrderId.trim().toLowerCase();
     const q3 = sCustomer.trim().toLowerCase();
     const q4 = sShop.trim().toLowerCase();
-    if (!q1 && !q2 && !q3 && !q4) return dataSource;
-    return dataSource.filter(r =>
+    if (!q1 && !q2 && !q3 && !q4) return enrichedData;
+    return enrichedData.filter(r =>
       (!q1 || (r.docNo || '').toLowerCase().includes(q1)) &&
       (!q2 || (r.orderId || '').toLowerCase().includes(q2)) &&
       (!q3 || (r.customerName || '').toLowerCase().includes(q3)) &&
       (!q4 || (r.shopName || '').toLowerCase().includes(q4))
     );
-  }, [dataSource, sDocNo, sOrderId, sCustomer, sShop]);
+  }, [enrichedData, sDocNo, sOrderId, sCustomer, sShop]);
 
   // 字段上移/下移
   const moveField = useCallback((key: string, dir: -1 | 1) => {

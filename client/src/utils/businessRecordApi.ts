@@ -13,6 +13,7 @@ import { saveDatasetAt, loadDataset, setMemProductList } from './dataStore';
 import { getOriginalSetItem } from './storageQuota';
 import { isKeyInPathScope } from './syncScope';
 import { pruneTombstoneIds } from './shrinkRegistry';
+import { normalizeOrderRecord } from './orderRepair';
 
 export type BusinessRecordKind = 'products' | 'orders' | 'bills' | 'purchases';
 
@@ -150,7 +151,8 @@ function normalizeList(kind: BusinessRecordKind, value: any): any[] {
   input.forEach((original) => {
     if (!original || typeof original !== 'object') return;
     const key = recordKeyOf(kind, original);
-    const record = key ? original : { ...original, key: autoRecordKey(kind, original) };
+    let record = key ? { ...original } : { ...original, key: autoRecordKey(kind, original) };
+    if (kind === 'orders') record = normalizeOrderRecord(record);
     const actualKey = key || String(record.key);
     if (actualKey) byKey.set(actualKey, record);
   });

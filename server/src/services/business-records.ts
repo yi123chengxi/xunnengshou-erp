@@ -71,12 +71,30 @@ function autoRecordKey(kind: BusinessRecordKind, record: any): string {
   return `auto-${kind}-${(hash >>> 0).toString(36)}`;
 }
 
+/** 已发货/已完成是履约终态，不能再保留审核流转标签。 */
+export function isTerminalOrderStatus(status: unknown): boolean {
+  const value = String(status ?? '').trim();
+  return value === '已发货' || value === '已完成';
+}
+
+/**
+ * 清理终态订单残留的旧审核状态。
+ * 旧客户端或历史冲突可能把 auditStatus=已审核 再传回来，服务端统一兜底，
+ * 保证记录表、接口响应与迁移入口采用同一口径。
+ */
+export function normalizeOrderRecord<T extends Record<string, any>>(record: T): T {
+  if (!record || !isTerminalOrderStatus(record.orderStatus)) return record;
+  if (record.auditStatus === undefined || record.auditStatus === null || record.auditStatus === '') return record;
+  return { ...record, auditStatus: '' };
+}
+
 export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Array<{ key: string; record: any }> {
   const byKey = new Map<string, { key: string; record: any }>();
   for (const original of Array.isArray(rows) ? rows : []) {
     if (!original || typeof original !== 'object') continue;
     const key = recordKeyOf(kind, original);
-    const record = key ? { ...original } : { ...original, key: autoRecordKey(kind, original) };
+    let record = key ? { ...original } : { ...original, key: autoRecordKey(kind, original) };
+    if (kind === 'orders') record = normalizeOrderRecord(record);
     if (kind === 'products') {
       // 编码类字段按文本规范化：避免 Excel 数字单元格导致前导零丢失和前端搜索异常。
       ['styleCode', 'productCode', 'shortName', 'name', 'unit', 'supplierName'].forEach((field) => {

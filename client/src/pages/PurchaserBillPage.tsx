@@ -35,6 +35,8 @@ import { RECON_PUR_DONE, RECON_PUR_CONFIRMED, canPurConfirm, canPurRevertConfirm
 import { resolveLatestCompanyName } from '../utils/nameSync';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo, findUserByNoOrUniqueName, noFromUsername } from '../utils/cooperationCred';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
+import { resolveProductItemMeta } from '../utils/productItemEnrichment';
+import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 
 const { Text } = Typography;
 const PRIMARY = '#1890ff';
@@ -1627,6 +1629,25 @@ const PurchaserBillPage: React.FC = () => {
         || findUserByNoOrUniqueName('', resolveLatestCompanyName(b.supplier || '', ''));
       // 重新发起对账时恢复旧的关联状态（orderNo 使用之前关联的供应商账单ID）
       const orderNo = b.linkedSupplierBillId || b.key;
+      const details = (b.items || []).filter(i => (i.productCode || i.styleCode || '').trim()).map((i, idx: number) => {
+        const meta = resolveProductItemMeta(i);
+        return {
+          itemNo: meta.productCode || i.productCode || `ITEM-${idx + 1}`,
+          styleCode: meta.styleCode,
+          itemName: meta.productName,
+          ourQty: 0,
+          theirQty: Number(i.quantity) || 0,
+          ourPrice: 0,
+          theirPrice: Number(i.unitPrice) || 0,
+          ourSubTotal: 0,
+          theirSubTotal: Math.round((Number(i.quantity) || 0) * (Number(i.unitPrice) || 0) * 100) / 100,
+          match: false,
+        };
+      });
+      const styleCompare = buildReconStyleCompare(
+        [],
+        details.map(d => ({ styleCode: d.styleCode, qty: d.theirQty, price: d.theirPrice })),
+      );
       reconList.unshift({
         key: `recon-pbill-${b.key}-${Date.now()}-${added}`,
         docNo: b.outboundNo,
@@ -1646,19 +1667,8 @@ const PurchaserBillPage: React.FC = () => {
         date: today,
         ourEntryDate: '-',
         theirEntryDate: today,
-        details: (b.items || []).filter(i => (i.productCode || i.styleCode || '').trim()).map((i, idx: number) => ({
-          itemNo: i.productCode || `ITEM-${idx + 1}`,
-          styleCode: i.styleCode || String(i.productCode || '').split('-')[0],
-          itemName: '',
-          ourQty: 0,
-          theirQty: Number(i.quantity) || 0,
-          ourPrice: 0,
-          theirPrice: Number(i.unitPrice) || 0,
-          ourSubTotal: 0,
-          theirSubTotal: Math.round((Number(i.quantity) || 0) * (Number(i.unitPrice) || 0) * 100) / 100,
-          match: false,
-        })),
-        styleCompare: [],
+        details,
+        styleCompare,
         source: 'bill',
       });
       initiatedKeys.push(b.key);
@@ -1702,6 +1712,7 @@ const PurchaserBillPage: React.FC = () => {
       return x;
     });
     upsertRecords(remain);
+    const withdrawnAt = Date.now();
     // 闭环：供应商侧镜像状态回滚（“已发起对账”行还原待对账、清辅助单据号、补日志）
     tombRecs.forEach((m: any) => {
       const su = String(m.supplierUsername || '');
@@ -1715,7 +1726,8 @@ const PurchaserBillPage: React.FC = () => {
         const hit = (m.orderNo && row.id === m.orderNo) || (!!m.docNo && !!row.outboundNo && String(m.docNo).trim() === String(row.outboundNo).trim());
         if (!hit) return row;
         ch = true;
-        const base: any = { ...row, auxDocNo: row.auxDocNo === m.docNo ? '' : row.auxDocNo };
+        // 采购商撤回后，供应商侧自动发起对账从本次撤回时间重新计时，避免立即被自动重发。
+        const base: any = { ...row, lastReconWithdrawAt: withdrawnAt, auxDocNo: row.auxDocNo === m.docNo ? '' : row.auxDocNo };
         if (String(row.reconResult || '') === '已发起对账') { base.reconResult = '待对账'; base.diffDesc = ''; base.purchaserReconPerson = ''; base.supplierReconPerson = ''; }
         base.billLog = appendBillLogEntry(row.billLog, '撤回对账', undefined, '采购商撤回对账，供应商账单状态已还原');
         return base;

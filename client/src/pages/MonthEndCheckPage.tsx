@@ -137,7 +137,7 @@ import {
   scopeShopRecords, scopeShops, canEditShopData, isShopPersonMe,
   resolvePersonToUsername, resolveShopPersonDisplayName,
 } from '../utils/shopScope';
-import { sendPrintClientNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
+import { sendPrintClientNotification } from '../utils/pushNotification';
 
 // ===================== 主组件 =====================
 const MonthEndCheckPage: React.FC = () => {
@@ -278,8 +278,7 @@ const MonthEndCheckPage: React.FC = () => {
     const notifTitle = '盘点任务通知';
     const notifBody = (name: string) => `店铺「${name}」有 ${taskMonth} 盘点任务，请及时录入盘点记录`;
     selectedShops.forEach(shop => {
-      if (!isNotificationTypeEnabled('inventory-task')) return;
-      // 盘点任务只通知负责人登录的打印客户端，网页端不弹提醒。
+      // 盘点任务只通知负责人登录的打印客户端；弹窗开关由服务端统一判断。
       const uname = resolvePersonToUsername(owner, shop.person || '');
       if (uname) {
         void sendPrintClientNotification(uname, notifTitle, notifBody(shop.shopName), {

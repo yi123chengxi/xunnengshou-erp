@@ -179,6 +179,21 @@ describe('businessRecordApi 记录级同步', () => {
     expect(JSON.parse(localStorage.getItem(PRODUCT_KEY) || '[]').map((row: any) => row.key)).toEqual(['p1', 'p2']);
   });
 
+  it('订单快照与上传都会清理已完成订单残留的已审核状态', async () => {
+    snapshotPages.orders = [[
+      { key: 'MC000003', id: 'MC000003', orderStatus: '已完成', auditStatus: '已审核' },
+    ]];
+    const snap = await api.hydrateBusinessRecord(ORDER_KEY, true);
+    expect(snap.list[0].auditStatus).toBe('');
+    expect(JSON.parse(localStorage.getItem(ORDER_KEY) || '[]')[0].auditStatus).toBe('');
+
+    batches = [];
+    await api.upsertBusinessRecords('orders', OWNER, [
+      { key: 'MC000003', id: 'MC000003', orderStatus: '已完成', auditStatus: '已审核' },
+    ]);
+    expect(batches[0].upserts[0].auditStatus).toBe('');
+  });
+
   it('缺少 key/id 的旧记录会生成稳定内部键，不会在迁移时静默丢失', async () => {
     snapshotPages.products = [[{ productCode: 'NO-KEY', shortName: '无主键商品' }]];
     const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);

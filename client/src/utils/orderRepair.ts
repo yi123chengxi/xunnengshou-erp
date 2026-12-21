@@ -14,6 +14,23 @@ export interface OrderRepairResult {
   renumbered: { key: string; from: string; to: string }[];
 }
 
+/** 已发货/已完成是履约终态，不能再保留审核流转标签。 */
+export const isTerminalOrderStatus = (status: unknown): boolean => {
+  const value = String(status ?? '').trim();
+  return value === '已发货' || value === '已完成';
+};
+
+/**
+ * 清理终态订单残留的旧审核状态。
+ * 历史同步冲突可能把已完成订单重新带上 auditStatus=已审核，
+ * 若不去掉，列表会把它误显示成“已审核待发货”。
+ */
+export const normalizeOrderRecord = <T extends Record<string, any>>(record: T): T => {
+  if (!record || !isTerminalOrderStatus(record.orderStatus)) return record;
+  if (record.auditStatus === undefined || record.auditStatus === null || record.auditStatus === '') return record;
+  return { ...record, auditStatus: '' };
+};
+
 const rowKeyOf = (r: any): string => (r && (r.key || r.id)) ? String(r.key || r.id) : '';
 
 const rowTsOf = (r: any): number => {

@@ -112,6 +112,7 @@ import { escapeHtml } from '../utils/printSafe';
 import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { safeSearchText } from '../utils/safeText';
+import { isAutoReconDue, formatAutoReconDelay } from '../utils/autoReconSchedule';
 import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest, readProductListSync } from '../utils/dataStore';
 import { enrichBomRowFromProduct, findProductForBomRow, moveOrderedItem } from '../utils/bomProductEnrichment';
 import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
@@ -167,6 +168,8 @@ import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buil
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
 import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
+import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
+import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 import { normBillDay } from '../utils/billDate';
 import { resolveBarcodeOrderPrefix4, resolveOutboundOrderPrefix } from '../utils/orderPrefix';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
@@ -191,6 +194,7 @@ import ImageSlot from '../components/ImageSlot';
 import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
 import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
+import { isTerminalOrderStatus } from '../utils/orderRepair';
 import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState, isOrderDerived,
@@ -1041,12 +1045,24 @@ const loadPickFieldCfg = (owner: string) => {
 const loadAutoReconSettings = (owner: string) => {
   let s: any = null;
   try { s = JSON.parse(localStorage.getItem('autoReconSettings_' + owner) || 'null'); } catch { /* ignore */ }
+  const savedDelay = Number(s?.delayHours);
   return {
     enabled: s ? !!s.enabled : true,
-    delayHours: Number(s?.delayHours) || 1,
+    delayHours: s && Number.isFinite(savedDelay) ? Math.max(0, savedDelay) : 1,
     scope: (s?.scope === 'selected' ? 'selected' : 'all') as 'all' | 'selected',
     customers: Array.isArray(s?.customers) ? (s.customers as string[]) : [],
   };
+};
+
+/** 撤回确认弹窗/提示文案：说明当前设置下撤回后何时会重新自动发起。 */
+const autoReconRestartText = (record: Record<string, any>, s: ReturnType<typeof loadAutoReconSettings>): string => {
+  if (!s.enabled) return '当前自动发起对账已关闭，撤回后不会自动重新发起。';
+  const inScope = s.scope === 'all' || s.customers.includes(String(record?.customerName || ''));
+  if (!inScope) return '当前自动发起对账仅对指定客户生效，该客户不在范围内，撤回后不会自动重新发起。';
+  const delayText = formatAutoReconDelay(s.delayHours);
+  return delayText === '下一次检查时'
+    ? '当前已开启自动发起对账，撤回后将在下一次检查时重新自动发起对账，无需关闭开关。'
+    : `当前已开启自动发起对账，撤回后将按当前设置重新计时，${delayText}后自动重新发起对账，无需关闭开关。`;
 };
 
 /**
@@ -3478,6 +3494,7 @@ const ModuleChildPage: React.FC = () => {
   // ============ 账单明细（客户管理）：基于订单生成账单行 ============
   const buildBillDetailRows = useCallback((existing: Record<string, any>[], inject?: { orders?: Record<string, any>[]; outboundOrderIds?: Set<string> }) => {
     const owner = getDataOwner();
+    const productMaster = buildProductMasterIndex(readProductListSync(owner));
     let orders: Record<string, any>[] = inject?.orders || [];
     if (!inject?.orders) {
       try { orders = JSON.parse(localStorage.getItem(`pageData_sales_order-manage_${owner}`) || '[]'); } catch { /* ignore */ }
@@ -3532,7 +3549,19 @@ const ModuleChildPage: React.FC = () => {
           paidAmount: Number(o.paidAmount) || 0,
           items,
         });
-        const rowItems = af.items;
+        const rowItems = (Array.isArray(af.items) ? af.items : []).map((it: any) => {
+          const meta = resolveProductItemMeta(it, productMaster);
+          return {
+            ...it,
+            styleCode: meta.styleCode,
+            shortName: meta.productName,
+            productName: meta.productName,
+            color: meta.color,
+            spec: meta.spec,
+            unit: meta.unit,
+            productType: meta.productType || it.productType || '',
+          };
+        });
         const digits = String(o.id || '').replace(/\D/g, '').slice(-6);
         return {
           key: prev?.key || `bill-${o.id}`,
@@ -3561,6 +3590,8 @@ const ModuleChildPage: React.FC = () => {
           orderStatus: o.auditStatus === '已取消' ? '已取消' : (o.orderStatus || ''),
           reconResult: prev?.reconResult || '待对账',
           diffDesc: prev?.diffDesc || '',
+          // 撤回后自动发起对账的重新计时起点；重建账单行时必须保留，否则刷新会退回创建时间立即自动重发。
+          lastReconWithdrawAt: prev?.lastReconWithdrawAt ?? '',
           supplierReconPerson: prev?.supplierReconPerson || '',
           purchaserReconPerson: prev?.purchaserReconPerson || '',
           confirmTime: prev?.confirmTime || '',
@@ -3982,36 +4013,29 @@ const ModuleChildPage: React.FC = () => {
     const customerNo = recNo || cust?.purchaserNo || cpUser?.companyNo || '';
     // 客户名称以注册账号真源为准（改名后镜像/快照可能滞后）
     const resolvedCustomerName = String(cpUser?.companyName || cust?.name || record.customerName || '').trim();
-    let products: any[] = [];
-    try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-    const nameOf = (code: string) => {
-      const p = products.find((x: any) => x.productCode === code);
-      return p ? (p.shortName || p.productName || p.name || code) : code;
-    };
-    const styleOf = (it: any) => {
-      if (it?.styleCode) return String(it.styleCode);
-      const prod = products.find((x: any) => x.productCode === it?.productCode);
-      if (prod?.styleCode) return String(prod.styleCode);
-      return String(it?.productCode || '').split('-')[0] || '未知款式';
-    };
+    const productMaster = buildProductMasterIndex(readProductListSync(owner));
     const items: any[] = Array.isArray(record.items) ? record.items : [];
-    const styleMap = new Map<string, number>();
-    items.forEach((it: any) => {
-      const sc = styleOf(it);
-      styleMap.set(sc, (styleMap.get(sc) || 0) + (Number(it.quantity) || 0));
+    const details = items.map((it: any, i: number) => {
+      const meta = resolveProductItemMeta(it, productMaster);
+      const qty = Number(it.quantity) || 0;
+      const price = Number(it.price ?? it.unitPrice) || 0;
+      return {
+        itemNo: it.productCode || it.code || `ITEM-${i + 1}`,
+        styleCode: meta.styleCode,
+        itemName: meta.productName,
+        ourQty: qty,
+        theirQty: 0,
+        ourPrice: price,
+        theirPrice: 0,
+        ourSubTotal: qty * price,
+        theirSubTotal: 0,
+        match: false,
+      };
     });
-    const details = items.map((it: any, i: number) => ({
-      itemNo: it.productCode || `ITEM-${i + 1}`,
-      styleCode: styleOf(it),
-      itemName: nameOf(it.productCode || ''),
-      ourQty: Number(it.quantity) || 0,
-      theirQty: 0,
-      ourPrice: Number(it.price) || 0,
-      theirPrice: 0,
-      ourSubTotal: (Number(it.quantity) || 0) * (Number(it.price) || 0),
-      theirSubTotal: 0,
-      match: false,
-    }));
+    const styleCompare = buildReconStyleCompare(
+      details.map(d => ({ styleCode: d.styleCode, qty: d.ourQty, price: d.ourPrice })),
+      [],
+    );
     const now = new Date().toISOString().slice(0, 10);
     // 重新发起对账时恢复旧的关联状态（matchedBillKey 使用之前关联的采购商账单key）
     const matchedBillKey = record.matchedPurchaserBillKey || '';
@@ -4037,7 +4061,7 @@ const ModuleChildPage: React.FC = () => {
       ourEntryDate: now,
       theirEntryDate: '-',
       details,
-      styleCompare: Array.from(styleMap.entries()).map(([styleCode, qty]) => ({ styleCode, ourQty: qty, theirQty: 0 })),
+      styleCompare,
       source: 'bill',
       ...(matchedBillKey ? { matchedBillKey } : {}),
     };
@@ -4353,7 +4377,7 @@ const ModuleChildPage: React.FC = () => {
     try { localStorage.setItem('autoReconSettings_' + getDataOwner(), JSON.stringify(s)); } catch { /* ignore */ }
     setAutoReconVisible(false);
     message.success(autoReconEnabled
-      ? `自动发起对账已启用：账单创建 ${autoReconDelay} 小时后自动发起${autoReconScope === 'selected' ? `（仅指定客户：${autoReconCustomers.length} 个）` : '（全部客户）'}`
+      ? `自动发起对账已启用：账单创建或撤回对账 ${autoReconDelay} 小时后自动发起${autoReconScope === 'selected' ? `（仅指定客户：${autoReconCustomers.length} 个）` : '（全部客户）'}`
       : '自动发起对账已关闭');
   }, [autoReconEnabled, autoReconDelay, autoReconScope, autoReconCustomers, getDataOwner]);
 
@@ -5558,13 +5582,12 @@ const ModuleChildPage: React.FC = () => {
     const run = () => {
       const s = loadAutoReconSettings(getDataOwner());
       if (!s.enabled) return;
-      const delayMs = s.delayHours * 3600 * 1000;
       const now = Date.now();
       const targets = dataSource.filter(r => {
         // 与行内按钮同源：仅「待对账 + 订单状态达标」的行参与自动发起（已发起/已入账行一律跳过）
         if (!canInitRecon(r)) return false;
-        const created = Date.parse(r.createdAt || '');
-        if (!created || Number.isNaN(created) || now - created < delayMs) return false;
+        // 首次按创建时间；撤回后按撤回时间重新等待，调整延时设置后自动按新时长重算。
+        if (!isAutoReconDue(r, s.delayHours, now)) return false;
         if (s.scope === 'selected' && !s.customers.includes(r.customerName)) return false;
         return true;
       });
@@ -5792,6 +5815,7 @@ const ModuleChildPage: React.FC = () => {
   // silent=true 时不弹单项提示，返回 { ok, reason } 供批量撤回汇总
   const withdrawReconCore = useCallback((record: Record<string, any>, silent?: boolean): { ok: boolean; reason: string } => {
     const run = (): { ok: boolean; reason: string } => {
+        const withdrawnAt = Date.now();
         try {
           const uname0 = localStorage.getItem('username') || '';
           const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || uname0) : uname0;
@@ -5855,6 +5879,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].supplierReconPerson = '';
               data[idx].purchaserReconPerson = '';
               data[idx].confirmTime = '';
+              data[idx].lastReconWithdrawAt = withdrawnAt;
               // 撤回后行不再处于终态，订单金额漂移标记随之失效
               delete data[idx]._orderAmount;
               delete data[idx]._orderDiff;
@@ -5862,24 +5887,31 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
-        if (!silent) message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回`);
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        if (!silent) {
+          const s = loadAutoReconSettings(getDataOwner());
+          const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
+          const scheduleTail = willRestart
+            ? `；已按当前设置重新计时，${formatAutoReconDelay(s.delayHours)}后自动重新发起`
+            : '';
+          message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回${scheduleTail}`);
+        }
         return { ok: true, reason: '' };
     };
     return run();
   }, [getDataOwner, setDataSource]);
 
-  // 账单明细：行内撤回对账（先弹确认；自动发起对账开启时提示需先关开关，否则撤回后会被重新自动发起）
+  // 账单明细：行内撤回对账（先弹确认；自动发起开启时说明撤回后会按延时重新计时）
   const handleWithdrawRecon = useCallback((record: Record<string, any>) => {
-    const autoReconOn = loadAutoReconSettings(getDataOwner()).enabled;
+    const autoSettings = loadAutoReconSettings(getDataOwner());
     Modal.confirm({
       title: '撤回对账',
       content: (
         <div>
           <div>{`确定撤回账单 ${record.outboundNo || record.id} 的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
-          {autoReconOn && (
-            <div style={{ marginTop: 8, color: '#fa8c16', fontWeight: 600 }}>
-              注意：当前已开启“自动发起对账设置”，撤回后该账单恢复为“待对账”将被系统自动重新发起对账。请先关闭自动发起对账设置开关，再撤回对账。
+          {autoSettings.enabled && (
+            <div style={{ marginTop: 8, color: '#1677ff', fontWeight: 600 }}>
+              {autoReconRestartText(record, autoSettings)}
             </div>
           )}
         </div>
@@ -5899,6 +5931,7 @@ const ModuleChildPage: React.FC = () => {
     }
     const hasAlive = getBillAliveReconIds().has(String(record.id));
     const back = hasAlive ? '已发起对账' : '待对账';
+    const withdrawnAt = back === '待对账' ? Date.now() : 0;
     Modal.confirm({
       title: '撤回确认',
       content: (
@@ -5931,6 +5964,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].supplierReconPerson = '';
               data[idx].purchaserReconPerson = '';
               data[idx].confirmTime = '';
+              if (withdrawnAt) data[idx].lastReconWithdrawAt = withdrawnAt;
               data[idx].billLog = newBillLog;
               // 回到非终态后金额不再锁定，订单漂移标记随之失效
               delete data[idx]._orderAmount;
@@ -5939,7 +5973,7 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', ...(withdrawnAt ? { lastReconWithdrawAt: withdrawnAt } : {}), billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
         message.success(`账单 ${record.outboundNo || record.id} 已撤回确认，恢复为“${back}”`);
       },
     });
@@ -5948,6 +5982,7 @@ const ModuleChildPage: React.FC = () => {
   // 账单明细：批量撤回对账（勾选多条已发起的账单一键撤回，入口在工具栏「批量发起对账」右侧的下拉箭头）
   const handleBatchWithdrawRecon = useCallback(() => {
     if (selectedRowKeys.length === 0) { message.warning('请先勾选要撤回对账的账单'); return; }
+    const autoSettings = loadAutoReconSettings(getDataOwner());
     const aliveIds = getBillAliveReconIds();
     const targets = dataSource.filter(r => selectedRowKeys.includes(r.key) && canWithdrawRecon(r, aliveIds.has(String(r.id))));
     if (targets.length === 0) {
@@ -5959,9 +5994,11 @@ const ModuleChildPage: React.FC = () => {
       content: (
         <div>
           <div>{`确定撤回勾选的 ${targets.length} 条账单的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
-          {loadAutoReconSettings(getDataOwner()).enabled && (
-            <div style={{ marginTop: 8, color: '#fa8c16', fontWeight: 600 }}>
-              注意：当前已开启“自动发起对账设置”，撤回后这些账单将被系统重新自动发起对账。请先关闭开关再撤回。
+          {autoSettings.enabled && (
+            <div style={{ marginTop: 8, color: '#1677ff', fontWeight: 600 }}>
+              当前已开启自动发起对账：撤回后，这些账单将从撤回时间重新按当前设置计时（{
+                formatAutoReconDelay(autoSettings.delayHours)
+              }），符合当前生效范围的账单到期后会自动重新发起，无需关闭开关。
             </div>
           )}
         </div>
@@ -5978,7 +6015,10 @@ const ModuleChildPage: React.FC = () => {
           if (res.ok) okCount++;
           else fails.push({ name: `${r.id || ''}${r.customerName ? `（${r.customerName}）` : ''}`, reason: res.reason });
         });
-        if (okCount > 0) message.success(`已撤回 ${okCount} 条账单的对账，均恢复为“待对账”`);
+        if (okCount > 0) {
+          const tail = autoSettings.enabled ? `；符合范围的账单将从撤回时间重新计时（${formatAutoReconDelay(autoSettings.delayHours)}）` : '';
+          message.success(`已撤回 ${okCount} 条账单的对账，均恢复为“待对账”${tail}`);
+        }
         if (fails.length > 0) {
           Modal.warning({
             title: `部分账单未撤回（${fails.length} 条）`,
@@ -9413,8 +9453,8 @@ const ModuleChildPage: React.FC = () => {
         let omList: any[] = []; let soList: any[] = [];
         try { omList = JSON.parse(localStorage.getItem(omKey) || '[]'); } catch { /* ignore */ }
         try { soList = JSON.parse(localStorage.getItem(soKey) || '[]'); } catch { /* ignore */ }
-        let productList: any[] = [];
-        try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
+        const productList: any[] = readProductListSync(owner);
+        const productMaster = buildProductMasterIndex(productList);
         const ids = new Set(records.map(r => r.orderId || r.id));
         const operator = getCurrentUserDisplayName();
         const now = new Date().toLocaleString('zh-CN');
@@ -9432,7 +9472,18 @@ const ModuleChildPage: React.FC = () => {
           // 发货明细：优先取 orderItems，缺失时按“简称-颜色-规格×数量”解析货品明细
           let rawItems: any[] = [];
           try { rawItems = JSON.parse(order.orderItems || rec.orderItems || '[]'); } catch { /* ignore */ }
-          let outItems: any[] = rawItems.map((it: any) => ({ code: it.productCode || '', qty: Number(it.quantity) || 0, name: it.shortName || it.productName || '', styleCode: it.styleCode || '', color: it.color || '', spec: it.spec || '', unit: it.unit || '' }));
+          let outItems: any[] = rawItems.map((it: any) => {
+            const meta = resolveProductItemMeta(it, productMaster);
+            return {
+              code: meta.productCode || it.productCode || '',
+              qty: Number(it.quantity) || 0,
+              name: meta.productName,
+              styleCode: meta.styleCode,
+              color: meta.color,
+              spec: meta.spec,
+              unit: meta.unit,
+            };
+          });
           if (outItems.length === 0) {
             String(rec.productDetail || order.productDetail || '').split(/[，,]/).map(s => s.trim()).filter(Boolean).forEach(seg => {
               const m = seg.match(/^(.*)×(\d+(?:\.\d+)?)$/);
@@ -9443,17 +9494,20 @@ const ModuleChildPage: React.FC = () => {
                 const composed = `${sn}${p.color ? '-' + p.color : ''}${p.spec ? '-' + p.spec : ''}`;
                 return composed === namePart || `${sn}${p.spec ? '-' + p.spec : ''}` === namePart || sn === namePart;
               });
-              if (prod) outItems.push({ code: prod.productCode, qty, name: prod.shortName || prod.name || '', styleCode: prod.styleCode || '', color: prod.color || '', spec: prod.spec || '', unit: prod.unit || '' });
+              if (prod) {
+                const meta = resolveProductItemMeta(prod, productMaster);
+                outItems.push({ code: prod.productCode, qty, name: meta.productName, styleCode: meta.styleCode, color: meta.color, spec: meta.spec, unit: meta.unit });
+              }
             });
           }
           const items = outItems.map((it: any) => {
-            const prod = productList.find((p: any) => p.productCode === it.code);
+            const prod = productMaster.get(it.code);
             const before = Number(prod?.actualStock) || 0;
             const after = before - it.qty;
             if (it.code && it.qty > 0) {
               updateProductStock(it.code, after, { type: '出库', changeQty: -it.qty, beforeStock: before, relatedDocNo: docNo, operator, remark: `销售出库 ${orderId}` }, owner);
             }
-            return { ...it, productName: it.name || prod?.shortName || prod?.name || '', unit: it.unit || prod?.unit || '', quantity: it.qty, beforeStock: before, afterStock: after };
+            return { ...it, productName: it.name || '', unit: it.unit || '', quantity: it.qty, beforeStock: before, afterStock: after };
           });
           newOutbounds.push({
             key: `so-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -9542,14 +9596,16 @@ const ModuleChildPage: React.FC = () => {
               const billDetail = rawItems.map((it: any) => {
                 const unitPrice = Number(it.price ?? it.unitPrice ?? 0);
                 const quantity = Number(it.quantity) || 0;
+                const meta = resolveProductItemMeta(it, productMaster);
                 return {
                   key: `bd-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`,
-                  productCode: it.productCode || '',
-                  styleCode: it.styleCode || '',
-                  shortName: it.shortName || it.productName || '',
-                  productType: it.productType || '',
-                  color: it.color || '',
-                  spec: it.spec || '',
+                  productCode: meta.productCode || it.productCode || '',
+                  styleCode: meta.styleCode,
+                  shortName: meta.productName,
+                  productName: meta.productName,
+                  productType: meta.productType,
+                  color: meta.color,
+                  spec: meta.spec,
                   quantity,
                   unitPrice,
                   amount: Math.round(quantity * unitPrice * 100) / 100,
@@ -11207,8 +11263,8 @@ const ModuleChildPage: React.FC = () => {
             try { soList = JSON.parse(localStorage.getItem(soKey) || '[]'); } catch { soList = []; }
             // 幂等：该订单已有出库单则跳过
             if (!soList.some((s: any) => s.orderId === selectedRecord.id)) {
-              let productList: any[] = [];
-              try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
+              const productList: any[] = readProductListSync(owner);
+              const productMaster = buildProductMasterIndex(productList);
               const docBase = selectedRecord.outboundNo || selectedRecord.id;
               const existingDocNos = [...soList.map((s: any) => s.docNo), ...readOutboundDocNos()];
               const docNo = existingDocNos.includes(docBase)
@@ -11216,7 +11272,18 @@ const ModuleChildPage: React.FC = () => {
                 : docBase;
               let rawItems: any[] = [];
               try { rawItems = JSON.parse(selectedRecord.orderItems || '[]'); } catch { /* ignore */ }
-              let outItems: any[] = rawItems.map((it: any) => ({ code: it.productCode || '', qty: Number(it.quantity) || 0, name: it.shortName || it.productName || '', styleCode: it.styleCode || '', color: it.color || '', spec: it.spec || '', unit: it.unit || '' }));
+              let outItems: any[] = rawItems.map((it: any) => {
+                const meta = resolveProductItemMeta(it, productMaster);
+                return {
+                  code: meta.productCode || it.productCode || '',
+                  qty: Number(it.quantity) || 0,
+                  name: meta.productName,
+                  styleCode: meta.styleCode,
+                  color: meta.color,
+                  spec: meta.spec,
+                  unit: meta.unit,
+                };
+              });
               if (outItems.length === 0) {
                 String(selectedRecord.productDetail || '').split(/[，,]/).map(s => s.trim()).filter(Boolean).forEach(seg => {
                   const m = seg.match(/^(.*)×(\d+(?:\.\d+)?)$/);
@@ -11227,19 +11294,22 @@ const ModuleChildPage: React.FC = () => {
                     const composed = `${sn}${p.color ? '-' + p.color : ''}${p.spec ? '-' + p.spec : ''}`;
                     return composed === namePart || `${sn}${p.spec ? '-' + p.spec : ''}` === namePart || sn === namePart;
                   });
-                  if (prod) outItems.push({ code: prod.productCode, qty, name: prod.shortName || prod.name || '', styleCode: prod.styleCode || '', color: prod.color || '', spec: prod.spec || '', unit: prod.unit || '' });
+                  if (prod) {
+                    const meta = resolveProductItemMeta(prod, productMaster);
+                    outItems.push({ code: prod.productCode, qty, name: meta.productName, styleCode: meta.styleCode, color: meta.color, spec: meta.spec, unit: meta.unit });
+                  }
                 });
               }
               const operator = getCurrentUserDisplayName();
               const now = new Date().toLocaleString('zh-CN');
               const items = outItems.map((it: any) => {
-                const prod = productList.find((p: any) => p.productCode === it.code);
+                const prod = productMaster.get(it.code);
                 const before = Number(prod?.actualStock) || 0;
                 const after = before - it.qty;
                 if (it.code && it.qty > 0) {
                   updateProductStock(it.code, after, { type: '出库', changeQty: -it.qty, beforeStock: before, relatedDocNo: docNo, operator, remark: `销售出库 ${selectedRecord.id}` }, owner);
                 }
-                return { ...it, productName: it.name || prod?.shortName || prod?.name || '', unit: it.unit || prod?.unit || '', quantity: it.qty, beforeStock: before, afterStock: after };
+                return { ...it, productName: it.name || '', unit: it.unit || '', quantity: it.qty, beforeStock: before, afterStock: after };
               });
               const newOutbound = {
                 key: `so-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -13164,9 +13234,20 @@ const handleBatchAttrsConfirm = () => {
                 return stColors[val] ? <Tag style={{ background: stColors[val], color: '#fff', border: 'none', fontWeight: 500 }}>{val}</Tag> : <Tag>{val || '-'}</Tag>;
               }
             }
-            // 订单管理：已发货订单优先显示绿色实心标签（已发货订单不可再操作）
-            if (pageConfig?.title === '订单管理' && col.dataIndex === 'orderStatus' && record?.orderStatus === '已发货') {
-              return <Tag style={{ background: '#52c41a', color: '#fff', border: 'none', fontWeight: 500 }}>已发货</Tag>;
+            // 订单管理：履约终态优先显示，不能被历史残留的审核状态覆盖成“已审核待发货”
+            const orderStatus = String(record?.orderStatus || '').trim();
+            if (pageConfig?.title === '订单管理' && col.dataIndex === 'orderStatus' && isTerminalOrderStatus(orderStatus)) {
+              const completed = orderStatus === '已完成';
+              return (
+                <Tag style={{
+                  background: completed ? '#fadb14' : '#52c41a',
+                  color: completed ? '#000' : '#fff',
+                  border: 'none',
+                  fontWeight: 500,
+                }}>
+                  {orderStatus}
+                </Tag>
+              );
             }
             // 销售出库统计：状态标签显示
             if (isSalesOutStats && col.dataIndex === 'status') {
@@ -24520,7 +24601,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             <Switch checked={autoReconEnabled} onChange={v => setAutoReconEnabled(v)} />
           </div>
           <div>
-            <div style={{ marginBottom: 6, fontSize: 12, color: '#5a6d85' }}>延时时间（账单创建后 N 小时自动发起对账）</div>
+            <div style={{ marginBottom: 6, fontSize: 12, color: '#5a6d85' }}>延时时间（账单创建或撤回对账后 N 小时自动发起对账）</div>
             <InputNumber min={0} step={0.5} value={autoReconDelay} onChange={v => setAutoReconDelay(Number(v) || 0)} addonAfter="小时" style={{ width: 180 }} />
           </div>
           <div>
@@ -24551,7 +24632,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             type="info"
             showIcon
             message="说明"
-            description="启用后，账单明细页面打开期间每分钟检查一次：账单创建时间达到延时时间且对账结果为“待对账”时自动发起对账（仍校验客户类型为已合作采购商，已发起过的账单不会重复发起）。"
+            description="启用后，账单明细页面打开期间每分钟检查一次：首次按账单创建时间、撤回后按撤回时间重新等待；达到延时且对账结果为“待对账”时自动发起对账（仍校验客户类型为已合作采购商，在途或已完成账单不会重复发起）。"
           />
         </div>
       </Modal>
