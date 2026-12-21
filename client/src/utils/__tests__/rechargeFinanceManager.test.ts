@@ -26,7 +26,8 @@ describe('充值记录财务负责人设置', () => {
   it('包含主账号和启用中的子账号，不包含停用账号或其他公司账号', () => {
     const options = listRechargeFinanceManagerOptions(OWNER);
     expect(options.map(o => o.value)).toEqual([OWNER, 'cashier1']);
-    expect(options.find(o => o.value === 'cashier1')?.label).toBe('李财务');
+    expect(options.find(o => o.value === 'cashier1')?.label).toBe('李财务（cashier1）');
+    expect(options.find(o => o.value === OWNER)?.label).toBe('张老板（financeowner1）');
   });
 
   it('历史姓名值会统一还原为账号，保存后按账号读取', () => {

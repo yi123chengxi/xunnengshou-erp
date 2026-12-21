@@ -21,7 +21,6 @@ import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccou
 import {
   sendPrintClientNotification,
   isNotificationBlocked,
-  isNotificationTypeEnabled,
 } from '../utils/pushNotification';
 import {
   isRechargeFinanceManagerAvailable,
@@ -57,6 +56,7 @@ import { getSessionOwner } from '../utils/dataOwner';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { attachImageToRecord, absoluteImageUrl, unregisterImageRef, deleteImage } from '../utils/imageSpace';
+import { migrateRechargeQrImages, uploadRechargeQrImage } from '../utils/rechargeQrImageMigration';
 import {
   listAllWithdrawals,
   createWithdrawal,
@@ -150,6 +150,7 @@ interface RechargeRecord {
   platform: string;          // 所属平台
   amount: number;            // 充值金额
   qrcode: string;            // 充值二维码
+  qrcodeImageId?: string;    // 图片空间二维码 ID
   accountName: string;       // 账户名称
   bankName: string;          // 开户银行
   bankAccountNo: string;     // 银行账号
@@ -377,6 +378,8 @@ const WithdrawalRecordPage: React.FC = () => {
   // ===================== 充值记录状态 =====================
   const rechargeKey = `recharge_record_${owner}`;
   const [rechargeRecords, setRechargeRecords] = useState<RechargeRecord[]>([]);
+  const rechargeRecordsRef = React.useRef<RechargeRecord[]>([]);
+  React.useEffect(() => { rechargeRecordsRef.current = rechargeRecords; }, [rechargeRecords]);
   // 账号列表提前加载，供财务负责人设置/申请充值下拉共用
   const [accounts, setAccounts] = useState<any[]>([]);
   const loadAccounts = useCallback(() => {
@@ -792,7 +795,7 @@ const WithdrawalRecordPage: React.FC = () => {
         } else {
           // 未提现 → 仅当前用户是负责人时才重新发送本地通知（shop.person 存显示名，需用别名匹配）
           const shop = shops.find(s => s.key === shopKey);
-          if (isNotificationTypeEnabled('withdraw-task') && isShopPersonMe(owner, shop?.person)) {
+          if (isShopPersonMe(owner, shop?.person)) {
             const remindTitle = '提现任务提醒';
             const remindBody = `店铺「${shopName}」提现任务仍未完成，请及时处理`;
             const person = resolvePersonToUsername(owner, shop?.person || '');
@@ -855,11 +858,54 @@ const WithdrawalRecordPage: React.FC = () => {
     safeSetItem(rechargeKey, json);
     safeSetItem(`${rechargeKey}_ts`, String(Date.now()));
     saveDataset(rechargeKey, json);
+    rechargeRecordsRef.current = list;
     setRechargeRecords(list);
     const uploadPromise = flushDatasetUploadAsync(rechargeKey, json).catch(() => false);
     broadcastLocalDataChange();
     return uploadPromise;
   };
+
+  // 历史充值二维码 Base64 自动迁入图片空间，避免整表超过 localStorage 配额。
+  const rechargeQrAttemptedRef = React.useRef<Set<string>>(new Set());
+  const rechargeQrMigratingRef = React.useRef(false);
+  useEffect(() => {
+    if (rechargeQrMigratingRef.current) return;
+    const qrSig = (r: RechargeRecord) => `${r.key}:${String(r.qrcode || '').length}:${String(r.qrcode || '').slice(-32)}`;
+    const hasPending = rechargeRecords.some(r =>
+      /^data:image\//i.test(String(r.qrcode || '')) && !rechargeQrAttemptedRef.current.has(qrSig(r)));
+    if (!hasPending) return;
+    const snapshot = rechargeRecordsRef.current;
+    snapshot.forEach(r => {
+      if (/^data:image\//i.test(String(r.qrcode || ''))) rechargeQrAttemptedRef.current.add(qrSig(r));
+    });
+    rechargeQrMigratingRef.current = true;
+    void migrateRechargeQrImages(snapshot).then(result => {
+      if (result.migratedRecords === 0) return;
+      const beforeQr = new Map(snapshot.map(r => [r.key, String(r.qrcode || '')]));
+      const migratedByKey = new Map(
+        result.list
+          .filter(r => /^data:image\//i.test(beforeQr.get(r.key) || '') && !/^data:image\//i.test(String(r.qrcode || '')))
+          .map(r => [r.key, r]),
+      );
+      let changed = false;
+      const latest = rechargeRecordsRef.current;
+      const merged = latest.map(item => {
+        const migrated = migratedByKey.get(item.key);
+        if (migrated && String(item.qrcode || '') === beforeQr.get(item.key)) {
+          changed = true;
+          return migrated;
+        }
+        return item;
+      });
+      if (!changed) return;
+      void saveRechRecords(merged);
+      message.success(`已将 ${result.migratedImages} 张历史充值二维码迁移到图片空间`);
+    }).catch(err => {
+      console.warn('[recharge-qr-image] 历史二维码迁移失败:', err?.message || err);
+    }).finally(() => {
+      rechargeQrMigratingRef.current = false;
+    });
+  }, [rechargeRecords, rechargeKey]);
 
   // ========== 提现任务相关 ==========
   // 检查店铺是否已办理提现：提现记录落在发布任务时间前 3 天内或发布之后任意时间（不设上限）；
@@ -906,19 +952,16 @@ const WithdrawalRecordPage: React.FC = () => {
     // 为每个店铺发送通知
     selectedShops.forEach(shop => {
       newNotifs.set(shop.key, shop.shopName);
-      // 检查弹窗设置开关
-      if (isNotificationTypeEnabled('withdraw-task')) {
-        const notifTitle = '提现任务通知';
-        const notifBody = `店铺「${shop.shopName}」有新的提现任务，请及时处理`;
-        // 仅发送到负责人登录的打印客户端；网页端不再弹提醒。
-        const person = resolvePersonToUsername(owner, shop.person || '');
-        if (person) {
-          void sendPrintClientNotification(person, notifTitle, notifBody, {
-            type: 'withdraw-task',
-            recordKey: shop.key,
-            url: window.location.origin + '/purchaser/finance/shop-management',
-          });
-        }
+      const notifTitle = '提现任务通知';
+      const notifBody = `店铺「${shop.shopName}」有新的提现任务，请及时处理`;
+      // 仅发送到负责人登录的打印客户端；弹窗开关由服务端统一判断。
+      const person = resolvePersonToUsername(owner, shop.person || '');
+      if (person) {
+        void sendPrintClientNotification(person, notifTitle, notifBody, {
+          type: 'withdraw-task',
+          recordKey: shop.key,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        });
       }
     });
     setActiveTaskNotifs(newNotifs);
@@ -1053,7 +1096,25 @@ const WithdrawalRecordPage: React.FC = () => {
     setApplySubmitting(true);
     const nowMs = Date.now();
     let uploadPromise: Promise<boolean>;
-    let recordKey = editKey || '';
+    let recordKey = editKey || `rech-${nowMs}`;
+    let qrcodeStored = applyQrcode;
+    let qrcodeImageId = existingRec?.qrcodeImageId || '';
+    if (/^data:image\//i.test(applyQrcode)) {
+      try {
+        const uploaded = await uploadRechargeQrImage(applyQrcode, {
+          recordKey,
+          shopName: shop?.shopName || '',
+        });
+        qrcodeStored = uploaded.url;
+        qrcodeImageId = uploaded.imageId;
+        setApplyQrcode(qrcodeStored);
+      } catch (err: any) {
+        applySubmittingRef.current = false;
+        setApplySubmitting(false);
+        message.error(err?.message || '充值二维码上传图片空间失败，请检查网络后重试');
+        return;
+      }
+    }
     let applicant = existingRec?.applicant || currentUser;
     let notificationCreatedAtMs = existingRec ? rechargeCreatedAtMs(existingRec) : nowMs;
     let action: '申请' | '重新申请' | '更新' = '申请';
@@ -1064,7 +1125,8 @@ const WithdrawalRecordPage: React.FC = () => {
       const updated = rechargeRecords.map(r => r.key === editKey ? {
         ...r,
         shopId: applyShop, shopName: shop?.shopName || '', shopCode: shop?.accountId || '',
-        platform: shop?.platform || '', amount: applyAmount, qrcode: applyQrcode,
+        platform: shop?.platform || '', amount: applyAmount, qrcode: qrcodeStored,
+        qrcodeImageId: qrcodeStored ? (qrcodeImageId || undefined) : undefined,
         financePerson,
         // 被驳回的记录重置为待审核，待审核记录保持原状态
         ...(isRejected ? {
@@ -1088,15 +1150,15 @@ const WithdrawalRecordPage: React.FC = () => {
       }
     } else {
       const rec: RechargeRecord = {
-        key: `rech-${Date.now()}`,
+        key: recordKey,
         shopId: applyShop, shopName: shop?.shopName || '', shopCode: shop?.accountId || '',
-        platform: shop?.platform || '', amount: applyAmount, qrcode: applyQrcode,
+        platform: shop?.platform || '', amount: applyAmount, qrcode: qrcodeStored,
+        ...(qrcodeImageId ? { qrcodeImageId } : {}),
         accountName: '', bankName: '', bankAccountNo: '',
         applicant: currentUser, operator: currentUser,
         financePerson, status: 'pending',
         createdAt: new Date(nowMs).toLocaleString('zh-CN'), createdAtMs: nowMs, updatedAt: '',
       };
-      recordKey = rec.key;
       uploadPromise = saveRechRecords([rec, ...rechargeRecords]);
     }
 
@@ -2183,7 +2245,7 @@ const WithdrawalRecordPage: React.FC = () => {
                 shopCode: { title: '店铺编码', dataIndex: 'shopCode', key: 'shopCode', width: 120, align: 'center' as const },
                 platform: { title: '所属平台', dataIndex: 'platform', key: 'platform', width: 100, align: 'center' as const },
                 amount: { title: '充值金额', dataIndex: 'amount', key: 'amount', width: 110, align: 'center' as const, render: (v: number) => <Text strong style={{ color: PRIMARY }}>{fmt(v)}</Text> },
-                qrcode: { title: '充值二维码', dataIndex: 'qrcode', key: 'qrcode', width: 80, align: 'center' as const, render: (v: string) => v ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '查看' }} /> : '—' },
+                qrcode: { title: '充值二维码', dataIndex: 'qrcode', key: 'qrcode', width: 80, align: 'center' as const, render: (v: string) => v ? <Image src={absoluteImageUrl(v)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '查看' }} /> : '—' },
                 accountName: { title: '账户名称', dataIndex: 'accountName', key: 'accountName', width: 100, align: 'center' as const },
                 bankName: { title: '开户银行', dataIndex: 'bankName', key: 'bankName', width: 180, align: 'left' as const,
                   render: (v: string, r: RechargeRecord) => {
@@ -2298,7 +2360,7 @@ const WithdrawalRecordPage: React.FC = () => {
               onChange={e => { const f = e.target.files?.[0]; if (f) handleQrcodeUpload(f); e.target.value = ''; }} />
             {applyQrcode ? (
               <div style={{ position: 'relative', display: 'inline-block' }}>
-                <Image src={applyQrcode} width={120} style={{ borderRadius: 6, border: '1px solid #eee' }} />
+                <Image src={absoluteImageUrl(applyQrcode)} width={120} style={{ borderRadius: 6, border: '1px solid #eee' }} />
                 <Button type="text" size="small" danger onClick={() => setApplyQrcode('')}
                   style={{ position: 'absolute', top: 2, right: 2, background: 'rgba(255,255,255,0.8)' }}>×</Button>
               </div>
@@ -2420,7 +2482,7 @@ const WithdrawalRecordPage: React.FC = () => {
             {payRecord.qrcode && (
               <div style={{ marginTop: 12, textAlign: 'center' }}>
                 <Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>充值二维码</Text>
-                <Image src={payRecord.qrcode} width={200} style={{ borderRadius: 8 }} />
+                <Image src={absoluteImageUrl(payRecord.qrcode)} width={200} style={{ borderRadius: 8 }} />
               </div>
             )}
             <div style={{ marginTop: 16 }}>

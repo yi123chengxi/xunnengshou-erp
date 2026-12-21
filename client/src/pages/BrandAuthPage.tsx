@@ -548,7 +548,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
   const imgCol = (title: string, field: keyof BrandRecord, width = 90): ColumnsType<BrandRecord>[number] => ({
     title, dataIndex: field as string, key: field as string, width, align: 'center',
-    render: (v: string) => (v ? <AntdImage src={v} width={44} height={44} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <span style={{ color: '#ccc' }}>—</span>),
+    render: (v: string) => (v ? <AntdImage src={absoluteImageUrl(v)} width={44} height={44} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <span style={{ color: '#ccc' }}>—</span>),
   });
 
   const columns: ColumnsType<BrandRecord> = [

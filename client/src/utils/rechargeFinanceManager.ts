@@ -69,9 +69,11 @@ const loadCandidates = (owner: string): FinanceManagerCandidate[] => {
       user?.companyName,
     ].map(textOf).filter(Boolean)));
     const status = textOf(user?.status).toLowerCase();
+    const displayName = textOf(user?.displayName || user?.contactPerson || user?.person || user?.name) || username;
     out.push({
       value: username,
-      label: textOf(user?.displayName || user?.contactPerson || user?.person || user?.name) || username,
+      // 同名账号较多，下拉统一显示“姓名（账号）”，同时支持按姓名或账号搜索
+      label: displayName === username ? username : `${displayName}（${username}）`,
       aliases,
       disabled: status === 'disabled' || status === '停用' || user?.enabled === false,
     });
