@@ -4,6 +4,7 @@ import {
   DatePicker, Typography, Divider, Tooltip, AutoComplete, InputNumber, Switch, Descriptions, Upload, Radio, Checkbox, Card,
 } from 'antd';
 import { reloadAfterPull } from '../utils/serverSync';
+import { readFreshDataset } from '../utils/dataStore';
 import type { ColumnsType } from 'antd/es/table';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, LinkOutlined, CopyOutlined,
@@ -128,7 +129,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   const EMPTY_FSEARCH = { appNo: '', company: '', person: '', phone: '', tax: '', platform: '', authNo: '', shopType: '' };
   const [fInput, setFInput] = useState({ ...EMPTY_FSEARCH });
   const [fApplied, setFApplied] = useState({ ...EMPTY_FSEARCH });
-  const applySearch = () => { reloadAfterPull(reload); setFApplied({ ...fInput }); };
+  const applySearch = () => { void refreshAppsFromServer(); setFApplied({ ...fInput }); };
   const resetSearch = () => { setFInput({ ...EMPTY_FSEARCH }); setFApplied({ ...EMPTY_FSEARCH }); };
 
   // 弹窗
@@ -220,8 +221,23 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       if (Array.isArray(list)) setBankAccounts(list);
     }).catch(() => { /* 保留本地候选 */ });
   };
+  // 申请单含证照/付款截图时可能超过 localStorage 配额，主存实际落在 IndexedDB。
+  // 统一从“LS/主存中较新者”读取，避免同步事件触发 reload 时把刚到的记录覆盖成空表。
+  const reloadAppsFresh = async () => {
+    try {
+      const raw = await readFreshDataset(K.apps);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) setApps(parsed as BrandApplication[]);
+    } catch { /* 保留当前内存中的有效列表 */ }
+  };
+  const refreshAppsFromServer = async () => {
+    await reloadAfterPull(reload, [K.apps]);
+    await reloadAppsFresh();
+  };
   const reload = () => {
     setApps(safeJson<BrandApplication[]>(K.apps, []));
+    void reloadAppsFresh();
     setTpl(safeJson<BrandTemplate>(K.tpl, defaultTemplate()));
     setRecv(safeJson<RecvAccount>(K.recv, readRecvDefault(owner)));
     setOwnBrands(safeJson<OwnBrand[]>(K.own, []));
@@ -257,7 +273,10 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       setAgrTpl(amatch); setAgrTplKey(amatch.key || '');
     }
   };
-  useEffect(() => { reload(); }, [owner]);
+  useEffect(() => {
+    reload();
+    void reloadAfterPull(reload, [K.apps]);
+  }, [owner, K.apps]);
   // 同步品牌方主动退保的付款状态：当申请单有 depositPaymentKey 但 depositState 仍为"已确认"时，检查付款申请是否已支付并回写状态
   useEffect(() => {
     const syncBrandRefundPayment = () => {
@@ -312,7 +331,10 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     publishPub(safeJson<RecvAccount>(K.recv, readRecvDefault(owner)), safeJson<OwnBrand[]>(K.own, []));
   }, [owner]);
   useEffect(() => {
-    const onSync = () => reload();
+    const onSync = () => {
+      reload();
+      void reloadAppsFresh();
+    };
     window.addEventListener('sync-data-updated', onSync);
     return () => window.removeEventListener('sync-data-updated', onSync);
   }, [K.apps]);
@@ -1397,7 +1419,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
               value={[dayjs(anaRange[0]), dayjs(anaRange[1])]}
               onChange={v => { if (v && v[0] && v[1]) setAnaRange([v[0].format('YYYY-MM'), v[1].format('YYYY-MM')]); }} />}
           <Input.Search placeholder="店铺搜索（店铺/公司/品牌/负责人）" allowClear style={{ width: 260 }} value={anaShopSearch} onChange={e => setAnaShopSearch(e.target.value)} />
-          <Button size="small" icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => { void refreshAppsFromServer(); }}>刷新</Button>
         </Space>
         <Row gutter={12} style={{ marginBottom: 12, background: '#f7f9fc', borderRadius: 6, padding: '8px 12px' }}>
           <Col flex="1 1 120px"><Statistic title="提交店铺" value={anaShopCount} suffix="家" /></Col>
@@ -1574,7 +1596,7 @@ const OwnBrandPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         <Button icon={<BarChartOutlined />} onClick={() => setShowAnalysis(s => !s)}>销售数据分析</Button>
         <Button icon={<InboxOutlined />} onClick={() => setShowArchive(true)}>归档数据</Button>
         <Button icon={<SettingOutlined />} onClick={() => setOwnFieldCfgVisible(true)}>显示字段</Button>
-        <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+        <Button icon={<ReloadOutlined />} onClick={() => { void refreshAppsFromServer(); }}>刷新</Button>
       </Space>
 
       <div ref={stick.ref} style={{ flex: 1, minHeight: 0 }}>

@@ -2,7 +2,7 @@
 // 历史缺陷：general_ledger_entries_ / general_ledger_closed_periods_ / ledger_summary_sources_ /
 // invoice_apply_settings_ / bank_reconciliation_ / installment_posted_ 曾漏入 SYNC_PREFIXES，
 // 这些键只存本机——在 A 电脑录入的会计账簿分录/开票设置，B 电脑登录同账号永远看不到。
-import { isNeverShrinkKey, isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
+import { canUploadKey, isNeverShrinkKey, isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
 
 const FINANCE_KEYS = [
   'reimbursement_owner1', 'receiving_accounts_owner1',
@@ -77,6 +77,17 @@ describe('财务域同步白名单', () => {
     expect(isNeverShrinkKey('shop_info_owner1')).toBe(true);
     expect(isSyncKey('broadband_accounts_owner1')).toBe(true);
     expect(isNeverShrinkKey('broadband_accounts_owner1')).toBe(true);
+  });
+
+  it('品牌方写给代理商的申请/授权书镜像允许跨账号上传，但不放开普通品牌数据', () => {
+    localStorage.clear();
+    localStorage.setItem('username', 'brand01');
+    localStorage.setItem('isSubAccount', 'false');
+    expect(canUploadKey('brandauth_appmir_agent01')).toBe(true);
+    expect(canUploadKey('brandauth_cert_agent01')).toBe(true);
+    expect(canUploadKey('brandauth_certpub_abc123')).toBe(true);
+    expect(canUploadKey('brandauth_apps_othertenant')).toBe(false);
+    expect(canUploadKey('brandauth_records_othertenant')).toBe(false);
   });
 
   it('月末盘点记录防缩水，但任务状态对象不走记录级删除逻辑', () => {

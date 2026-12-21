@@ -309,8 +309,13 @@ export function isSyncKeyForCurrentAccount(key: string): boolean {
  * 必须允许任意登录账号上传/补传，否则换账号后补传队列会把它们当成“别人的数据”永久跳过；
  * 但不能放行拉取（否则会把所有租户的收件箱整份拉到本机，白吃配额）。
  */
-const CROSS_TENANT_PUSH_PREFIXES = ['supplier_receipt_inbox_'];
-function canUploadKey(key: string): boolean {
+const CROSS_TENANT_PUSH_PREFIXES = [
+  'supplier_receipt_inbox_',
+  // 品牌方 → 代理商的申请进度、授权书镜像与公开凭证；仅向目标账号单向下发，
+  // 由对方页面按自己的 key 拉取，避免品牌数据换电脑后一直停留在提交时的旧镜像。
+  'brandauth_appmir_', 'brandauth_cert_', 'brandauth_certpub_',
+];
+export function canUploadKey(key: string): boolean {
   if (key.startsWith('user_perm_overrides_')) {
     const target = key.slice('user_perm_overrides_'.length);
     const me = getSessionUsername();

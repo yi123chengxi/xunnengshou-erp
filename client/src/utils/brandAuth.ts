@@ -5,6 +5,7 @@
 import { getSessionOwner } from './dataOwner';
 import DOMPurify from 'dompurify';
 import { API_BASE } from './apiBase';
+import { saveDatasetAt } from './dataStore';
 
 // ============ 租户归属 ============
 /** 数据归属账号统一走 dataOwner 口径（本会话服务端确认 → JWT 声明 → parentAccount 链）：
@@ -26,7 +27,11 @@ export const safeJson = <T,>(k: string, d: T): T => {
   try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? d : (v as T); } catch { return d; }
 };
 export const writeJson = (k: string, v: any): void => {
-  try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ }
+  const json = JSON.stringify(v);
+  try { localStorage.setItem(k, json); } catch { /* ignore */ }
+  // 授权申请/镜像携带证照图片时可能超过 localStorage 配额；IndexedDB 是可信主存，
+  // 页面重载必须能从这里取回，否则会出现“刚看到一条，同步后被旧缓存清空”的假丢失。
+  try { saveDatasetAt(k, json, Date.now() + 1); } catch { /* ignore */ }
 };
 
 // ============ 数据结构 ============

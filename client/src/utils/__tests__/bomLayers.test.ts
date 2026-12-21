@@ -1,11 +1,15 @@
 import {
   bomColorDatasetKey,
+  appendBomPath,
   bomStyleDatasetKey,
   canonicalBomSignature,
   getProductBomKeys,
   loadProductBomLayers,
   mergeBomLayers,
   planBomMigration,
+  removeBomOverrideSubtree,
+  resolveScopedSubBom,
+  updateBomOverride,
 } from '../bomLayers';
 
 const empty = () => ({ semiProducts: [], rawMaterials: [], processes: [] });
@@ -142,5 +146,79 @@ describe('BOM 三层（公共 / 颜色专属 / 规格专属）', () => {
     expect(plan.stats.commonItems).toBe(0);
     expect(plan.stats.colorItems).toBe(0);
     expect(plan.specs.only.rawMaterials).toHaveLength(1);
+  });
+
+  it('白灰颜色专属补充只叠加到公共半成品 A 的白灰上下文，不污染公共层或其他颜色', () => {
+    const baseA = {
+      semiProducts: [],
+      rawMaterials: [{ key: 'raw-a', name: '公共原材料甲', price: 1, qty: 1 }],
+      processes: [],
+    };
+    const pathA = appendBomPath('', 'semi', 'SEMI-A');
+    const common = updateBomOverride(empty(), pathA, () => empty());
+    const color = updateBomOverride(empty(), pathA, () => ({
+      semiProducts: [{ key: 'SEMI-B', name: '白灰专属半成品乙', price: 2, qty: 1 }],
+      rawMaterials: [{ key: 'raw-a', name: '公共原材料甲', price: 1, qty: 0.5 }],
+      processes: [{ key: 'proc-white', name: '白灰专属工序', price: 0.5, qty: 1 }],
+    }));
+    const otherColor = empty();
+    const whiteEffective = resolveScopedSubBom(baseA, [
+      { scope: 'common', bom: common },
+      { scope: 'color', bom: color },
+    ], pathA);
+    const blackEffective = resolveScopedSubBom(baseA, [
+      { scope: 'common', bom: common },
+      { scope: 'color', bom: otherColor },
+    ], pathA);
+
+    expect(whiteEffective.semiProducts.map(item => item.key)).toEqual(['SEMI-B']);
+    expect(whiteEffective.processes.map(item => item.key)).toEqual(['proc-white']);
+    expect(whiteEffective.rawMaterials.find(item => item.key === 'raw-a').qty).toBe(1.5);
+    expect(blackEffective.rawMaterials).toHaveLength(1);
+    expect(blackEffective.rawMaterials[0].qty).toBe(1);
+    expect(blackEffective.semiProducts).toHaveLength(0);
+    expect(baseA.rawMaterials[0].qty).toBe(1);
+  });
+
+  it('嵌套半成品使用完整路径保存，公共/颜色/规格逐层叠加且序列化后不丢 overrides', () => {
+    const pathA = appendBomPath('', 'semi', 'SEMI-A');
+    const pathAC = appendBomPath(pathA, 'semi', 'SEMI-C');
+    const common = updateBomOverride(empty(), pathAC, () => ({
+      semiProducts: [], rawMaterials: [{ key: 'raw-common', qty: 1 }], processes: [],
+    }));
+    const color = updateBomOverride(common, pathAC, current => ({
+      ...current,
+      rawMaterials: [...current.rawMaterials, { key: 'raw-color', qty: 2 }],
+    }));
+    const spec = updateBomOverride(empty(), pathAC, () => ({
+      semiProducts: [], rawMaterials: [{ key: 'raw-spec', qty: 3 }], processes: [],
+    }));
+    const restoredColor = JSON.parse(JSON.stringify(color));
+    const effective = resolveScopedSubBom({ semiProducts: [], rawMaterials: [], processes: [] }, [
+      { scope: 'common', bom: common },
+      { scope: 'color', bom: restoredColor },
+      { scope: 'spec', bom: spec },
+    ], pathAC);
+    expect(effective.rawMaterials.map(item => [item.key, item.qty])).toEqual([
+      ['raw-common', 2], ['raw-color', 2], ['raw-spec', 3],
+    ]);
+    expect(restoredColor.overrides[pathAC].rawMaterials.map((item: any) => item.key)).toEqual(['raw-common', 'raw-color']);
+  });
+
+  it('删除专属半成品节点时同时清理它下面的嵌套路径，不影响其他路径', () => {
+    const pathA = appendBomPath('', 'semi', 'SEMI-A');
+    const pathAC = appendBomPath(pathA, 'semi', 'SEMI-C');
+    const pathB = appendBomPath('', 'semi', 'SEMI-B');
+    let layer = updateBomOverride(empty(), pathA, () => ({
+      semiProducts: [{ key: 'SEMI-C', qty: 1 }], rawMaterials: [], processes: [],
+    }));
+    layer = updateBomOverride(layer, pathAC, () => ({
+      semiProducts: [], rawMaterials: [{ key: 'raw-c', qty: 1 }], processes: [],
+    }));
+    layer = updateBomOverride(layer, pathB, () => ({
+      semiProducts: [], rawMaterials: [{ key: 'raw-b', qty: 1 }], processes: [],
+    }));
+    const cleaned = removeBomOverrideSubtree(layer, pathA);
+    expect(Object.keys(cleaned.overrides || {})).toEqual([pathB]);
   });
 });

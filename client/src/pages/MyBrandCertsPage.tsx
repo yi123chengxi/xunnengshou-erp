@@ -10,6 +10,8 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import { pushBankTransaction, isAccountingMode, writeAutoEntries } from '../utils/accountingBridge';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
+import { readFreshDataset } from '../utils/dataStore';
+import { reloadAfterPull } from '../utils/serverSync';
 import {
   getDataOwner, certMirrorKey, appMirrorKey, safeJson, BrandCertView, BrandAppView, printHtml,
   BrandRefundReq, fetchRefundReqs, refundReqKey, genKey, todayIso, writeJson,
@@ -40,6 +42,8 @@ const MyBrandCertsPage: React.FC = () => {
   const appKey = appMirrorKey(owner);
   const certKey = certMirrorKey(owner);
   const [rows, setRows] = useState<CertRow[]>([]);
+  // 防止旧一轮本地/回源读取晚于新一轮返回，把较新的申请镜像覆盖回旧列表
+  const reloadSeqRef = useRef(0);
   const [refundReqs, setRefundReqs] = useState<BrandRefundReq[]>([]);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   // 品牌素材下载弹窗（授权书出具后开放）
@@ -71,10 +75,20 @@ const MyBrandCertsPage: React.FC = () => {
     }).catch(() => { /* 保留本地候选 */ });
   };
 
-  const reload = () => {
+  const reload = async () => {
+    const seq = ++reloadSeqRef.current;
     refreshBankAccounts();
-    const appsList = safeJson<BrandAppView[]>(appKey, []);
-    const certsList = safeJson<BrandCertView[]>(certKey, []);
+    // 镜像可能超过 localStorage 配额（申请含证照/付款截图），必须从 IndexedDB 主存取较新副本
+    const [appsRaw, certsRaw] = await Promise.all([
+      readFreshDataset(appKey).catch(() => null),
+      readFreshDataset(certKey).catch(() => null),
+    ]);
+    if (seq !== reloadSeqRef.current) return;
+    const parseRows = (raw: string | null): any[] => {
+      try { const parsed = JSON.parse(raw || '[]'); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+    };
+    const appsList = parseRows(appsRaw) as BrandAppView[];
+    const certsList = parseRows(certsRaw) as BrandCertView[];
     const merged: CertRow[] = appsList.map(a => {
       const c = certsList.find(x => x.appKey === a.appKey);
       return c ? { ...a, ...c } : { ...a };
@@ -115,6 +129,7 @@ const MyBrandCertsPage: React.FC = () => {
     // 全量申请字段：直读品牌方申请键并入行（开店公司/店铺/保证金截图/付款账户等列与详情弹窗用）
     if (rOwners.length) {
       Promise.all(rOwners.map(o => fetchBrandApps(o))).then(ls => {
+        if (seq !== reloadSeqRef.current) return;
         const map = new Map<string, BrandApplication>();
         ls.flat().forEach(a => { if (a && a.key) map.set(a.key, a); });
         setRows(prev => prev.map(r => {
@@ -150,6 +165,7 @@ const MyBrandCertsPage: React.FC = () => {
     const need = merged.filter(r => r.shareCode && !r.certImage);
     if (need.length) {
       Promise.all(need.map(r => fetchCertByShareCode(r.shareCode).then(c => ({ k: r.appKey, c })))).then(res => {
+        if (seq !== reloadSeqRef.current) return;
         setRows(prev => prev.map(row => {
           const hit = res.find(x => x.k === row.appKey);
           if (hit && hit.c && hit.c.certImage) {
@@ -166,6 +182,12 @@ const MyBrandCertsPage: React.FC = () => {
     }).catch(() => { /* ignore */ });
     // 销售数据：按行品牌方归属拉取（销售数据列按筛选月份显示已提交/未提交）
     if (owners.length) Promise.all(owners.map(o => fetchSalesRecords(o))).then(ls => setSalesReqs(ls.flat())).catch(() => { /* ignore */ });
+  };
+
+  const refreshFromServer = async () => {
+    await reload();
+    await reloadAfterPull(() => undefined, [appKey, certKey]);
+    await reload();
   };
 
   // 简易账薄-日常记账登记（幂等键写入前先过滤同键旧记录，凭证号按当日 PZ 递增）
@@ -245,12 +267,16 @@ const MyBrandCertsPage: React.FC = () => {
     setRefundDetail(null);
     message.success(accName ? '已确认到账：收入已记入对应银行账户明细及账薄' : '已确认到账：未匹配到本方银行账户，银行明细跳过');
   };
-  useEffect(() => { reload(); }, [owner, appKey, certKey]);
   useEffect(() => {
-    const onSync = () => reload();
+    void (async () => {
+      await reload();
+      await reloadAfterPull(() => undefined, [appKey, certKey]);
+      await reload();
+    })();
+    const onSync = () => { void reload(); };
     window.addEventListener('sync-data-updated', onSync);
     return () => window.removeEventListener('sync-data-updated', onSync);
-  }, [appKey, certKey]);
+  }, [owner, appKey, certKey]);
 
   const sorted = useMemo(() => [...rows].sort((a, b) => (b.appliedAt || b.issuedAt || '').localeCompare(a.appliedAt || a.issuedAt || '')), [rows]);
 
@@ -623,7 +649,7 @@ const MyBrandCertsPage: React.FC = () => {
     publishAppMirror(updated, raTarget.ownerCompany || '', raTarget.brandOwner);
     setRaTarget(null);
     message.success('已重新提交申请，品牌方页面状态自动更新为待确认');
-    reload();
+    void reload();
   };
 
   // 应用自定义列宽并在表头注入拖拽手柄
@@ -651,7 +677,7 @@ const MyBrandCertsPage: React.FC = () => {
         <span style={{ fontSize: 12, color: '#888' }}>销售月份</span>
         <DatePicker picker="month" size="small" allowClear={false} value={dayjs(salesMonth)}
           onChange={d => setSalesMonth(d ? d.format('YYYY-MM') : dayjs().format('YYYY-MM'))} />
-        <Button size="small" icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+        <Button size="small" icon={<ReloadOutlined />} onClick={() => { void refreshFromServer(); }}>刷新</Button>
       </Space>
       {/* 搜索行：按字段拆分，回车或点查询生效；重置清空全部已填/已选 */}
       <Space wrap style={{ marginBottom: 12, flexShrink: 0 }}>

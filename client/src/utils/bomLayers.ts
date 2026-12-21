@@ -13,6 +13,12 @@ export interface BomData {
   semiProducts: any[];
   rawMaterials: any[];
   processes: any[];
+  /**
+   * 当前层对下级子 BOM 的路径级专属补充。
+   * key 为从成品根节点开始的半成品/原材料路径，例如 "semi:SEMI_A>semi:SEMI_B"；
+   * value 为仅在该路径、该层生效的增量子 BOM。
+   */
+  overrides?: Record<string, BomData>;
 }
 
 export interface BomLayerInput {
@@ -56,7 +62,8 @@ export interface BomMigrationPlan {
 
 export type BomDatasetReader = (key: string) => string | null | undefined;
 
-const BOM_CATEGORIES: Array<keyof BomData> = ['semiProducts', 'rawMaterials', 'processes'];
+type BomItemCategory = 'semiProducts' | 'rawMaterials' | 'processes';
+const BOM_CATEGORIES: BomItemCategory[] = ['semiProducts', 'rawMaterials', 'processes'];
 
 const SCOPE_LABELS: Record<BomScope, string> = {
   common: '公共 BOM',
@@ -65,6 +72,19 @@ const SCOPE_LABELS: Record<BomScope, string> = {
 };
 
 export const emptyBom = (): BomData => ({ semiProducts: [], rawMaterials: [], processes: [] });
+
+const normalizeOverrides = (raw: any): Record<string, BomData> | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, BomData> = {};
+  Object.entries(raw).forEach(([path, value]) => {
+    if (!path) return;
+    const normalized = normalizeBom(value);
+    if (normalized.semiProducts.length || normalized.rawMaterials.length || normalized.processes.length) {
+      out[path] = normalized;
+    }
+  });
+  return Object.keys(out).length ? out : undefined;
+};
 
 /** 统一清理 BOM 结构，任何异常输入都退化为空数组，避免读缓存时整页报错 */
 export const normalizeBom = (raw: any): BomData => {
@@ -83,11 +103,90 @@ export const normalizeBom = (raw: any): BomData => {
         });
         return out;
       });
-  return {
+  const result: BomData = {
     semiProducts: cleanItems(value.semiProducts),
     rawMaterials: cleanItems(value.rawMaterials),
     processes: cleanItems(value.processes),
   };
+  const overrides = normalizeOverrides(value.overrides);
+  if (overrides) result.overrides = overrides;
+  return result;
+};
+
+/** 子 BOM 路径中的单个节点：类别 + 物料 key，使用编码避免 key 中的分隔符造成串路径 */
+export const bomPathSegment = (category: 'semi' | 'raw', key: unknown): string =>
+  `${category}:${encodeURIComponent(String(key ?? '').trim())}`;
+
+export const appendBomPath = (prefix: string, category: 'semi' | 'raw', key: unknown): string => {
+  const segment = bomPathSegment(category, key);
+  return prefix ? `${prefix}>${segment}` : segment;
+};
+
+export const bomOverridesOf = (bom: any): Record<string, BomData> =>
+  normalizeBom(bom).overrides || {};
+
+export const hasBomOverrides = (bom: any): boolean =>
+  Object.keys(bomOverridesOf(bom)).length > 0;
+
+/**
+ * 解析某个路径在指定上下文中的生效子 BOM：
+ * 半成品全局默认子 BOM + 公共层路径补充 + 颜色层路径补充 + 规格层路径补充。
+ * 同一物料在多层出现时数量累加，资料（价格/单位等）按更具体的层覆盖。
+ */
+export const resolveScopedSubBom = (
+  baseBom: any,
+  layers: BomLayerInput[],
+  path: string,
+): BomData => {
+  const mergedLayers: BomLayerInput[] = [{ scope: 'common', bom: normalizeBom(baseBom), label: '半成品默认' }];
+  (layers || []).forEach(layer => {
+    const override = normalizeBom(layer?.bom).overrides?.[path];
+    if (override) {
+      mergedLayers.push({
+        ...layer,
+        bom: override,
+        label: layer.label || (layer.scope === 'spec' ? '规格专属' : layer.scope === 'color' ? '颜色专属' : '公共 BOM'),
+      });
+    }
+  });
+  return mergeBomLayers(mergedLayers);
+};
+
+/** 更新当前层某个路径的专属子 BOM；空补充自动删除，避免遗留无效路径 */
+export const updateBomOverride = (
+  layer: any,
+  path: string,
+  updater: (current: BomData) => BomData,
+): BomData => {
+  const normalized = normalizeBom(layer);
+  const overrides = { ...(normalized.overrides || {}) };
+  const next = normalizeBom(updater(normalizeBom(overrides[path] || emptyBom())));
+  if (next.semiProducts.length || next.rawMaterials.length || next.processes.length) overrides[path] = next;
+  else delete overrides[path];
+  const out: BomData = {
+    semiProducts: normalized.semiProducts,
+    rawMaterials: normalized.rawMaterials,
+    processes: normalized.processes,
+  };
+  if (Object.keys(overrides).length) out.overrides = overrides;
+  return out;
+};
+
+/** 删除某路径的专属子 BOM 时，同时清理其下级路径，避免重新加入同一半成品时恢复旧数据 */
+export const removeBomOverrideSubtree = (layer: any, path: string): BomData => {
+  const normalized = normalizeBom(layer);
+  const overrides: Record<string, BomData> = {};
+  Object.entries(normalized.overrides || {}).forEach(([key, value]) => {
+    if (key === path || key.startsWith(`${path}>`)) return;
+    overrides[key] = value;
+  });
+  const out: BomData = {
+    semiProducts: normalized.semiProducts,
+    rawMaterials: normalized.rawMaterials,
+    processes: normalized.processes,
+  };
+  if (Object.keys(overrides).length) out.overrides = overrides;
+  return out;
 };
 
 const cleanScopeText = (value: unknown): string => String(value ?? '').trim();
