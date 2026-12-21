@@ -201,6 +201,12 @@ const productListFilters: FilterConfig[] = [
   { type: 'input', placeholder: '分类', label: '分类' },
 ];
 
+// 成品、原材料页面按供应商搜索；其余商品族页面继续使用公共筛选器
+const productListWithSupplierFilters: FilterConfig[] = [
+  ...productListFilters,
+  { type: 'input', placeholder: '供应商名称', label: '供应商名称' },
+];
+
 // ============ 1. 基础数据模块 ============
 export const basicDataPages: Record<string, ChildPageConfig> = {
   'product-list': {
@@ -262,7 +268,7 @@ export const basicDataPages: Record<string, ChildPageConfig> = {
       { title: '鞋面材质', dataIndex: 'shoeUpper', key: 'shoeUpper', width: 100, type: 'text', group: '规格属性', defaultVisible: true },
       { title: '鞋底材质', dataIndex: 'shoeSole', key: 'shoeSole', width: 100, type: 'text', group: '规格属性', defaultVisible: true },
     ],
-    filters: productListFilters,
+    filters: productListWithSupplierFilters,
     mockData: [],
     productTypeFilter: '成品',
   },
@@ -282,7 +288,7 @@ export const basicDataPages: Record<string, ChildPageConfig> = {
     ],
     columnGroups: productListColumnGroups,
     columns: productListColumns,
-    filters: productListFilters,
+    filters: productListWithSupplierFilters,
     mockData: [],
     productTypeFilter: '原材料',
   },
