@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Table, Button, Space, Input, Select, Modal, Form, Row, Col, Tag, message, Statistic, Image as AntdImage, Upload, Dropdown, AutoComplete, Popover, Tooltip,
 } from 'antd';
-import { reloadAfterPull } from '../utils/serverSync';
+import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { safeSetItem } from '../utils/storageQuota';
+import { saveDataset } from '../utils/dataStore';
 import type { ColumnsType } from 'antd/es/table';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, FileExcelOutlined, SearchOutlined, QuestionCircleOutlined, SettingOutlined,
@@ -66,7 +68,10 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   const EMPTY_BSEARCH = { brand: '', company: '', shop: '', salesperson: '', phone: '', platform: '' };
   const [bInput, setBInput] = useState({ ...EMPTY_BSEARCH });
   const [bApplied, setBApplied] = useState({ ...EMPTY_BSEARCH });
-  const applySearch = () => { reloadAfterPull(reload); setBApplied({ ...bInput }); };
+  const applySearch = () => {
+    void reloadAfterPull(reload, [K.records, authLedgerKey]);
+    setBApplied({ ...bInput });
+  };
   const resetSearch = () => {
     setBInput({ ...EMPTY_BSEARCH }); setBApplied({ ...EMPTY_BSEARCH });
     setFStatus(''); setFDepositTo(''); setFDepStatus(''); setFShopType('');
@@ -133,23 +138,37 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     }
   };
 
-  const reload = () => {
+  const reload = useCallback(() => {
     setRecords(safeJson<BrandRecord[]>(K.records, []));
     setOwnBrands(safeJson<OwnBrand[]>(authLedgerKey, []));
-  };
-  useEffect(() => { reload(); }, [owner]);
+  }, [K.records, authLedgerKey]);
+  const pullLatest = useCallback(
+    () => reloadAfterPull(reload, [K.records, authLedgerKey]),
+    [reload, K.records, authLedgerKey],
+  );
+  useEffect(() => {
+    reload();
+    void pullLatest();
+  }, [owner, reload, pullLatest]);
   useEffect(() => {
     const onSync = () => reload();
     window.addEventListener('sync-data-updated', onSync);
     return () => window.removeEventListener('sync-data-updated', onSync);
-  }, [K.records]);
+  }, [reload]);
 
   const save = async (list: BrandRecord[]) => {
     const migrated = await migrateBrandAuthImages(owner, list, { strict: true });
     setRecords(migrated.list);
-    writeJson(K.records, migrated.list);
+    const json = JSON.stringify(migrated.list);
+    const localOk = safeSetItem(K.records, json);
+    safeSetItem(`${K.records}_ts`, String(Date.now()));
+    saveDataset(K.records, json);
+    const synced = await flushDatasetUploadAsync(K.records, json).catch(() => false);
     window.dispatchEvent(new Event('sync-data-updated'));
-    return migrated;
+    if (!synced) {
+      message.warning('授权品牌已保存在本机，但服务器尚未确认，请检查网络后重试保存');
+    }
+    return { ...migrated, localOk, synced };
   };
   // 历史授权图自动迁入图片空间“品牌管理”文件夹；字段随后只保留图片地址。
   useEffect(() => {
@@ -162,8 +181,28 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
     if (!hasLegacyImage) return;
     void migrateBrandAuthImages(owner, current).then(result => {
       if (cancelled || result.migratedRecords === 0) return;
-      setRecords(result.list);
-      writeJson(K.records, result.list);
+      // 迁移上传期间可能刚好拉到了其他电脑的新记录：只替换仍保持旧 Base64 的那一行，
+      // 不能把整表写回成上传开始前的旧快照，否则会把别的电脑刚新增的记录覆盖掉。
+      const latest = safeJson<BrandRecord[]>(K.records, []);
+      const beforeById = new Map(current.map(r => [String(r.key), JSON.stringify(r)]));
+      const migratedById = new Map(result.list.map(r => [String(r.key), r]));
+      let replaced = 0;
+      const merged = latest.map(row => {
+        const before = beforeById.get(String(row.key));
+        const next = migratedById.get(String(row.key));
+        if (before && next && JSON.stringify(row) === before && JSON.stringify(next) !== before) {
+          replaced += 1;
+          return next;
+        }
+        return row;
+      });
+      if (replaced === 0) return;
+      const json = JSON.stringify(merged);
+      setRecords(merged);
+      safeSetItem(K.records, json);
+      safeSetItem(`${K.records}_ts`, String(Date.now()));
+      saveDataset(K.records, json);
+      void flushDatasetUploadAsync(K.records, json).catch(() => false);
       window.dispatchEvent(new Event('sync-data-updated'));
       message.success(`已将 ${result.migratedImages} 张授权图片整理到图片空间「品牌管理」`);
     }).catch(() => undefined);
@@ -217,6 +256,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       }
       const list = editing ? records.map(x => (x.key === editing.key ? rec : x)) : [rec, ...records];
       const saved = await save(list);
+      if (!saved.synced) return;
       setVisible(false);
       message.success(saved.migratedImages > 0
         ? (editing ? '已保存，图片已上传到图片空间「品牌管理」' : '已新增，图片已上传到图片空间「品牌管理」')
@@ -240,7 +280,8 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
 
   // 生成“收款确认单”（财务-收/付申请-收款确认）：财务确认到账后保证金置已到账并同步登记其他应付款
   const buildDepositRecvReceipt = (rec: BrandRecord): string => {
-    const prKey = `payment_requests_${getDataOwner()}`;
+    const owner = getDataOwner();
+    const prKey = `payment_requests_${owner}`;
     let prList: any[] = [];
     try { prList = JSON.parse(localStorage.getItem(prKey) || '[]'); } catch { /* ignore */ }
     const skPrefix = `SK${dayjs().format('YYYYMMDD')}`;
@@ -267,6 +308,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       updatedAt: new Date().toISOString(),
     };
     try { localStorage.setItem(prKey, JSON.stringify([receiptRec, ...prList])); } catch { /* ignore */ }
+    try { window.dispatchEvent(new CustomEvent('payment-requests-updated', { detail: { owner, key: prKey } })); } catch { /* ignore */ }
     return receiptKey;
   };
 
@@ -363,7 +405,14 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
   // 无状态记录手动登记入口：我方收流程创建收款确认单并置待确认
   const handleCreateRecvConfirm = (r: BrandRecord) => {
     const receiptKey = buildDepositRecvReceipt(r);
-    const list = records.map(x => x.key === r.key ? { ...x, depositStatus: 'pending_confirm' as const, depositReceiptKey: receiptKey } : x);
+    const list = records.map(x => x.key === r.key ? {
+      ...x,
+      depositStatus: 'pending_confirm' as const,
+      depositReceiptKey: receiptKey,
+      depositRejectReason: '',
+      depositRejectedAt: '',
+      depositRejectedBy: '',
+    } : x);
     save(list);
     message.success('收款确认单已创建：请到「财务-收/付申请-收款确认」确认到账，确认后自动登记其他应付款');
   };
@@ -466,7 +515,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       localStorage.setItem(storageKey, JSON.stringify(updated));
     } catch { /* ignore */ }
     const list = records.map(x => x.key === depositAppliedModal.key
-      ? { ...x, depositStatus: 'pending_confirm' as const, depositReturnImages: depositAppliedImages, depositRemark: depositAppliedRemark } : x);
+      ? { ...x, depositStatus: 'pending_confirm' as const, depositReceiptKey: rec.key, depositReturnImages: depositAppliedImages, depositRemark: depositAppliedRemark } : x);
     await save(list);
     setDepositAppliedModal(null);
     message.success('已标记为已退回：收款确认单已创建，等待财务确认到账');
@@ -490,11 +539,22 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
       let updated = false;
       const newRecords = records.map(r => {
         if (!r.depositReceiptKey || r.depositStatus !== 'pending_confirm') return r;
-        const linked = payReqs.find((pr: any) => pr.brandAuthKey === r.key && pr.recordType === 'receipt');
+        const linked = (r.depositReceiptKey && payReqs.find((pr: any) => String(pr.key) === String(r.depositReceiptKey) && pr.recordType === 'receipt'))
+          || payReqs.find((pr: any) => pr.brandAuthKey === r.key && pr.recordType === 'receipt');
         if (linked?.status === 'confirmed') { updated = true; return { ...r, depositStatus: 'received' as const }; }
+        if (linked?.status === 'rejected') {
+          updated = true;
+          return {
+            ...r,
+            depositStatus: 'rejected' as const,
+            depositRejectReason: linked.rejectReason || '',
+            depositRejectedAt: linked.rejectedAt || linked.updatedAt || '',
+            depositRejectedBy: linked.rejectedBy || linked.reviewer || '',
+          };
+        }
         return r;
       });
-      if (updated) { setRecords(newRecords); writeJson(K.records, newRecords); }
+      if (updated) void save(newRecords);
     };
     syncDepositStatus();
     window.addEventListener('sync-data-updated', syncDepositStatus);
@@ -584,8 +644,8 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         const amount = v || '0';
         const ds = r.depositStatus;
         if (!v && !ds) return <span style={{ color: '#ccc' }}>—</span>;
-        const tagColors: Record<string, string> = { received: 'green', returned: 'orange', pending_confirm: 'cyan', applied: 'orange' };
-        const tagLabels: Record<string, string> = { received: '已到账', returned: '已退回', pending_confirm: '待确认', applied: '已申请' };
+        const tagColors: Record<string, string> = { received: 'green', returned: 'orange', pending_confirm: 'cyan', applied: 'orange', rejected: 'red' };
+        const tagLabels: Record<string, string> = { received: '已到账', returned: '已退回', pending_confirm: '待确认', applied: '已申请', rejected: '已驳回' };
         if (ds) {
           return (
             <div style={{ cursor: 'pointer' }}
@@ -692,7 +752,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         <Select placeholder="是否授权" style={{ width: 150 }} value={fStatus || undefined} onChange={v => setFStatus(v || '')} allowClear options={AUTH_STATUS_OPTS.map(x => ({ value: x, label: x }))} />
         <Select placeholder="保证金去向" style={{ width: 150 }} value={fDepositTo || undefined} onChange={v => setFDepositTo(v || '')} allowClear options={allDepositToOpts.map(x => ({ value: x, label: x }))} />
         <Select placeholder="保证金状态" style={{ width: 130 }} value={fDepStatus || undefined} onChange={v => setFDepStatus(v || '')} allowClear
-          options={[{ value: 'received', label: '已到账' }, { value: 'returned', label: '已退回' }, { value: 'pending_confirm', label: '待确认' }, { value: 'applied', label: '已申请' }, { value: 'none', label: '未登记' }]} />
+          options={[{ value: 'received', label: '已到账' }, { value: 'returned', label: '已退回' }, { value: 'rejected', label: '已驳回' }, { value: 'pending_confirm', label: '待确认' }, { value: 'applied', label: '已申请' }, { value: 'none', label: '未登记' }]} />
         <Select placeholder="店铺类型" style={{ width: 150 }} value={fShopType || undefined} onChange={v => setFShopType(v || '')} allowClear options={SHOP_TYPE_OPTS.map(x => ({ value: x, label: x }))} />
         <Button type="primary" icon={<SearchOutlined />} onClick={applySearch}>查询</Button>
         <Button onClick={resetSearch}>重置</Button>
@@ -703,7 +763,7 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
         </Upload>
         <Button icon={<FileExcelOutlined />} onClick={handleExport}>导出Excel</Button>
         <Button icon={<SettingOutlined />} onClick={() => setFieldCfgVisible(true)}>显示字段</Button>
-        <Button icon={<ReloadOutlined />} onClick={reload}>刷新</Button>
+        <Button icon={<ReloadOutlined />} onClick={() => { void pullLatest(); }}>刷新</Button>
       </Space>
 
       <div ref={stick.ref} style={{ flex: 1, minHeight: 0 }}>
@@ -906,13 +966,16 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
           ...(depositViewModal && depositViewModal.depositStatus === 'received' && isRecvDepositFlow(depositViewModal)
             ? [<Button key="refund" type="primary" danger icon={<DeleteOutlined />} onClick={() => { handleRefundToDistributor(depositViewModal); setDepositViewModal(null); }}>保证金退回（退给分销商）</Button>]
             : []),
+          ...(depositViewModal && depositViewModal.depositStatus === 'rejected' && isRecvDepositFlow(depositViewModal)
+            ? [<Button key="resubmit" type="primary" onClick={() => { handleCreateRecvConfirm(depositViewModal); setDepositViewModal(null); }}>重新登记收款</Button>]
+            : []),
           <Button key="close" onClick={() => setDepositViewModal(null)}>关闭</Button>,
         ]}
         width={520} destroyOnClose>
         {depositViewModal && (() => {
           const ds = depositViewModal.depositStatus;
-          const tagColors: Record<string, string> = { received: 'green', returned: 'orange', pending_confirm: 'cyan' };
-          const tagLabels: Record<string, string> = { received: '已到账', returned: '已退回', pending_confirm: '待确认' };
+          const tagColors: Record<string, string> = { received: 'green', returned: 'orange', pending_confirm: 'cyan', applied: 'orange', rejected: 'red' };
+          const tagLabels: Record<string, string> = { received: '已到账', returned: '已退回', pending_confirm: '待确认', applied: '已申请', rejected: '已驳回' };
           const images = depositViewModal.depositReturnImages || [];
           const remark = depositViewModal.depositRemark || '';
           return (
@@ -940,6 +1003,18 @@ const BrandAuthPage: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
               )}
               {images.length === 0 && !remark && (
                 <div style={{ color: '#bbb', fontSize: 13, textAlign: 'center', padding: 24 }}>暂无上传凭证和备注信息</div>
+              )}
+              {ds === 'rejected' && (
+                <div style={{ marginTop: 12, padding: '8px 12px', background: '#fff2f0', border: '1px solid #ffccc7', borderRadius: 6, fontSize: 13, color: '#a8071a', lineHeight: 1.8 }}>
+                  <div><strong>驳回原因：</strong>{depositViewModal.depositRejectReason || '未填写原因'}</div>
+                  {depositViewModal.depositRejectedAt && (
+                    <div style={{ marginTop: 4, fontSize: 12, color: '#8c4a4a' }}>
+                      驳回时间：{dayjs(depositViewModal.depositRejectedAt).format('YYYY-MM-DD HH:mm')}
+                      {depositViewModal.depositRejectedBy ? ` · 操作人：${depositViewModal.depositRejectedBy}` : ''}
+                    </div>
+                  )}
+                  <div style={{ marginTop: 4, fontSize: 12 }}>核对到账信息后可点击下方“重新登记收款”再次提交财务确认。</div>
+                </div>
               )}
             </div>
           );

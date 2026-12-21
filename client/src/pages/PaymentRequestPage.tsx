@@ -31,6 +31,7 @@ import {
   restoreRevokedPaymentRequest,
   revokePendingPaymentRequest,
 } from '../utils/paymentRequestRevoke';
+import { rejectReceiptRequest } from '../utils/receiptReject';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -188,6 +189,9 @@ const PaymentRequestPage: React.FC = () => {
   const [confirmReceiptBankKey, setConfirmReceiptBankKey] = useState('');
   const [customerOptions, setCustomerOptions] = useState<{ id: string; name: string }[]>([]);
   const [confirmReceiptTarget, setConfirmReceiptTarget] = useState<PaymentRequestRec | null>(null);
+  const [receiptRejectTarget, setReceiptRejectTarget] = useState<PaymentRequestRec | null>(null);
+  const [receiptRejectReason, setReceiptRejectReason] = useState('');
+  const [receiptRejectSubmitting, setReceiptRejectSubmitting] = useState(false);
 
   // 负责人设置
   const [tabManagers, setTabManagers] = useState<Record<string, string[]>>({ receipt: [], review: [], pay: [] });
@@ -1260,6 +1264,7 @@ const PaymentRequestPage: React.FC = () => {
           if (prodDoneToAudit) logs.push({ time: nowStr, action: '生产完成自动审核', operator: confirmedBy, detail: '货款已结清，生产已完成，订单自动转入打单拣货待发货' });
           const patch: any = {
             payConfirmed: true, payConfirmedAt: nowStr, payConfirmedBy: confirmedBy,
+            payConfirmRejected: false, payConfirmRejectReason: '', payConfirmRejectedAt: '', payConfirmRejectedBy: '',
             paidAmount: Number(r.amount) || Number(ord.paidAmount) || 0,
             orderLog: JSON.stringify(logs),
           };
@@ -1292,7 +1297,15 @@ const PaymentRequestPage: React.FC = () => {
           try {
             const pk = 'purchaser_pushed_orders';
             const pushed: any[] = JSON.parse(localStorage.getItem(pk) || '[]');
-            const pJson = JSON.stringify(pushed.map((po: any) => po.id === ord.id ? { ...po, payConfirmed: true, payConfirmedAt: nowStr } : po));
+              const pJson = JSON.stringify(pushed.map((po: any) => po.id === ord.id ? {
+                ...po,
+                payConfirmed: true,
+                payConfirmedAt: nowStr,
+                payConfirmRejected: false,
+                payConfirmRejectReason: '',
+                payConfirmRejectedAt: '',
+                payConfirmRejectedBy: '',
+              } : po));
             safeSetItem(pk, pJson);
             saveDataset(pk, pJson);
           } catch { /* ignore */ }
@@ -1309,6 +1322,46 @@ const PaymentRequestPage: React.FC = () => {
     message.success(`已确认收款 ¥${Number(r.amount).toFixed(2)}，已写入银行明细、客户已收货款及${modeLabel}`);
   };
 
+  const handleRejectReceiptConfirm = async () => {
+    if (!receiptRejectTarget || receiptRejectSubmitting) return;
+    const reason = receiptRejectReason.trim();
+    if (!reason) { message.warning('请填写驳回原因'); return; }
+    setReceiptRejectSubmitting(true);
+    try {
+      const owner = getDataOwner();
+      const result = await rejectReceiptRequest({
+        owner,
+        requestKey: receiptRejectTarget.key,
+        reason,
+        operator: getDisplayName(),
+      });
+      if (!result.ok) {
+        message.error(result.msg || '驳回失败，请重试');
+        return;
+      }
+      const feedback = result.feedback;
+      const targets = [
+        feedback?.brandAuth ? '授权品牌' : '',
+        feedback?.brandApplication ? '品牌授权申请' : '',
+        feedback?.orderInstallment ? '订单分期收款' : '',
+        feedback?.orderBankTransfer ? '订单收款状态' : '',
+        feedback?.purchaserMirror ? '采购商端' : '',
+      ].filter(Boolean);
+      setReceiptRejectTarget(null);
+      setReceiptRejectReason('');
+      await hydrateFromServer(false);
+      if (result.syncIssues?.length) {
+        message.warning(`收款单已驳回；${result.syncIssues.join('、')}正在重试同步`);
+      } else {
+        message.success(targets.length
+          ? `已驳回收款确认单，并反馈至${targets.join('、')}`
+          : '已驳回收款确认单，申请人可在“我的申请”查看驳回原因');
+      }
+    } finally {
+      setReceiptRejectSubmitting(false);
+    }
+  };
+
   // ========== 列表 ==========
   const myRecords = useMemo(() => records.filter(r => r.applicant === username), [records, username]);
   const reviewRecords = useMemo(() => records.filter(r => r.status === 'pending_review'), [records]);
@@ -1320,6 +1373,7 @@ const PaymentRequestPage: React.FC = () => {
   // 收款确认列表
   const receiptPendingRecords = useMemo(() => records.filter(r => (r as any).recordType === 'receipt' && r.status === 'pending_confirm'), [records]);
   const receiptConfirmedRecords = useMemo(() => records.filter(r => (r as any).recordType === 'receipt' && r.status === 'confirmed'), [records]);
+  const receiptRejectedRecords = useMemo(() => records.filter(r => (r as any).recordType === 'receipt' && r.status === 'rejected'), [records]);
 
   // 收款确认列定义
   const receiptColumns: ColumnsType<PaymentRequestRec> = [
@@ -1330,15 +1384,22 @@ const PaymentRequestPage: React.FC = () => {
     { title: '收款账户', key: 'bankAcc', width: 120, render: (_v, r) => { const b = bankAccounts.find((ba: any) => ba.key === r.recvBankKey); return b ? `${b.name}` : '—'; } },
     { title: '收款金额', dataIndex: 'amount', key: 'amount', width: 120, align: 'right', render: v => <Text strong style={{ color: '#52c41a' }}>¥{Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}</Text> },
     { title: '说明', dataIndex: 'description', key: 'description', width: 200, ellipsis: true },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center', render: v => { const s = STATUS_MAP[v]; return s ? <Tag color={s.color}>{s.text}</Tag> : v; } },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center', render: (v, r) => { const s = r.recordType === 'receipt' && v === 'rejected' ? { color: 'red', text: '已驳回' } : STATUS_MAP[v]; return s ? <Tag color={s.color}>{s.text}</Tag> : v; } },
+    { title: '驳回原因', dataIndex: 'rejectReason', key: 'receiptRejectReason', width: 180, ellipsis: true, render: (v, r) => r.status === 'rejected' ? <Tooltip title={v || '—'}><Text type="danger">{v || '—'}</Text></Tooltip> : '—' },
     { title: '登记人', dataIndex: 'applicantName', key: 'applicantName', width: 90, align: 'center' },
     { title: '确认时间', dataIndex: 'confirmedAt', key: 'confirmedAt', width: 140, render: v => v ? dayjs(v).format('MM-DD HH:mm') : '—' },
     {
-      title: '操作', key: 'action', width: 100, align: 'center', fixed: 'right' as const,
+      title: '操作', key: 'action', width: 160, align: 'center', fixed: 'right' as const,
       render: (_v, r) => r.status === 'pending_confirm' ? (
-        <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }}
-          onClick={() => { setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); }}>确认到账</Button>
-      ) : <Tag color="green">已确认</Tag>,
+        <Space size={2}>
+          <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }}
+            onClick={() => { setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); }}>确认到账</Button>
+          <Button type="link" size="small" danger icon={<CloseOutlined />}
+            onClick={() => { setReceiptRejectTarget(r); setReceiptRejectReason(''); }}>驳回</Button>
+        </Space>
+      ) : r.status === 'rejected'
+        ? <Tooltip title={r.rejectReason || '未填写原因'}><Tag color="red">已驳回</Tag></Tooltip>
+        : <Tag color="green">已确认</Tag>,
     },
   ];
 
@@ -1360,7 +1421,7 @@ const PaymentRequestPage: React.FC = () => {
       </div>
     ) },
     { title: '付款说明', dataIndex: 'description', key: 'description', width: 180, ellipsis: true },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center', render: v => { const s = STATUS_MAP[v]; return s ? <Tag color={s.color}>{s.text}</Tag> : v; } },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 90, align: 'center', render: (v, r) => { const s = (r as any).recordType === 'receipt' && v === 'rejected' ? { color: 'red', text: '已驳回' } : STATUS_MAP[v]; return s ? <Tag color={s.color}>{s.text}</Tag> : v; } },
     { title: '申请人', dataIndex: 'applicantName', key: 'applicantName', width: 90, align: 'center' },
     { title: '付款账户', dataIndex: 'payAccount', key: 'payAccount', width: 120, align: 'center', render: v => v || '—' },
     ...(activeTab === 'revoked' ? [
@@ -1440,7 +1501,7 @@ const PaymentRequestPage: React.FC = () => {
               <div>
                 <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Space>
-                    <Text type="secondary">记录预期收款，到账后点击“确认到账”完成确认。已确认 {receiptConfirmedRecords.length} 笔。</Text>
+                    <Text type="secondary">记录预期收款，到账后点击“确认到账”；未实际到账可点击“驳回”并反馈给申请页面。已确认 {receiptConfirmedRecords.length} 笔，已驳回 {receiptRejectedRecords.length} 笔。</Text>
                     {isAdmin && <Tooltip title={`负责人：${getManagerDisplayNames('receipt')}`}>
                       <Button size="small" icon={<SettingOutlined />} onClick={() => { setManagerSelectedUsers(tabManagers.receipt || []); setManagerModalTab('receipt'); }}>负责人设置</Button>
                     </Tooltip>}
@@ -1448,7 +1509,7 @@ const PaymentRequestPage: React.FC = () => {
 
                 </div>
                 {isTabManager('receipt') ? (
-                  <Table {...tableProps} columns={receiptColumns} dataSource={[...receiptPendingRecords, ...receiptConfirmedRecords]} scroll={{ x: 1100 }} />
+                  <Table {...tableProps} columns={receiptColumns} dataSource={[...receiptPendingRecords, ...receiptConfirmedRecords, ...receiptRejectedRecords]} scroll={{ x: 1260 }} />
                 ) : (
                   <Empty description="您不是该模块的负责人，无法操作此页面" />
                 )}
@@ -1909,6 +1970,44 @@ const PaymentRequestPage: React.FC = () => {
               记账人/审核人：{confirmReceiptTarget.applicantName}，出纳：{getDisplayName()}
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* ==================== 收款确认驳回弹窗 ==================== */}
+      <Modal
+        title={<span style={{ color: '#cf1322' }}><CloseOutlined style={{ marginRight: 8 }} />驳回收款确认单</span>}
+        open={!!receiptRejectTarget}
+        onCancel={() => { if (!receiptRejectSubmitting) { setReceiptRejectTarget(null); setReceiptRejectReason(''); } }}
+        onOk={() => { void handleRejectReceiptConfirm(); }}
+        okText="确认驳回"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: receiptRejectSubmitting, disabled: !receiptRejectReason.trim() }}
+        cancelButtonProps={{ disabled: receiptRejectSubmitting }}
+        maskClosable={!receiptRejectSubmitting}
+        width={520}
+        destroyOnClose
+      >
+        {receiptRejectTarget && (
+          <>
+            <Descriptions column={2} size="small" bordered style={{ marginBottom: 12 }}>
+              <Descriptions.Item label="收款编号">{receiptRejectTarget.requestNo}</Descriptions.Item>
+              <Descriptions.Item label="收款金额">¥{Number(receiptRejectTarget.amount || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}</Descriptions.Item>
+              <Descriptions.Item label="客户名称" span={2}>{receiptRejectTarget.payerName || receiptRejectTarget.recvAccountName || '—'}</Descriptions.Item>
+              <Descriptions.Item label="说明" span={2}>{receiptRejectTarget.description || '—'}</Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginBottom: 6, fontSize: 12, color: '#5a6d85' }}>驳回原因 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Input.TextArea
+              rows={3}
+              maxLength={300}
+              showCount
+              placeholder="请填写未到账或信息有误的原因，申请人将在对应申请页面看到该原因"
+              value={receiptRejectReason}
+              onChange={e => setReceiptRejectReason(e.target.value)}
+            />
+            <div style={{ marginTop: 10, padding: '8px 12px', background: '#fff2f0', border: '1px solid #ffccc7', borderRadius: 6, fontSize: 12, color: '#a8071a', lineHeight: 1.8 }}>
+              驳回后该记录将标记为“已驳回”，不会写入银行明细、日常记账或应收账款。关联的授权品牌保证金、品牌授权申请或订单申请页面会同步显示驳回原因，申请人可核对后重新提交。
+            </div>
+          </>
         )}
       </Modal>
 

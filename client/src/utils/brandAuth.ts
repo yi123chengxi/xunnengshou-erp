@@ -38,8 +38,11 @@ export interface BrandRecord {
   laierShot: string; brandShot: string; otherRemark: string;
   license: string; idcard: string; guarantee: string; fillTime: string; image: string;
   shopType: string; transferred: string; creator?: string; deposit?: string;
-  depositStatus?: '' | 'applied' | 'pending_confirm' | 'received' | 'returned';
+  depositStatus?: '' | 'applied' | 'pending_confirm' | 'received' | 'returned' | 'rejected';
   depositReceiptKey?: string;
+  depositRejectReason?: string;    // 收款确认单被驳回的原因
+  depositRejectedAt?: string;      // 收款确认单驳回时间
+  depositRejectedBy?: string;      // 收款确认单驳回人
   depositReturnImages?: string[];
   depositRemark?: string;
 }

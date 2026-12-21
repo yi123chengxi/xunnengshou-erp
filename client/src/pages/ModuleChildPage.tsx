@@ -7296,6 +7296,7 @@ const ModuleChildPage: React.FC = () => {
               '条形码': ['barcode'], '国标码': ['nationalCode'], '辅助码': ['auxCode'], '模具编号': ['moldCode', 'moldNumber'],
               '商品标签': ['productTags', 'tags'], '颜色': ['color'], '规格': ['spec'], '品牌': ['brand'], '分类': ['category'],
               '鞋面材质': ['shoeUpper'], '鞋底材质': ['shoeSole'],
+              '供应商名称': ['supplierName'],
               // 基础数据-生产工序
               '工序编号': ['id'], '工序名称': ['name'], '设备要求': ['equipment'],
             };
@@ -18399,6 +18400,15 @@ const handleBatchAttrsConfirm = () => {
                     label: <span style={{ fontWeight: 600, color: PRIMARY }}>订单支付情况</span>,
                     children: (
                       <Form autoComplete="off" form={editForm} layout="vertical">
+                        {selectedRecord?.payConfirmRejected && String(wPayMethod || '') === '银行转账' && (
+                          <Alert
+                            type="error"
+                            showIcon
+                            style={{ marginBottom: 10 }}
+                            message="收款确认单已被财务驳回"
+                            description={`${selectedRecord.payConfirmRejectReason || '未填写驳回原因'}${selectedRecord.payConfirmRejectedAt ? `（${String(selectedRecord.payConfirmRejectedAt).replace('T', ' ').slice(0, 16)}）` : ''}。请核对付款凭证与到账情况后重新处理。`}
+                          />
+                        )}
                         {/* 付款方式 / 剩余额度 / 已付金额 / 货品总额 / 收款账户 / 付款截图 / 确认收款 — 同一行 flex-wrap */}
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 2em', alignItems: 'flex-end', marginBottom: 8 }}>
                           <div>
@@ -18598,8 +18608,11 @@ const handleBatchAttrsConfirm = () => {
                                 <div key={r.key} style={{ display: 'flex', gap: 12, fontSize: 12, color: '#595959', lineHeight: '22px' }}>
                                   <span style={{ width: 150 }}>{r.time}</span>
                                   <span style={{ width: 90, fontWeight: 600 }}>¥{(Number(r.amount) || 0).toFixed(2)}</span>
-                                  <span style={{ width: 64, color: r.status === 'pending_confirm' ? '#fa8c16' : '#52c41a', fontWeight: 600 }}>{r.status === 'pending_confirm' ? '待确认' : '已确认'}</span>
-                                  <span style={{ flex: 1 }}>{r.account || '—'}</span>
+                                  <span title={r.status === 'rejected' ? (r.rejectReason || '') : undefined} style={{ width: 64, color: r.status === 'pending_confirm' ? '#fa8c16' : r.status === 'rejected' ? '#ff4d4f' : '#52c41a', fontWeight: 600 }}>{r.status === 'pending_confirm' ? '待确认' : r.status === 'rejected' ? '已驳回' : '已确认'}</span>
+                                  <span style={{ flex: 1 }}>
+                                    {r.account || '—'}
+                                    {r.status === 'rejected' && r.rejectReason ? <span style={{ marginLeft: 8, color: '#ff4d4f' }}>驳回原因：{r.rejectReason}</span> : null}
+                                  </span>
                                   <span style={{ width: 90, color: r.side === 'purchaser' ? '#1677ff' : '#13c2c2' }}>{r.side === 'purchaser' ? '采购商登记' : '供应商登记'}</span>
                                   <span style={{ width: 90 }}>{resolveOperatorName(r.operator)}</span>
                                 </div>

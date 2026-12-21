@@ -23,9 +23,12 @@ export interface PayRecord {
   note?: string;
   operator: string;
   side: 'supplier' | 'purchaser'; // 登记方身份
-  status?: 'pending_confirm' | 'confirmed'; // 尾款登记待收款确认；确认后计入累计已收
+  status?: 'pending_confirm' | 'confirmed' | 'rejected'; // 待确认/已驳回均不计入累计已收
   confirmedAt?: string;
   confirmedBy?: string;
+  rejectReason?: string;
+  rejectedAt?: string;
+  rejectedBy?: string;
 }
 
 // ============ 订单分段判定与金额口径 ============
@@ -44,8 +47,9 @@ export const depositRatioOf = (o: any): number => {
 export const depositAmountOf = (o: any, total: number): number =>
   Math.round((Number(total) || 0) * depositRatioOf(o)) / 100;
 
-/** 计入累计已收的记录（待确认的尾款登记不计入） */
-export const isCountedRecord = (r: any): boolean => !!r && r.status !== 'pending_confirm';
+/** 计入累计已收的记录（待确认、已驳回的尾款登记均不计入） */
+export const isCountedRecord = (r: any): boolean =>
+  !!r && r.status !== 'pending_confirm' && r.status !== 'rejected';
 
 /** 分期台账合计（元，保留 2 位；仅统计已确认记录） */
 export const sumPayRecords = (list: any[]): number =>

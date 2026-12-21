@@ -135,6 +135,7 @@ const InvoiceRecordPage: React.FC = () => {
   const [formImage, setFormImage] = useState('');
   const [formProjectName, setFormProjectName] = useState('');
   const [formSupplier, setFormSupplier] = useState('');
+  const [saving, setSaving] = useState(false);
 
   // 从营业执照中获取公司名称列表
   const [companyNames, setCompanyNames] = useState<string[]>([]);
@@ -195,13 +196,13 @@ const InvoiceRecordPage: React.FC = () => {
     return () => window.removeEventListener('sync-data-updated', onSync);
   }, [reload]);
 
-  const saveRecords = (list: InvoiceRecord[]) => {
+  const saveRecords = (list: InvoiceRecord[]): Promise<boolean> => {
     const json = JSON.stringify(list);
     safeSetItem(storageKey, json);
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
     setRecords(list);
-    void flushDatasetUploadAsync(storageKey, json).catch(() => false);
+    return flushDatasetUploadAsync(storageKey, json).catch(() => false);
   };
 
   // ===================== CRUD =====================
@@ -235,7 +236,8 @@ const InvoiceRecordPage: React.FC = () => {
     setEditVisible(true);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (saving) return;
     if (!formCompany.trim()) { message.warning('请选择公司名称'); return; }
     if (!formType) { message.warning('请选择发票类型'); return; }
     const list = [...records];
@@ -263,9 +265,21 @@ const InvoiceRecordPage: React.FC = () => {
     } else {
       list.push({ key: `inv-${Date.now()}`, ...data, ...supplierFields, createdAt: new Date().toLocaleString('zh-CN') });
     }
-    saveRecords(list);
-    setEditVisible(false);
-    message.success(editingRecord ? '记录已更新' : '记录已添加');
+    setSaving(true);
+    try {
+      const synced = await saveRecords(list);
+      if (!synced) {
+        // 未拿到服务端确认前不能关闭弹窗并报成功，否则用户立即刷新会被服务端旧副本覆盖回去
+        message.warning('已保存到本机，但服务器尚未确认，请检查网络后重试保存');
+        return;
+      }
+      // 上传期间可能穿插过自动回源，确认成功后用本次保存结果对齐当前页面状态
+      setRecords(list);
+      setEditVisible(false);
+      message.success(editingRecord ? '记录已更新' : '记录已添加');
+    } finally {
+      setSaving(false);
+    }
   };
 
   // 编辑弹窗中开票供应商是否锁定（已推送/推送成功不可修改）
@@ -486,7 +500,8 @@ const InvoiceRecordPage: React.FC = () => {
 
       {/* 新增/编辑弹窗 */}
       <Modal title={editingRecord ? '编辑开票记录' : '新增开票记录'} open={editVisible}
-        onCancel={() => setEditVisible(false)} onOk={handleSave}
+        onCancel={() => { if (!saving) setEditVisible(false); }} onOk={() => { void handleSave(); }}
+        confirmLoading={saving} maskClosable={!saving} closable={!saving}
         okText={editingRecord ? '保存' : '添加'} cancelText="取消" width={560}>
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>公司名称 <Text type="danger">*</Text></Text></div>
