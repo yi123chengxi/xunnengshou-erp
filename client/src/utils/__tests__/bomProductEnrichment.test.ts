@@ -1,4 +1,10 @@
-import { enrichBomRowFromProduct, findProductForBomRow, formatExpandedBomItem, moveOrderedItem } from '../bomProductEnrichment';
+import {
+  enrichBomRowFromProduct,
+  findProductForBomRow,
+  formatExpandedBomItem,
+  moveOrderedItem,
+  resolveExpandedBomProductFields,
+} from '../bomProductEnrichment';
 
 describe('物料清单行按最新商品档案补齐', () => {
   const products = [
@@ -48,5 +54,66 @@ describe('物料清单行按最新商品档案补齐', () => {
       [{ key: 'raw-2', productCode: 'RAW999', styleCode: '', shortName: '进口牛皮' }],
       '原材料',
     )).toEqual({ primary: '进口牛皮', code: 'RAW999' });
+  });
+
+  it('展开行六个商品资料字段优先使用商品列表最新值回填', () => {
+    const result = resolveExpandedBomProductFields({
+      key: 'p-raw',
+      code: 'RAW-OLD',
+      styleCode: '旧款式',
+      shortName: '新记录',
+      color: '旧颜色',
+      spec: '旧规格',
+      unit: '旧单位',
+    }, [{
+      key: 'p-raw',
+      styleCode: 'W1758',
+      shortName: '60支纯棉面料',
+      productCode: 'RAW809285',
+      color: '黑色',
+      spec: '35',
+      unit: '米',
+    }]);
+    expect(result.map(field => [field.key, field.value])).toEqual([
+      ['styleCode', 'W1758'],
+      ['shortName', '60支纯棉面料'],
+      ['productCode', 'RAW809285'],
+      ['color', '黑色'],
+      ['spec', '35'],
+      ['unit', '米'],
+    ]);
+  });
+
+  it('展开行字段按配置隐藏并保持自定义顺序', () => {
+    const result = resolveExpandedBomProductFields(
+      { key: 'p-raw', code: 'RAW809285' },
+      [{ key: 'p-raw', productCode: 'RAW809285', styleCode: 'W1758', shortName: '面料', color: '白色', spec: '36', unit: '米' }],
+      {
+        order: ['unit', 'productCode', 'styleCode', 'shortName', 'color', 'spec'],
+        hidden: new Set(['spec', 'shortName']),
+      },
+    );
+    expect(result.map(field => field.key)).toEqual(['unit', 'productCode', 'styleCode', 'color']);
+    expect(result.map(field => field.label)).toEqual(['单位', '商品编码', '款式编码', '颜色']);
+  });
+
+  it('商品列表找不到对应商品时展开行回退 BOM 快照，且不显示新记录占位', () => {
+    const result = resolveExpandedBomProductFields({
+      key: 'missing',
+      code: 'RAW777',
+      styleCode: '历史款式',
+      shortName: '新记录',
+      color: '红色',
+      spec: '38',
+      unit: '双',
+    }, []);
+    expect(result).toEqual([
+      { key: 'styleCode', label: '款式编码', value: '历史款式' },
+      { key: 'shortName', label: '商品简称', value: '' },
+      { key: 'productCode', label: '商品编码', value: 'RAW777' },
+      { key: 'color', label: '颜色', value: '红色' },
+      { key: 'spec', label: '规格', value: '38' },
+      { key: 'unit', label: '单位', value: '双' },
+    ]);
   });
 });

@@ -15,7 +15,12 @@ import {
 } from '@ant-design/icons';
 import type { ChildPageConfig } from '../config/pageConfig';
 import { saveDataset, readFreshDataset, readProductListSync, productListKey, setMemProductList } from '../utils/dataStore';
-import { enrichBomRowFromProduct, formatExpandedBomItem } from '../utils/bomProductEnrichment';
+import {
+  EXPANDED_BOM_PRODUCT_FIELDS,
+  enrichBomRowFromProduct,
+  formatExpandedBomItem,
+  resolveExpandedBomProductFields,
+} from '../utils/bomProductEnrichment';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { cacheDataset } from '../utils/storageQuota';
 import { uploadDatasetNow, reconcileProductListWithServer, resetProductListReconcile } from '../utils/productListSync';
@@ -676,6 +681,13 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   const [rawFieldConfigVisible, setRawFieldConfigVisible] = useState(false);
   const [rawFieldOrder, setRawFieldOrder] = useState<string[]>(RAW_FIELD_OPTIONS.map(f => f.key));
   const [rawFieldHidden, setRawFieldHidden] = useState<Set<string>>(new Set(RAW_FIELD_OPTIONS.filter(f => !f.defaultVisible).map(f => f.key)));
+  // BOM 展开行商品资料字段配置：独立于主表列，默认六项全部显示，可勾选显隐和调整顺序
+  const [bomExpandFieldOrder, setBomExpandFieldOrder] = useState<string[]>(EXPANDED_BOM_PRODUCT_FIELDS.map(f => f.key));
+  const [bomExpandFieldHidden, setBomExpandFieldHidden] = useState<Set<string>>(new Set());
+  const resetBomExpandFieldConfig = () => {
+    setBomExpandFieldOrder(EXPANDED_BOM_PRODUCT_FIELDS.map(f => f.key));
+    setBomExpandFieldHidden(new Set());
+  };
   // 子BOM编辑弹窗栈（复用批量添加BOM组件布局，每层位置错开显示，支持多层嵌套）
   const [subBomEditorStack, setSubBomEditorStack] = useState<any[]>([]);
 
@@ -1765,6 +1777,76 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
     });
   }, []);
 
+  // 展开行商品资料：按字段配置的显隐/顺序输出，显示值由商品列表最新资料回填
+  const renderExpandedBomProductFields = (item: any, products: any[]) => {
+    const fields = resolveExpandedBomProductFields(item, products, {
+      order: bomExpandFieldOrder,
+      hidden: bomExpandFieldHidden,
+    });
+    return fields.map(field => (
+      <span
+        key={field.key}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: 260, whiteSpace: 'nowrap' }}
+      >
+        <span style={{ color: '#8c8c8c', flexShrink: 0 }}>{field.label}：</span>
+        <span
+          title={field.value || '—'}
+          style={{
+            color: field.value ? '#262626' : '#bfbfbf',
+            fontWeight: field.value ? 500 : 400,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {field.value || '—'}
+        </span>
+      </span>
+    ));
+  };
+
+  // 字段配置弹窗共用的“展开内容显示字段”控制区
+  const renderBomExpandedFieldControls = () => (
+    <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #e8e8e8' }}>
+      <Text strong style={{ fontSize: 13, display: 'block', marginBottom: 4 }}>展开内容显示字段</Text>
+      <Text type="secondary" style={{ fontSize: 12, marginBottom: 8, display: 'block' }}>
+        控制 BOM 表格点击“展开”后显示的商品资料，显示内容按商品列表中的最新信息回填；工序展开仍显示工序名称和工序编号。
+      </Text>
+      {bomExpandFieldOrder.map((key, idx) => {
+        const field = EXPANDED_BOM_PRODUCT_FIELDS.find(item => item.key === key);
+        if (!field) return null;
+        const isVisible = !bomExpandFieldHidden.has(key);
+        return (
+          <div key={key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid #f0f0f0' }}>
+            <Checkbox
+              checked={isVisible}
+              onChange={e => {
+                const nextHidden = new Set(bomExpandFieldHidden);
+                if (e.target.checked) nextHidden.delete(key); else nextHidden.add(key);
+                setBomExpandFieldHidden(nextHidden);
+              }}
+            >
+              <span style={{ fontSize: 13 }}>{field.label}</span>
+            </Checkbox>
+            <div style={{ display: 'flex', gap: 2 }}>
+              <Button size="small" type="text" disabled={idx === 0} icon={<span style={{ fontSize: 12 }}>↑</span>}
+                onClick={() => {
+                  const nextOrder = [...bomExpandFieldOrder];
+                  [nextOrder[idx - 1], nextOrder[idx]] = [nextOrder[idx], nextOrder[idx - 1]];
+                  setBomExpandFieldOrder(nextOrder);
+                }} />
+              <Button size="small" type="text" disabled={idx === bomExpandFieldOrder.length - 1} icon={<span style={{ fontSize: 12 }}>↓</span>}
+                onClick={() => {
+                  const nextOrder = [...bomExpandFieldOrder];
+                  [nextOrder[idx], nextOrder[idx + 1]] = [nextOrder[idx + 1], nextOrder[idx]];
+                  setBomExpandFieldOrder(nextOrder);
+                }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
   // 递归渲染展开的子BOM明细（半成品可继续嵌套展开，每层向右缩进48px至父行名称列位置以区分层级）
   const renderBatchExpandedItems = (sub: any, depth: number, onDelete?: (category: string, itemKey: string) => void): any => {
     const allItems: { item: any; category: string }[] = [
@@ -1773,26 +1855,21 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       ...sortProcs(sub.processes || []).map((i: any) => ({ item: i, category: '工序' })),
     ];
     if (allItems.length === 0) return <div style={{ padding: '8px 0', color: '#999', fontSize: 12 }}>暂无子BOM明细，点击"添加BOM"开始添加</div>;
+    let products: any[] = [];
+    try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
     return (
       <div style={{ padding: depth === 0 ? '4px 0' : 0, marginLeft: depth === 0 ? 0 : depth * 48 }}>
         {allItems.map(({ item, category }, idx) => (
           <div key={item.key || idx}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 12px', fontSize: 12, borderLeft: '3px solid #e6f7ff', marginLeft: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '3px 12px', fontSize: 12, borderLeft: '3px solid #e6f7ff', marginLeft: 8 }}>
               {category === '半成品' ? (
                 <Button size="small" type="link" icon={batchNestedExpanded[item.key] ? <MinusSquareOutlined /> : <PlusSquareOutlined />} style={{ padding: '0 4px', minWidth: 'auto' }} onClick={() => handleToggleBatchNestedExpand(item.key)} />
               ) : <span style={{ width: 24, flexShrink: 0 }} />}
               <Tag color={category === '半成品' ? 'blue' : category === '原材料' ? 'green' : 'orange'} style={{ margin: 0, fontSize: 11 }}>{category}</Tag>
-              {(() => {
-                let products: any[] = [];
-                try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
+              {category === '工序' ? (() => {
                 const label = formatExpandedBomItem(item, products, category);
-                return (
-                  <>
-                    <span style={{ fontWeight: 500 }}>{label.primary}</span>
-                    <span style={{ color: '#888' }}>{label.code}</span>
-                  </>
-                );
-              })()}
+                return <><span style={{ fontWeight: 500 }}>{label.primary}</span><span style={{ color: '#888' }}>{label.code}</span></>;
+              })() : renderExpandedBomProductFields(item, products)}
               {item.level && <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>L{item.level}</Tag>}
               <span style={{ color: '#666' }}>¥{(Number(item.price) || 0).toFixed(2)} × {Number(item.qty) || 1}</span>
               <span style={{ color: '#389e0d', fontWeight: 500 }}>= ¥{((Number(item.price) || 0) * (Number(item.qty) || 1)).toFixed(2)}</span>
@@ -3588,13 +3665,15 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
           // 每层展开内容向右缩进33个中文字的距离
           const indentEm = depth * 33;
           const levelNested = subBomNestedExpanded[idx] || {};
+          let products: any[] = [];
+          try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
           return items.map(({ item, category }, i2) => {
             const isSemi = category === '半成品';
             const hasSubBom = isSemi && levelNested[item.key];
             const subBomData = hasSubBom ? levelNested[item.key] : null;
             return (
               <div key={item.key || i2}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 12px', fontSize: 12, borderLeft: '3px solid #e6f7ff', marginLeft: depth === 0 ? 8 : `calc(8px + ${indentEm}em)` }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '3px 12px', fontSize: 12, borderLeft: '3px solid #e6f7ff', marginLeft: depth === 0 ? 8 : `calc(8px + ${indentEm}em)` }}>
                   {isSemi && (
                     <Button
                       size="small"
@@ -3605,17 +3684,10 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                     />
                   )}
                   <Tag color={category === '半成品' ? 'blue' : category === '原材料' ? 'green' : 'orange'} style={{ margin: 0, fontSize: 11 }}>{category}</Tag>
-                  {(() => {
-                    let products: any[] = [];
-                    try { products = readProductListSync(getDataOwner()); } catch { /* ignore */ }
+                  {category === '工序' ? (() => {
                     const label = formatExpandedBomItem(item, products, category);
-                    return (
-                      <>
-                        <span style={{ fontWeight: 500 }}>{label.primary}</span>
-                        <span style={{ color: '#888' }}>{label.code}</span>
-                      </>
-                    );
-                  })()}
+                    return <><span style={{ fontWeight: 500 }}>{label.primary}</span><span style={{ color: '#888' }}>{label.code}</span></>;
+                  })() : renderExpandedBomProductFields(item, products)}
                   {item.level && <Tag color="cyan" style={{ margin: 0, fontSize: 10 }}>L{item.level}</Tag>}
                   {(() => {
                     const effectivePrice = isSemi ? getSemiEffectivePrice(item) : (Number(item.price) || 0);
@@ -4688,9 +4760,9 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         width={420}
         zIndex={1100}
       >
-        <div style={{ marginTop: 12 }}>
+        <div style={{ marginTop: 12, maxHeight: '65vh', overflowY: 'auto', paddingRight: 4 }}>
           <Text type="secondary" style={{ fontSize: 12, marginBottom: 12, display: 'block' }}>
-            勾选需要显示的字段，拖动上下箭头调整显示顺序
+            主表格显示字段：勾选需要显示的字段，拖动上下箭头调整显示顺序
           </Text>
           {bomFieldOrder.map((key, idx) => {
             const field = BOM_FIELD_OPTIONS.find(f => f.key === key);
@@ -4725,10 +4797,12 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
               </div>
             );
           })}
+          {renderBomExpandedFieldControls()}
           <div style={{ marginTop: 12, textAlign: 'right' }}>
             <Button size="small" onClick={() => {
               setBomFieldOrder(BOM_FIELD_OPTIONS.map(f => f.key));
               setBomFieldHidden(new Set(BOM_FIELD_OPTIONS.filter(f => !f.defaultVisible).map(f => f.key)));
+              resetBomExpandFieldConfig();
             }}>恢复默认</Button>
           </div>
         </div>
@@ -4745,9 +4819,9 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         width={420}
         zIndex={1100}
       >
-        <div style={{ marginTop: 12 }}>
+        <div style={{ marginTop: 12, maxHeight: '65vh', overflowY: 'auto', paddingRight: 4 }}>
           <Text type="secondary" style={{ fontSize: 12, marginBottom: 12, display: 'block' }}>
-            勾选需要显示的字段，拖动上下箭头调整显示顺序
+            主表格显示字段：勾选需要显示的字段，拖动上下箭头调整显示顺序
           </Text>
           {rawFieldOrder.map((key, idx) => {
             const field = RAW_FIELD_OPTIONS.find(f => f.key === key);
@@ -4782,10 +4856,12 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
               </div>
             );
           })}
+          {renderBomExpandedFieldControls()}
           <div style={{ marginTop: 12, textAlign: 'right' }}>
             <Button size="small" onClick={() => {
               setRawFieldOrder(RAW_FIELD_OPTIONS.map(f => f.key));
               setRawFieldHidden(new Set(RAW_FIELD_OPTIONS.filter(f => !f.defaultVisible).map(f => f.key)));
+              resetBomExpandFieldConfig();
             }}>恢复默认</Button>
           </div>
         </div>
