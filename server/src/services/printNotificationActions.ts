@@ -611,11 +611,15 @@ export async function getPrintNotificationDetail(
   if (type !== 'recharge') {
     let receipt: any = null;
     let shop: any = null;
+    let reimbursement: any = null;
     if (recKey && (type === 'recharge-paid' || type === 'recharge-rejected')) {
       receipt = (await loadGenericRow(RECEIPT_KEY(owner), owner, recKey))?.record || null;
     }
     if (recKey && (type === 'withdraw-task' || type === 'inventory-task' || type === 'sales-task')) {
       shop = (await loadGenericRow(SHOP_KEY(owner), owner, recKey))?.record || null;
+    }
+    if (recKey && (type === 'reimbursement-review' || type === 'reimbursement-pay')) {
+      reimbursement = (await loadGenericRow(`reimbursement_${owner}`, owner, recKey))?.record || null;
     }
     const summary: Array<{ label: string; value: string }> = [];
     const add = (label: string, value: unknown) => {
@@ -635,6 +639,21 @@ export async function getPrintNotificationDetail(
       add('开户银行', receipt.bankName);
       add('驳回原因', receipt.rejectReason);
       add('财务负责人', receipt.financePerson);
+    } else if (reimbursement) {
+      const reimStatus = textOf(reimbursement.status);
+      add('报销编号', reimbursement.reimbursementNo || recKey);
+      add('报销标题', reimbursement.title || reimbursement.category);
+      add('费用分类', reimbursement.category);
+      add('报销金额', `¥${(Number(reimbursement.amount) || 0).toFixed(2)}`);
+      add('申请人', reimbursement.applicantName || reimbursement.applicant || notification.data?.applicant);
+      add('申请日期', reimbursement.applyDate);
+      add('当前状态', reimStatus === 'pending_review' ? '待审核'
+        : reimStatus === 'approved' || reimStatus === 'pending_payment' ? '待支付'
+          : reimStatus === 'paid' ? '已支付'
+            : reimStatus === 'rejected' ? '已拒绝'
+              : reimStatus === 'cancelled' ? '已取消' : reimStatus);
+      add('审核人', reimbursement.financeReviewer);
+      add('审核意见', reimbursement.financeComment);
     } else if (shop) {
       add('店铺名称', shop.shopName || notification.data?.shopName);
       add('店铺编号', shop.accountId || shop.shopCode);
@@ -657,7 +676,10 @@ export async function getPrintNotificationDetail(
         body: notification.body,
         url: textOf(notification.data?.url),
         summary,
-        image: receipt?.qrcode || '',
+        image: receipt?.qrcode
+          || reimbursement?.receivingAccountImage
+          || (Array.isArray(reimbursement?.receipts) ? reimbursement.receipts[0] : '')
+          || '',
         recordKey: recKey,
         status: receipt?.status || '',
       },

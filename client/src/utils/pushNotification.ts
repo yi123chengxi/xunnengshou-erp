@@ -410,6 +410,8 @@ export function isNotificationBlocked(username: string): boolean {
 export type NotificationType =
   | 'recharge-apply'      // 充值申请通知
   | 'recharge-result'     // 充值审批结果
+  | 'reimbursement-review' // 报销待审核通知
+  | 'reimbursement-pay'   // 报销待支付通知
   | 'withdraw-task'       // 提现任务通知
   | 'inventory-task'      // 盘点任务通知（月末盘点-店铺资金）
   | 'withdraw-receipt'    // 提现到账通知
@@ -426,6 +428,8 @@ export function getNotificationSettings(owner?: string): Record<NotificationType
   const defaults: Record<NotificationType, boolean> = {
     'recharge-apply': true,
     'recharge-result': true,
+    'reimbursement-review': true,
+    'reimbursement-pay': true,
     'withdraw-task': true,
     'inventory-task': true,
     'withdraw-receipt': true,
@@ -450,4 +454,48 @@ export function isNotificationTypeEnabled(type: NotificationType, owner?: string
 export function saveNotificationSettings(settings: Record<string, boolean>, owner?: string): void {
   const o = owner || localStorage.getItem('username') || '';
   localStorage.setItem(NOTIF_SETTINGS_KEY + o, JSON.stringify(settings));
+}
+
+export interface PrintNotificationSettingItem {
+  key: string;
+  label: string;
+  description: string;
+  group: string;
+}
+
+export interface PrintNotificationSettingsPayload {
+  items: PrintNotificationSettingItem[];
+  settings: Record<string, boolean>;
+}
+
+/** 读取当前登录账号的打印客户端弹窗开关（服务端权威，所有设备共用）。 */
+export async function fetchPrintNotificationSettings(): Promise<PrintNotificationSettingsPayload> {
+  const res = await fetch(`${API_BASE}/api/print/settings`, { headers: authHeaders() });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || json?.code !== 0 || !json?.data) {
+    throw new Error(json?.message || '弹窗设置加载失败');
+  }
+  return {
+    items: Array.isArray(json.data.items) ? json.data.items : [],
+    settings: json.data.settings && typeof json.data.settings === 'object' ? json.data.settings : {},
+  };
+}
+
+/** 保存当前登录账号的打印客户端弹窗开关。 */
+export async function updatePrintNotificationSettings(
+  settings: Record<string, boolean>,
+): Promise<PrintNotificationSettingsPayload> {
+  const res = await fetch(`${API_BASE}/api/print/settings`, {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ settings }),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || json?.code !== 0 || !json?.data) {
+    throw new Error(json?.message || '弹窗设置保存失败');
+  }
+  return {
+    items: Array.isArray(json.data.items) ? json.data.items : [],
+    settings: json.data.settings && typeof json.data.settings === 'object' ? json.data.settings : {},
+  };
 }

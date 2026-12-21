@@ -549,3 +549,162 @@ test('提现任务只通知店铺负责人，主账号不接收也不可代看�
   assert.equal(shouldFallbackPrintNotificationToRoot('recharge-paid', 0, OWNER, FINANCE), false);
   assert.equal(shouldFallbackPrintNotificationToRoot('recharge-rejected', 0, OWNER, FINANCE), false);
 });
+
+test('报销进入待审核和审核通过进入待支付时，分别通知审核负责人和付款负责人', async () => {
+  await store.forceUpsertDataset(
+    `reimbursement_managers_${OWNER}`,
+    JSON.stringify({ review: [FINANCE], payment: [STAFF] }),
+    OWNER,
+    Date.now(),
+  );
+  const reimKey = 'reim-print-1';
+  await syncRecords(`reimbursement_${OWNER}`, [{
+    key: reimKey,
+    reimbursementNo: 'BX20261215001',
+    title: '客户拜访差旅费',
+    category: '差旅费',
+    amount: 321.5,
+    applicant: OWNER,
+    applicantName: '打印提醒测试公司',
+    applyDate: '2026-12-15',
+    status: 'pending_review',
+    updatedAt: '2026-12-15T10:00:00.000Z',
+  }], ownerToken, `seed-reim-review-${Date.now()}`);
+
+  const reviewId = `reimbursement-review:${reimKey}`;
+  const reviewList = await GET('/api/print/notifications?status=pending', financeToken);
+  assert.equal(reviewList.status, 200, JSON.stringify(reviewList.json));
+  const reviewNotice = reviewList.json.data.list.find((item: any) => item.id === reviewId);
+  assert.ok(reviewNotice, '审核负责人应收到报销待审核提醒');
+  assert.equal(reviewNotice.data.type, 'reimbursement-review');
+  assert.match(reviewNotice.title, /报销待审核/);
+  assert.match(reviewNotice.body, /客户拜访差旅费.*321\.50/);
+  assert.match(reviewNotice.data.url, /^\/finance\/reimbursement\?tab=review/);
+
+  const staffBeforePay = await GET('/api/print/notifications?status=all', staffToken);
+  assert.equal(
+    staffBeforePay.json.data.list.some((item: any) => item.id === reviewId),
+    false,
+    '待审核阶段不应提前通知付款负责人',
+  );
+
+  const detail = await GET(`/api/print/notifications/${encodeURIComponent(reviewId)}/detail`, financeToken);
+  assert.equal(detail.status, 200, JSON.stringify(detail.json));
+  assert.equal(detail.json.data.form.kind, 'reimbursement-review');
+  assert.equal(
+    detail.json.data.form.summary.some((row: any) => row.label === '报销编号' && row.value === 'BX20261215001'),
+    true,
+  );
+  assert.equal(
+    detail.json.data.form.summary.some((row: any) => row.label === '当前状态' && row.value === '待审核'),
+    true,
+  );
+
+  const audit = await POST(`/api/wx/approvals/reimbursement/${reimKey}/audit`, {
+    approved: true,
+    comment: '同意报销',
+    mainCategory: '管理费用',
+  }, financeToken);
+  assert.equal(audit.status, 200, JSON.stringify(audit.json));
+
+  const reviewAfterAudit = await GET('/api/print/notifications?status=all', financeToken);
+  assert.equal(
+    reviewAfterAudit.json.data.list.find((item: any) => item.id === reviewId)?.status,
+    'done',
+    '审核完成后原待审核提醒应自动收口',
+  );
+
+  const payId = `reimbursement-pay:${reimKey}`;
+  const payList = await GET('/api/print/notifications?status=pending', staffToken);
+  assert.equal(payList.status, 200, JSON.stringify(payList.json));
+  const payNotice = payList.json.data.list.find((item: any) => item.id === payId);
+  assert.ok(payNotice, '审核通过进入待支付后，付款负责人应收到提醒');
+  assert.equal(payNotice.data.type, 'reimbursement-pay');
+  assert.match(payNotice.title, /报销待支付/);
+  assert.match(payNotice.body, /已审核通过，请及时支付/);
+  assert.match(payNotice.data.url, /tab=payment/);
+});
+
+test('打印客户端弹窗设置按账号保存，关闭报销待支付后不再生成该类提醒', async () => {
+  const initial = await GET('/api/print/settings', staffToken);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  const keys = (initial.json.data.items || []).map((item: any) => item.key);
+  assert.equal(keys.includes('reimbursement-review'), true);
+  assert.equal(keys.includes('reimbursement-pay'), true);
+  assert.equal(keys.includes('pay-request'), true);
+  assert.equal(initial.json.data.settings['reimbursement-pay'], true);
+
+  const disabled = await call('PUT', '/api/print/settings', {
+    token: staffToken,
+    body: { settings: { 'reimbursement-pay': false } },
+  });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.json));
+  assert.equal(disabled.json.data.settings['reimbursement-pay'], false);
+  assert.equal(disabled.json.data.settings['reimbursement-review'], true, '未修改的开关应保持默认开启');
+
+  const createAndApprove = async (recordKey: string, reimbursementNo: string) => {
+    await syncRecords(`reimbursement_${OWNER}`, [{
+      key: recordKey,
+      reimbursementNo,
+      title: '办公用品采购',
+      category: '办公用品',
+      amount: 98,
+      applicant: OWNER,
+      applicantName: '打印提醒测试公司',
+      applyDate: '2026-12-15',
+      status: 'pending_review',
+      updatedAt: `${new Date().toISOString()}#${recordKey}`,
+    }], ownerToken, `seed-reim-setting-${recordKey}-${Date.now()}`);
+    const audit = await POST(`/api/wx/approvals/reimbursement/${recordKey}/audit`, {
+      approved: true,
+      comment: '同意',
+      mainCategory: '管理费用',
+    }, financeToken);
+    assert.equal(audit.status, 200, JSON.stringify(audit.json));
+  };
+
+  await createAndApprove('reim-print-disabled', 'BX20261215002');
+  const staffAfterDisabled = await GET('/api/print/notifications?status=all', staffToken);
+  assert.equal(
+    staffAfterDisabled.json.data.list.some((item: any) => item.id === 'reimbursement-pay:reim-print-disabled'),
+    false,
+    '关闭报销待支付后，不应再生成对应弹窗提醒',
+  );
+
+  const enabled = await call('PUT', '/api/print/settings', {
+    token: staffToken,
+    body: { settings: { 'reimbursement-pay': true } },
+  });
+  assert.equal(enabled.status, 200, JSON.stringify(enabled.json));
+  await createAndApprove('reim-print-enabled', 'BX20261215003');
+  const staffAfterEnabled = await GET('/api/print/notifications?status=all', staffToken);
+  assert.equal(
+    staffAfterEnabled.json.data.list.some((item: any) => item.id === 'reimbursement-pay:reim-print-enabled'),
+    true,
+    '重新开启后新产生的待支付报销应恢复通知',
+  );
+
+  const ownerOff = await call('PUT', '/api/print/settings', {
+    token: ownerToken,
+    body: { settings: { 'recharge-apply': false } },
+  });
+  assert.equal(ownerOff.status, 200, JSON.stringify(ownerOff.json));
+  const suppressed = await POST('/api/print/notify', {
+    username: OWNER,
+    title: '【充值审批】开关测试店',
+    body: '开关测试店 申请充值 ¥1.00，请及时处理',
+    data: { type: 'recharge', recordKey: 'rech-suppressed-test' },
+  }, ownerToken);
+  assert.equal(suppressed.status, 200, JSON.stringify(suppressed.json));
+  assert.equal(suppressed.json.data.disabled, true);
+  const ownerList = await GET('/api/print/notifications?status=all', ownerToken);
+  assert.equal(
+    ownerList.json.data.list.some((item: any) => item.id === 'recharge:rech-suppressed-test'),
+    false,
+    '统一弹窗接口也必须遵守打印客户端开关',
+  );
+  await call('PUT', '/api/print/settings', {
+    token: ownerToken,
+    body: { settings: { 'recharge-apply': true } },
+  });
+});

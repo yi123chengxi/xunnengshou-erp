@@ -1,32 +1,53 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Card, Switch, Typography, Space, Row, Col, message, Tag, Button, Divider } from 'antd';
 import { BellOutlined, SettingOutlined, ReloadOutlined } from '@ant-design/icons';
-import { getNotificationSettings, saveNotificationSettings, NotificationType } from '../utils/pushNotification';
+import {
+  fetchPrintNotificationSettings,
+  getNotificationSettings,
+  saveNotificationSettings,
+  updatePrintNotificationSettings,
+  PrintNotificationSettingItem,
+} from '../utils/pushNotification';
 
 const { Text, Title } = Typography;
 
 const PRIMARY = '#1677ff';
 
 interface NotifItem {
-  key: NotificationType;
+  key: string;
   label: string;
   description: string;
+  group?: string;
   tag?: string;
   tagColor?: string;
 }
 
-const NOTIFICATION_ITEMS: NotifItem[] = [
+const DEFAULT_NOTIFICATION_ITEMS: NotifItem[] = [
   {
     key: 'recharge-apply',
-    label: '充值申请通知',
-    description: '当有新的充值申请提交时，向财务负责人发送通知提醒审批',
+    label: '充值待审批提醒',
+    description: '提交、重新申请或更新充值申请后，提醒财务负责人及时审批和支付',
     tag: '财务',
     tagColor: '#722ed1',
   },
   {
     key: 'recharge-result',
-    label: '充值审批结果通知',
-    description: '充值申请被确认支付或驳回后，通知申请人审批结果',
+    label: '充值结果提醒',
+    description: '充值确认支付或被驳回后，提醒申请人处理结果',
+    tag: '财务',
+    tagColor: '#722ed1',
+  },
+  {
+    key: 'reimbursement-review',
+    label: '报销待审核提醒',
+    description: '新报销申请、重新提交或进入待审核时，提醒审核负责人',
+    tag: '财务',
+    tagColor: '#722ed1',
+  },
+  {
+    key: 'reimbursement-pay',
+    label: '报销待支付提醒',
+    description: '报销审核通过进入待支付后，提醒付款负责人及时处理',
     tag: '财务',
     tagColor: '#722ed1',
   },
@@ -45,69 +66,79 @@ const NOTIFICATION_ITEMS: NotifItem[] = [
     tagColor: '#722ed1',
   },
   {
-    key: 'withdraw-receipt',
-    label: '提现到账通知',
-    description: '提现确认到账后，通知相关人员银行流水已更新',
-    tag: '财务',
-    tagColor: '#722ed1',
-  },
-  {
     key: 'pay-request',
     label: '收/付申请待处理提醒',
-    description: '收款确认、付款审核、待支付出现新记录时系统级弹窗提醒；关闭浏览器后通过 Web Push 推送提醒，点击通知可直接打开详情弹窗处理',
+    description: '收款确认、付款审核、待支付出现新记录时，提醒对应负责人',
     tag: '财务',
     tagColor: '#722ed1',
-  },
-  {
-    key: 'order',
-    label: '订单相关通知',
-    description: '新订单、订单状态变更、发货提醒等订单相关的系统通知',
-    tag: '业务',
-    tagColor: '#1677ff',
-  },
-  {
-    key: 'system-alert',
-    label: '系统预警',
-    description: '库存不足、交期逾期、异常数据等自动预警提醒',
-    tag: '系统',
-    tagColor: '#fa8c16',
   },
 ];
 
 const NotificationSettingsPage: React.FC = () => {
-  const owner = useMemo(() => {
-    const isSub = localStorage.getItem('isSubAccount') === 'true';
-    return isSub ? (localStorage.getItem('parentAccount') || localStorage.getItem('username') || '') : (localStorage.getItem('username') || '');
-  }, []);
+  const username = localStorage.getItem('username') || '';
 
-  const [settings, setSettings] = useState<Record<string, boolean>>(() => {
-    return getNotificationSettings(owner);
-  });
+  const [items, setItems] = useState<NotifItem[]>(DEFAULT_NOTIFICATION_ITEMS);
+  const [settings, setSettings] = useState<Record<string, boolean>>(() => getNotificationSettings(username));
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchPrintNotificationSettings().then(data => {
+      if (!alive) return;
+      if (data.items.length > 0) {
+        setItems(data.items.map((item: PrintNotificationSettingItem) => ({
+          ...item,
+          tag: item.group === '财务审批' ? '财务' : item.group,
+          tagColor: item.group === '财务审批' ? '#722ed1' : '#1677ff',
+        })));
+      }
+      setSettings(data.settings);
+      saveNotificationSettings(data.settings, username);
+    }).catch(() => {
+      if (alive) message.warning('服务器弹窗设置读取失败，当前显示本机缓存');
+    }).finally(() => {
+      if (alive) setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [username]);
+
+  const persist = async (next: Record<string, boolean>, successText: string) => {
+    const previous = settings;
+    setSettings(next);
+    setSaving(true);
+    try {
+      const saved = await updatePrintNotificationSettings(next);
+      const effective = saved.settings || next;
+      setSettings(effective);
+      saveNotificationSettings(effective, username);
+      message.success(successText);
+    } catch (error: any) {
+      setSettings(previous);
+      message.error(error?.message || '弹窗设置保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleToggle = (key: string, value: boolean) => {
     const newSettings = { ...settings, [key]: value };
-    setSettings(newSettings);
-    saveNotificationSettings(newSettings, owner);
-    message.success(value ? '已开启' : '已关闭');
+    void persist(newSettings, value ? '已开启' : '已关闭');
   };
 
   const handleToggleAll = (value: boolean) => {
     const newSettings: Record<string, boolean> = {};
-    NOTIFICATION_ITEMS.forEach(item => { newSettings[item.key] = value; });
-    setSettings(newSettings);
-    saveNotificationSettings(newSettings, owner);
-    message.success(value ? '已全部开启' : '已全部关闭');
+    items.forEach(item => { newSettings[item.key] = value; });
+    void persist(newSettings, value ? '已全部开启' : '已全部关闭');
   };
 
   const handleReset = () => {
     const defaults: Record<string, boolean> = {};
-    NOTIFICATION_ITEMS.forEach(item => { defaults[item.key] = true; });
-    setSettings(defaults);
-    saveNotificationSettings(defaults, owner);
-    message.success('已恢复默认设置');
+    items.forEach(item => { defaults[item.key] = true; });
+    void persist(defaults, '已恢复默认设置');
   };
 
-  const enabledCount = NOTIFICATION_ITEMS.filter(item => settings[item.key] !== false).length;
+  const enabledCount = items.filter(item => settings[item.key] !== false).length;
 
   return (
     <div style={{ padding: 0 }}>
@@ -125,8 +156,8 @@ const NotificationSettingsPage: React.FC = () => {
           </Col>
           <Col>
             <Space>
-              <Tag color="blue">{enabledCount}/{NOTIFICATION_ITEMS.length} 项已开启</Tag>
-              <Button icon={<ReloadOutlined />} onClick={handleReset}>恢复默认</Button>
+                <Tag color="blue">{enabledCount}/{items.length} 项已开启</Tag>
+                <Button icon={<ReloadOutlined />} loading={saving} disabled={loading} onClick={handleReset}>恢复默认</Button>
             </Space>
           </Col>
         </Row>
@@ -143,8 +174,8 @@ const NotificationSettingsPage: React.FC = () => {
           </Col>
           <Col>
             <Space>
-              <Button size="small" onClick={() => handleToggleAll(true)}>全部开启</Button>
-              <Button size="small" onClick={() => handleToggleAll(false)}>全部关闭</Button>
+              <Button size="small" disabled={loading || saving} onClick={() => handleToggleAll(true)}>全部开启</Button>
+              <Button size="small" disabled={loading || saving} onClick={() => handleToggleAll(false)}>全部关闭</Button>
             </Space>
           </Col>
         </Row>
@@ -152,7 +183,7 @@ const NotificationSettingsPage: React.FC = () => {
 
       {/* 通知列表 */}
       <Card bodyStyle={{ padding: 0 }} style={{ borderRadius: 8 }}>
-        {NOTIFICATION_ITEMS.map((item, idx) => (
+        {items.map((item, idx) => (
           <div
             key={item.key}
             style={{
@@ -160,7 +191,7 @@ const NotificationSettingsPage: React.FC = () => {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              borderBottom: idx < NOTIFICATION_ITEMS.length - 1 ? '1px solid #f0f0f0' : 'none',
+              borderBottom: idx < items.length - 1 ? '1px solid #f0f0f0' : 'none',
               background: settings[item.key] !== false ? '#fff' : '#fafafa',
               transition: 'background 0.3s',
             }}
@@ -175,6 +206,7 @@ const NotificationSettingsPage: React.FC = () => {
             </div>
             <Switch
               checked={settings[item.key] !== false}
+              disabled={loading || saving}
               onChange={(val) => handleToggle(item.key, val)}
               checkedChildren="开"
               unCheckedChildren="关"
@@ -186,8 +218,8 @@ const NotificationSettingsPage: React.FC = () => {
       {/* 说明 */}
       <div style={{ marginTop: 12, padding: '0 24px' }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          * 通知类型开关仅控制弹窗是否弹出。如需完全关闭浏览器通知，请在浏览器设置中取消通知权限。
-          关闭浏览器后仍能收到提醒需依赖 Web Push 推送服务。
+          * 此处与讯能手打印客户端「弹窗设置」共用同一份账号配置。关闭某类提醒后，新产生的该类事项不再弹窗，
+          也不会进入打印客户端待处理事项；原有待处理记录不受影响。
         </Text>
       </div>
     </div>

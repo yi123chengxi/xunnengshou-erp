@@ -26,6 +26,7 @@ import {
 } from '../services/revokeGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { notifyNewPayRequests, touchMetaCache } from './sync.routes';
+import { isReimbursementNotificationKey, notifyReimbursementChanges } from '../services/printReimbursementNotifications';
 import { getGenericRecord, listGenericRecords } from '../database/generic-record-store';
 import { companyIndex, hasCooperationRelation, rootOfAccount } from './cooperation.routes';
 
@@ -176,6 +177,9 @@ router.post('/sync', async (req: Request, res: Response) => {
     const beforePayRequests = access.key.startsWith('payment_requests_')
       ? await readGenericRecordsAsLegacy(access.key)
       : null;
+    const beforeReimbursements = isReimbursementNotificationKey(access.key)
+      ? await readGenericRecordsAsLegacy(access.key)
+      : null;
     const data = await syncGenericRecords({
       key: access.key,
       operationId: String(req.body?.operationId || '').trim(),
@@ -196,6 +200,16 @@ router.post('/sync', async (req: Request, res: Response) => {
             access.key,
             beforePayRequests.json || '[]',
             afterPayRequests?.json || '[]',
+          );
+        }
+        if (beforeReimbursements) {
+          const afterReimbursements = await readGenericRecordsAsLegacy(access.key);
+          await notifyReimbursementChanges(
+            access.key,
+            beforeReimbursements.json || '[]',
+            afterReimbursements?.json || '[]',
+            String(userOf(req).username || ''),
+            access.owner,
           );
         }
       } catch { /* 实时通知失败时仍由页面刷新/增量轮询兜底 */ }

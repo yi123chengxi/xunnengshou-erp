@@ -21,7 +21,7 @@ import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../util
 import { applyIfChanged } from '../utils/useDatasetSyncReload';
 import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany } from '../utils/invoiceApply';
 import InvoiceRecordPage from './InvoiceRecordPage';
-import { sendPrintClientNotification, isNotificationTypeEnabled } from '../utils/pushNotification';
+import { sendPrintClientNotification } from '../utils/pushNotification';
 import { compressImageFile } from '../utils/imageCompress';
 import * as XLSX from 'xlsx';
 import {
@@ -162,18 +162,16 @@ const BusinessLicensePage: React.FC = () => {
     const selectedShops = shops.filter(s => salesTaskSelected.includes(s.key));
     const monthsLabel = salesTaskMonths.join('、');
     selectedShops.forEach(shop => {
-      if (isNotificationTypeEnabled('sales-task')) {
-        const notifTitle = '销售额统计任务通知';
-        const notifBody = `店铺「${shop.shopName}」有新的销售额统计任务（${monthsLabel}），请及时处理`;
-        // 业务任务提醒只发打印客户端，网页端不再弹窗。
-        const person = shop.person;
-        if (person) {
-          void sendPrintClientNotification(person, notifTitle, notifBody, {
-            type: 'sales-task',
-            recordKey: shop.key,
-            url: window.location.origin + '/purchaser/finance/shop-management',
-          });
-        }
+      const notifTitle = '销售额统计任务通知';
+      const notifBody = `店铺「${shop.shopName}」有新的销售额统计任务（${monthsLabel}），请及时处理`;
+      // 业务任务提醒只发打印客户端；是否弹窗由服务端按接收人的“弹窗设置”统一判断。
+      const person = shop.person;
+      if (person) {
+        void sendPrintClientNotification(person, notifTitle, notifBody, {
+          type: 'sales-task',
+          recordKey: shop.key,
+          url: window.location.origin + '/purchaser/finance/shop-management',
+        });
       }
     });
     // 保存任务状态

@@ -25,6 +25,7 @@ import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import { getTokenVersion, bumpTokenVersion } from '../services/authVersions';
 import { getTenantIdentity } from '../services/tenantIdentity';
+import { notifyReimbursementChanges } from '../services/printReimbursementNotifications';
 import { businessDateDash, businessDateTime, businessDateTimeSec, businessDateCompact } from '../utils/businessDate';
 import { makeConvId, getHistory as chatHistory, saveMessage as chatSaveMessage, markConvRead as chatMarkRead, getConversations as chatConvs, getUnreadCount as chatUnread } from '../ws/chat-store';
 import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
@@ -1076,6 +1077,7 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
     }
     const dsKey = type === 'reimbursement' ? `reimbursement_${owner}` : `payment_requests_${owner}`;
     const rows = await readRows(dsKey);
+    const beforeAuditJson = type === 'reimbursement' ? JSON.stringify(rows) : '';
     const rec = rows.find((r: any) => String(r.key) === req.params.key);
     if (!rec) { res.status(404).json({ code: 404, message: '记录不存在或已删除' }); return; }
     if (!isPendingItem(type, rec)) {
@@ -1107,6 +1109,9 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
       if (!approved) rec.rejectReason = comment;
     }
     await writeRows(dsKey, rows, owner);
+    if (type === 'reimbursement') {
+      await notifyReimbursementChanges(dsKey, beforeAuditJson, JSON.stringify(rows), user.username, owner);
+    }
     notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
@@ -1272,7 +1277,9 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
       } : {}),
       createTime: new Date().toISOString(), source: 'wechat',
     };
-    await writeRows(dsKey, [rec, ...rows], owner);
+    const nextRows = [rec, ...rows];
+    await writeRows(dsKey, nextRows, owner);
+    await notifyReimbursementChanges(dsKey, JSON.stringify(rows), JSON.stringify(nextRows), user.username, owner);
     notifyWebReload([dsKey], owner);
     res.json({ code: 200, data: { saved: true, record: rec } });
   } catch (err: any) {
@@ -3619,10 +3626,13 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
           operator, createTime: now, remark: `销售出库 ${id}`,
         });
       }
+      const productName = String(prod?.shortName || prod?.name || it.shortName || it.productName || '');
       return {
-        code, qty, name: String(it.shortName || prod?.shortName || prod?.name || ''),
-        styleCode: String(it.styleCode || ''), color: String(it.color || ''), spec: String(it.spec || ''),
-        unit: String(it.unit || prod?.unit || ''), productName: String(it.shortName || prod?.shortName || prod?.name || ''),
+        code, qty, name: productName,
+        styleCode: String(prod?.styleCode || it.styleCode || ''),
+        color: String(prod?.color || it.color || ''),
+        spec: String(prod?.spec || it.spec || ''),
+        unit: String(prod?.unit || it.unit || ''), productName,
         quantity: qty, beforeStock: before, afterStock: after,
       };
     });

@@ -35,6 +35,12 @@ import {
   confirmRechargeFromPrintClient,
   getPrintNotificationDetail,
 } from '../services/printNotificationActions';
+import {
+  getPrintNotificationSettings,
+  isPrintNotificationEnabledForType,
+  PRINT_NOTIFICATION_SETTING_ITEMS,
+  savePrintNotificationSettings,
+} from '../services/printNotificationPreferences';
 
 const router = Router();
 
@@ -347,6 +353,10 @@ router.post('/notify', async (req: Request, res: Response) => {
       }
     });
     const inboxOwner = targetRoot || targetUsername;
+    if (!(await isPrintNotificationEnabledForType(targetUsername, inboxOwner, data.type))) {
+      res.json({ code: 0, data: { sent: 0, online: false, disabled: true } });
+      return;
+    }
     const pendingNotification = {
       id: `print-notify-${uuidv4()}`,
       title,
@@ -359,7 +369,11 @@ router.post('/notify', async (req: Request, res: Response) => {
     let sent = stored.shouldBroadcast ? notifyPrintClients(targetUsername, notification) : 0;
     // 提现任务只发给店铺负责人；负责人离线时不能改投主账号。
     // 充值审批/支付结果同样只发指定人；其他类型保留原回退逻辑，避免原有业务提醒静默丢失。
-    if (stored.shouldBroadcast && shouldFallbackPrintNotificationToRoot(data.type, sent, targetRoot, targetUsername)) {
+    if (
+      stored.shouldBroadcast
+      && shouldFallbackPrintNotificationToRoot(data.type, sent, targetRoot, targetUsername)
+      && await isPrintNotificationEnabledForType(targetRoot, targetRoot, data.type)
+    ) {
       sent = notifyPrintClients(targetRoot, notification);
     }
     res.json({ code: 0, data: { sent, online: sent > 0 } });
@@ -379,6 +393,33 @@ async function notificationOwner(req: Request): Promise<{ owner: string; usernam
   const owner = rootOfAccount(idx, username) || String((user as any)?.owner || username);
   return { owner, username };
 }
+
+/** 打印客户端弹窗开关：读取当前账号设置与全部开关目录。 */
+router.get('/settings', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const settings = await getPrintNotificationSettings(username, owner);
+    res.json({ code: 0, data: { items: PRINT_NOTIFICATION_SETTING_ITEMS, settings } });
+  } catch (error: any) {
+    res.status(500).json({ code: 500, message: error?.message || '弹窗设置加载失败' });
+  }
+});
+
+/** 打印客户端弹窗开关：按当前登录账号保存。 */
+router.put('/settings', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await notificationOwner(req);
+    const patch = req.body?.settings;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      res.status(400).json({ code: 400, message: '缺少弹窗设置内容' });
+      return;
+    }
+    const settings = await savePrintNotificationSettings(username, owner, patch);
+    res.json({ code: 0, data: { items: PRINT_NOTIFICATION_SETTING_ITEMS, settings } });
+  } catch (error: any) {
+    res.status(500).json({ code: 500, message: error?.message || '弹窗设置保存失败' });
+  }
+});
 
 /** 当前账号可查看的打印客户端提醒与被通知表单。 */
 router.get('/notifications', async (req: Request, res: Response) => {

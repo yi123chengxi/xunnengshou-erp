@@ -17,6 +17,8 @@ import {
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
+import { isPrintNotificationEnabledForType } from '../services/printNotificationPreferences';
+import { isReimbursementNotificationKey, notifyReimbursementChanges } from '../services/printReimbursementNotifications';
 import { requireDev, requireExactSelfOrDev, requireTenantManagerOrDev, validatePasswordPolicy, verifyStoredPassword, auditAuth } from './auth.routes';
 import { bumpTokenVersion, bumpChangedRegisteredUsers } from '../services/authVersions';
 import { refreshTenantIdentities } from '../services/tenantIdentity';
@@ -412,15 +414,16 @@ export async function notifyNewPayRequests(key: string, oldJson: string, newJson
       if (targets.length === 0) targets = [owner];
       for (const u of targets) {
         try {
-          // 弹窗设置开关：pay-request 关闭后不推送
-          const srow = await store.getDataset(`notification_settings_${u}`);
-          if (srow) {
-            const s = JSON.parse(srow.dataset_json || '{}');
-            if (s['pay-request'] === false) continue;
-          }
+          // 弹窗设置开关：按接收人单独判断，关闭后不弹窗也不回退给主账号
+          if (!(await isPrintNotificationEnabledForType(u, owner, 'pay-request'))) continue;
         } catch { /* ignore */ }
         let sent = notifyPrintClients(u, notification);
-        if (sent === 0 && owner && owner !== u) {
+        if (
+          sent === 0
+          && owner
+          && owner !== u
+          && await isPrintNotificationEnabledForType(owner, owner, 'pay-request')
+        ) {
           sent = notifyPrintClients(owner, notification);
         }
       }
@@ -766,11 +769,20 @@ router.put('/dataset', async (req: Request, res: Response) => {
     const ts = Number(updatedAt) || Date.now();
     const owner = extractOwner(key);
     const row = await store.getDataset(key);
+    const notifyReimbursementIfNeeded = async (beforeRaw: string | null | undefined, afterRaw: string) => {
+      if (!isReimbursementNotificationKey(key)) return;
+      try {
+        await notifyReimbursementChanges(key, beforeRaw || '[]', afterRaw, String(user?.username || ''), owner);
+      } catch (err: any) {
+        console.warn('[sync] 报销通知发送失败:', err?.message || err);
+      }
+    };
 
     if (!row) {
       await syncGenericLegacyWrite(key, json, req.body.removedIds || [], ts);
       await store.forceUpsertDataset(key, json, owner, ts);
       await applyUsageDeltaForWrite(key, null, json);
+      await notifyReimbursementIfNeeded(null, json);
       touchMetaCache(key, ts);
       savedJson({ saved: true, newTs: ts });
       return;
@@ -781,6 +793,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
       await store.forceUpsertDataset(key, json, owner, finalTs);
       await applyUsageDeltaForWrite(key, row.dataset_json, json);
       if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, json);
+      await notifyReimbursementIfNeeded(row.dataset_json, json);
       touchMetaCache(key, finalTs);
       savedJson({ saved: true, newTs: finalTs });
       return;
@@ -798,6 +811,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
           await syncGenericLegacyWrite(key, guardedFinal, req.body.removedIds || [], gTs);
           await store.forceUpsertDataset(key, guardedFinal, owner, gTs);
           await applyUsageDeltaForWrite(key, row.dataset_json, guardedFinal);
+          await notifyReimbursementIfNeeded(row.dataset_json, guardedFinal);
           touchMetaCache(key, gTs);
           savedJson({ saved: true, merged: true, newTs: gTs });
           return;
@@ -813,6 +827,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
           await store.forceUpsertDataset(key, guarded, owner, gTs);
           await applyUsageDeltaForWrite(key, row.dataset_json, guarded);
           if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, guarded);
+          await notifyReimbursementIfNeeded(row.dataset_json, guarded);
           touchMetaCache(key, gTs);
           savedJson({ saved: true, merged: true, newTs: gTs });
           return;
@@ -824,6 +839,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
       await store.forceUpsertDataset(key, json, owner, finalTs);
       await applyUsageDeltaForWrite(key, row.dataset_json, json);
       if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, json);
+      await notifyReimbursementIfNeeded(row.dataset_json, json);
       touchMetaCache(key, finalTs);
       savedJson({ saved: true, newTs: finalTs });
       return;
@@ -840,6 +856,7 @@ router.put('/dataset', async (req: Request, res: Response) => {
     await store.forceUpsertDataset(key, finalJson, owner, finalTs);
     await applyUsageDeltaForWrite(key, row.dataset_json, finalJson);
     if (key.startsWith('payment_requests_')) void notifyNewPayRequests(key, row.dataset_json, finalJson);
+    await notifyReimbursementIfNeeded(row.dataset_json, finalJson);
     touchMetaCache(key, finalTs);
     savedJson({ saved: true, merged: !!merged, newTs: finalTs });
   } catch (err: any) {

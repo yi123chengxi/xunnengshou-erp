@@ -300,7 +300,10 @@ const ReimbursementPage: React.FC = () => {
   const hydrationDoneRef = useRef(false);
   const legacyImageAttemptedRef = useRef<Set<string>>(new Set());
   const legacyImageMigrationRef = useRef(false);
-  const [activeTab, setActiveTab] = useState('my');
+  const [activeTab, setActiveTab] = useState(() => {
+    const tab = new URLSearchParams(window.location.search).get('tab');
+    return tab === 'review' || tab === 'payment' ? tab : 'my';
+  });
   const [searchInput, setSearchInput] = useState('');
   const [searchApplied, setSearchApplied] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
