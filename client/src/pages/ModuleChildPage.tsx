@@ -175,6 +175,7 @@ import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 import { normBillDay } from '../utils/billDate';
 import { resolveBarcodeOrderPrefix4, resolveOutboundOrderPrefix } from '../utils/orderPrefix';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
+import { hydrateCustomer } from '../utils/customerApi';
 import { loadRoleRecords, loadRoleAll, upsertRecords } from '../utils/reconStore';
 import { resolveCustomerPrice, resolveCustomerRef } from '../utils/priceStrategy';
 import {
@@ -1267,6 +1268,9 @@ const ModuleChildPage: React.FC = () => {
   // 财务审核-只读订单详情弹窗
   const [faOrderDetailVisible, setFaOrderDetailVisible] = useState(false);
   const [faOrderDetailRecord, setFaOrderDetailRecord] = useState<Record<string, any> | null>(null);
+  // 财务审核-点击“通过”后的订单核对确认弹窗
+  const [faApproveVisible, setFaApproveVisible] = useState(false);
+  const [faApproveRecord, setFaApproveRecord] = useState<Record<string, any> | null>(null);
   const [editForm] = Form.useForm();
   const [addForm] = Form.useForm();
   // 生产订单新增/编辑：图片上传 + 生产备注
@@ -2182,6 +2186,8 @@ const ModuleChildPage: React.FC = () => {
   const [customerSelectVisible, setCustomerSelectVisible] = useState(false);
   const [customerSelectSearch, setCustomerSelectSearch] = useState('');
   const [customerSelectList, setCustomerSelectList] = useState<any[]>([]);
+  const [customerSelectLoading, setCustomerSelectLoading] = useState(false);
+  const customerSelectSeqRef = useRef(0);
   // 客户选择弹窗用途：orderEdit=回填订单编辑表单；billSearch=回填账单明细客户名称搜索；pickFilter=回填打单拣货客户名称搜索
   const [customerSelectMode, setCustomerSelectMode] = useState<'orderEdit' | 'billSearch' | 'pickFilter'>('orderEdit');
 
@@ -2202,8 +2208,8 @@ const ModuleChildPage: React.FC = () => {
   useEffect(() => { refreshBankAccountList(); }, [refreshBankAccountList]);
   // 打开订单弹窗时重拉一次：在「财务管理-银行账户」里新增/修改过账户后，不必刷新页面就能直接搜到
   useEffect(() => {
-    if (editVisible || addVisible) refreshBankAccountList();
-  }, [editVisible, addVisible, refreshBankAccountList]);
+    if (editVisible || addVisible || faOrderDetailVisible || faApproveVisible) refreshBankAccountList();
+  }, [editVisible, addVisible, faOrderDetailVisible, faApproveVisible, refreshBankAccountList]);
 
   // 收款账户下拉选项（检索字段：账户名称/账户简称/银行账号），值为账户名称（新增订单弹窗沿用）
   const getBankAccountOptions = useCallback(() => {
@@ -2776,12 +2782,32 @@ const ModuleChildPage: React.FC = () => {
 
   // ============ 客户选择弹窗 ============
   const openCustomerSelect = useCallback((mode: 'orderEdit' | 'billSearch' | 'pickFilter' = 'orderEdit') => {
-    // 读取 客户管理-客户基础信息-客户列表 数据（直接客户 + 已绑定采购商）
+    // 先展示本地缓存，随后等待服务端客户快照水合再刷新列表。
+    // 此前只读本地缓存：新设备刚登录时缓存尚未从服务端拉完，会只看到少量客户；
+    // 手动打开客户基础信息页触发 hydrateCustomer 后第二次再开才全部出现。
+    const seq = ++customerSelectSeqRef.current;
     setCustomerSelectList(loadAllCustomersFromStorage());
     setCustomerSelectSearch('');
     setCustomerSelectMode(mode);
     setCustomerSelectVisible(true);
+    setCustomerSelectLoading(true);
+    void hydrateCustomer().then(() => {
+      if (seq !== customerSelectSeqRef.current) return;
+      setCustomerSelectList(loadAllCustomersFromStorage());
+    }).finally(() => {
+      if (seq === customerSelectSeqRef.current) setCustomerSelectLoading(false);
+    });
   }, []);
+  useEffect(() => {
+    if (!customerSelectVisible) return;
+    const refreshCustomers = () => setCustomerSelectList(loadAllCustomersFromStorage());
+    window.addEventListener('customer-hydrated', refreshCustomers);
+    window.addEventListener('sync-data-updated', refreshCustomers);
+    return () => {
+      window.removeEventListener('customer-hydrated', refreshCustomers);
+      window.removeEventListener('sync-data-updated', refreshCustomers);
+    };
+  }, [customerSelectVisible]);
 
   const handleCustomerSelect = useCallback((customer: any) => {
     // 打单拣货搜索筛选模式：回填客户名称搜索框（点查询后生效）
@@ -9120,6 +9146,90 @@ const ModuleChildPage: React.FC = () => {
     });
   };
 
+  // 财审记录 + 订单管理最新数据：保留财审单自己的身份字段，订单金额/截图/账户取订单最新值。
+  const buildFinanceAuditMergedRecord = useCallback((record: Record<string, any>): Record<string, any> => {
+    const orderId = String(record.orderId || record.id || '').trim();
+    const order = orderId ? readOrderFromStorage(orderId) : null;
+    let payScreenshot = String(order?.payScreenshot || record.payScreenshot || '').trim();
+    if (!payScreenshot && orderId) {
+      try {
+        const trades = JSON.parse(localStorage.getItem('market_trade_orders') || '[]');
+        const trade = (Array.isArray(trades) ? trades : []).find((x: any) => x.id === orderId || x.orderId === orderId);
+        payScreenshot = String(trade?.payShot || trade?.payScreenshot || '').trim();
+      } catch { /* ignore */ }
+    }
+    if (!payScreenshot && orderId) {
+      try {
+        const pushed = JSON.parse(localStorage.getItem('purchaser_pushed_orders') || '[]');
+        const po = (Array.isArray(pushed) ? pushed : []).find((x: any) => x.id === orderId || x.orderId === orderId);
+        payScreenshot = String(
+          po?.payScreenshot
+          || (Array.isArray(po?.payScreenshots) ? po.payScreenshots[0] : '')
+          || '',
+        ).trim();
+      } catch { /* ignore */ }
+    }
+    return {
+      ...record,
+      ...(order || {}),
+      key: record.key || order?.key || '',
+      // 财审弹窗的 key/status 必须保留财审单身份，订单号单独放 orderId 供展示与后续审批使用
+      id: record.id || order?.id || '',
+      orderId: orderId || order?.id || '',
+      auditType: record.auditType || order?.auditType || '',
+      status: record.status || order?.status || 'pending',
+      submitTime: record.submitTime || order?.submitTime || '',
+      productionItems: record.productionItems ?? order?.productionItems,
+      debitSubject: record.debitSubject ?? order?.debitSubject,
+      creditSubject: record.creditSubject ?? order?.creditSubject,
+      orderItems: order?.orderItems ?? record.orderItems,
+      productAmount: order?.productAmount ?? record.productAmount,
+      freight: order?.freight ?? record.freight ?? 0,
+      paidAmount: order?.paidAmount ?? record.paidAmount,
+      amount: order?.amount ?? record.amount,
+      payAccount: String(order?.payAccount || record.payAccount || ''),
+      payAccountKey: String(order?.payAccountKey || record.payAccountKey || ''),
+      payScreenshot,
+    };
+  }, [readOrderFromStorage]);
+
+  const openFinanceAuditApproval = useCallback((record: Record<string, any>) => {
+    setFaApproveRecord(buildFinanceAuditMergedRecord(record));
+    setFaApproveVisible(true);
+  }, [buildFinanceAuditMergedRecord]);
+
+  // 财审修改收款账户：同步财审记录、订单、详情/通过弹窗与操作日志。
+  const updateFinanceAuditPayAccount = useCallback((record: Record<string, any>, val: any) => {
+    const sel = bankAccountSelectionOf(bankAccountList, val);
+    const owner2 = getDataOwner();
+    const orderId = String(record.orderId || record.id || '').trim();
+    const patch = { payAccount: sel.name, payAccountKey: sel.key };
+    const faKey = `pageData_sales_finance-audit_${owner2}`;
+    const omKey = `pageData_sales_order-manage_${owner2}`;
+    try {
+      const faData = JSON.parse(localStorage.getItem(faKey) || '[]');
+      pushRecordToPage(faKey, (Array.isArray(faData) ? faData : []).map((x: any) => {
+        const sameAudit = record.key
+          ? x.key === record.key
+          : (orderId && String(x.orderId || x.id || '') === orderId);
+        return sameAudit ? { ...x, ...patch } : x;
+      }));
+    } catch { /* ignore */ }
+    try {
+      const omData = JSON.parse(localStorage.getItem(omKey) || '[]');
+      pushRecordToPage(omKey, (Array.isArray(omData) ? omData : []).map((x: any) => (
+        String(x.id || x.key || '') === orderId ? { ...x, ...patch } : x
+      )));
+    } catch { /* ignore */ }
+    setFaOrderDetailRecord(prev => (prev ? { ...prev, ...patch } : prev));
+    setFaApproveRecord(prev => (prev ? { ...prev, ...patch } : prev));
+    setDataSource(prev => prev.map((x: any) => (
+      record.key ? (x.key === record.key ? { ...x, ...patch } : x) : x
+    )));
+    if (orderId) appendOrderLog(orderId, '修改收款账户', sel.name ? `财务审核修改收款账户为：${sel.name}` : '财务审核清空收款账户');
+    message.success(sel.name ? `收款账户已修改为：${sel.name}` : '收款账户已清空');
+  }, [bankAccountList, appendOrderLog, getDataOwner, pushRecordToPage]);
+
   // 审核订单：手工单→财务审核，已付款单→打单拣货
   const handleAuditOrder = (record: Record<string, any>) => {
     const owner = getDataOwner();
@@ -13874,25 +13984,7 @@ const handleBatchAttrsConfirm = () => {
               {original}
               <a onClick={(e) => {
                 e.stopPropagation();
-                // 根据关联订单号查找订单管理中的完整订单数据
-                const owner = getDataOwner();
-                const omKey = `pageData_sales_order-manage_${owner}`;
-                let order: any = null;
-                try {
-                  const orders = JSON.parse(localStorage.getItem(omKey) || '[]');
-                  const targetId = col.dataIndex === 'orderId' ? val : record.orderId;
-                  order = (Array.isArray(orders) ? orders : []).find((o: any) => o.id === targetId);
-                } catch { /* ignore */ }
-                // 订单缺付款截图时从全局交易单 payShot 兜底（成品市场订单截图存在交易单）
-                if (order && !order.payScreenshot) {
-                  try {
-                    const trList = JSON.parse(localStorage.getItem('market_trade_orders') || '[]');
-                    const tr = (Array.isArray(trList) ? trList : []).find((x: any) => x.id === order.id);
-                    if (tr?.payShot) order = { ...order, payScreenshot: tr.payShot };
-                  } catch { /* ignore */ }
-                }
-                // 合并财审记录与订单数据，保留财审关键字段（key/auditType/status）
-                const merged = order ? { ...order, key: record.key, auditType: record.auditType, status: record.status } : record;
+                const merged = buildFinanceAuditMergedRecord(record);
                 setFaOrderDetailRecord(merged);
                 setFaOrderDetailVisible(true);
               }} style={{ color: PRIMARY, fontSize: 11, fontWeight: 600, border: `1px solid ${PRIMARY}`, borderRadius: 3, padding: '0 3px', lineHeight: '16px', textDecoration: 'none', cursor: 'pointer', flexShrink: 0 }} title="查看订单详情">详</a>
@@ -14768,15 +14860,7 @@ const handleBatchAttrsConfirm = () => {
             <>
               <Tooltip title="审核通过">
                 <Button type="link" size="small" icon={<CheckCircleOutlined />}
-                  onClick={() => {
-                    Modal.confirm({
-                      title: '确认审核通过', content: `确定通过审核单 ${record.id} 吗？`,
-                      onOk: () => {
-                        const isProd = applyFinanceAuditApproval(record);
-                        message.success(isProd ? `审核单 ${record.id} 已通过，已流转至生产订单` : `审核单 ${record.id} 已通过，已安排打单拣货`);
-                      },
-                    });
-                  }}
+                  onClick={() => openFinanceAuditApproval(record)}
                   style={{ color: '#52c41a', fontWeight: 500 }}>通过</Button>
               </Tooltip>
               <Tooltip title="驳回审核">
@@ -23460,6 +23544,7 @@ const handleBatchAttrsConfirm = () => {
           style={{ marginBottom: 12 }}
           allowClear
         />
+        <Spin spinning={customerSelectLoading} tip="正在从服务器同步最新客户数据...">
         <div style={{ maxHeight: 400, overflowY: 'auto' }}>
           {customerSelectList
             .filter(c => {
@@ -23495,10 +23580,11 @@ const handleBatchAttrsConfirm = () => {
               </div>
             ))
           }
-          {customerSelectList.length === 0 && (
+          {!customerSelectLoading && customerSelectList.length === 0 && (
             <div style={{ textAlign: 'center', padding: 40, color: '#999' }}>暂无客户数据</div>
           )}
         </div>
+        </Spin>
       </Modal>
 
       {/* 银行账户收支明细弹窗 */}
@@ -26552,7 +26638,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             || bankAccountList.find((b: any) => b.accountName && r.payAccount && b.accountName === r.payAccount)
             || {};
           const fields = [
-            { label: '订单编号', value: r.id || '—' },
+            { label: '订单编号', value: r.orderId || r.id || '—' },
             { label: '订单状态', value: r.orderStatus || r.auditStatus || '—' },
             { label: '客户名称', value: r.customerName || '—' },
             { label: '负责人', value: resolveOperatorName(r.person || r.orderPerson || '') || r.person || r.orderPerson || '—' },
@@ -26592,26 +26678,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     value={resolveBankAccountValue(bankAccountList, r.payAccountKey || r.payAccount) || r.payAccount || undefined}
                     options={orderBankOptions}
                     filterOption={filterBankAccountOption}
-                  onChange={(val: string) => {
-                    // 下拉值是账户唯一键：同步落库仍拆成 账户名称 + payAccountKey，与订单编辑一致
-                    const sel = bankAccountSelectionOf(bankAccountList, val);
-                    const owner2 = getDataOwner();
-                    const faKey = `pageData_sales_finance-audit_${owner2}`;
-                    const omKey = `pageData_sales_order-manage_${owner2}`;
-                    const orderId = r.orderId || r.id;
-                    try {
-                      const faData = JSON.parse(localStorage.getItem(faKey) || '[]');
-                      pushRecordToPage(faKey, faData.map((x: any) => (x.key === r.key ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
-                    } catch { /* ignore */ }
-                    try {
-                      const omData = JSON.parse(localStorage.getItem(omKey) || '[]');
-                      pushRecordToPage(omKey, omData.map((x: any) => (x.id === orderId ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
-                    } catch { /* ignore */ }
-                    setFaOrderDetailRecord({ ...r, payAccount: sel.name, payAccountKey: sel.key });
-                    setDataSource(prev => prev.map((x: any) => (x.key === r.key ? { ...x, payAccount: sel.name, payAccountKey: sel.key } : x)));
-                    if (orderId) appendOrderLog(orderId, '修改收款账户', sel.name ? `财务审核修改收款账户为：${sel.name}` : '财务审核清空收款账户');
-                    message.success(sel.name ? `收款账户已修改为：${sel.name}` : '收款账户已清空');
-                  }}
+                  onChange={(val: string) => updateFinanceAuditPayAccount(r, val)}
                   />
                 </div>
               </div>
@@ -26636,7 +26703,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   {r.payScreenshot && (
                     <div>
                       <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 6, color: '#5a6d85' }}>付款截图：</div>
-                      <Image src={r.payScreenshot} alt="付款截图" style={{ maxWidth: 300, maxHeight: 300, borderRadius: 6 }} />
+                      <Image
+                        src={absoluteImageUrl(r.payScreenshot)}
+                        alt="付款截图"
+                        style={{ maxWidth: 300, maxHeight: 300, borderRadius: 6, cursor: 'zoom-in' }}
+                        preview={{ mask: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><EyeOutlined />点击预览</span> }}
+                      />
                     </div>
                   )}
                   <div style={{ flex: 1 }}>
@@ -26694,6 +26766,134 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 </div>
               )}
             </div>
+          );
+        })()}
+      </Modal>
+
+      {/* 财务审核-点击“通过”后的订单核对确认弹窗 */}
+      <Modal
+        title={<span style={{ color: PRIMARY }}><CheckCircleOutlined style={{ marginRight: 8 }} />审核通过 — 订单详情</span>}
+        open={faApproveVisible}
+        onCancel={() => setFaApproveVisible(false)}
+        centered
+        width={620}
+        destroyOnClose
+        footer={
+          <Space>
+            <Button onClick={() => setFaApproveVisible(false)}>取消</Button>
+            <Button
+              type="primary"
+              icon={<CheckCircleOutlined />}
+              style={{ background: '#52c41a', borderColor: '#52c41a' }}
+              onClick={() => {
+                const r = faApproveRecord;
+                if (!r) return;
+                const latest = readOrderFromStorage(String(r.orderId || r.id || ''));
+                if (latest?.orderStatus === '部分付款' && r.auditType !== '安排生产审核') {
+                  message.error(`订单 ${r.orderId || r.id} 为部分付款状态，不可审核发货；请尾款结清后再审核`);
+                  return;
+                }
+                const isProd = applyFinanceAuditApproval(r);
+                message.success(isProd ? `审核单 ${r.id} 已通过，已流转至生产订单` : `审核单 ${r.id} 已通过，已安排打单拣货`);
+                setFaApproveVisible(false);
+              }}
+            >确认通过</Button>
+          </Space>
+        }
+      >
+        {faApproveRecord && (() => {
+          const r = faApproveRecord;
+          const orderId = String(r.orderId || r.id || '—');
+          let items: any[] = [];
+          try {
+            items = r.orderItems
+              ? (typeof r.orderItems === 'string' ? JSON.parse(r.orderItems) : r.orderItems)
+              : [];
+          } catch { items = []; }
+          const itemList = Array.isArray(items) ? items : [];
+          const round2 = (value: any) => Math.round((Number(value) || 0) * 100) / 100;
+          const itemSubtotal = round2(itemList.reduce(
+            (sum: number, it: any) => sum + (Number(it.price) || 0) * (Number(it.quantity) || 0),
+            0,
+          ));
+          const productTotal = itemList.length > 0
+            ? itemSubtotal
+            : round2(Number(r.productAmount) || Number(r.amount) || 0);
+          const freight = round2(r.freight);
+          const payableTotal = round2(productTotal + freight);
+          const screenshotUrl = absoluteImageUrl(String(r.payScreenshot || ''));
+          let bankInfo: any = findBankAccountByKey(bankAccountList, r.payAccountKey);
+          if (!bankInfo) {
+            bankInfo = bankAccountList.find((b: any) => r.payAccount && (b.name === r.payAccount || b.accountName === r.payAccount)) || {};
+          }
+          return (
+            <Descriptions
+              bordered
+              size="small"
+              column={2}
+              labelStyle={{ background: '#f5f7fa', fontSize: 12, fontWeight: 500, width: 110 }}
+              contentStyle={{ fontSize: 13 }}
+            >
+              <Descriptions.Item label="订单编号">
+                <Text strong>{orderId}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="商品总额">
+                <Text strong>¥{productTotal.toFixed(2)}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="运费">
+                ¥{freight.toFixed(2)}
+              </Descriptions.Item>
+              <Descriptions.Item label="应付总金额">
+                <Text strong style={{ color: '#f5222d', fontSize: 16 }}>¥{payableTotal.toFixed(2)}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="付款截图" span={2}>
+                {screenshotUrl ? (
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+                    <Image
+                      src={screenshotUrl}
+                      alt="付款截图"
+                      width={180}
+                      height={180}
+                      style={{
+                        objectFit: 'contain',
+                        background: '#fafafa',
+                        border: '1px solid #d9d9d9',
+                        borderRadius: 6,
+                        cursor: 'zoom-in',
+                      }}
+                      preview={{
+                        src: screenshotUrl,
+                        mask: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><EyeOutlined />点击预览</span>,
+                      }}
+                    />
+                    <Text type="secondary" style={{ fontSize: 12 }}>点击图片可打开大图预览</Text>
+                  </div>
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 12 }}>未上传付款截图</Text>
+                )}
+              </Descriptions.Item>
+              <Descriptions.Item label="收款账户" span={2}>
+                <Select
+                  size="small"
+                  showSearch
+                  allowClear
+                  style={{ width: '100%' }}
+                  placeholder="选择收款银行账户"
+                  value={resolveBankAccountValue(bankAccountList, r.payAccountKey || r.payAccount) || r.payAccount || undefined}
+                  options={orderBankOptions}
+                  filterOption={filterBankAccountOption}
+                  onChange={(val: string) => updateFinanceAuditPayAccount(r, val)}
+                />
+                {(bankInfo.bankName || bankInfo.bankAccountNo) && (
+                  <div style={{ marginTop: 6, fontSize: 12, color: '#8c8c8c' }}>
+                    {[bankInfo.bankName, bankInfo.branchName, bankInfo.bankAccountNo].filter(Boolean).join(' · ')}
+                  </div>
+                )}
+                <div style={{ marginTop: 6, fontSize: 12, color: '#8c8c8c' }}>
+                  修改后立即保存到订单，确认无误再点击“确认通过”。
+                </div>
+              </Descriptions.Item>
+            </Descriptions>
           );
         })()}
       </Modal>
