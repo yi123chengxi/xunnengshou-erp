@@ -174,13 +174,13 @@ function recordsOf(rows: Array<{ rec_key?: string; record_json: string }>): any[
   return out;
 }
 
-interface PartyParts {
+export interface PartyParts {
   username?: any;
   no?: any;
   name?: any;
 }
 
-interface ServerPartyIndex {
+export interface ServerPartyIndex {
   identity: (party: PartyParts) => string;
   uniqueRootForName: (name: any) => string;
   rootOfUsername: (username: any) => string;
@@ -192,7 +192,7 @@ interface ServerPartyIndex {
  * 服务端主体索引。账号/编号是硬凭证，名称只在全平台唯一时解析为主体。
  * 同名两家公司且都没有凭证时返回名称键，绝不按名称 find-first 混账。
  */
-async function buildServerPartyIndex(): Promise<ServerPartyIndex> {
+export async function buildServerPartyIndex(): Promise<ServerPartyIndex> {
   let registered: any[] = [];
   try {
     const row = await store.getDataset('registeredUsers');

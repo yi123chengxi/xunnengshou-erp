@@ -32,7 +32,8 @@ import { isUserOnline, pushSavedToRecipient } from '../ws/chat-ws';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 import { canViewMenus, SUPPLIER_MENU_KEYS as WX_MENU_KEYS, PURCHASER_MENU_KEYS as WX_PURCHASER_MENU_KEYS } from '../services/wxPerms';
 import { loadPendingStats, loadSalesMetrics, loadBankMetrics } from '../services/wxDashboard';
-import { supplierPaySummary, customerCreditSummary } from '../services/analytics';
+import { supplierPaySummary, customerCreditSummary, buildServerPartyIndex } from '../services/analytics';
+import { matchSupplierPayStats } from '../services/supplierPayMatch';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
 import { mergeBomLayers, normalizeBom, productBomDatasetKeys } from '../services/bomLayers';
 
@@ -2647,29 +2648,25 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
 
     // 统计口径与 Web supplier-pay 完全一致；失败不拖垮列表（欠款退化为 0）
     let payRows: any[] = [];
+    let partyIndex: Awaited<ReturnType<typeof buildServerPartyIndex>> | null = null;
     try {
-      const stats = await supplierPaySummary(owner);
+      const [stats, index] = await Promise.all([
+        supplierPaySummary(owner),
+        buildServerPartyIndex(),
+      ]);
+      partyIndex = index;
       payRows = Array.isArray(stats?.summary) ? stats.summary : [];
     } catch (e: any) {
       console.error('[wx] purchaser-suppliers pay stats error:', e.message);
     }
-    const strs = (v: any): string[] => Array.isArray(v) ? v.map((x: any) => String(x || '')).filter(Boolean) : [];
-    /** 与 Web resolvePayStats 同款多键匹配：供应商编码 / id / 账号 / 编号 / 名称（统计行已按身份聚合各别名）。
-     *  返回整行统计（采购金额/已付货款/应付欠款/付款明细），供详情展示，全部同源不再自行计算。 */
+    /** 与 Web resolvePayStats 同款多键匹配：供应商编码 / 主体身份 / ID / 账号 / 编号 / 名称。 */
     const payOf = (s: any): any => {
-      const id = String(s.id || '').trim();
-      const code = String(s.supplierCode || '').trim();
-      const uname = String(s.supplierUsername || '').trim();
-      const no = String(s.supplierNo || '').trim();
-      const name = String(s.supplierName || '').trim();
-      return payRows.find((r: any) =>
-        // 与 Web resolvePayStats 同序：编码 > 账号/编号 > 展示名。未合作同名供应商只有编码能唯一归属。
-        (!!code && (String(r.supplierCode || '') === code || strs(r.supplierCodes).includes(code))) ||
-        (!!id && (String(r.supplierId || '') === id || strs(r.supplierIds).includes(id))) ||
-        (!!uname && (String(r.supplierUsername || '') === uname || strs(r.supplierUsernames).includes(uname))) ||
-        (!!no && (String(r.supplierNo || '') === no || strs(r.supplierNos).includes(no))) ||
-        (!!name && (String(r.supplierName || '') === name || strs(r.supplierNames).includes(name)))
-      ) || null;
+      const identity = partyIndex ? partyIndex.identity({
+        username: s.supplierUsername,
+        no: s.supplierNo,
+        name: s.supplierName,
+      }) : '';
+      return matchSupplierPayStats(s, payRows, identity);
     };
     /** 付款明细裁剪下发：只保留小程序明细弹窗所需字段，避免整行数据外泄/体积过大 */
     const payDetailsOf = (pay: any): any[] => {
