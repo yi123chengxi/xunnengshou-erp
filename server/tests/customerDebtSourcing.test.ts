@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { store } from '../src/database/store';
-import { upsertCustomerArchiveRow, upsertCustomerProfileRow } from '../src/database/customer-store';
+import {
+  upsertCustomerArchiveRow,
+  upsertCustomerCreditAdjRow,
+  upsertCustomerProfileRow,
+} from '../src/database/customer-store';
 import { upsertBoundPurchaserRow } from '../src/database/cooperation-store';
 import { accountingReport, bossDashboard, customerCreditSummary, debtTotals } from '../src/services/analytics';
 import { replaceBusinessRecordsFromLegacyRows } from '../src/services/business-records';
@@ -135,4 +139,113 @@ test('归档命中即无条件压制：仍在档案表/绑定表也整族移出�
   assert.equal(archived[0].archived, true);
   // 看板与账薄只吃 rows：归档主体的 300 不得回流
   assert.equal((await bossDashboard(GHOST)).arTotal, 0);
+});
+
+/**
+ * 客户剩余额度归属回归（生产 wangli 实测：客户基础信息 938,498，新增订单窗口 1,443,895）：
+ * - 收款行 customerId 正确但 customerName 是改名前的旧名称；
+ * - 额度调整行仍是旧 BIND-... 客户 ID，但名称是本租户唯一客户；
+ * - MC000007 没有 customerId/账号/编号，只有当前客户名称；
+ * - 平台另有一个同名账号，不能因此把本租户唯一客户的历史行漏掉；
+ * - 指向其他账号的订单即使 name 字段恰好是本客户名称，也绝不能被名称兜底错并。
+ */
+const CREDIT_OWNER = 'creditmatch';
+const CREDIT_CUSTOMER_ID = 'SP-1795582889714';
+const CREDIT_CUSTOMER_NAME = '瑞安市莱库鞋业有限公司';
+
+async function seedCreditMatching(): Promise<void> {
+  const ts = Date.now();
+  await store.forceUpsertDataset('registeredUsers', JSON.stringify([
+    { username: CREDIT_OWNER, companyName: '星尚鞋业', companyNo: 'SUP00001' },
+    { username: 'yichengxi', companyName: CREDIT_CUSTOMER_NAME, companyNo: 'XW27L2R1' },
+    // 全平台同名账号：index.identity({ name }) 会返回 n:名称，模拟生产上的同名歧义。
+    { username: 'yichengxi1103', companyName: CREDIT_CUSTOMER_NAME, companyNo: 'U638US1E' },
+  ]), CREDIT_OWNER, ts);
+  await upsertBoundPurchaserRow(CREDIT_OWNER, CREDIT_CUSTOMER_ID, JSON.stringify({
+    id: CREDIT_CUSTOMER_ID,
+    purchaserName: CREDIT_CUSTOMER_NAME,
+    purchaserUsername: 'yichengxi',
+    purchaserNo: 'XW27L2R1',
+    cooperationStatus: 'approved',
+  }), ts);
+  await upsertCustomerCreditAdjRow(CREDIT_OWNER, 'adj-old-id', JSON.stringify({
+    key: 'adj-old-id',
+    customerId: 'BIND-1795582889715',
+    customerName: CREDIT_CUSTOMER_NAME,
+    type: 'increase',
+    amount: 50000,
+  }), ts);
+  await upsertCustomerCreditAdjRow(CREDIT_OWNER, 'adj-current-id', JSON.stringify({
+    key: 'adj-current-id',
+    customerId: CREDIT_CUSTOMER_ID,
+    customerName: CREDIT_CUSTOMER_NAME,
+    type: 'increase',
+    amount: 1000000,
+  }), ts + 1);
+  await replaceBusinessRecordsFromLegacyRows(`pageData_customer_bill-detail_${CREDIT_OWNER}`, [
+    {
+      key: 'bill-MC000004', customerCode: CREDIT_CUSTOMER_ID,
+      customerName: CREDIT_CUSTOMER_NAME, customerUsername: 'yichengxi', customerNo: 'XW27L2R1',
+      totalAmount: 7685, date: recentDate(3), voided: false,
+    },
+  ]);
+  await syncGenericRecords({
+    key: `customerReceipts_${CREDIT_OWNER}`,
+    operationId: 'seed-credit-match-receipt',
+    upserts: [
+      {
+        key: 'RC-1797819377274-ahcf',
+        customerId: CREDIT_CUSTOMER_ID,
+        customerName: '瑞安市测试鞋业有限公司',
+        amount: 393895,
+        date: recentDate(2),
+      },
+    ],
+  });
+  await replaceBusinessRecordsFromLegacyRows(`pageData_sales_order-manage_${CREDIT_OWNER}`, [
+    {
+      key: 'order-5', id: 'MC000005', customerCode: CREDIT_CUSTOMER_ID,
+      customerUsername: 'yichengxi', customerNo: 'XW27L2R1', customerName: CREDIT_CUSTOMER_NAME,
+      productAmount: 22617, orderStatus: '已付款', auditStatus: '',
+      payMethod: '余额支付', orderTag: '余额支付', createTime: '2026-12-20 20:43:31',
+    },
+    {
+      key: 'order-6', id: 'MC000006', customerCode: CREDIT_CUSTOMER_ID,
+      customerUsername: 'yichengxi', customerNo: 'XW27L2R1', customerName: CREDIT_CUSTOMER_NAME,
+      productAmount: 31200, orderStatus: '已付款', auditStatus: '',
+      payMethod: '余额支付', orderTag: '余额支付', createTime: '2026-12-20 20:54:40',
+    },
+    {
+      key: 'order-7', id: 'MC000007', customerName: CREDIT_CUSTOMER_NAME,
+      productAmount: 17397, orderStatus: '已付款', auditStatus: '已审核',
+      payMethod: '余额支付', orderTag: '余额支付', createTime: '2026-12-22 10:29:27',
+    },
+    {
+      key: 'order-foreign', id: 'MC000004',
+      customerUsername: 'yichengxi1103', customerNo: 'U638US1E',
+      customerName: '另一家鞋业', name: CREDIT_CUSTOMER_NAME,
+      productAmount: 888, orderStatus: '已付款', auditStatus: '',
+      payMethod: '余额支付', orderTag: '余额支付', createTime: '2026-12-17 15:37:21',
+    },
+  ]);
+}
+
+test('客户额度归属：正确ID优先、旧ID/无凭证订单按本租户唯一名称兜底、外账号订单不并入', async () => {
+  await seedCreditMatching();
+  const res = await customerCreditSummary(CREDIT_OWNER);
+  const row = (res.rows as any[]).find(item => item.identity === 'u:yichengxi');
+  assert.ok(row, '绑定采购商 u:yichengxi 应在册');
+  assert.equal(row.baseCredit, 0);
+  assert.equal(row.creditAdjustment, 1050000, '旧 BIND 客户 ID 的 50,000 调整必须按本租户唯一名称归回');
+  assert.equal(row.effectiveCredit, 1050000);
+  assert.equal(row.purchaseAmount, 7685);
+  assert.equal(row.receivedAmount, 393895, '改名前收款必须按正确的 customerId 归回');
+  assert.equal(row.orderOccupied, 71214, 'MC000005 + MC000006 + MC000007；不得并入 yichengxi1103 的订单');
+  assert.equal(row.remainingCredit, 1364996);
+  assert.equal(row.dueAmount, -386210);
+  assert.equal((row.receiptRecords || [])[0]?.key, 'RC-1797819377274-ahcf');
+  assert.deepEqual(
+    (row.occupyingOrders || []).map((order: any) => order.orderId).sort(),
+    ['MC000005', 'MC000006', 'MC000007'],
+  );
 });

@@ -146,7 +146,7 @@ import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
-import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
+import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName, ensureBillCreationLog } from '../utils/billLog';
 import { pullDatasetsForPath, pullDatasetsForKeys, serverDatasetNewerThanLocal, flushDatasetUploadAsync, ensureDatasetFromServer, appendRowsToRemoteKey, declareShrink, isNeverShrinkKey, fetchServerDataset, serverAvailable, shouldWarnOffline } from '../utils/serverSync';
 import { reconcileServerFirst, shouldSkipServerFirst } from '../utils/serverFirstDataset';
 import { removedIdSet, rowIdentities, rowPrimaryId } from '../utils/shrinkRegistry';
@@ -163,8 +163,10 @@ import { formatBomAmount, formatBomQty, joinBomLabels } from '../utils/bomDispla
 import {
   emptyBom, getProductBomKeys, isScopedBomProduct, loadProductBomLayers, normalizeBom,
 } from '../utils/bomLayers';
-import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
-import { resolveLatestCompanyName, resolveCompanyCred, resolveRegisteredParty, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
+import { refreshCustomerPurchase } from '../utils/paySummary';
+import { resolveLatestCompanyName, resolveCompanyCred, resolveRegisteredParty, buildCompanyCredMap } from '../utils/nameSync';
+import { fetchCustomerRemainingCredit } from '../utils/customerCreditApi';
+import type { CustomerCreditParty } from '../utils/customerCreditApi';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
 import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
@@ -191,13 +193,14 @@ import PlanDesignPage, { imgDB } from './PlanDesignPage';
 import ProductPrintPage from './ProductPrintPage';
 import FieldConfigModal from '../components/FieldConfigModal';
 import ImageSlot from '../components/ImageSlot';
+import BillLogModal from '../components/BillLogModal';
 import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
 import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
 import { isTerminalOrderStatus } from '../utils/orderRepair';
 import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
-  resolveBillAmountFields, deriveReconState, isOrderDerived, createBillPriceLock, normalizeBillPriceLock,
+  resolveBillAmountFields, deriveReconState, isOrderDerived, isBookedRow, createBillPriceLock, normalizeBillPriceLock,
 } from '../utils/reconState';
 import {
   isAccountingMode, pushBankTransaction, voidBankTransactions, correctBankBalance, buildBalanceCorrectionTxn, auditBankBalances,
@@ -1351,56 +1354,31 @@ const ModuleChildPage: React.FC = () => {
     return Array.from(map.values());
   }, []);
 
-  // 付款方式：剩余额度查询缓存
+  // 付款方式：剩余额度查询缓存。与「客户基础信息」同源：都读取服务端
+  // /analytics/summary?scope=customer-credit 的 remainingCredit，不再在前端另算一套公式。
   const [orderBalanceCredit, setOrderBalanceCredit] = useState<number | null>(null);
-  // 查询客户剩余额度：与客户基础信息"剩余额度"列保持一致 = 有效信用额度(含调整) - (采购总额 - 已收货款)
-  const queryCustomerCredit = useCallback((customerName: string, customerCode?: string): number | null => {
-    if (!customerName) return null;
+  const orderBalanceCreditSeqRef = useRef(0);
+  const orderEditSavingRef = useRef(false);
+  const queryCustomerCredit = useCallback(async (party: CustomerCreditParty): Promise<number | null> => {
     try {
-      const owner = getDataOwner();
-      const allCustomers = loadAllCustomersFromStorage();
-      const code = String(customerCode || '').trim();
-      // 客户档案命中：名称全等优先，未命中时按主体身份键（账号/公司编号/改名链）归一再找，
-      // 避免对方刚改名、档案已刷新而订单仍存旧名时报“未查询到客户剩余额度”
-      let c: any = code
-        ? allCustomers.find((r: any) => [r.customerCode, r.id, r.key].some(v => String(v || '').trim() === code))
-        : null;
-      if (!c) c = allCustomers.find((r: any) => (r.name || '') === customerName);
-      if (!c) { const cid = buildCredIndex(); c = allCustomers.find((r: any) => cid.isSameParty((r.name || ''), customerName)); }
-      if (!c) return null;
-      const baseCredit = Number(c.credit) || 0;
-      // 信用额度调整：与客户列表页 getEffectiveCredit 一致
-      let adjustments: any[] = [];
-      try { adjustments = JSON.parse(localStorage.getItem(`credit_adjustments_${owner}`) || '[]'); } catch { /* ignore */ }
-      const netAdjust = adjustments
-        .filter((r: any) => String(r.customerId || '').trim() === String(c.id || '').trim() || r.customerName === customerName)
-        .reduce((s: number, r: any) => s + (r.type === 'increase' ? (Number(r.amount) || 0) : -(Number(r.amount) || 0)), 0);
-      const credit = Math.round((baseCredit + netAdjust) * 100) / 100;
-      // 采购总额/已收货款一律走 paySummary 口径函数（与客户列表快照同源）：
-      // 旧实现此处另写一套“全局账单是否为空”回退判断，与快照的逐客户回退不一致，
-      // 且已收货款误读旧键名 customer_receipts_（无写入点）导致恒为 0 而虚报额度不足
-      let totalPurchase = 0;
-      let receivedPayment = 0;
-      try {
-        const idNameMap: Record<string, string> = {};
-        allCustomers.forEach((r: any) => { if (r && r.id && r.name) idNameMap[String(r.id)] = String(r.name); });
-        // 采购总额读快照（与客户列表列同源 O(1)）：快照由新鲜读重算维护，
-        // 不在此处同步直读源表（大表 LS 缓存缺失窗口会算出 0 使额度虚高）；
-        // 名称未命中时按主体身份键回退一次
-        const cn = String(customerName || '').trim();
-        const sumMap = loadCustomerSummary(owner);
-        let entry: any = sumMap[cn];
-        if (!entry) {
-          const cidSum = buildCredIndex();
-          const kSum = cidSum.identityOfName(cn);
-          if (kSum) { const hit = Object.keys(sumMap).find(nm => cidSum.identityOfName(nm) === kSum); if (hit) entry = sumMap[hit]; }
-        }
-        totalPurchase = toYuan(entry?.purchaseTotal || 0);
-        receivedPayment = toYuan(computeCustomerReceivedCents(owner, customerName, idNameMap));
-      } catch { /* ignore */ }
-      return Math.round((credit - (totalPurchase - receivedPayment)) * 100) / 100;
-    } catch { return null; }
+      return await fetchCustomerRemainingCredit(party);
+    } catch (error: any) {
+      console.warn('[order-customer-credit] 服务端剩余额度加载失败:', error?.message || error);
+      return null;
+    }
   }, []);
+  // 页面展示用：丢弃过期请求结果，避免快速切换客户/付款方式时旧请求回来覆盖新值。
+  const refreshOrderBalanceCredit = useCallback(async (party?: CustomerCreditParty | null): Promise<number | null> => {
+    const seq = ++orderBalanceCreditSeqRef.current;
+    if (!party) {
+      setOrderBalanceCredit(null);
+      return null;
+    }
+    setOrderBalanceCredit(null);
+    const credit = await queryCustomerCredit(party);
+    if (seq === orderBalanceCreditSeqRef.current) setOrderBalanceCredit(credit);
+    return credit;
+  }, [queryCustomerCredit]);
 
   /**
    * 解析订单客户归属：客户编码 > 合作账号/公司编号 > 唯一客户档案名称。
@@ -2458,6 +2436,9 @@ const ModuleChildPage: React.FC = () => {
     return { keys: ['productCode', 'productName', 'color', 'spec', 'quantity', 'price', 'subtotal', 'note'], visible: ['productCode', 'productName', 'quantity', 'price', 'subtotal'] };
   });
   const [billDetailColPopover, setBillDetailColPopover] = useState(false);
+  // 账单操作日志独立弹窗（入口统一放在操作列“更多”中）
+  const [billLogVisible, setBillLogVisible] = useState(false);
+  const [billLogRecord, setBillLogRecord] = useState<Record<string, any> | null>(null);
 
   // 卖家备注图片上传状态
   const [sellerImages, setSellerImages] = useState<string[]>([]);
@@ -2836,9 +2817,17 @@ const ModuleChildPage: React.FC = () => {
     setSelectedProvince(customer.province || '');
     setSelectedCity(customer.city || '');
     setSelectedDistrict(customer.district || '');
+    if (editForm.getFieldValue('payMethod') === '余额支付') {
+      void refreshOrderBalanceCredit({
+        customerName: customer.name || '',
+        customerCode: String(customer.customerCode || customer.id || customer.key || '').trim(),
+        customerUsername: String(customer.purchaserUsername || '').trim(),
+        customerNo: String(customer.purchaserNo || customer.companyNo || '').trim(),
+      });
+    }
     setCustomerSelectVisible(false);
     message.success(`已选择客户：${customer.name}`);
-  }, [editForm, customerSelectMode]);
+  }, [editForm, customerSelectMode, refreshOrderBalanceCredit]);
 
   // ============ 省市区级联选择 ============
   const provinceOptions = Object.keys(CHINA_REGIONS).map(p => ({ label: p, value: p }));
@@ -3580,7 +3569,20 @@ const ModuleChildPage: React.FC = () => {
     // 保留判据兼容仅有 key 的历史行（旧判据 r.id 非空会把缺 id 行在每次重建时静默丢弃）
     const preservedRows = existing
       .filter((r: any) => r && (r.id || r.key) && !orderIds.has(r.id))
-      .map(refreshRowCustomerName);
+      .map(refreshRowCustomerName)
+      .map((row: any) => {
+        const source = String(row.billSource || '');
+        const creator = String(row.creator || '').trim()
+          || (source === '订单' ? '系统' : (source === '手工新增' ? '' : '系统'));
+        const withCreator = creator && row.creator !== creator ? { ...row, creator } : row;
+        const action = source === '退货登记' ? '退货登记' : (source === '订单' ? '系统生成账单' : '创建账单');
+        const detail = source === '退货登记'
+          ? `生成负数退货账单 ${row.outboundNo || row.id || ''}${row.linkedOutboundNo ? `，关联原单 ${row.linkedOutboundNo}` : ''}`
+          : (source === '订单'
+            ? `销售订单 ${row.id || ''} 发货后自动生成账单`
+            : `手工新增账单 ${row.outboundNo || row.id || ''}`);
+        return ensureBillCreationLog(withCreator, action, withCreator.creator, detail);
+      });
     // 凭证映射一次解析：重建时为缺凭证的账单行补账号+公司编号（第一阶段铺垫，不改匹配逻辑）
     const credMap = buildCompanyCredMap();
     return [...preservedRows, ...orders
@@ -3658,6 +3660,42 @@ const ModuleChildPage: React.FC = () => {
             productType: meta.productType || it.productType || '',
           };
         });
+        // 系统同步留痕：订单侧改数量/单价时记录改前改后；人工编辑过的账单由
+        // resolveBillAmountFields 保留原值，此处不会产生覆盖或重复日志。
+        const syncItems = (list: any): any[] => (Array.isArray(list) ? list : []).map((it: any) => ({
+          productCode: String(it?.productCode || ''),
+          styleCode: String(it?.styleCode || ''),
+          quantity: Number(it?.quantity) || 0,
+          price: Number(it?.price ?? it?.unitPrice) || 0,
+        }));
+        const syncDiff = prev && !prev._billEdited
+          ? diffBillRecords(
+            { items: syncItems(prev.items), totalCount: prev.totalCount, totalAmount: prev.totalAmount },
+            { items: syncItems(af.items), totalCount: af.totalCount, totalAmount: af.totalAmount },
+            SUPPLIER_BILL_FIELD_MAP,
+          )
+          : '';
+        const nextOrderStatus = o.auditStatus === '已取消' ? '已取消' : (o.orderStatus || '');
+        const systemSyncLines: string[] = [];
+        if (syncDiff) systemSyncLines.push(syncDiff);
+        if (prev && !prev._custEdited && String(prev.customerName || '') !== String(custName || '')) {
+          systemSyncLines.push(`客户名称：${prev.customerName || '空'} → ${custName || '空'}`);
+        }
+        if (prev && String(prev.orderStatus || '') !== String(nextOrderStatus)) {
+          systemSyncLines.push(`订单状态：${prev.orderStatus || '空'} → ${nextOrderStatus || '空'}`);
+        }
+        let billLog = prev?.billLog;
+        if (!billLog) {
+          billLog = appendBillLogEntry(
+            undefined,
+            '系统生成账单',
+            '系统',
+            `销售订单 ${o.id || ''} 发货后自动生成账单${o.outboundNo ? `，出库单 ${o.outboundNo}` : ''}`,
+            prev?.createdAt || o.payTime || o.createTime || new Date().toLocaleString('zh-CN'),
+          );
+        } else if (systemSyncLines.length > 0) {
+          billLog = appendBillLogEntry(billLog, '系统同步订单', '系统', systemSyncLines.join('\n'));
+        }
         const digits = String(o.id || '').replace(/\D/g, '').slice(-6);
         return {
           key: prev?.key || `bill-${o.id}`,
@@ -3680,12 +3718,13 @@ const ModuleChildPage: React.FC = () => {
           ...(af._priceLock ? { _priceLock: af._priceLock } : prev?._priceLock === null ? { _priceLock: null } : {}),
           outboundDate: normBillDay(prev?.outboundDate || o.payTime || o.createTime),
           createdAt: prev?.createdAt || o.payTime || o.createTime || '',
+          creator: prev?.creator || '系统',
           totalCount: af.totalCount,
           productDetail: af.productDetail,
           totalAmount: af.totalAmount,
           paidAmount: af.paidAmount,
           billSource: '订单',
-          orderStatus: o.auditStatus === '已取消' ? '已取消' : (o.orderStatus || ''),
+          orderStatus: nextOrderStatus,
           reconResult: prev?.reconResult || '待对账',
           diffDesc: prev?.diffDesc || '',
           // 撤回后自动发起对账的重新计时起点；重建账单行时必须保留，否则刷新会退回创建时间立即自动重发。
@@ -3696,6 +3735,8 @@ const ModuleChildPage: React.FC = () => {
           items: rowItems,
           // 备注图片仅存于账单行自身（非订单字段），重建时必须从旧行带回，否则刷新后丢失
           image: prev?.image || '',
+          billLog,
+          ...(prev?._billEdited ? { _billEdited: true } : {}),
         };
       })];
   }, [getDataOwner]);
@@ -3865,7 +3906,12 @@ const ModuleChildPage: React.FC = () => {
     if (dataSource.some((r: any) => r.id === p.returnNo || r.outboundNo === p.returnNo)) { message.warning(`退货单 ${p.returnNo} 已登记，请勿重复提交`); return; }
     const now = new Date().toLocaleString('zh-CN');
     const operator = getCurrentUserDisplayName();
-    const row = buildSupplierReturnRow(p, { customerName: p.counterpartyName, counterpartyUsername: p.counterpartyUsername, now }) as any;
+    const row = buildSupplierReturnRow(p, {
+      customerName: p.counterpartyName,
+      counterpartyUsername: p.counterpartyUsername,
+      now,
+      operator,
+    }) as any;
     const updated = [row, ...dataSource];
     setDataSource(updated);
     const storageKey = `pageData_customer_bill-detail_${owner}`;
@@ -3912,7 +3958,21 @@ const ModuleChildPage: React.FC = () => {
         } catch { /* ignore */ }
         const now = new Date().toLocaleString('zh-CN');
         const priceLock = createBillPriceLock(record, '确认无误');
-        setDataSource(prev => prev.map(r => r.key === record.key ? { ...r, reconResult: '确认无误', diffDesc: '', supplierReconPerson: displayName, confirmTime: now, _priceLock: priceLock } : r));
+        const confirmedLog = appendBillLogEntry(
+          record.billLog,
+          '确认无误',
+          displayName,
+          `账单 ${record.id || record.outboundNo || ''} 供应商确认对账无误，金额锁定为 ¥${(Number(record.totalAmount) || 0).toFixed(2)}`,
+        );
+        setDataSource(prev => prev.map(r => r.key === record.key ? {
+          ...r,
+          reconResult: '确认无误',
+          diffDesc: '',
+          supplierReconPerson: displayName,
+          confirmTime: now,
+          _priceLock: priceLock,
+          billLog: confirmedLog,
+        } : r));
         // 持久化到 localStorage
         try {
           const owner = getDataOwner();
@@ -3927,7 +3987,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].supplierReconPerson = displayName;
               data[idx].confirmTime = now;
               data[idx]._priceLock = priceLock;
-              data[idx].billLog = appendBillLogEntry(data[idx].billLog, '确认无误', displayName, `账单 ${record.id} 供应商确认无误`);
+              data[idx].billLog = confirmedLog;
               localStorage.setItem(storageKey, JSON.stringify(data));
             }
           }
@@ -5704,7 +5764,16 @@ const ModuleChildPage: React.FC = () => {
     if (!dataSource.some(r => r?.id && deriveReconState(r, alive.has(String(r.id))).changed)) return;
     setDataSource(prev => prev.map(r => {
       const d = deriveReconState(r, alive.has(String(r.id)));
-      return d.changed ? { ...r, reconResult: d.reconResult } : r;
+      return d.changed ? {
+        ...r,
+        reconResult: d.reconResult,
+        billLog: appendBillLogEntry(
+          r.billLog,
+          '系统同步对账状态',
+          '系统',
+          `检测到有效对账记录，账单状态由“${reconStateOf(r)}”更新为“${d.reconResult}”`,
+        ),
+      } : r;
     }));
   }, [pageConfig?.title, dataSource, getDataOwner]);
 
@@ -5735,6 +5804,7 @@ const ModuleChildPage: React.FC = () => {
     const itemsOut = valid.map((it: any) => ({
       styleCode: it.styleCode || '', productCode: it.productCode || '',
       shortName: it.shortName || '', productType: it.productType || '', color: it.color || '', spec: it.spec || '',
+      unit: it.unit || '', note: it.note || '',
       quantity: Number(it.quantity) || 0, price: Number(it.unitPrice) || 0,
     }));
     const productDetail = valid.map((it: any) => `${it.productCode || it.styleCode || ''}×${Number(it.quantity) || 0}`).join('，');
@@ -5749,6 +5819,10 @@ const ModuleChildPage: React.FC = () => {
     if (billAddEditKey) {
       // 计算编辑差异
       const oldRec = dataSource.find(r => r.key === billAddEditKey);
+      if (oldRec && (isBookedRow(oldRec) || ['已发起对账', '不相符'].includes(reconStateOf(oldRec)))) {
+        message.warning('账单已进入对账流程或已锁定，无法修改');
+        return;
+      }
       const newRec = {
         outboundNo: no,
         customerName: billCustomerName,
@@ -5758,6 +5832,8 @@ const ModuleChildPage: React.FC = () => {
         totalAmount,
         items: itemsOut,
         image: billAddImage,
+        // 订单派生账单一旦人工修改，刷新/查询重建时保留修改后的数量、单价与金额。
+        ...(oldRec && isOrderDerived(oldRec) ? { _billEdited: true } : {}),
       };
       const diffDetail = oldRec ? diffBillRecords(oldRec, newRec, SUPPLIER_BILL_FIELD_MAP, ['paidAmount', 'receivableAmount', 'reconResult', 'diffDesc', 'supplierReconPerson', 'purchaserReconPerson']) : '';
       // 换客户时必须重解析对手方凭据：凭据残留旧客户会被名称自愈（repairCounterpartyNames）
@@ -5788,7 +5864,7 @@ const ModuleChildPage: React.FC = () => {
         ...credPatch,
         customerCode: credPatch.customerCode,
         receivableAmount: totalAmount - (Number(r.paidAmount) || 0),
-        billLog: diffDetail ? appendBillLogEntry(r.billLog, '编辑账单', undefined, diffDetail) : r.billLog,
+        billLog: diffDetail ? appendBillLogEntry(r.billLog, '编辑账单', getCurrentUserDisplayName(), diffDetail) : r.billLog,
       } : r)));
       // 编辑结果全量落库（此前仅写 billLog，编辑字段只改内存→刷新后从存储读回旧值，客户名称等回退）
       try {
@@ -5804,7 +5880,7 @@ const ModuleChildPage: React.FC = () => {
               ...newRec,
               ...credPatch,
               receivableAmount: totalAmount - (Number(data[idx].paidAmount) || 0),
-              billLog: diffDetail ? appendBillLogEntry(data[idx].billLog, '编辑账单', undefined, diffDetail) : data[idx].billLog,
+              billLog: diffDetail ? appendBillLogEntry(data[idx].billLog, '编辑账单', getCurrentUserDisplayName(), diffDetail) : data[idx].billLog,
             };
             const json = JSON.stringify(data);
             safeSetItem(storageKey, json);
@@ -5850,6 +5926,7 @@ const ModuleChildPage: React.FC = () => {
       customerCode: billCustIdentity.customerCode || uniqueCustomerCodeByName(getDataOwner(), billCustomerName),
       outboundDate,
       createdAt: new Date().toISOString(),
+      creator: getCurrentUserDisplayName(),
       totalCount: totalQty,
       productDetail,
       totalAmount,
@@ -5861,7 +5938,12 @@ const ModuleChildPage: React.FC = () => {
       items: itemsOut,
       image: billAddImage,
       _manual: true,
-      billLog: appendBillLogEntry(undefined, '创建账单'),
+      billLog: appendBillLogEntry(
+        undefined,
+        '创建账单',
+        getCurrentUserDisplayName(),
+        `手工新增账单 ${no}，客户：${billCustomerName}，数量 ${totalQty}，金额 ¥${totalAmount.toFixed(2)}`,
+      ),
     };
     // 新增落盘即直写三store+服务端（与订单管理新增同口径）：不依赖持久化 effect 时机，
     // 保证新增账单在点击查询前已在 LS/IDB/服务端全部可查
@@ -5946,7 +6028,12 @@ const ModuleChildPage: React.FC = () => {
         // 记录撤回对账日志
         let newBillLog = (record as any).billLog;
         try {
-          newBillLog = appendBillLogEntry(newBillLog, '撤回对账');
+          newBillLog = appendBillLogEntry(
+            newBillLog,
+            '撤回对账',
+            getCurrentUserDisplayName(),
+            `撤回账单 ${record.outboundNo || record.id || ''} 的对账，对账状态恢复为待对账`,
+          );
           const owner = getDataOwner();
           const storageKey = `pageData_customer_bill-detail_${owner}`;
           const saved = localStorage.getItem(storageKey);
@@ -8187,7 +8274,7 @@ const ModuleChildPage: React.FC = () => {
   }, [orderItemsRecord, getDataOwner, pushRecordToPage, appendPoLog]);
 
   // 订单管理-货品明细弹窗：点击保存后才持久化草稿（写回订单的 orderItems/productDetail/palletCount），保存成功关闭弹窗
-  const handleSaveOrderItems = useCallback(() => {
+  const handleSaveOrderItems = useCallback(async () => {
     if (!orderItemsRecord) return;
     const oid = orderItemsRecord.orderId || orderItemsRecord.id;
     // 保存前先判断订单状态：仅待付款/已付款且未进入审核流程的订单允许保存货品明细
@@ -8220,7 +8307,12 @@ const ModuleChildPage: React.FC = () => {
     const newTotalAmt = productAmount + freight;
     if (isBalancePay) {
       const cn = latestOrder?.customerName || '';
-      const credit = queryCustomerCredit(cn, latestOrder?.customerCode);
+      const credit = await queryCustomerCredit({
+        customerName: cn,
+        customerCode: latestOrder?.customerCode,
+        customerUsername: latestOrder?.customerUsername,
+        customerNo: latestOrder?.customerNo,
+      });
       if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
       if (st === '已付款') {
         const increase = productAmount - originalAmt;
@@ -9723,6 +9815,14 @@ const ModuleChildPage: React.FC = () => {
                 billSource: '订单发货',
                 diffNote: '订单推送',
                 createTime: now,
+                creator: getCurrentUserDisplayName(),
+                billLog: appendBillLogEntry(
+                  undefined,
+                  '系统生成采购账单',
+                  '系统',
+                  `采购商推送订单 ${order.id || ''} 发货后自动生成采购账单${actualOutboundNo ? `，出库单 ${actualOutboundNo}` : ''}`,
+                  now,
+                ),
               };
               void upsertBusinessRecords('purchases', purchaserUsername, [newBill], { insertOnly: true });
             } catch { /* ignore */ }
@@ -10684,12 +10784,12 @@ const ModuleChildPage: React.FC = () => {
     setEditFreight(0);
     productAmountTouchedRef.current = false;
     setSellerImages([]);
-    setOrderBalanceCredit(null);
+    void refreshOrderBalanceCredit(null);
     setSelectedProvince('');
     setSelectedCity('');
     setSelectedDistrict('');
     setEditVisible(true);
-  }, [editForm, dataSource, getCurrentUserDisplayName, getDataOwner]);
+  }, [editForm, dataSource, getCurrentUserDisplayName, getDataOwner, refreshOrderBalanceCredit]);
 
   // 查看详情
   const handleView = useCallback((record: Record<string, any>) => {
@@ -10704,6 +10804,10 @@ const ModuleChildPage: React.FC = () => {
     if (!fnOk('edit')) { message.warning('无编辑权限'); return; }
     // 订单管理：优先使用最新落盘数据，避免跨页面确认收款后仍用列表旧快照
     const record = pageConfig?.title === '订单管理' ? readOrderLatest(sourceRecord) : sourceRecord;
+    if (pageConfig?.title === '账单明细' && (isBookedRow(record) || ['已发起对账', '不相符'].includes(reconStateOf(record)))) {
+      message.warning('账单已进入对账流程或已锁定，需先撤回对账后才能修改');
+      return;
+    }
     setPickOrderDetailMode(!!asOrderDetail);
     // 订单上下文：参数优先（避免 useCallback 旧闭包读到未更新的 pickOrderDetailMode）
     const orderCtx = pageConfig?.title === '订单管理' || !!asOrderDetail;
@@ -10778,12 +10882,19 @@ const ModuleChildPage: React.FC = () => {
     } else {
       editForm.setFieldsValue(editValues);
     }
-    // 余额支付：打开编辑时自动查询剩余额度
-    if (record.payMethod === '余额支付') {
-      const credit = queryCustomerCredit(record.customerName || '', record.customerCode);
-      setOrderBalanceCredit(credit);
+    // 余额支付：打开编辑时直接读取服务端客户额度汇总（与客户基础信息同源）
+    const openBalancePay = record.payMethod === '余额支付'
+      || String(record.orderTag || '').includes('余额支付')
+      || String(record.orderTags || '').includes('余额支付');
+    if (openBalancePay) {
+      void refreshOrderBalanceCredit({
+        customerName: record.customerName || record.name || '',
+        customerCode: record.customerCode,
+        customerUsername: record.customerUsername,
+        customerNo: record.customerNo,
+      });
     } else {
-      setOrderBalanceCredit(null);
+      void refreshOrderBalanceCredit(null);
     }
     // 确认收款锁定初始化：已付款订单打开时先锁定，修改已付金额/收款账户/付款截图后才可重新点击
     // （快照与表单同用唯一键表示，否则名称/键口径不一致会误解锁）
@@ -10837,7 +10948,7 @@ const ModuleChildPage: React.FC = () => {
       const imgs = Array.isArray((record as any).productionImages) ? (record as any).productionImages.filter(Boolean) : [];
       setPoEditImages(imgs);
     }
-  }, [editForm, pageConfig, readOrderLatest, bankAccountList]);
+  }, [editForm, pageConfig, readOrderLatest, bankAccountList, refreshOrderBalanceCredit]);
 
   // 选择产品弹窗：打开时重置到第1页，并当场加载商品列表
   // （localStorage/IndexedDB 按时间戳取较新者；本地全空时回退服务端对账采纳，避免首开空列表）
@@ -10939,7 +11050,10 @@ const ModuleChildPage: React.FC = () => {
       message.warning('当前订单状态不允许编辑');
       return;
     }
-    editForm.validateFields().then(values => {
+    // 余额校验改为等服务端返回后再落盘，给提交加防抖锁，避免连续点击重复建单/重复保存。
+    if (orderEditSavingRef.current) return;
+    orderEditSavingRef.current = true;
+    editForm.validateFields().then(async values => {
       // 开户日期：DatePicker 返回 dayjs 对象，统一转换为 YYYY-MM-DD 字符串（编辑模式同样适用）
       if (values.openDate && typeof values.openDate === 'object' && typeof (values.openDate as any).format === 'function') {
         values.openDate = (values.openDate as any).format('YYYY-MM-DD');
@@ -10984,7 +11098,12 @@ const ModuleChildPage: React.FC = () => {
         // 余额支付校验：剩余额度不足或为空时不允许保存
         if (values.payMethod === '余额支付') {
           const cn = customerIdentity.customerName || values.customerName || '';
-          const credit = queryCustomerCredit(cn, customerIdentity.customerCode);
+          const credit = await queryCustomerCredit({
+            customerName: cn,
+            customerCode: customerIdentity.customerCode,
+            customerUsername: customerIdentity.customerUsername,
+            customerNo: customerIdentity.customerNo,
+          });
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           if (credit - productAmt < 0) { message.error(`剩余额度 ¥${credit} 不足以支付货品总额 ¥${productAmt.toFixed(2)}，无法保存`); return; }
@@ -11121,7 +11240,12 @@ const ModuleChildPage: React.FC = () => {
         if (isBalancePay) {
           const cn = values.customerName || selectedRecord?.customerName || '';
           const identityForCredit = resolveOrderCustomerIdentity({ ...selectedRecord, ...values });
-          const credit = queryCustomerCredit(identityForCredit.customerName || cn, identityForCredit.customerCode);
+          const credit = await queryCustomerCredit({
+            customerName: identityForCredit.customerName || cn,
+            customerCode: identityForCredit.customerCode,
+            customerUsername: identityForCredit.customerUsername,
+            customerNo: identityForCredit.customerNo,
+          });
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           // 已付款状态：仅校验增加的金额是否有足够额度；待付款：校验全额
@@ -11490,8 +11614,8 @@ const ModuleChildPage: React.FC = () => {
         // 订单管理：编辑保存后同步订单占用数到商品列表（状态变更为已付款/离开已付款/明细数量变化均覆盖）
         if (pageConfig?.title === '订单管理') syncOrderReserved(getDataOwner());
       }
-    }).catch(() => {});
-  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos, bankAccountList]);
+    }).catch(() => {}).finally(() => { orderEditSavingRef.current = false; });
+  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos, bankAccountList, queryCustomerCredit]);
 
   // 打开款式详情弹窗
   const handleOpenStyleDetail = useCallback((record: Record<string, any>) => {
@@ -11631,7 +11755,18 @@ const ModuleChildPage: React.FC = () => {
     const storageKey = `pageData_customer_bill-detail_${owner}`;
     const nowIso = new Date().toISOString();
     const hit = (r: any) => r.key === record.key || (!!record.id && r.id === record.id);
-    const patch = (r: any) => ({ ...r, ...(next ? { voided: true, voidedAt: nowIso } : { voided: false, voidedAt: '' }) });
+    const patch = (r: any) => ({
+      ...r,
+      ...(next ? { voided: true, voidedAt: nowIso } : { voided: false, voidedAt: '' }),
+      billLog: appendBillLogEntry(
+        r.billLog,
+        next ? '作废账单' : '取消作废',
+        getCurrentUserDisplayName(),
+        next
+          ? `账单 ${r.outboundNo || r.id || ''} 已作废，不再计入统计`
+          : `账单 ${r.outboundNo || r.id || ''} 已取消作废，重新计入统计`,
+      ),
+    });
     let list: Record<string, any>[] = [];
     try {
       list = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -14600,6 +14735,7 @@ const handleBatchAttrsConfirm = () => {
                   ...(canRevertConfirm(record) ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认', disabled: isViewOnly }] : []),
                   ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
                   ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
+                  { key: 'log', icon: <FileTextOutlined style={{ color: '#1677ff' }} />, label: '操作日志' },
                   // 作废：已进入对账流程的行不开放（需先撤回对账），已作废的行仍保留「取消作废」入口
                   ...(!isViewOnly && (record.voided || !canWithdrawRecon(record, billAliveReconIds.has(String(record.id)))) ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
                 ],
@@ -14608,6 +14744,7 @@ const handleBatchAttrsConfirm = () => {
                   else if (key === 'revertConfirm') handleRevertConfirm(record);
                   else if (key === 'withdrawRecon') handleWithdrawRecon(record);
                   else if (key === 'edit') handleEdit(record);
+                  else if (key === 'log') { setBillLogRecord(record); setBillLogVisible(true); }
                   else if (key === 'void') {
                     Modal.confirm({
                       title: record.voided ? '确认取消作废' : '确认作废',
@@ -14619,7 +14756,7 @@ const handleBatchAttrsConfirm = () => {
                   }
                 },
               }}>
-                <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
+                <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 操作日志 / 作废">
                   <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, paddingInline: 4, minWidth: 24 }} />
                 </Tooltip>
               </Dropdown>
@@ -17568,7 +17705,7 @@ const handleBatchAttrsConfirm = () => {
         <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
           <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
           <div>1、账单来源：<Tag color="blue" style={{ marginRight: 4 }}>订单</Tag>基于订单自动生成的账单行，仅「已发货」状态的订单生成账单并允许「确认无误」「发起对账」；<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页手工添加的账单；「自动同步订单入账」开启时，只有支付方式为余额支付的采购商推送订单会在发货后自动写入采购商平台「采购账单」（编号前缀 MC-PUSH-，来源记为「订单发货」）；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>退货登记生成的负数退货账单（单号 RT- 前缀），与正常账单走相同对账流程。</div>
-          <div>2、账单对账：行内点击「发起对账」将账单发送至采购商平台对账管理，按单据编号自动匹配核对；发起后对账结果显示「已发起对账」标签，完成前可撤回；对账结果状态：待对账、确认无误、已发起对账、对账完成、按采方入账、不相符。</div>
+          <div>2、账单对账：行内点击「发起对账」将账单发送至采购商平台对账管理，按单据编号自动匹配核对；发起后对账结果显示「已发起对账」标签，完成前可撤回；对账结果状态：待对账、确认无误、已发起对账、对账完成、按采方入账、不相符。订单来源账单在未对账前可直接修改数量和单价，保存后重建不再覆盖；进入对账终态后锁定。操作列「更多 → 操作日志」可查看新增、修改前后值、对账、撤回、作废及系统操作全过程。</div>
           <div>3、会计联动：会计账薄开启时，对账结果变更为 对账完成/确认无误/按采方入账 等终态后系统自动生成对应会计分录，变更回其他状态时自动删除。</div>
         </div>
       )}
@@ -18528,11 +18665,14 @@ const handleBatchAttrsConfirm = () => {
                               <Radio.Group size="small" onChange={e => {
                                 const pm = e.target.value;
                                 if (pm === '余额支付') {
-                                  const cn = editForm.getFieldValue('customerName') || '';
-                                  const credit = queryCustomerCredit(cn, editForm.getFieldValue('customerCode'));
-                                  setOrderBalanceCredit(credit);
+                                  void refreshOrderBalanceCredit({
+                                    customerName: editForm.getFieldValue('customerName') || '',
+                                    customerCode: editForm.getFieldValue('customerCode'),
+                                    customerUsername: editForm.getFieldValue('customerUsername'),
+                                    customerNo: editForm.getFieldValue('customerNo'),
+                                  });
                                 } else {
-                                  setOrderBalanceCredit(null);
+                                  void refreshOrderBalanceCredit(null);
                                 }
                               }}>
                                 <Radio.Button value="银行转账">银行转账</Radio.Button>
@@ -18621,7 +18761,7 @@ const handleBatchAttrsConfirm = () => {
                               disabled={payConfirmLocked}
                               style={{ background: '#52c41a', borderColor: '#52c41a', color: '#fff', fontWeight: 600 }}
                               icon={<CheckCircleOutlined />}
-                              onClick={() => {
+                              onClick={async () => {
                                 const payMethod = editForm.getFieldValue('payMethod');
                                 const payScreenshot = editForm.getFieldValue('payScreenshot');
                                 const payAccount = editForm.getFieldValue('payAccount');
@@ -18637,7 +18777,12 @@ const handleBatchAttrsConfirm = () => {
                                 // 余额支付：校验剩余额度是否足够
                                 if (payMethod === '余额支付') {
                                   const cn = editForm.getFieldValue('customerName') || selectedRecord?.customerName || '';
-                                  const credit = queryCustomerCredit(cn, editForm.getFieldValue('customerCode') || selectedRecord?.customerCode);
+                                  const credit = await queryCustomerCredit({
+                                    customerName: cn,
+                                    customerCode: editForm.getFieldValue('customerCode') || selectedRecord?.customerCode,
+                                    customerUsername: editForm.getFieldValue('customerUsername') || selectedRecord?.customerUsername,
+                                    customerNo: editForm.getFieldValue('customerNo') || selectedRecord?.customerNo,
+                                  });
                                   if (credit === null) { 
                                     showCenterMessage('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息', 'error'); 
                                     return; 
@@ -19580,11 +19725,14 @@ const handleBatchAttrsConfirm = () => {
                             <Radio.Group size="small" onChange={e => {
                               const pm = e.target.value;
                               if (pm === '余额支付') {
-                                const cn = addForm.getFieldValue('customerName') || '';
-                                const credit = queryCustomerCredit(cn, addForm.getFieldValue('customerCode'));
-                                setOrderBalanceCredit(credit);
+                                void refreshOrderBalanceCredit({
+                                  customerName: addForm.getFieldValue('customerName') || '',
+                                  customerCode: addForm.getFieldValue('customerCode'),
+                                  customerUsername: addForm.getFieldValue('customerUsername'),
+                                  customerNo: addForm.getFieldValue('customerNo'),
+                                });
                               } else {
-                                setOrderBalanceCredit(null);
+                                void refreshOrderBalanceCredit(null);
                               }
                             }}>
                               <Radio.Button value="银行转账">银行转账</Radio.Button>
@@ -23906,6 +24054,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     <Descriptions.Item label="出库单号">{billDetailRecord.outboundNo || '—'}</Descriptions.Item>
                     <Descriptions.Item label="客户名称">{billDetailRecord.customerName || '—'}</Descriptions.Item>
                     <Descriptions.Item label="出库日期">{billDetailRecord.outboundDate || '—'}</Descriptions.Item>
+                    <Descriptions.Item label="创建人">{billDetailRecord.creator || '—'}</Descriptions.Item>
+                    <Descriptions.Item label="创建时间">{billDetailRecord.createdAt || '—'}</Descriptions.Item>
                     <Descriptions.Item label="本方金额（供应商）">
                       <Text strong style={{ fontFamily: 'monospace', color: PRIMARY }}>¥{(Number(billDetailRecord.totalAmount) || 0).toFixed(2)}</Text>
                     </Descriptions.Item>
@@ -24146,6 +24296,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Descriptions.Item label="出库单号">{billDetailRecord.outboundNo || '—'}</Descriptions.Item>
                 <Descriptions.Item label="客户名称">{billDetailRecord.customerName || '—'}</Descriptions.Item>
                 <Descriptions.Item label="出库日期">{billDetailRecord.outboundDate || '—'}</Descriptions.Item>
+                <Descriptions.Item label="创建人">{billDetailRecord.creator || '—'}</Descriptions.Item>
+                <Descriptions.Item label="创建时间">{billDetailRecord.createdAt || '—'}</Descriptions.Item>
                 <Descriptions.Item label="商品总数" contentStyle={{ background: '#fffbe6', fontWeight: 600 }}>{billDetailRecord.totalCount ?? 0}</Descriptions.Item>
                 <Descriptions.Item label="商品总额" contentStyle={{ background: '#fffbe6', fontWeight: 600 }}>¥{(Number(billDetailRecord.totalAmount) || 0).toFixed(2)}</Descriptions.Item>
                 <Descriptions.Item label="对账结果">
@@ -24330,6 +24482,13 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           );
         })()}
       </Modal>
+
+      <BillLogModal
+        open={billLogVisible}
+        record={billLogRecord}
+        title="账单操作日志"
+        onClose={() => setBillLogVisible(false)}
+      />
 
       {/* 账单明细自定义新增弹窗（参考采购商平台采购账单新建单据弹窗：无单号前缀/供应商字段） */}
       <Modal

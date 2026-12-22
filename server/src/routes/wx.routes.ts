@@ -2632,7 +2632,7 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
  *  在此基础上再复用网页端加载时的三项自愈，确保口径进一步收敛：
  *  1) 状态白名单：只放行 approved/pending/terminating/terminated，空状态行直接排除；
  *  2) 剪掉自引用行（supplierUsername === owner）与三无行（账号/编号/名称全空）；
- *  3) 同源去重：按账号 > 公司编号 > 名称分组，保留凭证全/状态新的主条目并吸收空字段。
+ *  3) 同源去重：按供应商编码 > 账号 > 公司编号 > 名称分组，保留凭证全/状态新的主条目并吸收空字段。
  *  采购金额/已付货款/应付欠款取 supplierPaySummary（与 Web /analytics/summary?scope=supplier-pay 同源，
  *  即「应付欠款 = 采购金额 − 已付货款」）算好，服务端直接挂到每行下发；小程序不再自行匹配，
  *  也不再依赖单独统计接口（那条新路由在未部署环境为 404，曾导致欠款恒为 0）。
@@ -2654,14 +2654,17 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       console.error('[wx] purchaser-suppliers pay stats error:', e.message);
     }
     const strs = (v: any): string[] => Array.isArray(v) ? v.map((x: any) => String(x || '')).filter(Boolean) : [];
-    /** 与 Web resolvePayStats 同款多键匹配：id / 账号 / 编号 / 名称（统计行已按身份聚合各别名）。
+    /** 与 Web resolvePayStats 同款多键匹配：供应商编码 / id / 账号 / 编号 / 名称（统计行已按身份聚合各别名）。
      *  返回整行统计（采购金额/已付货款/应付欠款/付款明细），供详情展示，全部同源不再自行计算。 */
     const payOf = (s: any): any => {
       const id = String(s.id || '').trim();
+      const code = String(s.supplierCode || '').trim();
       const uname = String(s.supplierUsername || '').trim();
       const no = String(s.supplierNo || '').trim();
       const name = String(s.supplierName || '').trim();
       return payRows.find((r: any) =>
+        // 与 Web resolvePayStats 同序：编码 > 账号/编号 > 展示名。未合作同名供应商只有编码能唯一归属。
+        (!!code && (String(r.supplierCode || '') === code || strs(r.supplierCodes).includes(code))) ||
         (!!id && (String(r.supplierId || '') === id || strs(r.supplierIds).includes(id))) ||
         (!!uname && (String(r.supplierUsername || '') === uname || strs(r.supplierUsernames).includes(uname))) ||
         (!!no && (String(r.supplierNo || '') === no || strs(r.supplierNos).includes(no))) ||
@@ -2700,8 +2703,12 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
       return true;
     });
 
-    // 2) 同源去重：账号 > 公司编号 > 名称分组，主条目取凭证全/状态新/时间新者
+    // 2) 同源去重：供应商编码 > 账号 > 公司编号 > 名称分组，主条目取凭证全/状态新/时间新者
     const keyOf = (s: any): string => {
+      // 供应商编码是稳定唯一身份（与 Web dedupePurchaserSuppliers 同口径）：
+      // 未合作同名供应商没有账号/公司编号，只能靠编码区分，不能按同名合并成一行。
+      const code = String(s.supplierCode || '').trim().toUpperCase();
+      if (code) return 'code:' + code;
       const uname = String(s.supplierUsername || '').trim();
       if (uname) return 'u:' + uname;
       const no = String(s.supplierNo || '').trim();
@@ -2755,6 +2762,7 @@ router.get('/purchaser-suppliers', verifyJWT, async (req: Request, res: Response
         supplierInitiated: !!s.supplierInitiated,
         supplierUsername: String(s.supplierUsername || ''),
         supplierNo: String(s.supplierNo || ''),
+        supplierCode: String(s.supplierCode || ''),
         // 采购金额/已付货款/应付欠款：服务端按 supplier-pay 同源统计算好，小程序直接用，不再自行计算
         purchaseAmount: Number(pay?.purchaseAmount) || 0,
         paidAmount: Number(pay?.paidAmount) || 0,

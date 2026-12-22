@@ -114,11 +114,28 @@ describe('resolveBillAmountFields 金额锁定', () => {
     items: [{ productCode: 'A', quantity: 10, price: 100 }],
   };
 
-  it('未入账行一律跟随订单当前值', () => {
+  it('未入账且未人工编辑的行跟随订单当前值', () => {
     const out = resolveBillAmountFields(bill({ totalAmount: 800 }), { ...derived, totalAmount: 1000 });
     expect(out.totalAmount).toBe(1000);
     expect(out.paidAmount).toBe(300);
     expect(out.items).toEqual(derived.items);
+    expect(out._orderDiff).toBeUndefined();
+  });
+
+  it('未入账但已人工编辑的账单保留修改后的数量/单价，不再被订单重建覆盖', () => {
+    const prev = bill({
+      _billEdited: true,
+      totalCount: 8,
+      totalAmount: 720,
+      productDetail: 'A×8',
+      items: [{ productCode: 'A', quantity: 8, price: 90 }],
+    });
+    const out = resolveBillAmountFields(prev, derived);
+    expect(out.items).toEqual([{ productCode: 'A', quantity: 8, price: 90 }]);
+    expect(out.totalCount).toBe(8);
+    expect(out.totalAmount).toBe(720);
+    expect(out.productDetail).toBe('A×8');
+    expect(out.paidAmount).toBe(300);
     expect(out._orderDiff).toBeUndefined();
   });
 

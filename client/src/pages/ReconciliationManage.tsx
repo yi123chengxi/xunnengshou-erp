@@ -458,7 +458,12 @@ const ReconciliationManage: React.FC = () => {
             // 跨端缺单不在非归属端建陈旧副本（会污染同步合并），由归属端凭完成墓碑自愈回写
             const payload = returnPayloadFromRecord(r, 'supplier');
             if (payload) {
-              rows.unshift(buildSupplierReturnRow(payload, { customerName: String(r.customerName || ''), counterpartyUsername: String(r.customerUsername || ''), now: new Date().toLocaleString('zh-CN') }) as any);
+              rows.unshift(buildSupplierReturnRow(payload, {
+                customerName: String(r.customerName || ''),
+                counterpartyUsername: String(r.customerUsername || ''),
+                now: new Date().toLocaleString('zh-CN'),
+                operator: operatorName || '系统',
+              }) as any);
               localStorage.setItem(key, JSON.stringify(rows));
             }
           }

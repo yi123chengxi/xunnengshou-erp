@@ -597,6 +597,7 @@ export interface PurchaserSupplierBrief {
   supplierInitiated: boolean
   supplierUsername: string
   supplierNo: string
+  supplierCode?: string
   /** 采购金额（服务端按 supplier-pay 同源统计算好） */
   purchaseAmount: number
   /** 已付货款（服务端按 supplier-pay 同源统计算好） */

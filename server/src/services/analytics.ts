@@ -448,6 +448,8 @@ export async function customerCreditSummary(owner: string) {
       no: profile.purchaserNo,
       name: profile.name || profile.customerName,
     });
+    const customerCode = textOf(profile.customerCode);
+    if (customerCode) party.customerIds.add(customerCode);
     if (profile.credit !== undefined && profile.credit !== null) {
       party.profileCredit = num(profile.credit);
     }
@@ -459,6 +461,8 @@ export async function customerCreditSummary(owner: string) {
       no: bound.purchaserNo,
       name: bound.purchaserName,
     });
+    const customerCode = textOf(bound.customerCode);
+    if (customerCode) party.customerIds.add(customerCode);
     if (bound.credit !== undefined && bound.credit !== null) {
       party.boundCredit = num(bound.credit);
     } else if (bound.customerId) {
@@ -478,7 +482,12 @@ export async function customerCreditSummary(owner: string) {
     const no = textOf(archive.no || profile.purchaserNo || bound.purchaserNo);
     const name = textOf(archive.name || bound.purchaserName || profile.name || profile.customerName);
     if (!username && !no && !name) continue;
-    archivedIdentities.add(ensureParty({ id: profile.id || profile.key, username, no, name }, false).identity);
+    const archivedParty = ensureParty({ id: profile.id || profile.key, username, no, name }, false);
+    [profile.customerCode, bound.customerCode].forEach((code: any) => {
+      const value = textOf(code);
+      if (value) archivedParty.customerIds.add(value);
+    });
+    archivedIdentities.add(archivedParty.identity);
   }
   // 归档命中即无条件压制：与前端 customerArchive.archiveActiveForParty「不做时间戳让位」同语义。
   // 归档条目只能由「恢复」或新合作批准写点显式解除，所以同主体仍留在档案表/绑定表时也必须移出
@@ -487,15 +496,88 @@ export async function customerCreditSummary(owner: string) {
     if (archivedIdentities.has(party.identity)) party.active = false;
   });
 
+  // 一个客户 ID / 客户编码只允许指向一个主体；脏数据中出现多主体共用同一 ID 时
+  // 标记为歧义并直接排除，绝不按遍历顺序 find-last 错并到其中一个客户。
   const identityByCustomerId = new Map<string, string>();
   parties.forEach((party) => {
-    party.customerIds.forEach(id => identityByCustomerId.set(id, party.identity));
+    party.customerIds.forEach((id) => {
+      if (!identityByCustomerId.has(id)) {
+        identityByCustomerId.set(id, party.identity);
+      } else if (identityByCustomerId.get(id) !== party.identity) {
+        identityByCustomerId.set(id, '');
+      }
+    });
   });
-  const identityOfCustomerRow = (row: any): string => index.identity({
-    username: row?.customerUsername,
-    no: row?.customerNo,
-    name: row?.customerName,
-  }) || identityByCustomerId.get(textOf(row?.customerId)) || '';
+
+  // 本租户内的软凭证索引：历史账单/收款可能只带旧名称，或旧 customerId 已不存在。
+  // 仅在「本租户主体集合内唯一命中」时才按名称兜底；显式账号/编号则始终是硬凭证，
+  // 指向其他账号或无法解析时不允许再按名称错并。
+  const identitiesByUsername = new Map<string, Set<string>>();
+  const identitiesByNo = new Map<string, Set<string>>();
+  const identitiesByName = new Map<string, Set<string>>();
+  const addLookup = (map: Map<string, Set<string>>, raw: any, identity: string) => {
+    const key = textOf(raw);
+    if (!key || !identity) return;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key)!.add(identity);
+  };
+  parties.forEach((party) => {
+    party.customerUsernames.forEach(username => addLookup(identitiesByUsername, username, party.identity));
+    party.customerNos.forEach(no => addLookup(identitiesByNo, no, party.identity));
+    party.customerNames.forEach((name) => {
+      addLookup(identitiesByName, name, party.identity);
+      const folded = textOf(index.currentName(name));
+      if (folded) addLookup(identitiesByName, folded, party.identity);
+    });
+  });
+  const uniquePartyIn = (map: Map<string, Set<string>>, raw: any): string => {
+    const key = textOf(raw);
+    if (!key) return '';
+    const matches = map.get(key);
+    return matches && matches.size === 1 ? Array.from(matches)[0] : '';
+  };
+
+  const identityOfCustomerRow = (row: any): string => {
+    // 1) 客户 ID / 客户编码是历史行最高优先级锚点。收款改名后名称仍是旧名，
+    //    但 customerId 正确时必须归回该 ID 对应主体。
+    for (const rawId of [row?.customerId, row?.customerCode]) {
+      const id = textOf(rawId);
+      if (id && identityByCustomerId.has(id)) {
+        return identityByCustomerId.get(id) || '';
+      }
+    }
+
+    // 2) 账号 / 公司编号是平台硬凭证。只要本租户或全平台能解析，就必须按凭证归属；
+    //    即使不属于本租户主体集合也返回该身份（后续 add 会忽略），防止按同名落到本租户客户。
+    const username = textOf(row?.customerUsername);
+    const no = textOf(row?.customerNo);
+    const credentialMatches = new Set<string>();
+    if (username) {
+      const local = uniquePartyIn(identitiesByUsername, username);
+      if (local) credentialMatches.add(local);
+      const root = index.rootOfUsername(username);
+      if (root) credentialMatches.add(`u:${root}`);
+    }
+    if (no) {
+      const local = uniquePartyIn(identitiesByNo, no);
+      if (local) credentialMatches.add(local);
+      const global = index.identity({ no });
+      if (global) credentialMatches.add(global);
+    }
+    if (credentialMatches.size === 1) return Array.from(credentialMatches)[0];
+    if (credentialMatches.size > 1) return '';
+    if (username || no) return '';
+
+    // 3) 仅无任何显式凭证的历史行（如旧额度调整、手工订单 MC000007）才按名称兜底。
+    //    只在当前租户主体内唯一匹配；同名多主体保持未归属，避免串账。
+    const name = textOf(row?.customerName);
+    if (!name) return '';
+    const localName = uniquePartyIn(identitiesByName, name)
+      || uniquePartyIn(identitiesByName, textOf(index.currentName(name)));
+    if (localName) return localName;
+    const globalName = index.identity({ name });
+    return globalName && parties.has(globalName) ? globalName : '';
+  };
 
   const purchase = new Map<string, number>();
   const received = new Map<string, number>();
@@ -546,13 +628,9 @@ export async function customerCreditSummary(owner: string) {
   const adjustmentFor = (party: Party): number => {
     let net = 0;
     adjustmentRows.forEach((row: any) => {
-      const rowId = textOf(row?.customerId);
-      const rowIdentity = index.identity({
-        username: row?.customerUsername,
-        no: row?.customerNo,
-        name: row?.customerName,
-      });
-      if (!(rowId && party.customerIds.has(rowId)) && rowIdentity !== party.identity) return;
+      // 与账单/收款/订单共用同一归属解析：正确 customerId 优先；旧 ID 已无对应档案且
+      // 无账号/编号凭证时，才允许按本租户唯一客户名称归回主体。
+      if (identityOfCustomerRow(row) !== party.identity) return;
       const amount = num(row?.amount);
       net += textOf(row?.type) === 'increase' ? amount : -amount;
     });
@@ -686,6 +764,11 @@ export async function supplierPaySummary(owner: string) {
   directoryRows.forEach((row: any) => {
     const code = textOf(row.supplierCode);
     const hasCred = !!(textOf(row.supplierUsername) || textOf(row.supplierNo));
+    // 与 buildSnapshot 供应商列表同口径：已被关系视图软隐藏/终止替换的旧镜像行不再算展示行，
+    // 否则列表看不到该行，但首页/统计卡仍把它的采购与欠款算进总额。
+    const listed = row?.hiddenForBuyer !== true
+      && row?._relationHidden !== true
+      && ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status));
     // 无平台凭证但已发编码的条目（未建立合作的供应商）：以编码为身份锚。
     // 否则两条同名条目会折叠进同一个 n:名称 实体，编码也就失去了区分意义；
     // 已建立合作的条目仍用账号身份（后续该条获得凭证时，编码→身份映射自然跟着指到新身份，历史行不会分裂）
@@ -696,14 +779,14 @@ export async function supplierPaySummary(owner: string) {
       no: row.supplierNo,
       code,
       name: row.supplierName || row.name,
-    }, ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)), forcedIdentity);
+    }, listed, forcedIdentity);
     if (sup.identity.startsWith('c:')) {
       const nm = normSupplierName(row.supplierName || row.name);
       if (nm) {
         const list = codeAnchoredCandidates.get(nm) || [];
         list.push({
           identity: sup.identity,
-          listed: ['approved', 'pending', 'terminating', 'terminated'].includes(textOf(row.cooperationStatus || row.status)),
+          listed,
         });
         codeAnchoredCandidates.set(nm, list);
       }

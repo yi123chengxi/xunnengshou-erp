@@ -4,6 +4,7 @@ import { store } from '../src/database/store';
 import { upsertSupplierDirectoryRow } from '../src/database/cooperation-store';
 import { supplierPaySummary } from '../src/services/analytics';
 import { syncGenericRecords } from '../src/services/generic-sync';
+import { replaceBusinessRecordsFromLegacyRows } from '../src/services/business-records';
 
 /**
  * 供应商已付货款归属回归（生产实测 FK20261213001：支付成功但供应商已付货款明细查不到）：
@@ -98,4 +99,24 @@ test('撤销支付后的作废台账保留审计行，但不计入已付货款�
   assert.equal(listed?.paidAmount, 130815, '作废付款不能继续扣减应付欠款');
   assert.equal(listed?.paidCount, 1);
   assert.equal((listed?.paymentRecords || []).some((row: any) => row.key === 'pay-voided'), false);
+});
+
+test('已被关系视图软隐藏的旧目录行不算展示行，不进入供应商统计总额', async () => {
+  const owner4 = 'paysourcing4';
+  await replaceBusinessRecordsFromLegacyRows(`purchaser_bills_${owner4}`, [
+    { key: 'bill-hidden', supplierName: '隐藏鞋业', supplierCode: 'SUP-HIDDEN01', totalAmount: 706263, date: '2026-12-18' },
+  ]);
+  await upsertSupplierDirectoryRow(owner4, 'sup-visible', JSON.stringify({
+    id: 'sup-visible', supplierName: '可见鞋业', supplierCode: 'SUP-VISIBLE1',
+    supplierUsername: 'visible-user', cooperationStatus: 'approved',
+  }), Date.now());
+  await upsertSupplierDirectoryRow(owner4, 'sup-hidden', JSON.stringify({
+    id: 'sup-hidden', supplierName: '隐藏鞋业', supplierCode: 'SUP-HIDDEN01',
+    cooperationStatus: 'terminated', hiddenForBuyer: true,
+  }), Date.now());
+  const res = await supplierPaySummary(owner4);
+  const rows = (res.summary || []) as any[];
+  const hidden = rows.find(row => (row.supplierCodes || []).includes('SUP-HIDDEN01'));
+  assert.equal(hidden?.listed, false, '软隐藏旧镜像行不能标记为展示行');
+  assert.equal(Number((res.totals as any)?.dueAmount || 0), 0, '统计总额不得包含列表不可见的隐藏行');
 });

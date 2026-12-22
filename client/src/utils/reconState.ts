@@ -178,7 +178,8 @@ export const normalizeBillPriceLock = (
 
 /**
  * 重建账单行时的金额/明细归属裁决：
- * - 未入账行：一律跟随订单当前值（保持既有行为，发货/拆单等正常流转能实时反映）；
+ * - 未入账且未人工编辑：跟随订单当前值（发货/拆单等正常流转能实时反映）；
+ * - 未入账但已在账单中人工修改：保留人工修改后的数量、单价与金额，不再被订单重建覆盖；
  * - 已入账行：锁定账单自身入账时的商品总额与明细（对账标的），
  *   订单值与其不一致时只挂差额标记（_orderAmount/_orderDiff）供列表提示，绝不改写已入账金额；
  * - 已付金额始终跟随订单：收款是独立于对账争议的事实事件，冻结会让发货后新收款不再体现在账单上。
@@ -186,6 +187,23 @@ export const normalizeBillPriceLock = (
  */
 export const resolveBillAmountFields = (prev: any, derived: BillDerivedAmounts): BillLockedFields => {
   if (!isBookedRow(prev)) {
+    if (prev?._billEdited === true && Array.isArray(prev.items)) {
+      const items = cloneJson(prev.items);
+      const computedQty = items.reduce((sum: number, it: any) => sum + (Number(it?.quantity) || 0), 0);
+      const computedAmount = round2(items.reduce(
+        (sum: number, it: any) => sum + (Number(it?.quantity) || 0) * (Number(it?.price ?? it?.unitPrice) || 0),
+        0,
+      ));
+      return {
+        items,
+        totalCount: Number.isFinite(Number(prev.totalCount)) ? Number(prev.totalCount) : computedQty,
+        totalAmount: Number.isFinite(Number(prev.totalAmount)) ? round2(Number(prev.totalAmount)) : computedAmount,
+        productDetail: String(prev.productDetail || items.map(
+          (it: any) => `${it.productCode || it.styleCode || ''}×${Number(it.quantity) || 0}`,
+        ).join('，')),
+        paidAmount: Number(derived.paidAmount) || 0,
+      };
+    }
     return { ...derived };
   }
   // 优先使用不可变快照；没有快照的历史终态账单单次补建，之后不再跟随任何外部改价。

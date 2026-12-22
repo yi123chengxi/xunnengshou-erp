@@ -46,7 +46,10 @@ export const resolveOperatorName = (username: string): string => {
 /** 从账单记录中读取日志 */
 export const readBillLog = (record: any): BillLogEntry[] => {
   try {
-    if (record?.billLog) return JSON.parse(record.billLog);
+    if (record?.billLog) {
+      const parsed = typeof record.billLog === 'string' ? JSON.parse(record.billLog) : record.billLog;
+      if (Array.isArray(parsed)) return parsed;
+    }
   } catch { /* ignore */ }
   return [];
 };
@@ -57,15 +60,40 @@ export const appendBillLogEntry = (
   action: string,
   operator?: string,
   detail?: string,
+  time?: string,
 ): string => {
-  const logs: BillLogEntry[] = existingLog ? JSON.parse(existingLog) : [];
+  let logs: BillLogEntry[] = [];
+  try {
+    const parsed = existingLog ? JSON.parse(existingLog) : [];
+    if (Array.isArray(parsed)) logs = parsed;
+  } catch { logs = []; }
   logs.push({
-    time: new Date().toLocaleString('zh-CN'),
+    time: time || new Date().toLocaleString('zh-CN'),
     action,
     operator: operator || getCurrentUserDisplayName(),
     ...(detail ? { detail } : {}),
   });
   return JSON.stringify(logs);
+};
+
+/** 历史账单没有日志时补一条创建/生成记录（已有日志不重复追加）。 */
+export const ensureBillCreationLog = (
+  record: any,
+  action = '创建账单',
+  operator?: string,
+  detail?: string,
+): any => {
+  if (!record || readBillLog(record).length > 0) return record;
+  return {
+    ...record,
+    billLog: appendBillLogEntry(
+      undefined,
+      action,
+      operator || record?.creator || record?.recorder || '系统',
+      detail,
+      record?.createdAt || record?.createTime || undefined,
+    ),
+  };
 };
 
 // ==================== 字段映射 ====================
@@ -88,6 +116,7 @@ export const SUPPLIER_BILL_FIELD_MAP: Record<string, string> = {
   purchaserReconPerson: '采购商对账人',
   items: '货品明细',
   image: '备注图片',
+  creator: '创建人',
 };
 
 /** 采购商账单字段中文映射 */
@@ -104,6 +133,8 @@ export const PURCHASER_BILL_FIELD_MAP: Record<string, string> = {
   supplierReconciler: '供应商对账人',
   purchaserReconciler: '采购商对账人',
   recorder: '录入员',
+  creator: '创建人',
+  images: '图片',
   purchaserImages: '备注图片',
 };
 
@@ -159,6 +190,85 @@ const diffProductDetail = (oldStr: string, newStr: string): string | null => {
   return diffs.length > 0 ? diffs.join('，') : null;
 };
 
+const itemCodeOf = (it: any): string => String(
+  it?.productCode || it?.styleCode || it?.productName || it?.shortName || '未编码商品',
+).trim() || '未编码商品';
+
+const itemQtyOf = (it: any): number => Number(it?.quantity) || 0;
+
+const itemPriceOf = (it: any): number => Number(it?.price ?? it?.unitPrice) || 0;
+
+const numberText = (n: number): string => {
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : String(Math.round(n * 10000) / 10000);
+};
+
+const keyedBillItems = (items: any): Array<{ key: string; code: string; label: string; item: any }> => {
+  const occurrence = new Map<string, number>();
+  return (Array.isArray(items) ? items : []).map((item: any) => {
+    const code = itemCodeOf(item);
+    const seq = (occurrence.get(code) || 0) + 1;
+    occurrence.set(code, seq);
+    return {
+      key: `${code}#${seq}`,
+      code,
+      label: seq > 1 ? `${code}（第${seq}项）` : code,
+      item,
+    };
+  });
+};
+
+const diffBillItems = (oldItems: any, newItems: any): string[] => {
+  const oldList = keyedBillItems(oldItems);
+  const newList = keyedBillItems(newItems);
+  if (oldList.length === 0 && newList.length === 0) return [];
+  const oldMap = new Map(oldList.map(x => [x.key, x]));
+  const newMap = new Map(newList.map(x => [x.key, x]));
+  const keys = Array.from(new Set(Array.from(oldMap.keys()).concat(Array.from(newMap.keys()))));
+  const changes: string[] = [];
+  keys.forEach(key => {
+    const oldEntry = oldMap.get(key);
+    const newEntry = newMap.get(key);
+    if (!oldEntry && newEntry) {
+      const it = newEntry.item;
+      changes.push(`新增货品明细 ${newEntry.label}：数量 ${numberText(itemQtyOf(it))}，单价 ¥${itemPriceOf(it).toFixed(2)}`);
+      return;
+    }
+    if (oldEntry && !newEntry) {
+      const it = oldEntry.item;
+      changes.push(`删除货品明细 ${oldEntry.label}：原数量 ${numberText(itemQtyOf(it))}，原单价 ¥${itemPriceOf(it).toFixed(2)}`);
+      return;
+    }
+    if (!oldEntry || !newEntry) return;
+    const oldIt = oldEntry.item;
+    const newIt = newEntry.item;
+    const oq = itemQtyOf(oldIt);
+    const nq = itemQtyOf(newIt);
+    const op = itemPriceOf(oldIt);
+    const np = itemPriceOf(newIt);
+    const parts: string[] = [];
+    if (Math.abs(oq - nq) >= 1e-9) parts.push(`数量 ${numberText(oq)} → ${numberText(nq)}`);
+    if (Math.abs(op - np) >= 0.000001) parts.push(`单价 ¥${op.toFixed(2)} → ¥${np.toFixed(2)}`);
+    const metaFields: Array<[string, string, string]> = [
+      ['styleCode', '款式编码', '款式编码'],
+      ['color', '颜色', '颜色'],
+      ['spec', '规格', '规格'],
+      ['unit', '单位', '单位'],
+      ['productType', '产品种类', '产品种类'],
+    ];
+    metaFields.forEach(([field, label]) => {
+      const ov = String(oldIt?.[field] ?? '').trim();
+      const nv = String(newIt?.[field] ?? '').trim();
+      if (ov !== nv) parts.push(`${label} ${ov || '空'} → ${nv || '空'}`);
+    });
+    const oldName = String(oldIt?.productName ?? oldIt?.shortName ?? '').trim();
+    const newName = String(newIt?.productName ?? newIt?.shortName ?? '').trim();
+    if (oldName !== newName && (oldName || newName)) parts.push(`商品名称 ${oldName || '空'} → ${newName || '空'}`);
+    if (parts.length > 0) changes.push(`修改货品明细 ${newEntry.label}：${parts.join('，')}`);
+  });
+  return changes;
+};
+
 /** 比较两个账单记录的差异，返回变更详情字符串 */
 export const diffBillRecords = (
   oldRec: any,
@@ -167,51 +277,28 @@ export const diffBillRecords = (
   excludeKeys: string[] = [],
 ): string => {
   const changes: string[] = [];
-  const allKeys = new Set([...Object.keys(oldRec || {}), ...Object.keys(newRec || {})]);
+  // 调用方通常传入“本次可修改字段”的补丁；只比较补丁内出现的键，避免把未提交字段误记为清空。
+  const allKeys = new Set(Object.keys(newRec || {}));
   // 排除内部字段
   const skip = new Set(['key', 'billLog', 'createdAt', 'updatedAt', '_manual', ...excludeKeys]);
+  const itemChanges = diffBillItems(oldRec?.items, newRec?.items);
+  if (itemChanges.length > 0) changes.push(...itemChanges);
   allKeys.forEach(key => {
-    if (skip.has(key)) return;
+    if (skip.has(key) || key.startsWith('_')) return;
     const oldVal = oldRec?.[key];
     const newVal = newRec?.[key];
-    // 忽略数组/对象深层比较（货品明细单独处理）
-    if (key === 'items') {
-      const oldLen = Array.isArray(oldVal) ? oldVal.length : 0;
-      const newLen = Array.isArray(newVal) ? newVal.length : 0;
-      if (oldLen !== newLen) {
-        changes.push(`货品明细：${oldLen}项 → ${newLen}项`);
-      } else if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
-        // 列出有变更的商品编码
-        const oldCodes = new Map<string, number>();
-        const newCodes = new Map<string, number>();
-        (Array.isArray(oldVal) ? oldVal : []).forEach((it: any) => {
-          const c = it.productCode || it.styleCode || `ITEM`;
-          oldCodes.set(c, (oldCodes.get(c) || 0) + (Number(it.quantity) || 0));
-        });
-        (Array.isArray(newVal) ? newVal : []).forEach((it: any) => {
-          const c = it.productCode || it.styleCode || `ITEM`;
-          newCodes.set(c, (newCodes.get(c) || 0) + (Number(it.quantity) || 0));
-        });
-        const allC = new Set(Array.from(oldCodes.keys()).concat(Array.from(newCodes.keys())));
-        const diffs: string[] = [];
-        allC.forEach(code => {
-          const oq = oldCodes.get(code) || 0;
-          const nq = newCodes.get(code) || 0;
-          if (oq === nq) return;
-          if (oq === 0) diffs.push(`+${code}×${nq}`);
-          else if (nq === 0) diffs.push(`-${code}×${oq}`);
-          else diffs.push(`${code}：${oq}→${nq}`);
-        });
-        if (diffs.length > 0) {
-          changes.push(`货品明细变更：${diffs.join('，')}`);
-        } else {
-          changes.push('货品明细：内容有修改');
-        }
+    // 货品明细已按行比较数量/单价/规格等，避免再重复输出汇总摘要
+    if (key === 'items') return;
+    if (key === 'image' || key === 'images' || key === 'purchaserImages' || key === 'supplierImages') {
+      if (JSON.stringify(oldVal ?? null) !== JSON.stringify(newVal ?? null)) {
+        const label = resolveFieldName(key, fieldMap);
+        changes.push(`${label}：内容已修改`);
       }
       return;
     }
     // productDetail 字段：智能对比，仅显示有变更的商品编码
     if (key === 'productDetail') {
+      if (itemChanges.length > 0) return;
       const o = String(oldVal ?? '');
       const n = String(newVal ?? '');
       if (o !== n) {
@@ -239,6 +326,7 @@ export const diffBillRecords = (
 /** 账单日志操作类型 → 颜色 */
 export const billLogColor = (action: string): string => {
   if (action.includes('创建')) return '#fa8c16';
+  if (action.includes('系统')) return '#8c8c8c';
   if (action.includes('编辑')) return '#722ed1';
   if (action.includes('删除')) return '#f5222d';
   if (action.includes('发起对账')) return '#1677ff';

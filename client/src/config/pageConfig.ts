@@ -479,6 +479,7 @@ export const customerPages: Record<string, ChildPageConfig> = {
       { title: '客户名称', dataIndex: 'customerName', key: 'customerName', width: 140, type: 'text', group: '基本信息', defaultVisible: true },
       { title: '出库日期', dataIndex: 'outboundDate', key: 'outboundDate', width: 110, type: 'date', group: '基本信息', defaultVisible: true },
       { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 170, type: 'date', group: '基本信息', defaultVisible: true },
+      { title: '创建人', dataIndex: 'creator', key: 'creator', width: 110, type: 'text', group: '基本信息', defaultVisible: true },
       { title: '商品总数', dataIndex: 'totalCount', key: 'totalCount', width: 90, type: 'number', align: 'right', group: '基本信息', defaultVisible: true },
       { title: '货品明细', dataIndex: 'productDetail', key: 'productDetail', width: 200, type: 'ellipsis', group: '基本信息', defaultVisible: true },
       { title: '款式编码', dataIndex: 'styleCodeSummary', key: 'styleCodeSummary', width: 160, type: 'text', group: '基本信息', defaultVisible: true },

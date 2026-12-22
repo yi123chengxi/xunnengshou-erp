@@ -1237,17 +1237,21 @@ const PurchaserSupplierList: React.FC = () => {
     return supplierPayStatsOf(entry)?.occupyingOrders || [];
   }, [supplierPayStatsOf]);
 
-  // 统计卡直接使用服务端汇总，不在客户端从行值重新推导。
+  // 统计卡与列表行使用同一套可见供应商 + 同一套服务端统计匹配结果：
+  // 隐藏/合并残留的旧目录行不能再被计入总额，否则会与小程序列表合计不一致。
   const payTotals = useMemo(() => {
-    return paySummaryRows.filter(row => row.listed).reduce(
-      (totals, row) => ({
-        purchase: Math.round((totals.purchase + (Number(row.purchaseAmount) || 0)) * 100) / 100,
-        paid: Math.round((totals.paid + (Number(row.paidAmount) || 0)) * 100) / 100,
-        due: Math.round((totals.due + (Number(row.dueAmount) || 0)) * 100) / 100,
-      }),
+    return supplierList.reduce(
+      (totals, supplier) => {
+        const row = supplierPayStatsOf(supplier);
+        return {
+          purchase: Math.round((totals.purchase + (Number(row?.purchaseAmount) || 0)) * 100) / 100,
+          paid: Math.round((totals.paid + (Number(row?.paidAmount) || 0)) * 100) / 100,
+          due: Math.round((totals.due + (Number(row?.dueAmount) || 0)) * 100) / 100,
+        };
+      },
       { purchase: 0, paid: 0, due: 0 },
     );
-  }, [paySummaryRows]);
+  }, [supplierList, supplierPayStatsOf]);
 
   // 统计数据
   const stats = useMemo(() => {

@@ -8,6 +8,7 @@
  */
 import { updateProductStock } from './stockUtils';
 import { appendRowsToRemoteKey } from './serverSync';
+import { appendBillLogEntry } from './billLog';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 
 /**
@@ -72,32 +73,46 @@ const negPurchaserItems = (p: ReturnRegisterPayload) => p.items.map(it => ({
 }));
 
 /** 供应商平台账单明细退货行（_manual 保留行：订单重建账单时不丢失） */
-export const buildSupplierReturnRow = (p: ReturnRegisterPayload, opts: { customerName: string; counterpartyUsername: string; now: string }) => ({
-  key: `bill-${p.returnNo}`,
-  id: p.returnNo,
-  _manual: true,
-  outboundNo: p.returnNo,
-  docType: 'return',
-  returnNo: p.returnNo,
-  linkedOutboundNo: p.linkedOutboundNo,
-  returnReason: p.reason,
-  customerName: opts.customerName,
-  counterpartyUsername: opts.counterpartyUsername,
-  outboundDate: p.date,
-  createdAt: opts.now,
-  totalCount: -p.totalQty,
-  productDetail: p.items.map(it => `${it.productCode}×-${it.quantity}`).join('，'),
-  totalAmount: -p.totalAmount,
-  paidAmount: 0,
-  billSource: '退货登记',
-  orderStatus: '',
-  reconResult: '待对账',
-  diffDesc: '',
-  supplierReconPerson: '',
-  purchaserReconPerson: '',
-  confirmTime: '',
-  items: negSupplierItems(p),
-});
+export const buildSupplierReturnRow = (
+  p: ReturnRegisterPayload,
+  opts: { customerName: string; counterpartyUsername: string; now: string; operator?: string },
+) => {
+  const creator = opts.operator || '系统';
+  return {
+    key: `bill-${p.returnNo}`,
+    id: p.returnNo,
+    _manual: true,
+    outboundNo: p.returnNo,
+    docType: 'return',
+    returnNo: p.returnNo,
+    linkedOutboundNo: p.linkedOutboundNo,
+    returnReason: p.reason,
+    customerName: opts.customerName,
+    counterpartyUsername: opts.counterpartyUsername,
+    outboundDate: p.date,
+    createdAt: opts.now,
+    creator,
+    totalCount: -p.totalQty,
+    productDetail: p.items.map(it => `${it.productCode}×-${it.quantity}`).join('，'),
+    totalAmount: -p.totalAmount,
+    paidAmount: 0,
+    billSource: '退货登记',
+    orderStatus: '',
+    reconResult: '待对账',
+    diffDesc: '',
+    supplierReconPerson: '',
+    purchaserReconPerson: '',
+    confirmTime: '',
+    items: negSupplierItems(p),
+    billLog: appendBillLogEntry(
+      undefined,
+      '退货登记',
+      creator,
+      `生成负数退货账单 ${p.returnNo}${p.linkedOutboundNo ? `，关联原单 ${p.linkedOutboundNo}` : ''}${p.reason ? `，原因：${p.reason}` : ''}`,
+      opts.now,
+    ),
+  };
+};
 
 /**
  * 采购商平台采购账单退货单（负数账单，参与发起对账/会计分录冲抵）
@@ -115,6 +130,7 @@ export const buildPurchaserReturnBill = (p: ReturnRegisterPayload, opts: { opera
   items: negPurchaserItems(p),
   images: [],
   recorder: opts.operator,
+  creator: opts.operator || '系统',
   totalQty: -p.totalQty,
   totalAmount: -p.totalAmount,
   reconcileResult: '',
@@ -129,7 +145,13 @@ export const buildPurchaserReturnBill = (p: ReturnRegisterPayload, opts: { opera
   returnNo: p.returnNo,
   linkedOutboundNo: p.linkedOutboundNo,
   returnReason: p.reason,
-  billLog,
+  billLog: billLog || appendBillLogEntry(
+    undefined,
+    '退货登记',
+    opts.operator || '系统',
+    `生成负数退货账单 ${p.returnNo}${p.linkedOutboundNo ? `，关联原单 ${p.linkedOutboundNo}` : ''}${p.reason ? `，原因：${p.reason}` : ''}`,
+    opts.now,
+  ),
 });
 
 /** 库存联动：供应商退货仓入库 + 采购商退货出库（按退货单号幂等） */

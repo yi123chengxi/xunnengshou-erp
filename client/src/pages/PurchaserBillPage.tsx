@@ -15,11 +15,12 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
 import FieldConfigModal from '../components/FieldConfigModal';
-import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, PURCHASER_BILL_FIELD_MAP, getCurrentUserDisplayName } from '../utils/billLog';
+import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, PURCHASER_BILL_FIELD_MAP, getCurrentUserDisplayName, ensureBillCreationLog } from '../utils/billLog';
 import { refreshSupplierPurchase } from '../utils/paySummary';
 import { isAccountingMode, writeAutoEntries, removeAutoEntries, loadSubjectOptions } from '../utils/accountingBridge';
 import { downloadBillExportCsv, BillItemExportRow, loadExportFieldCfg, loadProductMasterMap, resolveItemColorSpec } from '../utils/billItemsExport';
 import BillExportFieldModal from '../components/BillExportFieldModal';
+import BillLogModal from '../components/BillLogModal';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
@@ -33,7 +34,7 @@ import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwne
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
 import {
   RECON_PUR_DONE, RECON_PUR_CONFIRMED, canPurConfirm, canPurRevertConfirm,
-  createBillPriceLock, normalizeBillPriceLock,
+  createBillPriceLock, normalizeBillPriceLock, isPurchaseBillLocked,
 } from '../utils/reconState';
 import { resolveLatestCompanyName } from '../utils/nameSync';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo, findUserByNoOrUniqueName, noFromUsername } from '../utils/cooperationCred';
@@ -155,6 +156,7 @@ interface BillRecord {
   items: BillItem[];
   images: string[];
   recorder: string;
+  creator?: string;
   totalQty: number;
   totalAmount: number;
   reconcileResult: string;
@@ -164,6 +166,7 @@ interface BillRecord {
   supplierImages: string[];
   purchaserImages: string[];
   createdAt: string;
+  billLog?: string;
   auxDocNo?: string;
   linkedSupplierBillId?: string;
   billSource?: string; // 账单来源：手工新增 / 订单发货 / 退货登记
@@ -265,6 +268,7 @@ const PurchaserBillPage: React.FC = () => {
     { key: 'auxDocNo', label: '辅助单据号' },
     { key: 'date', label: '日期' },
     { key: 'createdAt', label: '创建时间' },
+    { key: 'creator', label: '创建人' },
     { key: 'styleCode', label: '款式编号' },
     { key: 'productCode', label: '商品编码' },
     { key: 'qty', label: '数量' },
@@ -399,6 +403,9 @@ const PurchaserBillPage: React.FC = () => {
   // 详情弹窗
   const [detailVisible, setDetailVisible] = useState(false);
   const [detailBill, setDetailBill] = useState<BillRecord | null>(null);
+  // 操作日志独立弹窗（入口统一放在操作列“更多”中）
+  const [billLogVisible, setBillLogVisible] = useState(false);
+  const [billLogRecord, setBillLogRecord] = useState<BillRecord | null>(null);
   // 详情弹窗货品明细视图：按商品编码（默认明细）/ 按款式编码（汇总）
   const [detailItemView, setDetailItemView] = useState<'productCode' | 'styleCode'>('productCode');
   // 货品明细弹窗（点击商品编码单元格打开）
@@ -1058,12 +1065,19 @@ const PurchaserBillPage: React.FC = () => {
             const t = tombs.find(hitT);
             if (!t) return b;
             ch = true;
+            const nextResult = String(t.supResult || '') === '不相符' ? '不相符' : '已对账';
             return {
               ...b,
-              reconcileResult: String(t.supResult || '') === '不相符' ? '不相符' : '已对账',
+              reconcileResult: nextResult,
               diffNote: t.supDiff || b.diffNote || '',
               supplierReconciler: b.supplierReconciler || t.supPerson || '',
               purchaserReconciler: b.purchaserReconciler || t.purPerson || '',
+              billLog: appendBillLogEntry(
+                b.billLog,
+                '系统同步对账结果',
+                '系统',
+                `根据已完成的对账记录，将对账结果由“${cur || '未对账'}”更新为“${nextResult}”${t.supPerson ? `，供应商对账人：${t.supPerson}` : ''}${t.purPerson ? `，采购商对账人：${t.purPerson}` : ''}`,
+              ),
             };
           });
           if (ch) commitBills(list);
@@ -1077,6 +1091,30 @@ const PurchaserBillPage: React.FC = () => {
         return locked;
       });
       if (lockChanged) commitBills(list);
+      // 历史账单补创建人与创建日志；已有日志的记录不重复追加。
+      let metaChanged = false;
+      list = list.map((b: any) => {
+        let next = b;
+        const auto = String(next.outboundNo || next.no || '').startsWith('MC-PUSH-')
+          || next.orderSource === '采购商推送'
+          || (!!next.orderId && !String(next.billSource || '').trim());
+        const source = String(next.billSource || (auto ? '订单发货' : '手工新增'));
+        const creator = String(next.creator || next.recorder || (source === '订单发货' ? '系统' : '')).trim();
+        if (creator && next.creator !== creator) {
+          next = { ...next, creator };
+          metaChanged = true;
+        }
+        if (readBillLog(next).length === 0) {
+          const action = source === '退货登记' ? '退货登记' : (source === '订单发货' ? '系统生成采购账单' : '创建账单');
+          const detail = source === '订单发货'
+            ? `采购商推送订单 ${next.orderId || ''} 发货后自动生成采购账单`
+            : `${source}账单 ${next.outboundNo || next.key || ''}`;
+          const withLog = ensureBillCreationLog(next, action, source === '订单发货' ? '系统' : creator, detail);
+          if (withLog !== next) { next = withLog; metaChanged = true; }
+        }
+        return next;
+      });
+      if (metaChanged) commitBills(list);
       setBills(list);
       if (list.length === 0) void restoreBillsFromMainStorage();
     } catch { setBills([]); }
@@ -1249,6 +1287,7 @@ const PurchaserBillPage: React.FC = () => {
       items: validItems,
       images: billImage ? [billImage] : [],
       recorder: getRecorderName(),
+      creator: getRecorderName() || getCurrentUserDisplayName(),
       totalQty,
       totalAmount,
       reconcileResult: '',
@@ -1259,7 +1298,12 @@ const PurchaserBillPage: React.FC = () => {
       purchaserImages: billImage ? [billImage] : [],
       billSource: '手工新增',
       createdAt: new Date().toLocaleString('zh-CN'),
-      billLog: appendBillLogEntry(undefined, '创建账单'),
+      billLog: appendBillLogEntry(
+        undefined,
+        '创建账单',
+        getCurrentUserDisplayName(),
+        `手工新增采购账单 ${outboundNo.trim()}，供应商：${supplier}，数量 ${totalQty}，金额 ¥${totalAmount.toFixed(2)}`,
+      ),
     } as any;
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
     const updated = [rec, ...all];
@@ -1433,6 +1477,14 @@ const PurchaserBillPage: React.FC = () => {
 
   // ============ 编辑 ============
   const openEdit = (r: BillRecord) => {
+    if (isPurchaseBillLocked(r)) {
+      message.warning(`账单已为“${r.reconcileResult || '对账锁定'}”状态，无法修改`);
+      return;
+    }
+    if (r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r)) {
+      message.warning('账单已发起对账，请先撤回对账后再修改');
+      return;
+    }
     const returnBill = isReturnBill(r);
     setEditingReturnBill(returnBill);
     setEditKey(r.key);
@@ -1470,6 +1522,15 @@ const PurchaserBillPage: React.FC = () => {
   const handleEditSave = () => {
     if (!eOutboundNo.trim()) { message.warning('请填写出库单号'); return; }
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
+    const oldRec = all.find(b => b.key === editKey);
+    if (oldRec && isPurchaseBillLocked(oldRec)) {
+      message.warning(`账单已为“${oldRec.reconcileResult || '对账锁定'}”状态，无法修改`);
+      return;
+    }
+    if (oldRec && (oldRec.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, oldRec))) {
+      message.warning('账单已发起对账，请先撤回对账后再修改');
+      return;
+    }
     const validItems = mergeDuplicateItems(eItems.filter(hasData).map(withUnitFromMaster).map(it => {
       const quantity = normalizeEditableBillQuantity(it.quantity, editingReturnBill);
       const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
@@ -1477,13 +1538,13 @@ const PurchaserBillPage: React.FC = () => {
     }));
     const savedTotalQty = validItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
     const savedTotalAmount = Math.round(validItems.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100;
-    const oldRec = all.find(b => b.key === editKey);
     const newFields: any = {
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
       date: eDate ? eDate.format('YYYY-MM-DD') : oldRec?.date,
       items: validItems, totalQty: savedTotalQty, totalAmount: savedTotalAmount,
+      purchaserImages: editImage ? [editImage] : [],
     };
-    const diffDetail = oldRec ? diffBillRecords(oldRec, newFields, PURCHASER_BILL_FIELD_MAP, ['key', 'images', 'purchaserImages']) : '';
+    const diffDetail = oldRec ? diffBillRecords(oldRec, newFields, PURCHASER_BILL_FIELD_MAP, ['key', 'images']) : '';
     // 换供应商时重解析凭据：残留旧 supplierUsername 会被名称自愈（repairCounterpartyNames）
     // 按凭据把供应商名改写回旧账号公司名，表现为“编辑供应商刷新后回退”
     const supChanged = String(oldRec?.supplier || '').trim() !== String(eSupplier || '').trim();
@@ -1527,10 +1588,11 @@ const PurchaserBillPage: React.FC = () => {
       // 换供应商：凭据重解析 + 人工编辑标记（名称自愈跳过该行供应商名改写）
       ...(supChanged ? { supplierUsername: supUsername, supplierNo: supNo, _supEdited: true } : {}),
       supplierCode: supCode,
+      _billEdited: true,
       // 对账相关字段保留原值，不在编辑弹窗中修改
       // reconcileResult / diffNote / supplierReconciler / purchaserReconciler 保持原值
       images: editImage ? [editImage] : [], purchaserImages: editImage ? [editImage] : [],
-      ...(diffDetail ? { billLog: appendBillLogEntry((b as any).billLog, '编辑账单', undefined, diffDetail) } : {}),
+      ...(diffDetail ? { billLog: appendBillLogEntry((b as any).billLog, '编辑账单', getCurrentUserDisplayName(), diffDetail) } : {}),
     } : b);
     commitBills(updated); // 落盘+主存+立即上传并等服务端确认（账单明细记录级通道同口径）
     // 供应商采购金额快照：编辑可能改供应商/金额，新旧供应商均单对象重算
@@ -1754,7 +1816,12 @@ const PurchaserBillPage: React.FC = () => {
       reconcileResult: '',
       purchaserReconciler: '',
       diffNote: '',
-      billLog: appendBillLogEntry(b.billLog, '撤回对账'),
+      billLog: appendBillLogEntry(
+        b.billLog,
+        '撤回对账',
+        getCurrentUserDisplayName(),
+        `撤回采购账单 ${r.outboundNo || r.key} 的对账请求，状态恢复为未对账`,
+      ),
     } : b));
     reload();
     message.success('已撤回对账请求');
@@ -1855,7 +1922,14 @@ const PurchaserBillPage: React.FC = () => {
     commitBills(all.map((b: any) => b.key === r.key ? {
       ...b,
       ...(next ? { voided: true, voidedAt: nowIso } : { voided: false, voidedAt: '' }),
-      billLog: appendBillLogEntry(b.billLog, next ? '作废账单' : '取消作废'),
+      billLog: appendBillLogEntry(
+        b.billLog,
+        next ? '作废账单' : '取消作废',
+        getCurrentUserDisplayName(),
+        next
+          ? `采购账单 ${r.outboundNo || r.key} 已作废，不再计入采购统计`
+          : `采购账单 ${r.outboundNo || r.key} 已取消作废，重新计入采购统计`,
+      ),
     } : b));
     // 镜像供应商账单明细：按出库单号/订单号匹配同步行 voided 标记
     try {
@@ -1887,6 +1961,8 @@ const PurchaserBillPage: React.FC = () => {
     date: { title: '日期', dataIndex: 'date', key: 'date', width: 110, align: 'center' as const },
     createdAt: { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 170, align: 'center' as const,
       render: (_: any, r: BillRecord) => <Text type="secondary" style={{ fontSize: 12 }}>{formatBillCreatedAt(r)}</Text> },
+    creator: { title: '创建人', dataIndex: 'creator', key: 'creator', width: 110, align: 'center' as const,
+      render: (_: any, r: BillRecord) => r.creator || r.recorder || '-' },
     styleCode: { title: '款式编号', key: 'styleCode', width: 140, align: 'center' as const, render: (_: any, r: BillRecord) => {
       // 按款式编码汇总数量：8002*数量（存量明细缺 styleCode 时回退商品编码前缀）
       const qtyMap = new Map<string, number>();
@@ -1965,6 +2041,7 @@ const PurchaserBillPage: React.FC = () => {
             ...(confirmed ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认' }] : []),
             ...(initiated && !locked ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
             ...(!locked && !initiated && !confirmed ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑' }] : []),
+            { key: 'log', icon: <FileTextOutlined style={{ color: '#1677ff' }} />, label: '操作日志' },
             ...(canVoid ? [{ key: 'void', danger: !(r as any).voided, icon: (r as any).voided ? <RollbackOutlined /> : <StopOutlined />, label: (r as any).voided ? '取消作废' : '作废' }] : []),
           ],
           onClick: ({ key }) => {
@@ -1972,6 +2049,7 @@ const PurchaserBillPage: React.FC = () => {
             else if (key === 'revertConfirm') revertBillConfirm(r);
             else if (key === 'withdrawRecon') withdrawRecon(r);
             else if (key === 'edit') openEdit(r);
+            else if (key === 'log') { setBillLogRecord(r); setBillLogVisible(true); }
             else if (key === 'void') {
               Modal.confirm({
                 title: (r as any).voided ? '确认取消作废' : '确认作废',
@@ -1983,7 +2061,7 @@ const PurchaserBillPage: React.FC = () => {
             }
           },
         }}>
-          <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废">
+          <Tooltip title="发起对账 / 撤回确认 / 撤回对账 / 编辑 / 操作日志 / 作废">
             <Button type="link" size="small" icon={<MoreOutlined />} style={{ color: PRIMARY, paddingInline: 4, minWidth: 24 }} />
           </Tooltip>
         </Dropdown>
@@ -2080,7 +2158,7 @@ const PurchaserBillPage: React.FC = () => {
         <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
         <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」手工录入的账单；<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>供应商在供应商平台发货时自动写入的账单（出库单号前缀 MC-PUSH-），与供应商发货订单联动生成。</div>
         <div>2、账单对账：操作列默认只显示「查看」和「确认」，其余操作（发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废）按状态收进「更多」。勾选账单后点击「发起对账 / 批量发起对账」，账单发送至供应商平台对账管理，按出库单号自动匹配核对；发起后对账结果显示蓝色「已发起对账」标签，对账完成前可「撤回对账」；已对账完成/按供方入账、已确认无误或供应商已发起对账的账单不可重复发起。</div>
-        <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、确认无误、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；「确认无误」是采购商单方核对（同时锁定该对账单，供应商侧不能再单方撤回），需先「撤回确认」才能编辑或再次发起，本身不生成会计分录；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。</div>
+        <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、确认无误、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；「确认无误」是采购商单方核对（同时锁定该对账单，供应商侧不能再单方撤回），需先「撤回确认」才能编辑或再次发起，本身不生成会计分录；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。未对账时可编辑数量和单价，进入对账终态后锁定；操作列「更多 → 操作日志」可查看创建、修改前后值、对账、撤回、作废及系统操作全过程。</div>
         <div>4、退货登记：点击「退货登记」生成负数退货账单（账单来源=<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>，单号 RT- 前缀），自动镜像同步至供应商平台账单明细；库存联动：本侧退货出库、供应商侧退货仓入库；退货账单与正常账单走相同对账流程，对账完成后会计分录按负数冲抵。</div>
       </div>
 
@@ -2421,6 +2499,7 @@ const PurchaserBillPage: React.FC = () => {
               <Descriptions.Item label="供应商对账人">{detailBill.supplierReconciler || '-'}</Descriptions.Item>
               <Descriptions.Item label="采购商对账人">{detailBill.purchaserReconciler || '-'}</Descriptions.Item>
               <Descriptions.Item label="录入员">{detailBill.recorder}</Descriptions.Item>
+              <Descriptions.Item label="创建人">{detailBill.creator || detailBill.recorder || '-'}</Descriptions.Item>
               <Descriptions.Item label="创建时间">{detailBill.createdAt}</Descriptions.Item>
               <Descriptions.Item label="总数量">{detailBill.totalQty}</Descriptions.Item>
               <Descriptions.Item label="采购金额"><Text style={{ color: '#f5222d' }}>¥{Number(detailBill.totalAmount || 0).toFixed(2)}</Text></Descriptions.Item>
@@ -2537,6 +2616,13 @@ const PurchaserBillPage: React.FC = () => {
           </div>
         )}
       </Modal>
+
+      <BillLogModal
+        open={billLogVisible}
+        record={billLogRecord}
+        title="采购账单操作日志"
+        onClose={() => setBillLogVisible(false)}
+      />
 
       {/* 采购明细显示控制弹窗 */}
       <Modal title="采购明细显示控制" open={billDisplayVisible}
