@@ -25,6 +25,7 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import { findDuplicateOutboundBills } from '../utils/billDuplicateCheck';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
@@ -1244,21 +1245,24 @@ const PurchaserBillPage: React.FC = () => {
   const handleSave = () => {
     if (!outboundNo.trim()) { message.warning('请填写出库单号'); return; }
     if (!String(supplier || '').trim()) { message.warning('请选择供应商'); return; }
-    // 源头防重：同供应商下出库单号已存在时强提示；若已对账完成则禁止新增
-    // （避免新增账单复用历史已对账单号，被旧对账证据经单号回写感染为「自动对账完成」）
+    const noTrim = outboundNo.trim();
+    // 供应商身份凭证：优先选供应商时记下的账号，其次名称唯一命中（同名两家公司时宁缺毋滥）
+    const supOwner = supCred.username || resolveSupplierOwnerOfEntry({ supplierName: supplier });
+    const supNoVal = supCred.no || noFromUsername(supOwner);
+    // 供应商编码随账单落库：选供应商时记下的编码优先，其次按名称在本方列表唯一命中
+    const supCodeVal = supCred.code || resolveSupplierCodeByName(supplier);
+    // 收集同供应商 + 同出库单号的既有账单；真正的提醒/拦截放到保存提交前以弹窗展示。
+    let duplicateRows: any[] = [];
     try {
       let existBills: any[] = [];
       try { const arr = JSON.parse(localStorage.getItem(storageKey) || '[]'); if (Array.isArray(arr)) existBills = arr; } catch { existBills = []; }
-      const noTrim = String(outboundNo).trim();
-      const supTrim = String(supplier || '').trim();
-      const dups = existBills.filter((b: any) => String(b?.outboundNo || '').trim() === noTrim &&
-        (!supTrim || String(b?.supplier || '').trim() === supTrim));
-      if (dups.length) {
-        const doneBill = dups.find((b: any) => RECON_DONE.includes(String(b?.reconcileResult || '')) || String(b?.reconcileResult || '') === '不相符');
-        if (doneBill) { message.error(`出库单号 ${noTrim} 在该供应商下已存在且已对账完成，不能重复新增；如需再次对账请先在原账单撤回对账`); return; }
-        message.warning(`出库单号 ${noTrim} 在该供应商下已存在 ${dups.length} 张账单，继续新增将产生同号账单，对账时需手动关联`);
-      }
-    } catch { /* ignore */ }
+      duplicateRows = findDuplicateOutboundBills(existBills, noTrim, 'supplier', {
+        code: supCodeVal,
+        username: supOwner,
+        no: supNoVal,
+        name: supplier,
+      });
+    } catch { duplicateRows = []; }
     const validItems = mergeDuplicateItems(items.filter(hasData).map(withUnitFromMaster));
     // 商品编码不在商品列表的行：产品种类必选（保存时按它分流自动新增），未选则拦截
     const missingRows = validItems.filter(it => {
@@ -1270,14 +1274,10 @@ const PurchaserBillPage: React.FC = () => {
       message.warning(`商品编码 ${noTypeRow.productCode} 不在商品列表中，请先选择产品种类（成品/半成品/原材料）`);
       return;
     }
-    // 供应商身份凭证：优先选供应商时记下的账号，其次名称唯一命中（同名两家公司时宁缺毋滥）
-    const supOwner = supCred.username || resolveSupplierOwnerOfEntry({ supplierName: supplier });
-    const supNoVal = supCred.no || noFromUsername(supOwner);
-    // 供应商编码随账单落库：选供应商时记下的编码优先，其次按名称在本方列表唯一命中
-    const supCodeVal = supCred.code || resolveSupplierCodeByName(supplier);
+    const persistNewBill = () => {
     const rec: BillRecord = {
       key: `bill-${Date.now()}`,
-      outboundNo: outboundNo.trim(),
+      outboundNo: noTrim,
       prefix,
       supplier,
       supplierUsername: supOwner,
@@ -1358,6 +1358,37 @@ const PurchaserBillPage: React.FC = () => {
     resetCreate();
     setHighlightCodes(new Set());
     message.success(addedProducts > 0 ? `采购账单已保存，并新增 ${addedProducts} 条商品` : '采购账单已保存');
+    };
+
+    if (duplicateRows.length > 0) {
+      const doneBill = duplicateRows.find((b: any) =>
+        RECON_DONE.includes(String(b?.reconcileResult || ''))
+        || String(b?.reconcileResult || '') === RECON_CONFIRMED
+        || String(b?.reconcileResult || '') === '不相符');
+      if (doneBill) {
+        Modal.warning({
+          title: '无法重复新增',
+          content: `出库单号 ${noTrim} 在供应商「${supplier}」下已存在且已进入对账流程或已完成对账，不能重复新增；如需再次对账请先在原账单撤回对账。`,
+          centered: true,
+        });
+        return;
+      }
+      Modal.confirm({
+        title: '出库单号重复提醒',
+        content: (
+          <div>
+            <div>供应商「<strong>{supplier}</strong>」下已存在 <strong>{duplicateRows.length}</strong> 张出库单号为 <strong>{noTrim}</strong> 的账单。</div>
+            <div style={{ marginTop: 8 }}>继续保存会产生同号账单，后续对账时需手动关联。是否仍要保存？</div>
+          </div>
+        ),
+        okText: '继续保存',
+        cancelText: '取消',
+        centered: true,
+        onOk: persistNewBill,
+      });
+      return;
+    }
+    persistNewBill();
   };
 
   // ============ 退货登记：负数退货账单 + 镜像同步供应商平台 + 库存出入库联动 ============

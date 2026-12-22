@@ -144,6 +144,7 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import { findDuplicateOutboundBills } from '../utils/billDuplicateCheck';
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
 import { appendBillLogEntry, readBillLog, billLogColor, resolveOperatorName, diffBillRecords, SUPPLIER_BILL_FIELD_MAP, getCurrentUserDisplayName, ensureBillCreationLog } from '../utils/billLog';
@@ -5924,26 +5925,29 @@ const ModuleChildPage: React.FC = () => {
     }
     // 权限兜底：新增入口被绕过时（旧会话/直接调用）在此拦截无新增权限的保存
     if (!fnOk('add')) { message.warning('无新增权限'); return; }
-    // 源头防重：同客户下出库单号已存在时强提示；若已对账完成则禁止新增
-    // （避免新增账单复用历史已对账单号，被旧对账证据经单号回写感染为「自动对账完成」）
+    // 收集同客户 + 同出库单号的既有账单；真正的提醒/拦截放到保存提交前以弹窗展示。
+    let duplicateRows: any[] = [];
     try {
       const ownerDup = getDataOwner();
       const dupStorageKey = `pageData_customer_bill-detail_${ownerDup}`;
       let existingRows: any[] = [];
-      try { const arr = JSON.parse(localStorage.getItem(dupStorageKey) || '[]'); if (Array.isArray(arr)) existingRows = arr; } catch { existingRows = []; }
-      const SUP_DONE = ['对账完成', '按采方入账', '不相符'];
-      const cust = billCustomerName;
-      const dups = existingRows.filter((r: any) => String(r?.outboundNo || '').trim() === no &&
-        (!cust || String(r?.customerName || '').trim() === cust || String(r?.customerUsername || '').trim() === cust));
-      if (dups.length) {
-        const doneRow = dups.find((r: any) => SUP_DONE.includes(String(r?.reconResult || '')));
-        if (doneRow) { message.error(`单据编号 ${no} 在该客户下已存在且已对账完成，不能重复新增；如需再次对账请先在原账单撤回对账`); return; }
-        message.warning(`单据编号 ${no} 在该客户下已存在 ${dups.length} 张账单，继续新增将产生同号账单，对账时需手动关联`);
-      }
-    } catch { /* ignore */ }
-    const record: Record<string, any> = {
-      key: `bill-manual-${Date.now()}`,
-      id: `SD-${String(Date.now()).slice(-8)}`,
+      try {
+        const arr = JSON.parse(localStorage.getItem(dupStorageKey) || '[]');
+        if (Array.isArray(arr)) existingRows = arr;
+      } catch { existingRows = []; }
+      duplicateRows = findDuplicateOutboundBills(existingRows, no, 'customer', {
+        code: billCustIdentity.customerCode,
+        username: billCustIdentity.customerUsername,
+        no: billCustIdentity.customerNo,
+        name: billCustomerName,
+      });
+    } catch { duplicateRows = []; }
+
+    const persistNewBill = () => {
+      const nowMs = Date.now();
+      const record: Record<string, any> = {
+      key: `bill-manual-${nowMs}`,
+      id: `SD-${String(nowMs).slice(-8)}`,
       outboundNo: no,
       customerName: billCustomerName,
       customerUsername: billCustIdentity.customerUsername || '',
@@ -5951,7 +5955,7 @@ const ModuleChildPage: React.FC = () => {
       // 客户编码随手工账单行落库：同名客户没有平台凭证时只能靠编码区分归属
       customerCode: billCustIdentity.customerCode || uniqueCustomerCodeByName(getDataOwner(), billCustomerName),
       outboundDate,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(nowMs).toISOString(),
       creator: getCurrentUserDisplayName(),
       totalCount: totalQty,
       productDetail,
@@ -5970,10 +5974,10 @@ const ModuleChildPage: React.FC = () => {
         getCurrentUserDisplayName(),
         `手工新增账单 ${no}，客户：${billCustomerName}，数量 ${totalQty}，金额 ¥${totalAmount.toFixed(2)}`,
       ),
-    };
-    // 新增落盘即直写三store+服务端（与订单管理新增同口径）：不依赖持久化 effect 时机，
-    // 保证新增账单在点击查询前已在 LS/IDB/服务端全部可查
-    try {
+      };
+      // 新增落盘即直写三store+服务端（与订单管理新增同口径）：不依赖持久化 effect 时机，
+      // 保证新增账单在点击查询前已在 LS/IDB/服务端全部可查
+      try {
       const sk = `pageData_customer_bill-detail_${getDataOwner()}`;
       let disk: any[] = [];
       try { const arr = JSON.parse(localStorage.getItem(sk) || '[]'); if (Array.isArray(arr)) disk = arr; } catch { /* ignore */ }
@@ -5984,11 +5988,40 @@ const ModuleChildPage: React.FC = () => {
       safeSetItem(`${sk}_ts`, String(Date.now()));
       saveDataset(sk, j);
       flushDatasetUploadAsync(sk, j).catch(() => false);
-    } catch { /* ignore */ }
-    setDataSource(prev => [record, ...prev]);
-    setBillAddVisible(false); setBillAddIsReturn(false);
-    setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null);
-    message.success(`单据 ${no} 已保存`);
+      } catch { /* ignore */ }
+      setDataSource(prev => [record, ...prev]);
+      setBillAddVisible(false); setBillAddIsReturn(false);
+      setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null);
+      message.success(`单据 ${no} 已保存`);
+    };
+
+    const SUP_DONE = ['确认无误', '对账完成', '按采方入账', '不相符'];
+    if (duplicateRows.length > 0) {
+      const doneRow = duplicateRows.find((r: any) => SUP_DONE.includes(String(r?.reconResult || '')));
+      if (doneRow) {
+        Modal.warning({
+          title: '无法重复新增',
+          content: `单据编号 ${no} 在客户「${billCustomerName}」下已存在且已进入对账流程或已完成对账，不能重复新增；如需再次对账请先在原账单撤回对账。`,
+          centered: true,
+        });
+        return;
+      }
+      Modal.confirm({
+        title: '出库单号重复提醒',
+        content: (
+          <div>
+            <div>客户「<strong>{billCustomerName}</strong>」下已存在 <strong>{duplicateRows.length}</strong> 张出库单号为 <strong>{no}</strong> 的账单。</div>
+            <div style={{ marginTop: 8 }}>继续保存会产生同号账单，后续对账时需手动关联。是否仍要保存？</div>
+          </div>
+        ),
+        okText: '继续保存',
+        cancelText: '取消',
+        centered: true,
+        onOk: persistNewBill,
+      });
+      return;
+    }
+    persistNewBill();
   }, [billAddNo, billAddCustomer, billAddCustomerCode, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn, resolveOrderCustomerIdentity]);
 
   // 账单明细：对账库存活记录（未撤销）的单据编号集合——行状态滞后时作为「已发出去」的兜底真值源
