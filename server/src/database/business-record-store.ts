@@ -251,6 +251,39 @@ export async function findBusinessRecordStates(
   return out;
 }
 
+/** 批量读取当前记录原文：用于账单写入前保留既有不可变价格锁。 */
+export async function getBusinessRecordsByKeys(
+  kind: BusinessRecordKind,
+  owner: string,
+  keys: string[],
+): Promise<Map<string, { recordJson: string; deleted: boolean; updatedAt: number }>> {
+  const list = Array.from(new Set((keys || []).map(key => String(key || '')).filter(Boolean)));
+  const out = new Map<string, { recordJson: string; deleted: boolean; updatedAt: number }>();
+  if (list.length === 0) return out;
+  const table = tableOf(kind);
+  const chunk = 500;
+  for (let i = 0; i < list.length; i += chunk) {
+    const part = list.slice(i, i + chunk);
+    const placeholders = part.map(() => '?').join(',');
+    const sql = `SELECT rec_key, record_json, deleted, updated_at FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
+    let rows: Array<{ rec_key: string; record_json: string; deleted: number; updated_at: number }>;
+    if (STORE_DRIVER === 'mysql') {
+      await ensureMySqlTables();
+      rows = await q(sql, [owner, ...part]);
+    } else {
+      rows = sqliteStmt(sql).all(owner, ...part);
+    }
+    for (const row of rows) {
+      out.set(String(row.rec_key), {
+        recordJson: String(row.record_json || ''),
+        deleted: Number(row.deleted) === 1,
+        updatedAt: Number(row.updated_at) || 0,
+      });
+    }
+  }
+  return out;
+}
+
 /** 批量 upsert：MySQL 单事务、SQLite 单事务，避免几百条记录逐条往返。 */
 export async function upsertBusinessRecordsBulk(
   kind: BusinessRecordKind,

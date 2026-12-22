@@ -14,6 +14,7 @@ import {
   upsertBusinessRecordsBulk,
   deleteBusinessRecordsBulk,
   getBusinessRecord,
+  getBusinessRecordsByKeys,
   setBusinessRecordOrder,
 } from '../database/business-record-store';
 import { filterLedgerRows } from './deleteLedger';
@@ -88,6 +89,113 @@ export function normalizeOrderRecord<T extends Record<string, any>>(record: T): 
   return { ...record, auditStatus: '' };
 }
 
+const BILL_PRICE_LOCKED: Record<'bills' | 'purchases', string[]> = {
+  bills: ['对账完成', '确认无误', '按采方入账'],
+  purchases: ['对账完成', '已对账', '按供方入账', '确认无误'],
+};
+
+const hasOwnField = (obj: any, key: string): boolean => !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+const cloneJsonValue = <T,>(value: T): T => {
+  try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
+};
+
+function isValidServerBillLock(lock: any): boolean {
+  return !!lock && typeof lock === 'object' && Array.isArray(lock.items)
+    && Number.isFinite(Number(lock.totalAmount));
+}
+
+function createServerBillLock(record: any): any {
+  const items = cloneJsonValue(Array.isArray(record?.items) ? record.items : []);
+  const totalQtyRaw = hasOwnField(record, 'totalQty') ? Number(record.totalQty) : Number(record?.totalCount);
+  const totalQty = Number.isFinite(totalQtyRaw)
+    ? totalQtyRaw
+    : items.reduce((sum: number, it: any) => sum + (Number(it?.quantity) || 0), 0);
+  const lock: any = {
+    items,
+    totalAmount: Number(record?.totalAmount) || 0,
+    totalQty,
+    lockedAt: new Date().toISOString(),
+  };
+  if (hasOwnField(record, 'totalCount')) lock.totalCount = Number(record.totalCount) || 0;
+  if (hasOwnField(record, 'productDetail')) lock.productDetail = String(record.productDetail || '');
+  const status = String(record?.reconcileResult ?? record?.reconResult ?? '').trim();
+  if (status) lock.status = status;
+  return lock;
+}
+
+function applyServerBillLock(record: any, lock: any): any {
+  const out: any = {
+    ...record,
+    items: cloneJsonValue(lock.items),
+    totalAmount: Number(lock.totalAmount) || 0,
+    _priceLock: cloneJsonValue(lock),
+  };
+  if (hasOwnField(record, 'totalQty')) out.totalQty = Number(lock.totalQty) || 0;
+  if (hasOwnField(record, 'totalCount') || lock.totalCount !== undefined) {
+    out.totalCount = Number(lock.totalCount ?? lock.totalQty) || 0;
+  }
+  if (hasOwnField(record, 'productDetail') || lock.productDetail !== undefined) {
+    out.productDetail = String(lock.productDetail ?? record?.productDetail ?? '');
+  }
+  return out;
+}
+
+function isLockedBillRecord(kind: 'bills' | 'purchases', record: any): boolean {
+  const status = String((kind === 'bills' ? record?.reconResult : record?.reconcileResult) || '').trim();
+  return BILL_PRICE_LOCKED[kind].includes(status);
+}
+
+/** 服务端统一兜底：终态账单必须带不可变价格锁，并始终以锁内金额/明细为准。 */
+export function normalizeLockedBillRecord<T extends Record<string, any>>(
+  kind: BusinessRecordKind,
+  record: T,
+): T {
+  if (kind !== 'bills' && kind !== 'purchases') return record;
+  if (!isLockedBillRecord(kind, record)) {
+    if (hasOwnField(record, '_priceLock') && record._priceLock !== null) {
+      return { ...record, _priceLock: null };
+    }
+    return record;
+  }
+  const lock = isValidServerBillLock(record._priceLock) ? record._priceLock : createServerBillLock(record);
+  const locked = applyServerBillLock(record, lock);
+  const sameQty = (!hasOwnField(record, 'totalQty') && !hasOwnField(locked, 'totalQty'))
+    || Number(record.totalQty) === Number(locked.totalQty);
+  const sameCount = (!hasOwnField(record, 'totalCount') && !hasOwnField(locked, 'totalCount'))
+    || Number(record.totalCount) === Number(locked.totalCount);
+  const same = JSON.stringify(record.items ?? []) === JSON.stringify(locked.items)
+    && JSON.stringify(record._priceLock ?? null) === JSON.stringify(locked._priceLock)
+    && Number(record.totalAmount) === Number(locked.totalAmount)
+    && sameQty && sameCount;
+  return same ? record : locked;
+}
+
+/**
+ * 旧客户端未带 _priceLock 时，用数据库已有锁保护已锁定账单；
+ * _priceLock:null 是新客户端“已撤回、允许重新计价”的显式解锁标记。
+ */
+export function preserveExistingBillPriceLock<T extends Record<string, any>>(
+  kind: BusinessRecordKind,
+  incoming: T,
+  existingJson?: string,
+): T {
+  if ((kind !== 'bills' && kind !== 'purchases') || !existingJson) return incoming;
+  let existing: any = null;
+  try { existing = JSON.parse(existingJson); } catch { return incoming; }
+  if (!existing || typeof existing !== 'object') return incoming;
+  if (hasOwnField(incoming, '_priceLock') && incoming._priceLock === null) return incoming;
+  const existingLock = isValidServerBillLock(existing._priceLock)
+    ? existing._priceLock
+    : (isLockedBillRecord(kind, existing) ? createServerBillLock(existing) : null);
+  if (!existingLock) return incoming;
+  if (isValidServerBillLock(incoming._priceLock)) {
+    const a = JSON.stringify(incoming._priceLock);
+    const b = JSON.stringify(existingLock);
+    if (a !== b) return applyServerBillLock(incoming, existingLock);
+  }
+  return applyServerBillLock(incoming, existingLock);
+}
+
 export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Array<{ key: string; record: any }> {
   const byKey = new Map<string, { key: string; record: any }>();
   for (const original of Array.isArray(rows) ? rows : []) {
@@ -95,6 +203,7 @@ export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Ar
     const key = recordKeyOf(kind, original);
     let record = key ? { ...original } : { ...original, key: autoRecordKey(kind, original) };
     if (kind === 'orders') record = normalizeOrderRecord(record);
+    if (kind === 'bills' || kind === 'purchases') record = normalizeLockedBillRecord(kind, record);
     if (kind === 'products') {
       // 编码类字段按文本规范化：避免 Excel 数字单元格导致前导零丢失和前端搜索异常。
       ['styleCode', 'productCode', 'shortName', 'name', 'unit', 'supplierName'].forEach((field) => {
@@ -310,7 +419,16 @@ export async function replaceBusinessRecordsFromLegacyRows(key: string, rows: an
   await ensureBusinessRecordsMigrated(target.kind, target.owner);
   const existing = await allBusinessRecordRows(target.kind, target.owner);
   const existingByKey = new Map(existing.map(row => [row.rec_key, row]));
-  const normalized = normalizeBusinessRows(target.kind, rows);
+  const preparedRows = (Array.isArray(rows) ? rows : []).map((row: any) => {
+    const key = recordKeyOf(target.kind, row);
+    const prev = key ? existingByKey.get(key) : undefined;
+    return preserveExistingBillPriceLock(
+      target.kind,
+      row,
+      prev && !Number(prev.deleted) ? prev.record_json : undefined,
+    );
+  });
+  const normalized = normalizeBusinessRows(target.kind, preparedRows);
   const nextKeys = new Set(normalized.map(row => row.key));
   const changed: Array<{ key: string; record: any; position: number }> = [];
   normalized.forEach((row, position) => {

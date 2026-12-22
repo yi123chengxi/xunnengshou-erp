@@ -17,6 +17,7 @@ import { upsertRecords } from './reconStore';
 export interface CompanyRename {
   key: string;
   username: string;
+  companyNo?: string;
   oldName: string;
   newName: string;
   ts: number;
@@ -31,8 +32,158 @@ export const recordCompanyRename = (username: string, oldName: string, newName: 
   try { list = JSON.parse(localStorage.getItem(RENAME_KEY) || '[]'); } catch { list = []; }
   if (!Array.isArray(list)) list = [];
   if (list.some(r => r && r.username === username && r.oldName === on && r.newName === nn)) return;
-  list.push({ key: `${username}-${Date.now()}`, username, oldName: on, newName: nn, ts: Date.now() });
+  let companyNo = '';
+  try {
+    const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+    const rec = (Array.isArray(users) ? users : []).find((u: any) => String(u?.username || '') === String(username));
+    companyNo = String(rec?.companyNo || '').trim();
+  } catch { /* ignore */ }
+  list.push({ key: `${username}-${Date.now()}`, username, companyNo, oldName: on, newName: nn, ts: Date.now() });
   try { localStorage.setItem(RENAME_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+};
+
+interface PartyNameIndex {
+  users: any[];
+  rootOf: (username: string) => string;
+  resolveUserByNo: (no: any) => any | null;
+  resolveUserByCred: (username?: any, no?: any) => any | null;
+  resolveUserByName: (name: any) => any | null;
+  resolveName: (name: any) => { roots: Set<string>; user: any | null; latestName: string; ambiguous: boolean };
+  safeRename: (name: any) => string;
+  currentNameOf: (name: any, username?: any) => string;
+  knownKeys: string[];
+}
+
+/**
+ * 改名链只能归属于“某家公司账号”，不能仅凭同名旧名称全局传播。
+ * 同名公司中一家改名后，另一家及历史无凭证记录都不能被误改成新名称。
+ */
+const buildPartyNameIndex = (): PartyNameIndex => {
+  let users: any[] = [];
+  let renames: CompanyRename[] = [];
+  try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
+  try { renames = JSON.parse(localStorage.getItem(RENAME_KEY) || '[]'); } catch { renames = []; }
+  if (!Array.isArray(users)) users = [];
+  if (!Array.isArray(renames)) renames = [];
+  const rootOf = makeRootResolver(users);
+  const u2c = new Map<string, any>();
+  users.forEach((u: any) => { if (u && u.username) u2c.set(String(u.username), u); });
+  const info = new Map<string, { chain: Map<string, string>; names: Set<string> }>();
+  const currentCompanyRoots = new Map<string, Set<string>>();
+  const touch = (root: string) => {
+    if (!info.has(root)) info.set(root, { chain: new Map<string, string>(), names: new Set<string>() });
+    return info.get(root)!;
+  };
+  users.forEach((u: any) => {
+    if (!u || !u.username) return;
+    const root = rootOf(String(u.username));
+    const rec = touch(root);
+    const companyName = String(u.companyName || '').trim();
+    if (companyName) {
+      if (!currentCompanyRoots.has(companyName)) currentCompanyRoots.set(companyName, new Set<string>());
+      currentCompanyRoots.get(companyName)!.add(root);
+    }
+    [u.companyName, u.companyShortName, u.companyNo, u.username].forEach((v: any) => {
+      const s = String(v || '').trim();
+      if (s) rec.names.add(s);
+    });
+  });
+  const globalChain = new Map<string, string>();
+  const applyRename = (chain: Map<string, string>, oldName: string, newName: string) => {
+    chain.forEach((value, key) => { if (value === oldName) chain.set(key, newName); });
+    chain.set(oldName, newName);
+  };
+  renames.slice().sort((a: any, b: any) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0)).forEach((r: any) => {
+    const on = String(r?.oldName || '').trim();
+    const nn = String(r?.newName || '').trim();
+    if (!on || !nn || on === nn) return;
+    const un = String(r?.username || '').trim();
+    const root = un && u2c.has(un) ? rootOf(un) : '';
+    if (root) {
+      const rec = touch(root);
+      rec.names.add(on);
+      rec.names.add(nn);
+      applyRename(rec.chain, on, nn);
+    } else {
+      applyRename(globalChain, on, nn);
+    }
+  });
+  // 兼容历史上注册表账号名已变化/缺失、但新公司名仍唯一对应现存主体的改名记录
+  globalChain.forEach((tail, oldName) => {
+    const roots = currentCompanyRoots.get(String(tail || '').trim());
+    if (!roots || roots.size !== 1) return;
+    const rec = touch(Array.from(roots)[0]);
+    rec.names.add(oldName);
+    applyRename(rec.chain, oldName, tail);
+  });
+  const follow = (chain: Map<string, string>, start: string): string => {
+    let t = String(start || '').trim();
+    let guard = 0;
+    while (t && chain.has(t) && guard++ < 10) t = chain.get(t) as string;
+    return t;
+  };
+  const userOfRoot = (root: string): any | null => u2c.get(root) || users.find((u: any) => u && u.username && rootOf(String(u.username)) === root) || null;
+  const latestNameForRoot = (root: string): string => {
+    const rec = info.get(root);
+    const user = userOfRoot(root);
+    const cur = String(user?.companyName || '').trim();
+    if (cur) return follow(rec?.chain || new Map(), cur);
+    return cur || root;
+  };
+  const rootsForName = (name: any): Set<string> => {
+    const key = String(name || '').trim();
+    const roots = new Set<string>();
+    if (!key) return roots;
+    info.forEach((rec, root) => { if (rec.names.has(key)) roots.add(root); });
+    return roots;
+  };
+  const resolveName = (name: any) => {
+    const raw = String(name || '').trim();
+    const roots = rootsForName(raw);
+    if (roots.size === 1) {
+      const root = Array.from(roots)[0];
+      return { roots, user: userOfRoot(root), latestName: latestNameForRoot(root), ambiguous: false };
+    }
+    if (roots.size > 1) return { roots, user: null, latestName: raw, ambiguous: true };
+    // 仅无注册账号参与的旧外部改名记录保留原按名称折叠能力
+    return { roots, user: null, latestName: follow(globalChain, raw) || raw, ambiguous: false };
+  };
+  const resolveUserByNo = (no: any): any | null => {
+    const key = String(no || '').trim();
+    if (!key) return null;
+    const exactNo = users.filter((u: any) => u && u.username && String(u.companyNo || '').trim() === key);
+    const candidates = exactNo.length ? exactNo : users.filter((u: any) => u && u.username && !u.companyNo && String(u.companyShortName || '').trim() === key);
+    const roots = new Set(candidates.map((u: any) => rootOf(String(u.username))));
+    return roots.size === 1 ? userOfRoot(Array.from(roots)[0]) : null;
+  };
+  const resolveUserByCred = (username?: any, no?: any): any | null => {
+    const byNo = resolveUserByNo(no);
+    if (byNo) return byNo;
+    const un = String(username || '').trim();
+    if (!un || !u2c.has(un)) return null;
+    return userOfRoot(rootOf(un));
+  };
+  const resolveUserByName = (name: any): any | null => {
+    const res = resolveName(name);
+    return res.roots.size === 1 ? res.user : null;
+  };
+  const knownKeys = new Set<string>();
+  info.forEach((rec, root) => {
+    rec.names.forEach(name => knownKeys.add(name));
+    const user = userOfRoot(root);
+    if (user?.companyNo) knownKeys.add(String(user.companyNo).trim());
+  });
+  globalChain.forEach((_v, key) => knownKeys.add(key));
+  return {
+    users, rootOf, resolveUserByNo, resolveUserByCred, resolveUserByName, resolveName,
+    safeRename: (name: any) => resolveName(name).latestName,
+    currentNameOf: (name: any, username?: any) => {
+      const explicit = username ? resolveUserByCred(username) : null;
+      if (explicit) return latestNameForRoot(rootOf(String(explicit.username)));
+      return resolveName(name).latestName;
+    },
+    knownKeys: Array.from(knownKeys),
+  };
 };
 
 // 业务数据集中的名称快照字段（按对手方/本公司公司名存储，改名时需同步改写）
@@ -89,26 +240,13 @@ const uniqueUserByKey = (users: any[], key: string, rootOf: (un: string) => stri
 /** 公司凭证映射：全称/简称/编号 → { username, companyNo（老账号无 companyNo 时回退 companyShortName） }；歧义名不建映射 */
 export const buildCompanyCredMap = (): Map<string, { username: string; companyNo: string }> => {
   const m = new Map<string, { username: string; companyNo: string }>();
-  let users: any[] = [];
-  try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
-  const list = Array.isArray(users) ? users : [];
-  const rootOf = makeRootResolver(list);
-  const byKey = new Map<string, any[]>();
-  list.forEach((u: any) => {
-    if (!u || !u.username) return;
-    [u.companyName, u.companyShortName, u.companyNo].forEach((k: any) => {
-      const s = String(k || '').trim();
-      if (!s) return;
-      if (!byKey.has(s)) byKey.set(s, []);
-      byKey.get(s)!.push(u);
-    });
-  });
-  byKey.forEach((hits, s) => {
-    const roots = new Set<string>(hits.map((u: any) => rootOf(String(u.username))));
-    // 同名两家独立公司：该名称不得解析出凭证，否则会把别家账号/编号写进本行的凭证字段（写侧污染，比读侧串号更难回滚）
-    if (roots.size !== 1) return;
-    const u = hits[0];
-    m.set(s, { username: String(u.username), companyNo: String(u.companyNo || u.companyShortName || '') });
+  const idx = buildPartyNameIndex();
+  // 只映射能唯一归属的名称/编号。同名公司中一家改名的旧名称会同时命中历史与现存账号，
+  // 该歧义名称不建映射，避免把另一家公司的账号写成当前行凭证。
+  idx.knownKeys.forEach((key) => {
+    const u = idx.resolveUserByName(key);
+    if (!u) return;
+    m.set(key, { username: String(u.username), companyNo: String(u.companyNo || u.companyShortName || '') });
   });
   return m;
 };
@@ -118,6 +256,21 @@ export const resolveCompanyCred = (name: string, map?: Map<string, { username: s
   const n = String(name || '').trim();
   if (!n) return null;
   return (map || buildCompanyCredMap()).get(n) || null;
+};
+
+/** 按账号/公司编号优先解析注册主体，名称仅在无凭证且全库唯一时兜底 */
+export const resolveRegisteredParty = (opts: { username?: any; no?: any; name?: any }): {
+  username: string; companyNo: string; companyName: string;
+} | null => {
+  const idx = buildPartyNameIndex();
+  const user = idx.resolveUserByCred(opts?.username, opts?.no)
+    || (!String(opts?.username || '').trim() && !String(opts?.no || '').trim() ? idx.resolveUserByName(opts?.name) : null);
+  if (!user?.username) return null;
+  return {
+    username: String(user.username),
+    companyNo: String(user.companyNo || user.companyShortName || '').trim(),
+    companyName: String(idx.currentNameOf(user.companyName, user.username) || '').trim(),
+  };
 };
 
 // ================= 主体身份索引（凭证优先、名称兜底） =================
@@ -143,68 +296,32 @@ export interface CredIndex {
 
 /** 构建主体身份索引：一次性解析 registeredUsers + company_renames，循环体内使用勿重复调用 */
 export const buildCredIndex = (): CredIndex => {
-  let users: any[] = [];
-  try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
-  if (!Array.isArray(users)) users = [];
-  let renames: any[] = [];
-  try { renames = JSON.parse(localStorage.getItem(RENAME_KEY) || '[]'); } catch { renames = []; }
-  // 改名链按时间序折叠（A→B→C 归一为 A→C）
-  const chain = new Map<string, string>();
-  (Array.isArray(renames) ? renames : []).slice().sort((a, b) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0)).forEach((r: any) => {
-    const on = String(r?.oldName || '').trim();
-    const nn = String(r?.newName || '').trim();
-    if (!on || !nn || on === nn) return;
-    chain.forEach((v, k) => { if (v === on) chain.set(k, nn); });
-    chain.set(on, nn);
-  });
-  const fold = (n: string): string => { let t = n; let g = 0; while (chain.has(t) && g++ < 10) t = chain.get(t) as string; return t; };
+  const idx = buildPartyNameIndex();
+  const rootOf = idx.rootOf;
   const u2c = new Map<string, any>();
-  // 名称/简称/编号/账号 → 候选账号集；主/子账号是同一主体，仅相互独立（非父子链）的账号同名才算歧义
-  const byKey = new Map<string, Set<string>>();
-  users.forEach((u: any) => {
-    if (!u || !u.username) return;
-    u2c.set(String(u.username), u);
-    [u.companyName, u.companyShortName, u.companyNo, u.username].forEach((k: any) => {
-      const s = String(k || '').trim();
-      if (!s) return;
-      if (!byKey.has(s)) byKey.set(s, new Set<string>());
-      byKey.get(s)!.add(String(u.username));
-    });
-  });
-  const rootOf = makeRootResolver(users);
-  const userByName = (n: string): any => {
-    if (!n) return null;
-    const set = byKey.get(n);
-    if (!set || !set.size) return null;
-    const roots = new Set<string>();
-    set.forEach((un) => roots.add(rootOf(un)));
-    if (roots.size !== 1) return null;
-    return u2c.get(Array.from(roots)[0]) || null;
-  };
+  idx.users.forEach((u: any) => { if (u && u.username) u2c.set(String(u.username), u); });
   const identity = (p: PartyParts): string => {
     const un = String(p?.username || '').trim();
     if (un && u2c.has(un)) return 'u:' + rootOf(un);
     const no = String(p?.no || '').trim();
-    if (no) { const u = userByName(no) || (chain.has(no) ? userByName(fold(no)) : null); if (u) return 'u:' + String(u.username); }
+    if (no) { const u = idx.resolveUserByNo(no); if (u) return 'u:' + rootOf(String(u.username)); }
     const raw = String(p?.name || '').trim();
     if (!raw) return '';
-    const u = userByName(raw) || userByName(fold(raw));
-    if (u) return 'u:' + String(u.username);
-    return 'n:' + fold(raw);
+    const resolved = idx.resolveName(raw);
+    if (resolved.roots.size === 1 && resolved.user) return 'u:' + rootOf(String(resolved.user.username));
+    // 同名旧名同时命中历史改名账号与现存同名账号时按歧义处理，绝不按名称猜成其中一家
+    if (resolved.ambiguous) return 'n:' + raw;
+    return 'n:' + resolved.latestName;
   };
   return {
     identity,
     identityOfName: (name: string) => identity({ name }),
     credOfName: (name: string) => {
-      const u = userByName(String(name || '').trim());
+      const u = idx.resolveUserByName(name);
       return u ? { username: String(u.username), companyNo: String(u.companyNo || u.companyShortName || '') } : null;
     },
     currentNameOf: (name: string) => {
-      const raw = String(name || '').trim();
-      if (!raw) return '';
-      const u = userByName(raw) || userByName(fold(raw));
-      if (u && u.companyName) return String(u.companyName);
-      return fold(raw);
+      return idx.currentNameOf(name);
     },
     isSameParty: (a: any, b: any) => {
       const sa = String(a || '').trim();
@@ -223,102 +340,66 @@ export const buildCredIndex = (): CredIndex => {
  * 用于列表展示：即使本地镜像/账单快照仍是旧名，也能显示改名后的公司全称。
  */
 export const resolveLatestCompanyName = (name: string, username?: string): string => {
-  const n = String(name || '').trim();
-  const un = String(username || '').trim();
-  let users: any[] = [];
-  try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
-  if (!Array.isArray(users)) users = [];
-  let u = un ? users.find(x => x && x.username === un) : null;
-  if (!u && n) {
-    // 只做唯一主体命中：同名两家公司时 find-first 会把别家公司的全称显示到本行上（展示串号）
-    u = uniqueUserByKey(users, n, makeRootResolver(users));
-  }
-  if (u && u.companyName) return String(u.companyName);
-  let renames: any[] = [];
-  try { renames = JSON.parse(localStorage.getItem(RENAME_KEY) || '[]'); } catch { renames = []; }
-  const chain = new Map<string, string>();
-  (Array.isArray(renames) ? renames : []).slice().sort((a, b) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0)).forEach(r => {
-    const on = String(r?.oldName || '').trim();
-    const nn = String(r?.newName || '').trim();
-    if (!on || !nn || on === nn) return;
-    chain.forEach((v, k) => { if (v === on) chain.set(k, nn); });
-    chain.set(on, nn);
-  });
-  let t = n;
-  let g = 0;
-  while (chain.has(t) && g++ < 10) t = chain.get(t) as string;
-  return t || n;
+  const idx = buildPartyNameIndex();
+  return idx.currentNameOf(String(name || '').trim(), String(username || '').trim() || undefined);
 };
 
 /** 全量名称同步修复：改名链改写 + 账号名快照修正 + 关联账号信息刷新；返回被改写的键 */
 export const repairCounterpartyNames = (): string[] => {
   try {
-    let users: any[] = [];
-    try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
+    const partyIdx = buildPartyNameIndex();
+    const users = partyIdx.users;
     if (!Array.isArray(users) || !users.length) return [];
     const u2c = new Map<string, any>();
     users.forEach(u => { if (u && u.username) u2c.set(String(u.username), u); });
-    // 名称/编号 → 账号 反查表（公司全称为准，兼容简称与编号）；歧义名不建表，凭证回填宁缺不错
-    const rootOf = makeRootResolver(users);
-    const name2u = new Map<string, any>();
-    const nameHits = new Map<string, any[]>();
-    users.forEach(u => {
-      if (!u || !u.username) return;
-      [u.companyName, u.companyShortName, u.companyNo].forEach((k: any) => {
-        const s = String(k || '').trim();
-        if (!s) return;
-        if (!nameHits.has(s)) nameHits.set(s, []);
-        nameHits.get(s)!.push(u);
-      });
-    });
-    nameHits.forEach((hits, s) => {
-      const roots = new Set<string>(hits.map((u: any) => rootOf(String(u.username))));
-      if (roots.size !== 1) return;
-      name2u.set(s, hits[0]);
-    });
-
-    // 改名链：按时间序折叠（A→B→C 折叠为 A→C、B→C）
-    let renames: CompanyRename[] = [];
-    try { renames = JSON.parse(localStorage.getItem(RENAME_KEY) || '[]'); } catch { renames = []; }
-    const chain = new Map<string, string>();
-    (Array.isArray(renames) ? renames : []).slice().sort((a, b) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0)).forEach(r => {
-      const on = String(r?.oldName || '').trim();
-      const nn = String(r?.newName || '').trim();
-      if (!on || !nn || on === nn) return;
-      chain.forEach((v, k) => { if (v === on) chain.set(k, nn); });
-      chain.set(on, nn);
-    });
-
-    // 名称修正：命中改名链取最新名；历史误存账号名的按账号反查公司名
+    // 名称修正：仅当改名链可唯一归属时才按名称折叠；历史误存账号名的按账号反查公司名
     const fix = (v: any): any => {
       if (typeof v !== 'string' || !v) return v;
-      if (chain.has(v)) return chain.get(v);
       const u = u2c.get(v);
       if (u && u.companyName && u.companyName !== v) return u.companyName;
-      return v;
+      return partyIdx.safeRename(v);
     };
-    // 按名称（含改名链）反查账号：名称快照 → 唯一凭证（账号/公司编号）
-    const latestName = (n: string): string => {
-      let t = String(n || '').trim();
-      let guard = 0;
-      while (chain.has(t) && guard++ < 10) t = chain.get(t) as string;
-      return t;
-    };
-    const resolveUserByName = (n: string): any => {
-      const t = String(n || '').trim();
-      if (!t) return null;
-      return name2u.get(t)
-        || (chain.has(t) ? name2u.get(chain.get(t) as string) : null)
-        // 反向兼容：快照已是新名、但账号里仍是旧名（另一端未刷新）时，按改名链归一后反查（同样只认唯一主体）
-        || (() => {
-          const hits = users.filter(u => u && u.username && u.companyName && latestName(u.companyName) === latestName(t));
-          if (!hits.length) return null;
-          const roots = new Set<string>(hits.map((u: any) => rootOf(String(u.username))));
-          if (roots.size !== 1) return null;
-          const root = Array.from(roots)[0];
-          return users.find(u => u && String(u.username) === root) || hits[0];
-        })()
-        || null;
+    // 按名称反查账号：同名历史/现存账号存在歧义时返回 null，绝不 find-first 写错凭证
+    const resolveUserByName = (n: string): any => partyIdx.resolveUserByName(n);
+    const customerIndexCache = new Map<string, { byCode: Map<string, any>; list: any[] }>();
+    const customerIndexFor = (ownerKey: string) => {
+      if (customerIndexCache.has(ownerKey)) return customerIndexCache.get(ownerKey)!;
+      const byCode = new Map<string, any>();
+      const list: any[] = [];
+      try {
+        let rows: any[] = JSON.parse(localStorage.getItem(`customers_${ownerKey}`) || '[]');
+        if (!Array.isArray(rows)) rows = [];
+        rows.forEach((row: any) => {
+          if (!row) return;
+          const code = String(row.customerCode || row.id || row.key || '').trim();
+          const registered = partyIdx.resolveUserByCred(row.purchaserUsername, row.purchaserNo || row.companyNo);
+          const item = {
+            ...row,
+            _customerCode: code,
+            _customerName: String(registered?.companyName || row.name || row.customerName || '').trim(),
+          };
+          list.push(item);
+          if (code) byCode.set(code, item);
+        });
+      } catch { /* ignore */ }
+      try {
+        let rows: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${ownerKey}`) || '[]');
+        if (!Array.isArray(rows)) rows = [];
+        rows.forEach((row: any) => {
+          if (!row) return;
+          const code = String(row.customerCode || row.id || row.key || '').trim();
+          const item = {
+            ...row,
+            _customerCode: code,
+            _customerName: partyIdx.currentNameOf(row.purchaserName, row.purchaserUsername),
+          };
+          list.push(item);
+          if (code && !byCode.has(code)) byCode.set(code, item);
+        });
+      } catch { /* ignore */ }
+      const out = { byCode, list };
+      customerIndexCache.set(ownerKey, out);
+      return out;
     };
 
     const keys: string[] = [];
@@ -338,11 +419,33 @@ export const repairCounterpartyNames = (): string[] => {
         if (!rec || typeof rec !== 'object') return rec;
         const nr: any = { ...rec };
         let rc = false;
-        NAME_FIELDS.forEach(f => { const nv = fix(nr[f]); if (nv !== nr[f]) { nr[f] = nv; rc = true; } });
-        // 合作凭证回填：仅存名称快照的历史记录按名称（含改名链）反查账号，
-        // 补 purchaserUsername/supplierUsername/customerUsername + 公司编号，后续联动一律以凭证为准、不受改名影响
         const keyOwnerM = key.match(/^(?:purchaser_bills|pageData_customer_bill-detail|boundPurchasers|purchaser_suppliers|pageData_sales_order-manage|customerReceipts)_(.+)$/);
         const keyOwner = keyOwnerM ? keyOwnerM[1] : '';
+        const custIdx = keyOwner ? customerIndexFor(keyOwner) : { byCode: new Map<string, any>(), list: [] as any[] };
+        // 客户编码是本方客户档案的稳定归属键（未合作直接客户没有平台公司编号，只能靠客户编码）。
+        // 先按客户编码取客户档案，再结合合作采购商账号/公司编号解析当前客户名称。
+        let custByCode = nr.customerCode ? custIdx.byCode.get(String(nr.customerCode).trim()) || null : null;
+        const cuByCred = partyIdx.resolveUserByCred(nr.customerUsername, nr.customerNo);
+        if (!nr.customerCode) {
+          try {
+            if (cuByCred) {
+              const hits = custIdx.list.filter((c: any) => (
+                String(c.purchaserUsername || '').trim() === String(cuByCred.username || '').trim()
+                || (!!cuByCred.companyNo && String(c.purchaserNo || '').trim() === String(cuByCred.companyNo).trim())
+                || String(c._customerCode || '').trim() === String(cuByCred.username || '').trim()
+              ));
+              const codes = Array.from(new Set(hits.map((c: any) => String(c._customerCode || '').trim()).filter(Boolean)));
+              if (codes.length === 1) nr.customerCode = codes[0];
+            } else if (typeof nr.customerName === 'string' && nr.customerName && !partyIdx.resolveName(nr.customerName).ambiguous) {
+              const hits = custIdx.list.filter((c: any) => c._customerName === String(nr.customerName).trim());
+              const codes = Array.from(new Set(hits.map((c: any) => String(c._customerCode || '').trim()).filter(Boolean)));
+              if (codes.length === 1) nr.customerCode = codes[0];
+            }
+            if (nr.customerCode) custByCode = custIdx.byCode.get(String(nr.customerCode).trim()) || null;
+          } catch { /* ignore */ }
+          if (nr.customerCode) rc = true;
+        }
+        // 合作凭证回填：仅存名称快照的历史记录按唯一名称反查账号；同名歧义名不猜
         if (!nr.purchaserUsername && typeof nr.purchaserName === 'string' && nr.purchaserName) {
           const u = resolveUserByName(nr.purchaserName);
           if (u && u.username !== keyOwner) { nr.purchaserUsername = u.username; if (!nr.purchaserNo && u.companyNo) nr.purchaserNo = u.companyNo; rc = true; }
@@ -350,6 +453,11 @@ export const repairCounterpartyNames = (): string[] => {
         if (!nr.supplierUsername && typeof nr.supplierName === 'string' && nr.supplierName) {
           const u = resolveUserByName(nr.supplierName);
           if (u && u.username !== keyOwner) { nr.supplierUsername = u.username; if (!nr.supplierNo && u.companyNo) nr.supplierNo = u.companyNo; rc = true; }
+        }
+        // 由客户编码/客户档案回填合作采购商凭证（仅补空，不改已有凭证）
+        if (custByCode) {
+          if (!nr.customerUsername && custByCode.purchaserUsername) { nr.customerUsername = String(custByCode.purchaserUsername); rc = true; }
+          if (!nr.customerNo && custByCode.purchaserNo) { nr.customerNo = String(custByCode.purchaserNo); rc = true; }
         }
         if (key.startsWith('pageData_customer_bill-detail_') && !nr.customerUsername && typeof nr.customerName === 'string' && nr.customerName) {
           const u = resolveUserByName(nr.customerName);
@@ -371,14 +479,14 @@ export const repairCounterpartyNames = (): string[] => {
         // 合作镜像卡片/客户档案：按关联账号刷新公司名称与联系信息等信息
         // 人工编辑保护（_supEdited/_custEdited）：账单行被人工改过供应商/客户后，
         // 不得按残留凭据把名称改写回旧账号公司名（否则编辑刷新后回退）
-        const su = (!nr._supEdited && nr.supplierUsername) ? u2c.get(String(nr.supplierUsername)) : null;
+        const su = !nr._supEdited ? partyIdx.resolveUserByCred(nr.supplierUsername, nr.supplierNo) : null;
         if (su) {
           if (su.companyName && nr.supplierName !== su.companyName) { nr.supplierName = su.companyName; rc = true; }
           if (su.contactPerson && nr.contactPerson !== su.contactPerson) { nr.contactPerson = su.contactPerson; rc = true; }
           if (su.phone && nr.contactPhone !== su.phone) { nr.contactPhone = su.phone; rc = true; }
           if (su.companyNo && nr.supplierNo !== su.companyNo) { nr.supplierNo = su.companyNo; rc = true; }
         }
-        const pu = (!nr._purEdited && nr.purchaserUsername) ? u2c.get(String(nr.purchaserUsername)) : null;
+        const pu = !nr._purEdited ? partyIdx.resolveUserByCred(nr.purchaserUsername, nr.purchaserNo) : null;
         if (pu) {
           if (pu.companyName && nr.purchaserName !== pu.companyName) { nr.purchaserName = pu.companyName; rc = true; }
           if (pu.companyName && key.startsWith('customers_') && nr.name !== pu.companyName) { nr.name = pu.companyName; rc = true; }
@@ -393,9 +501,44 @@ export const repairCounterpartyNames = (): string[] => {
           }
         }
         if (su && su.companyName && nr.targetSupplierName && nr.targetSupplierName !== su.companyName) { nr.targetSupplierName = su.companyName; rc = true; }
-        // 客户名称按 customerUsername（公司编号/账号凭证）刷新：改名后账单快照与客户档案不再分叉；人工改过客户的行跳过
-        const cu = (!nr._custEdited && nr.customerUsername) ? u2c.get(String(nr.customerUsername)) : null;
-        if (cu && cu.companyName && nr.customerName !== cu.companyName) { nr.customerName = cu.companyName; rc = true; }
+        // 客户名称：客户编码对应的客户档案/合作账号优先；没有客户编码时才做无歧义的账号名修正
+        const cuFromCustomerRow = custByCode
+          ? partyIdx.resolveUserByCred(custByCode.purchaserUsername, custByCode.purchaserNo || custByCode.companyNo)
+          : null;
+        const noteCustomerName = (name: string) => {
+          if (name && nr.customerName !== name) { nr.customerName = name; rc = true; }
+        };
+        if (!nr._custEdited) {
+          if (custByCode) {
+            const codeName = cuFromCustomerRow?.companyName || custByCode._customerName;
+            if (codeName) noteCustomerName(String(codeName));
+          } else if (cuByCred?.companyName) noteCustomerName(String(cuByCred.companyName));
+          else if (typeof nr.customerName === 'string' && nr.customerName) noteCustomerName(partyIdx.safeRename(nr.customerName));
+        }
+        // 订单/账单已有客户编码时，纠偏旧同步可能写错的合作凭证；未合作直接客户应保持无平台凭证
+        if (custByCode) {
+          if (cuFromCustomerRow) {
+            if (nr.customerUsername !== cuFromCustomerRow.username) { nr.customerUsername = cuFromCustomerRow.username; rc = true; }
+            if (cuFromCustomerRow.companyNo && nr.customerNo !== cuFromCustomerRow.companyNo) { nr.customerNo = cuFromCustomerRow.companyNo; rc = true; }
+          } else if (!custByCode.purchaserUsername && !custByCode.purchaserNo) {
+            if (nr.customerUsername) { nr.customerUsername = ''; rc = true; }
+            if (nr.customerNo) { nr.customerNo = ''; rc = true; }
+          }
+        }
+        // 其余名称快照按“可唯一归属的改名链”修正；同名歧义旧名保持原样，不串到别家公司
+        NAME_FIELDS.forEach(f => {
+          if (f === 'customerName' || f === 'supplierName' || f === 'purchaserName') return;
+          const nv = fix(nr[f]);
+          if (nv !== nr[f]) { nr[f] = nv; rc = true; }
+        });
+        if (!nr._supEdited && !su && typeof nr.supplierName === 'string' && nr.supplierName) {
+          const fixed = partyIdx.safeRename(nr.supplierName);
+          if (fixed !== nr.supplierName) { nr.supplierName = fixed; rc = true; }
+        }
+        if (!nr._purEdited && !pu && typeof nr.purchaserName === 'string' && nr.purchaserName) {
+          const fixed = partyIdx.safeRename(nr.purchaserName);
+          if (fixed !== nr.purchaserName) { nr.purchaserName = fixed; rc = true; }
+        }
         // 对账记录：双方名称与 counterparty 按凭证刷新（counterparty 语义=发起方的对手方）
         if (key === 'recon_records' || key.indexOf('recon_db_') === 0) {
           if (su && su.companyName && nr.supplierName !== su.companyName) { nr.supplierName = su.companyName; rc = true; }
@@ -408,7 +551,7 @@ export const repairCounterpartyNames = (): string[] => {
             if (u) { nr.supplierUsername = u.username; rc = true; }
           }
           if (!nr.customerUsername && typeof nr.customerName === 'string' && nr.customerName) {
-            const u = resolveUserByName(nr.customerName) || (nr.customerNo ? name2u.get(String(nr.customerNo)) : null);
+            const u = resolveUserByName(nr.customerName) || (nr.customerNo ? partyIdx.resolveUserByNo(nr.customerNo) : null);
             if (u) { nr.customerUsername = u.username; rc = true; }
           }
         }

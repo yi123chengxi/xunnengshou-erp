@@ -586,8 +586,34 @@ async function pushValue(key: string, value: string): Promise<boolean> {
     }
 
     const baseRows = base.byKey.size;
-    const nextByKey = rowsByKey(kind, list);
     const crossTarget = owner !== getSessionOwner();
+    const authorizedIds = authorizedDeletionIds(key);
+    let nextByKey = rowsByKey(kind, list);
+    let restoredMissingOrder = false;
+    if (kind === 'orders') {
+      // 旧页面/局部缓存可能没加载到其他电脑刚新增的订单；这些“缺失”绝不能当删除。
+      // 未显式授权删除的订单按服务端基线恢复回本地清单，只有授权子单才允许消失。
+      const missingUnauthorized = new Set(
+        Array.from(base.byKey.keys()).filter(k => !nextByKey.has(k) && !authorizedIds.has(k)),
+      );
+      if (missingUnauthorized.size > 0) {
+        const localByKey = nextByKey;
+        const baseOrder = base.orderSignature ? base.orderSignature.split('\u0000').filter(Boolean) : [];
+        const ordered: any[] = [];
+        baseOrder.forEach((k) => {
+          if (localByKey.has(k)) ordered.push(localByKey.get(k));
+          else if (missingUnauthorized.has(k)) {
+            ordered.push(base!.byKey.get(k));
+            restoredMissingOrder = true;
+          }
+        });
+        localByKey.forEach((record, k) => {
+          if (!baseOrder.includes(k)) ordered.push(record);
+        });
+        list = ordered.filter(Boolean);
+        nextByKey = rowsByKey(kind, list);
+      }
+    }
     const upserts = list.filter((record) => {
       // 跨租户只能动带本人凭证的行：别家供应商推给同一采购商的账单不得被本端覆写。
       if (crossTarget && (kind === 'orders' || kind === 'purchases') && !recordOwnedByActor(kind, record)) return false;
@@ -599,10 +625,15 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       // 采购账单没有删除入口（作废只打 voided 标记、退货靠负数行），把旧数据集
       // 「采购账单桶永不缩水」的不变量原样搬到记录级：本端与跨端一律不申报墓碑。
       if (kind === 'purchases') return false;
-      if (kind === 'orders' && crossTarget) return recordOwnedByActor(kind, base!.byKey.get(recKey));
+      if (kind === 'orders') {
+        // 订单没有普通删除入口。旧页面缺少新订单时绝不能把“本机没看到”当成删除，
+        // 只有拆分撤回这类操作先显式授权子单 key，才允许申报墓碑。
+        if (!authorizedIds.has(recKey)) return false;
+        if (crossTarget) return recordOwnedByActor(kind, base!.byKey.get(recKey));
+        return true;
+      }
       return true;
     });
-    const authorizedIds = authorizedDeletionIds(key);
     const deletionAuthorized = deletes.length > 0 && deletes.every(id => authorizedIds.has(id));
     if (list.length === 0 && baseRows > 0 && !deletionAuthorized) {
       // 初始空白/缓存缺失决不能解释成“删除全部记录”，且授权必须覆盖本次将删除的每个主键。
@@ -620,6 +651,7 @@ async function pushValue(key: string, value: string): Promise<boolean> {
     if (upserts.length === 0 && deletes.length === 0 && !order) {
       setRecent(key, kind, list);
       lastSeenValue.set(key, value);
+      if (restoredMissingOrder) writeMirror(key, list, Date.now());
       // 已无任何待提交变化，脏标记必须同时作废：留着它会让每 30 秒的补传永远把这
       // 个键当成待办，并让后续水合长期走“本机内容优先”分支、拒绝采用服务器副本。
       clearDirty(key);
@@ -662,6 +694,7 @@ async function pushValue(key: string, value: string): Promise<boolean> {
       if (rejected.length > 0) throw new PermanentBusinessRecordError(`bizdata ${kind} rejected ${rejected.length}`);
       setRecent(key, kind, list);
       lastSeenValue.set(key, JSON.stringify(list));
+      if (restoredMissingOrder) writeMirror(key, list, baseTs);
       clearDirty(key);
       consumeBusinessRecordDeletionAuthorization(key, deletes);
       return true;

@@ -14,6 +14,7 @@ const SUP_ROW_TERMINAL = ['对账完成', '按采方入账', '不相符'];
 
 import { loadAllReconRecordsUnion, upsertRecords } from './reconStore';
 import { appendBillLogEntry } from './billLog';
+import { normalizeBillPriceLock } from './reconState';
 
 const readList = (k: string): any[] => {
   try {
@@ -166,7 +167,7 @@ export function healReconTerminalLinks(): boolean {
             if (evidencePrecedesRow(evTs1, row)) return row;
             const alignAmt = res === '不相符' ? 0 : (Number(tomb ? (tomb.supResult === '按采方入账' ? tomb.theirAmount : tomb.ourAmount) : b.totalAmount) || 0);
             ch = true;
-            return {
+              return normalizeBillPriceLock({
               ...row,
               reconResult: tomb?.supResult || '对账完成',
               diffDesc: tomb?.supDiff || diffOfBill(res),
@@ -175,7 +176,7 @@ export function healReconTerminalLinks(): boolean {
               supplierReconPerson: row.supplierReconPerson || tomb?.supPerson || b.supplierReconciler || '',
               // 自愈回写补账单日志（对方浏览器完成时本端缺少操作记录）
               billLog: appendBillLogEntry(row.billLog, '对账完成', tomb?.purPerson || b.purchaserReconciler || undefined, tomb?.supDiff || diffOfBill(res)),
-            };
+              }, 'supplier');
           });
           if (ch) { try { localStorage.setItem(d.key, JSON.stringify(d.rows)); wrote = true; } catch { /* ignore */ } }
         });
@@ -195,7 +196,7 @@ export function healReconTerminalLinks(): boolean {
           if (evidencePrecedesRow(tTs, row)) return row;
           const alignAmt = Number(tomb.supResult === '按采方入账' ? tomb.theirAmount : tomb.ourAmount) || 0;
           ch = true;
-          return {
+          return normalizeBillPriceLock({
             ...row,
             reconResult: tomb.supResult || '对账完成',
             diffDesc: tomb.supDiff || row.diffDesc || '',
@@ -203,7 +204,7 @@ export function healReconTerminalLinks(): boolean {
             purchaserReconPerson: row.purchaserReconPerson || tomb.purPerson || '',
             supplierReconPerson: row.supplierReconPerson || tomb.supPerson || '',
             billLog: appendBillLogEntry(row.billLog, '对账完成', tomb.purPerson || undefined, tomb.supDiff || '对账完成，对方已确认'),
-          };
+          }, 'supplier');
         });
         if (ch) { try { localStorage.setItem(d.key, JSON.stringify(d.rows)); wrote = true; } catch { /* ignore */ } }
       });
@@ -226,14 +227,14 @@ export function healReconTerminalLinks(): boolean {
           const tTs12 = keyTs(t.key) || (Date.parse(String(t.delistedAt || '')) || 0);
           if (evidencePrecedesBill(tTs12, b)) return b;
           ch = true;
-          return {
+          return normalizeBillPriceLock({
             ...b,
             reconcileResult: '已对账',
             diffNote: t.supDiff || '金额一致，双方对账完成',
             purchaserReconciler: b.purchaserReconciler || t.purPerson || '',
             supplierReconciler: b.supplierReconciler || t.supPerson || '',
             billLog: appendBillLogEntry(b.billLog, '对账完成', t.purPerson || undefined, t.supDiff || '金额一致，双方对账完成'),
-          };
+          }, 'purchaser');
         });
         if (ch) { try { localStorage.setItem(billKeys[bi], JSON.stringify(billsAll[bi])); wrote = true; } catch { /* ignore */ } }
       });
@@ -249,6 +250,7 @@ export function healReconTerminalLinks(): boolean {
         return {
           ...row,
           reconResult: '待对账',
+          _priceLock: null,
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -300,6 +302,7 @@ export function healReconTerminalLinks(): boolean {
         return {
           ...row,
           reconResult: '待对账',
+          _priceLock: null,
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -325,6 +328,7 @@ export function healReconTerminalLinks(): boolean {
         return {
           ...row,
           reconResult: '待对账',
+          _priceLock: null,
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -351,6 +355,7 @@ export function healReconTerminalLinks(): boolean {
         return {
           ...b,
           reconcileResult: '',
+          _priceLock: null,
           diffNote: '',
           auxDocNo: '',
           billLog: appendBillLogEntry(b.billLog, '撤回对账', undefined, '自愈修复：对账记录已不存在，恢复未对账'),

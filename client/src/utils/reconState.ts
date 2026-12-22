@@ -72,7 +72,19 @@ export interface BillDerivedAmounts {
   items: any[];
 }
 
+/** 已锁定账单的不可变价格快照：后续改商品资料/订单/同步都不能改写这些字段。 */
+export interface BillPriceLockSnapshot {
+  items: any[];
+  totalAmount: number;
+  totalQty: number;
+  totalCount?: number;
+  productDetail?: string;
+  status?: string;
+  lockedAt: string;
+}
+
 export interface BillLockedFields extends BillDerivedAmounts {
+  _priceLock?: BillPriceLockSnapshot;
   /** 仅终态行且与订单值存在差额时写入：订单当前金额 */
   _orderAmount?: number;
   /** 仅终态行且与订单值存在差额时写入：订单金额 − 账单锁定金额（元，两位小数） */
@@ -80,6 +92,89 @@ export interface BillLockedFields extends BillDerivedAmounts {
 }
 
 const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
+const cloneJson = <T,>(value: T): T => {
+  try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
+};
+const hasOwn = (obj: any, key: string): boolean => !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+
+export const isValidBillPriceLock = (lock: any): lock is BillPriceLockSnapshot =>
+  !!lock && typeof lock === 'object' && Array.isArray(lock.items)
+  && Number.isFinite(Number(lock.totalAmount));
+
+/** 在当前账单金额尚未被改写前，生成不可变价格快照。 */
+export const createBillPriceLock = (record: any, status?: string): BillPriceLockSnapshot => {
+  const items = cloneJson(Array.isArray(record?.items) ? record.items : []);
+  const totalQtyRaw = hasOwn(record, 'totalQty')
+    ? Number(record.totalQty)
+    : Number(record?.totalCount);
+  const totalQty = Number.isFinite(totalQtyRaw)
+    ? totalQtyRaw
+    : items.reduce((sum: number, it: any) => sum + (Number(it?.quantity) || 0), 0);
+  const lock: BillPriceLockSnapshot = {
+    items,
+    totalAmount: Number(record?.totalAmount) || 0,
+    totalQty,
+    lockedAt: new Date().toISOString(),
+  };
+  if (hasOwn(record, 'totalCount')) lock.totalCount = Number(record.totalCount) || 0;
+  if (hasOwn(record, 'productDetail')) lock.productDetail = String(record.productDetail || '');
+  const statusText = String(status ?? record?.reconcileResult ?? record?.reconResult ?? '').trim();
+  if (statusText) lock.status = statusText;
+  return lock;
+};
+
+export const applyBillPriceLock = (record: any, lock: BillPriceLockSnapshot): any => {
+  const out: any = {
+    ...record,
+    items: cloneJson(lock.items),
+    totalAmount: Number(lock.totalAmount) || 0,
+    _priceLock: cloneJson(lock),
+  };
+  if (hasOwn(record, 'totalQty')) out.totalQty = Number(lock.totalQty) || 0;
+  if (hasOwn(record, 'totalCount') || lock.totalCount !== undefined) {
+    out.totalCount = Number(lock.totalCount ?? lock.totalQty) || 0;
+  }
+  if (hasOwn(record, 'productDetail') || lock.productDetail !== undefined) {
+    out.productDetail = String(lock.productDetail ?? record?.productDetail ?? '');
+  }
+  return out;
+};
+
+/** 采购商账单：对账完成、已对账、按供方入账或本端确认无误后锁定价格。 */
+export const PURCHASE_BILL_LOCKED: string[] = ['对账完成', '已对账', '按供方入账', '确认无误'];
+export const isPurchaseBillLocked = (row: any): boolean =>
+  PURCHASE_BILL_LOCKED.includes(purReconStateOf(row));
+
+/**
+ * 读取/同步账单时统一应用价格锁：
+ * - 已锁定状态：首次从当前金额生成快照，以后始终以快照覆盖外来改价；
+ * - 已撤回/未锁定状态：释放旧锁并写 null，向后端明确声明“允许后续重新计价”。
+ */
+export const normalizeBillPriceLock = (
+  record: any,
+  side: 'supplier' | 'purchaser',
+): any => {
+  const locked = side === 'purchaser' ? isPurchaseBillLocked(record) : isBookedRow(record);
+  if (!locked) {
+    if (hasOwn(record, '_priceLock') && record._priceLock !== null) {
+      return { ...record, _priceLock: null };
+    }
+    return record;
+  }
+  const lock = isValidBillPriceLock(record?._priceLock)
+    ? record._priceLock
+    : createBillPriceLock(record, side === 'purchaser' ? record?.reconcileResult : record?.reconResult);
+  const lockedRecord = applyBillPriceLock(record, lock);
+  const sameItems = JSON.stringify(record?.items ?? []) === JSON.stringify(lockedRecord.items);
+  const sameLock = JSON.stringify(record?._priceLock ?? null) === JSON.stringify(lockedRecord._priceLock);
+  const sameTotal = Number(record?.totalAmount) === Number(lockedRecord.totalAmount);
+  const sameQty = (!hasOwn(record, 'totalQty') && !hasOwn(lockedRecord, 'totalQty'))
+    || Number(record?.totalQty) === Number(lockedRecord.totalQty);
+  const sameCount = (!hasOwn(record, 'totalCount') && !hasOwn(lockedRecord, 'totalCount'))
+    || Number(record?.totalCount) === Number(lockedRecord.totalCount);
+  const sameDetail = String(record?.productDetail ?? '') === String(lockedRecord.productDetail ?? '');
+  return sameItems && sameLock && sameTotal && sameQty && sameCount && sameDetail ? record : lockedRecord;
+};
 
 /**
  * 重建账单行时的金额/明细归属裁决：
@@ -93,17 +188,24 @@ export const resolveBillAmountFields = (prev: any, derived: BillDerivedAmounts):
   if (!isBookedRow(prev)) {
     return { ...derived };
   }
-  const lockedAmount = Number(prev.totalAmount) || 0;
+  // 优先使用不可变快照；没有快照的历史终态账单单次补建，之后不再跟随任何外部改价。
+  const priceLock = isValidBillPriceLock(prev._priceLock)
+    ? prev._priceLock
+    : createBillPriceLock(prev, reconStateOf(prev));
+  const lockedAmount = Number(priceLock.totalAmount) || 0;
   const orderAmount = Number(derived.totalAmount) || 0;
   const diff = round2(orderAmount - lockedAmount);
-  const lockedItems = Array.isArray(prev.items) ? prev.items : derived.items;
+  const lockedItems = priceLock.items.length ? priceLock.items : (Array.isArray(prev.items) ? prev.items : derived.items);
+  const lockedCount = Number(priceLock.totalCount ?? priceLock.totalQty)
+    || lockedItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
   const out: BillLockedFields = {
     items: lockedItems,
     totalAmount: lockedAmount,
     paidAmount: Number(derived.paidAmount) || 0,
-    totalCount: Number(prev.totalCount) || lockedItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0),
-    productDetail: prev.productDetail
+    totalCount: lockedCount,
+    productDetail: priceLock.productDetail
       || (lockedItems.length ? lockedItems.map((it: any) => `${it.productCode || ''}×${Number(it.quantity) || 0}`).join('，') : derived.productDetail),
+    _priceLock: priceLock,
   };
   if (Math.abs(diff) >= 0.005) { out._orderAmount = orderAmount; out._orderDiff = diff; }
   return out;

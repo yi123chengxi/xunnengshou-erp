@@ -124,6 +124,59 @@ describe('存量回填 ensureEntityCodes：幂等、只补缺、列表内重复�
   });
 });
 
+describe('租户客户编码：本公司公司编号 + 8位随机字符', () => {
+  it('新客户编码带本公司公司编号前缀和 8 位随机字符，连续发号互不重复', () => {
+    localStorage.setItem('registeredUsers', JSON.stringify([
+      { username: OWNER, companyName: '测试公司', companyNo: 'XW27L2R1' },
+    ]));
+    const seen = new Set<string>();
+    for (let i = 0; i < 100; i++) {
+      const code = genCustomerCode(OWNER, `客户${i}`, seen);
+      expect(code).toMatch(/^XW27L2R1[2356789A-HJ-NP-Z]{8}$/);
+      expect(seen.has(code)).toBe(false);
+      seen.add(code);
+    }
+  });
+
+  it('不同租户使用各自公司编号前缀，不会生成相同的客户编码空间', () => {
+    localStorage.setItem('registeredUsers', JSON.stringify([
+      { username: 'ownerA', companyName: '甲公司', companyNo: 'AAAA1111' },
+      { username: 'ownerB', companyName: '乙公司', companyNo: 'BBBB2222' },
+    ]));
+    const a = genCustomerCode('ownerA', '共同客户');
+    const b = genCustomerCode('ownerB', '共同客户');
+    expect(a).toMatch(/^AAAA1111[2356789A-HJ-NP-Z]{8}$/);
+    expect(b).toMatch(/^BBBB2222[2356789A-HJ-NP-Z]{8}$/);
+    expect(a.slice(0, 8)).toBe('AAAA1111');
+    expect(b.slice(0, 8)).toBe('BBBB2222');
+  });
+
+  it('存量补号同样使用租户格式，历史客户编码原样保留', () => {
+    localStorage.setItem('registeredUsers', JSON.stringify([
+      { username: OWNER, companyName: '测试公司', companyNo: 'XW27L2R1' },
+    ]));
+    const res = ensureEntityCodes([
+      { id: 'CUST-1795599618851', name: '老客户' },
+      { id: '', name: '待补号客户' },
+    ], {
+      kind: 'customer' as const,
+      owner: OWNER,
+      prefix: CUSTOMER_CODE_PREFIX,
+      codeOf: (x: any) => String(x?.id || ''),
+      setCode: (x: any, code: string) => ({ ...x, id: code }),
+      nameOf: (x: any) => String(x?.name || ''),
+    });
+    expect(res.list[0].id).toBe('CUST-1795599618851');
+    expect(res.list[1].id).toMatch(/^XW27L2R1[2356789A-HJ-NP-Z]{8}$/);
+    expect(readCodes().map(r => r.code)).toEqual([res.list[1].id]);
+  });
+
+  it('老账号没有公司编号时继续使用 CUST- 随机码兜底', () => {
+    localStorage.setItem('registeredUsers', JSON.stringify([{ username: OWNER, companyName: '老公司' }]));
+    expect(genCustomerCode(OWNER, '客户')).toMatch(/^CUST-[2356789A-HJ-NP-Z]{8}$/);
+  });
+});
+
 describe('同名拦截 findSameNameEntry', () => {
   const list = [
     { id: 'a', supplierName: '瑞安市星尚鞋业' },

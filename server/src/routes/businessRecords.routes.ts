@@ -8,6 +8,7 @@ import {
   upsertBusinessRecordsBulk,
   deleteBusinessRecordsBulk,
   getBusinessRecord,
+  getBusinessRecordsByKeys,
   findBusinessRecordStates,
   countBusinessRecords,
 } from '../database/business-record-store';
@@ -16,6 +17,8 @@ import {
   businessRecordChanges,
   ensureBusinessRecordsMigrated,
   normalizeBusinessRows,
+  preserveExistingBillPriceLock,
+  recordKeyOf,
   recordReferencesRoot,
   businessRecordBelongsToActor,
   reorderBusinessRecords,
@@ -144,7 +147,23 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     await ensureBusinessRecordsMigrated(kind, targetOwner);
 
     const rawUpserts = Array.isArray(req.body?.upserts) ? req.body.upserts.slice(0, 2000) : [];
-    const normalized = normalizeBusinessRows(kind, rawUpserts);
+    let preparedUpserts = rawUpserts;
+    if ((kind === 'bills' || kind === 'purchases') && rawUpserts.length > 0) {
+      // 终态账单价格锁由服务端最后兜底：旧客户端未携带快照时沿用数据库已有锁；
+      // 新客户端撤回时显式传 _priceLock:null 才允许解锁重算。
+      const rawKeys = rawUpserts.map((row: any) => recordKeyOf(kind, row)).filter(Boolean);
+      const existingRows = await getBusinessRecordsByKeys(kind, targetOwner, rawKeys);
+      preparedUpserts = rawUpserts.map((row: any) => {
+        const key = recordKeyOf(kind, row);
+        const existing = key ? existingRows.get(key) : undefined;
+        return preserveExistingBillPriceLock(
+          kind,
+          row,
+          existing && !existing.deleted ? existing.recordJson : undefined,
+        );
+      });
+    }
+    const normalized = normalizeBusinessRows(kind, preparedUpserts);
     const deletes: string[] = Array.isArray(req.body?.deletes)
       ? Array.from(new Set<string>(
           req.body.deletes.map((key: any) => String(key || '').trim()).filter(Boolean),
@@ -260,7 +279,26 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
     const written = authorizedWrites.length;
 
     const authorizedDeletes: Array<{ recKey: string; updatedAt: number }> = [];
+    const orderDeleteExplicit = kind === 'orders' && req.body?.allowBulkDelete === true;
+    const existingOrderDeletes = kind === 'orders' && orderDeleteExplicit && deletes.length > 0
+      ? await getBusinessRecordsByKeys('orders', targetOwner, deletes)
+      : null;
     for (const key of deletes) {
+      if (kind === 'orders') {
+        if (!orderDeleteExplicit) {
+          rejected.push({ key, reason: '订单只能取消或合并，删除前必须由拆分撤回明确授权' });
+          continue;
+        }
+        const existing = existingOrderDeletes?.get(key);
+        if (existing && !existing.deleted) {
+          let record: any = null;
+          try { record = JSON.parse(existing.recordJson || '{}'); } catch { record = null; }
+          if (!record || !String(record.splitFromId || '').trim()) {
+            rejected.push({ key, reason: '普通订单不能删除；仅缺货拆分生成的子订单可在撤回拆分时删除' });
+            continue;
+          }
+        }
+      }
       if (crossTenant) {
         const deletable = kind === 'orders' && await businessRecordBelongsToActor(
           kind,

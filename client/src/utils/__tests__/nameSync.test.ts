@@ -1,5 +1,5 @@
 // 主体身份索引单测：保证「凭证优先、名称兜底」与「同名歧义不得误归一」两条不变量
-import { buildCredIndex, buildCompanyCredMap, resolveCompanyCred, resolveLatestCompanyName, repairCounterpartyNames } from '../nameSync';
+import { buildCredIndex, buildCompanyCredMap, resolveCompanyCred, resolveLatestCompanyName, resolveRegisteredParty, repairCounterpartyNames } from '../nameSync';
 
 /** 播种注册账号表与改名链：u1 经历 旧名→中间名→新名 两次改名；X 名为未注册主体的改名 */
 const seed = () => {
@@ -204,5 +204,77 @@ describe('repairCounterpartyNames 凭证回填：歧义名宁缺不错', () => {
     const list = JSON.parse(localStorage.getItem('purchaser_bills_shop-owner-1') || '[]');
     expect(list[0].supplierUsername).toBe('u3');
     expect(list[0].supplierNo).toBe('N3');
+  });
+});
+
+describe('同名公司改名隔离与客户编码归属回归', () => {
+  const owner = 'shop-owner-1';
+  const seedDuplicate = () => {
+    localStorage.clear();
+    localStorage.setItem('registeredUsers', JSON.stringify([
+      { username: 'laiku-renamed', companyName: '瑞安市测试3鞋业有限公司', companyNo: 'N1' },
+      { username: 'laiku-real', companyName: '瑞安市莱库鞋业有限公司', companyNo: 'N2' },
+    ]));
+    localStorage.setItem('company_renames', JSON.stringify([
+      { key: 'r1', username: 'laiku-renamed', companyNo: 'N1', oldName: '瑞安市莱库鞋业有限公司', newName: '瑞安市测试3鞋业有限公司', ts: 1000 },
+    ]));
+    localStorage.setItem(`customers_${owner}`, JSON.stringify([
+      { key: 'c2', id: 'CUST-2', name: '瑞安市莱库鞋业有限公司', purchaserUsername: 'laiku-real', purchaserNo: 'N2' },
+      { key: 'c3', id: 'CUST-DIRECT', name: '直接客户旧名' },
+    ]));
+  };
+
+  it('同名旧名称同时命中历史改名账号和现存同名账号时按歧义处理', () => {
+    seedDuplicate();
+    const idx = buildCredIndex();
+    expect(idx.identity({ name: '瑞安市莱库鞋业有限公司' })).toBe('n:瑞安市莱库鞋业有限公司');
+    expect(idx.identity({ no: 'N2', name: '瑞安市测试3鞋业有限公司' })).toBe('u:laiku-real');
+    expect(idx.identity({ no: 'N1', name: '瑞安市莱库鞋业有限公司' })).toBe('u:laiku-renamed');
+    expect(resolveLatestCompanyName('瑞安市莱库鞋业有限公司', '')).toBe('瑞安市莱库鞋业有限公司');
+    expect(resolveLatestCompanyName('瑞安市莱库鞋业有限公司', 'laiku-real')).toBe('瑞安市莱库鞋业有限公司');
+    expect(resolveLatestCompanyName('瑞安市莱库鞋业有限公司', 'laiku-renamed')).toBe('瑞安市测试3鞋业有限公司');
+    expect(buildCompanyCredMap().get('瑞安市莱库鞋业有限公司')).toBeUndefined();
+    expect(resolveRegisteredParty({ no: 'N2', name: '瑞安市测试3鞋业有限公司' })).toEqual({
+      username: 'laiku-real', companyNo: 'N2', companyName: '瑞安市莱库鞋业有限公司',
+    });
+    expect(resolveRegisteredParty({ no: 'N1' })?.companyName).toBe('瑞安市测试3鞋业有限公司');
+  });
+
+  it('订单名称按客户编码/凭证纠偏，不把同名另一家的旧名批量改成测试3', () => {
+    seedDuplicate();
+    const ordersKey = `pageData_sales_order-manage_${owner}`;
+    localStorage.setItem(ordersKey, JSON.stringify([
+      { id: 'o1', customerCode: 'CUST-2', customerName: '瑞安市测试3鞋业有限公司', customerUsername: 'laiku-renamed', customerNo: 'N1' },
+      { id: 'o2', customerName: '瑞安市莱库鞋业有限公司', customerUsername: 'laiku-real', customerNo: 'N2' },
+      { id: 'o3', customerName: '瑞安市莱库鞋业有限公司', customerUsername: 'laiku-renamed', customerNo: 'N1' },
+      { id: 'o4', customerName: '瑞安市莱库鞋业有限公司' },
+    ]));
+    repairCounterpartyNames();
+    const orders = JSON.parse(localStorage.getItem(ordersKey) || '[]');
+    expect(orders.find((o: any) => o.id === 'o1').customerName).toBe('瑞安市莱库鞋业有限公司');
+    expect(orders.find((o: any) => o.id === 'o1').customerUsername).toBe('laiku-real');
+    expect(orders.find((o: any) => o.id === 'o1').customerNo).toBe('N2');
+    expect(orders.find((o: any) => o.id === 'o2').customerName).toBe('瑞安市莱库鞋业有限公司');
+    expect(orders.find((o: any) => o.id === 'o3').customerName).toBe('瑞安市测试3鞋业有限公司');
+    expect(orders.find((o: any) => o.id === 'o4').customerName).toBe('瑞安市莱库鞋业有限公司');
+    expect(orders.find((o: any) => o.id === 'o4').customerNo).toBeUndefined();
+  });
+
+  it('未合作直接客户无公司编号时按客户编码回填客户档案的最新名称', () => {
+    seedDuplicate();
+    const customersKey = `customers_${owner}`;
+    const customers = JSON.parse(localStorage.getItem(customersKey) || '[]');
+    customers[1].name = '直接客户新名';
+    localStorage.setItem(customersKey, JSON.stringify(customers));
+    const ordersKey = `pageData_sales_order-manage_${owner}`;
+    localStorage.setItem(ordersKey, JSON.stringify([
+      { id: 'o-direct', customerCode: 'CUST-DIRECT', customerName: '直接客户旧名' },
+    ]));
+    repairCounterpartyNames();
+    const order = JSON.parse(localStorage.getItem(ordersKey) || '[]')[0];
+    expect(order.customerCode).toBe('CUST-DIRECT');
+    expect(order.customerName).toBe('直接客户新名');
+    expect(order.customerNo).toBeUndefined();
+    expect(order.customerUsername).toBeUndefined();
   });
 });

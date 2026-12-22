@@ -5,9 +5,10 @@
  * 但**没有建立合作**的供应商/客户只有名称——两家同名公司（甚至本方列表外的同名主体）会互相串数据：
  * 账单、付款台账、收付申请都会被按名称并进同一家，表现为「已付货款明细里冒出别家的钱」。
  *
- * 本模块给本方列表里的每个供应商/客户发一个**随机、全系统唯一**的编码：
+ * 本模块给本方列表里的每个供应商/客户发一个**跨租户、全系统唯一**的编码：
  * - 新增时自动生成，存量记录挂载时幂等回填（只填空、不覆盖已有编码）；
- * - 编码登记在全局键 entity_codes（跨浏览器并集同步），生成时排除全网已占用编码，故整个系统不会重复；
+ * - 客户编码使用「本公司公司编号 + 8位随机字符」，不同租户前缀即天然隔离；
+ * - 编码同时登记在全局键 entity_codes（跨浏览器并集同步），生成时继续排除全网已占用编码；
  * - 业务写入（采购账单 / 付款台账 / 收付申请 / 账单明细 / 收款台账）一律随单落编码；
  * - 匹配侧「编码优先」：行上带编码则只认编码，编码不在本方列表 → 该行不归本方任何主体（不再按名称并入）。
  *
@@ -34,7 +35,7 @@ export interface EntityCodeRecord {
   ts: number;
 }
 
-/** 供应商编码前缀；客户沿用既有「客户编码」前缀（存量形如 CUST-<时间戳>，同前缀不同体不冲突） */
+/** 供应商编码前缀；客户仅在老账号缺少公司编号时沿用 CUST- 随机码兜底 */
 export const SUPPLIER_CODE_PREFIX = 'SUP-';
 export const CUSTOMER_CODE_PREFIX = 'CUST-';
 
@@ -73,6 +74,32 @@ const randomBody = (): string => {
   }
   for (let i = 0; i < CODE_BODY_LEN; i++) out += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
   return out;
+};
+
+/** 当前租户自己的公司编号（主账号注册资料）；未配置时返回空串，由旧 CUST- 随机格式兜底 */
+export const ownerCompanyNo = (owner: string): string => {
+  const name = trim(owner);
+  if (!name) return '';
+  try {
+    const users = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+    const list = Array.isArray(users) ? users : [];
+    const me = list.find((u: any) => trim(u?.username) === name)
+      || list.find((u: any) => !u?.isSubAccount && trim(u?.username) === name);
+    return trim(me?.companyNo).replace(/[^A-Za-z0-9]/g, '');
+  } catch { return ''; }
+};
+
+/**
+ * 租户客户编码：本公司公司编号 + 8位随机字符。
+ * 租户前缀天然隔离不同公司；随机体在本租户现有客户和全局登记簿中排重。
+ */
+const tenantCustomerCode = (owner: string, used: Set<string>): string => {
+  const companyNo = ownerCompanyNo(owner);
+  if (!companyNo) return '';
+  let guard = 0;
+  let code = `${companyNo}${randomBody()}`;
+  while (used.has(code) && guard++ < 500) code = `${companyNo}${randomBody()}`;
+  return used.has(code) ? '' : code;
 };
 
 /**
@@ -123,7 +150,8 @@ export const genSupplierCode = (owner: string, name: string, extraUsed?: Iterabl
 
 /** 生成客户编码（自动登记） */
 export const genCustomerCode = (owner: string, name: string, extraUsed?: Iterable<string>): string => {
-  const code = genEntityCode(CUSTOMER_CODE_PREFIX, extraUsed);
+  const used = usedEntityCodes(extraUsed);
+  const code = tenantCustomerCode(owner, used) || genEntityCode(CUSTOMER_CODE_PREFIX, extraUsed);
   registerEntityCode({ code, kind: 'customer', owner, name });
   return code;
 };
@@ -182,10 +210,19 @@ export const ensureEntityCodes = <T>(
       taken.add(code);
       return item;
     }
-    // 缺编码，或编码在本列表内已被别的记录占用 → 发新号（同时避开全网已占用编码）
-    let fresh = `${opts.prefix}${randomBody()}`;
+    // 缺编码，或编码在本列表内已被别的记录占用 → 发新号（同时避开本租户与全局已占用编码）
+    const candidateUsed = () => new Set<string>([...Array.from(globalUsed), ...Array.from(taken)]);
+    let fresh = '';
+    if (opts.kind === 'customer') {
+      fresh = tenantCustomerCode(opts.owner, candidateUsed());
+    }
+    if (!fresh) fresh = `${opts.prefix}${randomBody()}`;
     let guard = 0;
-    while ((globalUsed.has(fresh) || taken.has(fresh)) && guard++ < 200) fresh = `${opts.prefix}${randomBody()}`;
+    while ((globalUsed.has(fresh) || taken.has(fresh)) && guard++ < 200) {
+      fresh = opts.kind === 'customer'
+        ? (tenantCustomerCode(opts.owner, candidateUsed()) || `${opts.prefix}${randomBody()}`)
+        : `${opts.prefix}${randomBody()}`;
+    }
     taken.add(fresh);
     globalUsed.add(fresh);
     queue.push({ code: fresh, kind: opts.kind, owner: opts.owner, name: opts.nameOf(item) });

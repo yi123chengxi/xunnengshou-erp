@@ -164,7 +164,7 @@ import {
   emptyBom, getProductBomKeys, isScopedBomProduct, loadProductBomLayers, normalizeBom,
 } from '../utils/bomLayers';
 import { refreshCustomerPurchase, computeCustomerReceivedCents, toYuan, loadCustomerSummary } from '../utils/paySummary';
-import { resolveLatestCompanyName, resolveCompanyCred, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
+import { resolveLatestCompanyName, resolveCompanyCred, resolveRegisteredParty, buildCompanyCredMap, buildCredIndex } from '../utils/nameSync';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
 import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
@@ -197,7 +197,7 @@ import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrder
 import { isTerminalOrderStatus } from '../utils/orderRepair';
 import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
-  resolveBillAmountFields, deriveReconState, isOrderDerived,
+  resolveBillAmountFields, deriveReconState, isOrderDerived, createBillPriceLock, normalizeBillPriceLock,
 } from '../utils/reconState';
 import {
   isAccountingMode, pushBankTransaction, voidBankTransactions, correctBankBalance, buildBalanceCorrectionTxn, auditBankBalances,
@@ -1354,14 +1354,18 @@ const ModuleChildPage: React.FC = () => {
   // 付款方式：剩余额度查询缓存
   const [orderBalanceCredit, setOrderBalanceCredit] = useState<number | null>(null);
   // 查询客户剩余额度：与客户基础信息"剩余额度"列保持一致 = 有效信用额度(含调整) - (采购总额 - 已收货款)
-  const queryCustomerCredit = useCallback((customerName: string): number | null => {
+  const queryCustomerCredit = useCallback((customerName: string, customerCode?: string): number | null => {
     if (!customerName) return null;
     try {
       const owner = getDataOwner();
       const allCustomers = loadAllCustomersFromStorage();
+      const code = String(customerCode || '').trim();
       // 客户档案命中：名称全等优先，未命中时按主体身份键（账号/公司编号/改名链）归一再找，
       // 避免对方刚改名、档案已刷新而订单仍存旧名时报“未查询到客户剩余额度”
-      let c: any = allCustomers.find((r: any) => (r.name || '') === customerName);
+      let c: any = code
+        ? allCustomers.find((r: any) => [r.customerCode, r.id, r.key].some(v => String(v || '').trim() === code))
+        : null;
+      if (!c) c = allCustomers.find((r: any) => (r.name || '') === customerName);
       if (!c) { const cid = buildCredIndex(); c = allCustomers.find((r: any) => cid.isSameParty((r.name || ''), customerName)); }
       if (!c) return null;
       const baseCredit = Number(c.credit) || 0;
@@ -1369,7 +1373,7 @@ const ModuleChildPage: React.FC = () => {
       let adjustments: any[] = [];
       try { adjustments = JSON.parse(localStorage.getItem(`credit_adjustments_${owner}`) || '[]'); } catch { /* ignore */ }
       const netAdjust = adjustments
-        .filter((r: any) => r.customerId === c.id || r.customerName === customerName)
+        .filter((r: any) => String(r.customerId || '').trim() === String(c.id || '').trim() || r.customerName === customerName)
         .reduce((s: number, r: any) => s + (r.type === 'increase' ? (Number(r.amount) || 0) : -(Number(r.amount) || 0)), 0);
       const credit = Math.round((baseCredit + netAdjust) * 100) / 100;
       // 采购总额/已收货款一律走 paySummary 口径函数（与客户列表快照同源）：
@@ -1396,6 +1400,47 @@ const ModuleChildPage: React.FC = () => {
       } catch { /* ignore */ }
       return Math.round((credit - (totalPurchase - receivedPayment)) * 100) / 100;
     } catch { return null; }
+  }, []);
+
+  /**
+   * 解析订单客户归属：客户编码 > 合作账号/公司编号 > 唯一客户档案名称。
+   * 未合作直接客户没有平台公司编号，必须靠客户编码区分同名档案。
+   */
+  const resolveOrderCustomerIdentity = useCallback((source: any) => {
+    const txt = (v: any) => String(v || '').trim();
+    const allCustomers = loadAllCustomersFromStorage();
+    const codeOf = (c: any) => txt(c?.customerCode || c?.id || c?.key);
+    let customerCode = txt(source?.customerCode);
+    let customerName = txt(source?.customerName);
+    let customerUsername = txt(source?.customerUsername);
+    let customerNo = txt(source?.customerNo || source?.companyNo);
+    let row: any = null;
+    if (customerCode) row = allCustomers.find((c: any) => [c.customerCode, c.id, c.key].some(v => txt(v) === customerCode)) || null;
+    if (!row && (customerUsername || customerNo)) {
+      const hits = allCustomers.filter((c: any) => (
+        (!!customerUsername && txt(c.purchaserUsername) === customerUsername)
+        || (!!customerNo && txt(c.purchaserNo || c.companyNo) === customerNo)
+      ));
+      if (hits.length === 1) row = hits[0];
+    }
+    if (!row && customerName) {
+      const hits = allCustomers.filter((c: any) => txt(c.name) === customerName);
+      if (hits.length === 1) row = hits[0];
+    }
+    if (row) {
+      customerCode = customerCode || codeOf(row);
+      customerUsername = customerUsername || txt(row.purchaserUsername);
+      customerNo = customerNo || txt(row.purchaserNo || row.companyNo);
+    }
+    const registered = resolveRegisteredParty({ username: customerUsername, no: customerNo, name: customerCode ? undefined : customerName });
+    if (registered) {
+      customerUsername = registered.username || customerUsername;
+      customerNo = registered.companyNo || customerNo;
+      customerName = registered.companyName || txt(row?.name) || customerName;
+    } else if (row && txt(row.name)) {
+      customerName = txt(row.name);
+    }
+    return { customerCode, customerUsername, customerNo, customerName };
   }, []);
   const [orderTagsModalVisible, setOrderTagsModalVisible] = useState(false);
   const [orderTagMaintainVisible, setOrderTagMaintainVisible] = useState(false);
@@ -2777,7 +2822,10 @@ const ModuleChildPage: React.FC = () => {
     }
     editForm.setFieldsValue({
       customerName: customer.name || '',
-      customerAccount: customer.name || '',
+      customerCode: String(customer.customerCode || customer.id || customer.key || '').trim(),
+      customerUsername: String(customer.purchaserUsername || '').trim(),
+      customerNo: String(customer.purchaserNo || customer.companyNo || '').trim(),
+      customerAccount: customer.purchaserUsername || customer.name || '',
       receiverName: customer.contact || '',
       receiverPhone: customer.phone || '',
       province: customer.province || '',
@@ -3513,8 +3561,26 @@ const ModuleChildPage: React.FC = () => {
     // 存量行全量保留（防擦除不变量）：凡不在订单集合中的已有行（手工新增/退货登记/历史行）一律保留在列表顶部。
     // 不能只保留 _manual 行——否则订单键暂缺（未拉取/owner 不一致）时重建会把订单派生行与历史行全部丢弃并上传擦除。
     const orderIds = new Set(orders.map((o: any) => o.id));
+    // 客户档案按客户编码索引：账单客户名称统一从编码回填，修改客户名称不影响归属
+    const customerArchive = loadAllCustomersFromStorage();
+    const archiveCodeOf = (c: any) => String(c?.customerCode || c?.id || c?.key || '').trim();
+    const archiveByCode = new Map<string, any>();
+    customerArchive.forEach((c: any) => { const code = archiveCodeOf(c); if (code) archiveByCode.set(code, c); });
+    const refreshRowCustomerName = (row: any) => {
+      const code = String(row?.customerCode || '').trim();
+      const archive = code ? archiveByCode.get(code) : null;
+      if (!archive?.name || row.customerName === archive.name) return row;
+      return {
+        ...row,
+        customerName: archive.name,
+        customerUsername: archive.purchaserUsername || row.customerUsername || '',
+        customerNo: archive.purchaserNo || archive.companyNo || row.customerNo || '',
+      };
+    };
     // 保留判据兼容仅有 key 的历史行（旧判据 r.id 非空会把缺 id 行在每次重建时静默丢弃）
-    const preservedRows = existing.filter((r: any) => r && (r.id || r.key) && !orderIds.has(r.id));
+    const preservedRows = existing
+      .filter((r: any) => r && (r.id || r.key) && !orderIds.has(r.id))
+      .map(refreshRowCustomerName);
     // 凭证映射一次解析：重建时为缺凭证的账单行补账号+公司编号（第一阶段铺垫，不改匹配逻辑）
     const credMap = buildCompanyCredMap();
     return [...preservedRows, ...orders
@@ -3527,14 +3593,44 @@ const ModuleChildPage: React.FC = () => {
       })
       .map((o: any) => {
         const prev = existMap.get(o.id);
-        // 客户编辑保护：重建时保留编辑弹窗人工改过的客户（按改名链折叠后仍不同源才视为人工改客户），
-        // 并携带对手方凭据/辅助单号等回填字段，避免刷新后客户名称与匹配凭据丢失
+        // 客户归属：已有账单/订单的客户编码优先；人工改过客户的账单以编辑后保存的新编码为准。
         const orderName = String(o.customerName || '');
         const prevName = String(prev?.customerName || '');
-        const editedCust = !!prev && !!prevName && prevName !== orderName &&
-          resolveLatestCompanyName(prevName, '') !== resolveLatestCompanyName(orderName, '');
-        const custName = editedCust ? prevName : (orderName || prevName);
-        const rowCred = resolveCompanyCred(custName, credMap);
+        let custCode = String(prev?.customerCode || o.customerCode || '').trim();
+        let archive = custCode ? archiveByCode.get(custCode) || null : null;
+        if (!archive) {
+          const credUser = String(prev?._custEdited ? '' : (o.customerUsername || '')).trim();
+          const credNo = String(prev?._custEdited ? '' : (o.customerNo || '')).trim();
+          if (credUser || credNo) {
+            const hits = customerArchive.filter((c: any) => (
+              (!!credUser && String(c.purchaserUsername || '').trim() === credUser)
+              || (!!credNo && String(c.purchaserNo || c.companyNo || '').trim() === credNo)
+            ));
+            if (hits.length === 1) archive = hits[0];
+          }
+        }
+        if (!archive && !prev?._custEdited && (orderName || prevName)) {
+          const nm = orderName || prevName;
+          const hits = customerArchive.filter((c: any) => String(c.name || '').trim() === nm);
+          if (hits.length === 1) archive = hits[0];
+        }
+        if (!custCode && archive) custCode = archiveCodeOf(archive);
+        const custName = String(
+          archive?.name
+          || (prev?._custEdited ? prevName : (orderName || prevName)),
+        ).trim();
+        const rowCred = archive ? {
+          username: String(archive.purchaserUsername || '').trim(),
+          companyNo: String(archive.purchaserNo || archive.companyNo || '').trim(),
+        } : resolveCompanyCred(custName, credMap);
+        const effectiveCustUsername = String(
+          archive?.purchaserUsername
+          || (prev?._custEdited ? '' : (o.customerUsername || prev?.customerUsername || '')),
+        ).trim();
+        const effectiveCustNo = String(
+          archive?.purchaserNo || archive?.companyNo
+          || (prev?._custEdited ? '' : (o.customerNo || prev?.customerNo || '')),
+        ).trim();
         let items: any[] = [];
         try { if (o.orderItems) items = JSON.parse(o.orderItems); } catch { /* ignore */ }
         // 兼容历史推送订单：orderItems 中单价字段名为 unitPrice，统一映射为 price
@@ -3568,11 +3664,11 @@ const ModuleChildPage: React.FC = () => {
           id: o.id,
           outboundNo: o.outboundNo || prev?.outboundNo || (digits ? `CK-${digits}` : ''),
           customerName: custName,
-          customerUsername: prev?.customerUsername || o.customerUsername || rowCred?.username || '',
-          customerNo: prev?.customerNo || o.customerNo || rowCred?.companyNo || '',
+          customerUsername: effectiveCustUsername || rowCred?.username || '',
+          customerNo: effectiveCustNo || rowCred?.companyNo || '',
           // 客户编码随账单行落库：未建立合作的同名客户没有平台凭证，只能靠编码区分归属；
           // 按名称在本方客户列表【唯一】命中才补，同名多条时宁缺毋滥（挂错编码比不挂更难查）
-          customerCode: prev?.customerCode || o.customerCode || uniqueCustomerCodeByName(owner, custName),
+          customerCode: custCode || archiveCodeOf(archive) || (prev?._custEdited ? '' : uniqueCustomerCodeByName(owner, custName)),
           auxDocNo: prev?.auxDocNo || '',
           // 人工改客户标记随重建保留，名称自愈持续跳过该行客户名改写
           ...(prev?._custEdited ? { _custEdited: true } : {}),
@@ -3580,6 +3676,8 @@ const ModuleChildPage: React.FC = () => {
           ...(prev?.voided ? { voided: true, voidedAt: prev?.voidedAt || '' } : {}),
           // 订单金额漂移标记：仅在终态行且订单值≠锁定值时写入，否则不残留旧标记
           ...(af._orderDiff !== undefined ? { _orderAmount: af._orderAmount, _orderDiff: af._orderDiff } : {}),
+          // 终态价格锁快照：商品改价、订单改写或跨端同步都不能覆盖已确认/已对账账单。
+          ...(af._priceLock ? { _priceLock: af._priceLock } : prev?._priceLock === null ? { _priceLock: null } : {}),
           outboundDate: normBillDay(prev?.outboundDate || o.payTime || o.createTime),
           createdAt: prev?.createdAt || o.payTime || o.createTime || '',
           totalCount: af.totalCount,
@@ -3813,7 +3911,8 @@ const ModuleChildPage: React.FC = () => {
           if (u) displayName = u.contactPerson || u.companyName || user;
         } catch { /* ignore */ }
         const now = new Date().toLocaleString('zh-CN');
-        setDataSource(prev => prev.map(r => r.key === record.key ? { ...r, reconResult: '确认无误', diffDesc: '', supplierReconPerson: displayName, confirmTime: now } : r));
+        const priceLock = createBillPriceLock(record, '确认无误');
+        setDataSource(prev => prev.map(r => r.key === record.key ? { ...r, reconResult: '确认无误', diffDesc: '', supplierReconPerson: displayName, confirmTime: now, _priceLock: priceLock } : r));
         // 持久化到 localStorage
         try {
           const owner = getDataOwner();
@@ -3827,6 +3926,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].diffDesc = '';
               data[idx].supplierReconPerson = displayName;
               data[idx].confirmTime = now;
+              data[idx]._priceLock = priceLock;
               data[idx].billLog = appendBillLogEntry(data[idx].billLog, '确认无误', displayName, `账单 ${record.id} 供应商确认无误`);
               localStorage.setItem(storageKey, JSON.stringify(data));
             }
@@ -3919,47 +4019,33 @@ const ModuleChildPage: React.FC = () => {
     const recName = String(record.customerName || '').trim();
     const recUser = String(record.customerUsername || '').trim();
     const recNo = String(record.customerNo || '').trim();
+    const recCode = String(record.customerCode || '').trim();
     const nameOfCust = (c: any) => String(c?.name || '').trim();
-    let cust: any = customers.find(c => nameOfCust(c) === recName)
+    const codeOfCust = (c: any) => String(c?.customerCode || c?.id || c?.key || '').trim();
+    let cust: any = (recCode ? customers.find(c => codeOfCust(c) === recCode) : null)
+      || customers.find(c => !!recNo && String(c.purchaserNo || (c as any).companyNo || '').trim() === recNo)
       || customers.find(c => !!recUser && (c.purchaserUsername === recUser || (c as any).username === recUser))
-      || customers.find(c => !!recNo && (c.purchaserNo === recNo || (c as any).companyNo === recNo))
       || null;
+    if (!cust && recName) {
+      const nameHits = customers.filter(c => nameOfCust(c) === recName);
+      if (nameHits.length === 1) cust = nameHits[0];
+    }
     let cpUser: any = null;   // 对手方注册账号（真实凭证来源）
     let boundRec: any = null; // 供应商侧合作镜像（boundPurchasers_<owner>）
     let supplierName = owner;
     try {
       const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-      // 改名链折叠：任意历史名 → 最新名（A→B→C 折叠为 A→C、B→C）
-      let renames: any[] = [];
-      try { renames = JSON.parse(localStorage.getItem('company_renames') || '[]'); } catch { renames = []; }
-      const chain = new Map<string, string>();
-      (Array.isArray(renames) ? renames : []).slice().sort((a: any, b: any) => (Number(a?.ts) || 0) - (Number(b?.ts) || 0)).forEach((r: any) => {
-        const on = String(r?.oldName || '').trim();
-        const nn = String(r?.newName || '').trim();
-        if (!on || !nn || on === nn) return;
-        chain.forEach((v, k) => { if (v === on) chain.set(k, nn); });
-        chain.set(on, nn);
+      // 归属按凭证解析：客户编码/公司编号/账号优先；同名歧义名称绝不 find-first
+      const custCred = cust ? resolveRegisteredParty({
+        username: cust.purchaserUsername,
+        no: cust.purchaserNo || cust.companyNo,
+      }) : null;
+      const partyCred = resolveRegisteredParty({
+        username: recUser || custCred?.username,
+        no: recNo || custCred?.companyNo,
+        name: recCode ? undefined : recName,
       });
-      const latestName = (n: string): string => {
-        let t = String(n || '').trim();
-        let guard = 0;
-        while (chain.has(t) && guard++ < 10) t = chain.get(t) as string;
-        return t;
-      };
-      const findUser = (n: string): any => {
-        const t = String(n || '').trim();
-        if (!t) return null;
-        const ln = latestName(t);
-        return users.find(x => String(x?.companyName || '').trim() === t)
-          || users.find(x => String(x?.companyName || '').trim() === ln)
-          || users.find(x => String(x?.companyShortName || '').trim() === t)
-          || users.find(x => String(x?.companyNo || '').trim() === t)
-          || null;
-      };
-      cpUser = findUser(recName)
-        || (recUser ? users.find(x => x.username === recUser) : null)
-        || (recNo ? users.find(x => String(x.companyNo || '') === recNo || String(x.companyShortName || '') === recNo) : null)
-        || null;
+      cpUser = partyCred ? (users.find((x: any) => x.username === partyCred.username) || null) : null;
       // 已命中未合作的客户行不回退，避免把直接客户误判为采购商
       if (!cust || cust.type !== 'purchaser') {
         cust = customers.find(c => !!cpUser?.username && c.purchaserUsername === cpUser.username)
@@ -4227,6 +4313,7 @@ const ModuleChildPage: React.FC = () => {
   const [billAddVisible, setBillAddVisible] = useState(false);
   const [billAddNo, setBillAddNo] = useState('');
   const [billAddCustomer, setBillAddCustomer] = useState('');
+  const [billAddCustomerCode, setBillAddCustomerCode] = useState('');
   const [billAddDate, setBillAddDate] = useState<any>(dayjs());
   const [billAddItems, setBillAddItems] = useState<any[]>([]);
   // 新建/编辑账单单据弹窗-表格显示字段控制（keys=列序、visible=显示；按租户持久化；勾选列与操作列恒显）
@@ -5624,11 +5711,14 @@ const ModuleChildPage: React.FC = () => {
   // 账单明细新增弹窗：选中客户的剩余额度（与客户基础信息口径一致：信用额度 - 应收欠款）
   const billAddCreditLeft = useMemo(() => {
     if (!billAddCustomer) return null;
-    const cust = loadAllCustomersFromStorage().find((c: any) => c.name === billAddCustomer);
+    const all = loadAllCustomersFromStorage();
+    const cust = (billAddCustomerCode
+      ? all.find((c: any) => [c.customerCode, c.id, c.key].some(v => String(v || '').trim() === billAddCustomerCode))
+      : null) || all.find((c: any) => c.name === billAddCustomer);
     if (!cust) return null;
     const debt = (Number(cust.totalPurchase) || 0) - (Number(cust.receivedPayment) || 0);
     return Math.round(((Number(cust.credit) || 0) - debt) * 100) / 100;
-  }, [billAddCustomer]);
+  }, [billAddCustomer, billAddCustomerCode]);
 
   // 账单明细新增/编辑弹窗：保存单据（billAddEditKey 非空时为编辑更新）
   const handleBillAddSave = useCallback(() => {
@@ -5649,13 +5739,19 @@ const ModuleChildPage: React.FC = () => {
     }));
     const productDetail = valid.map((it: any) => `${it.productCode || it.styleCode || ''}×${Number(it.quantity) || 0}`).join('，');
     const outboundDate = billAddDate ? billAddDate.format('YYYY-MM-DD') : '';
+    // 客户编码优先解析当前客户档案：回填最新名称与凭证，不依赖手工输入/历史名称
+    const billCustIdentity = resolveOrderCustomerIdentity({
+      customerCode: billAddCustomerCode,
+      customerName: billAddCustomer,
+    });
+    const billCustomerName = String(billCustIdentity.customerName || billAddCustomer || '').trim();
     // 编辑模式：更新原记录
     if (billAddEditKey) {
       // 计算编辑差异
       const oldRec = dataSource.find(r => r.key === billAddEditKey);
       const newRec = {
         outboundNo: no,
-        customerName: billAddCustomer,
+        customerName: billCustomerName,
         outboundDate,
         totalCount: totalQty,
         productDetail,
@@ -5667,41 +5763,30 @@ const ModuleChildPage: React.FC = () => {
       // 换客户时必须重解析对手方凭据：凭据残留旧客户会被名称自愈（repairCounterpartyNames）
       // 按 customerUsername 把客户名改写回旧账号公司名，表现为“编辑客户名称刷新/查询后回退”
       const oldCustName = String(oldRec?.customerName || '').trim();
-      const custChanged = !!oldRec && oldCustName !== String(billAddCustomer || '').trim();
-      let custUsername = oldRec?.customerUsername || '';
-      let custNo = oldRec?.customerNo || '';
-      if (custChanged) {
-        custUsername = ''; custNo = '';
-        try {
-          const users: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
-          const nm = String(billAddCustomer || '').trim();
-          const u = users.find((x: any) => [x?.companyName, x?.companyShortName, x?.companyNo].some(v => String(v || '').trim() === nm));
-          if (u) { custUsername = u.username || ''; custNo = u.companyNo || ''; }
-          else {
-            // 客户档案/绑定采购商候选：按绑定关系反查采购商账号凭据
-            const bound: any[] = JSON.parse(localStorage.getItem(`boundPurchasers_${getDataOwner()}`) || '[]');
-            const bp = Array.isArray(bound) ? bound.find((b: any) => String(b?.purchaserName || '').trim() === nm) : null;
-            if (bp?.purchaserUsername) {
-              custUsername = String(bp.purchaserUsername);
-              const bu = users.find((x: any) => x?.username === custUsername);
-              custNo = bu?.companyNo || '';
-            }
-          }
-        } catch { /* ignore */ }
-      }
-      // 凭据+人工编辑标记必须同时进内存与存储：自动持久化 effect 会用内存内容整体回写存储，
-      // 若仅存储有标记会被内存副本抹掉，名称自愈随即把客户名改回旧客户
-      const credNow = resolveCompanyCred(String(billAddCustomer || '').trim());
-      const credPatch: Record<string, any> = { customerUsername: custUsername || credNow?.username || '', customerNo: custNo || credNow?.companyNo || '' };
-      // 客户编码：换客户后旧编码必须作废（留着会把账单继续归到换前的客户），改按新客户名唯一命中重取；
-      // 未换客户时只补空缺，不覆盖行上已有编码
-      const custCodeNow = uniqueCustomerCodeByName(getDataOwner(), String(billAddCustomer || '').trim());
+      const oldCustCode = String(oldRec?.customerCode || '').trim();
+      const nextCustCode = String(billCustIdentity.customerCode || '').trim();
+      // 有编码按编码判断是否换客户；同一客户改名不算换客户
+      const custChanged = !!oldRec && (
+        oldCustCode && nextCustCode
+          ? oldCustCode !== nextCustCode
+          : oldCustName !== billCustomerName
+      );
+      const custUsername = String(billCustIdentity.customerUsername || '').trim();
+      const custNo = String(billCustIdentity.customerNo || '').trim();
+      // 凭据+人工编辑标记必须同时进内存与存储，避免自动持久化后名称自愈改回旧客户
+      const credPatch: Record<string, any> = {
+        customerUsername: custUsername,
+        customerNo: custNo,
+        customerCode: custChanged
+          ? nextCustCode
+          : (oldCustCode || nextCustCode || uniqueCustomerCodeByName(getDataOwner(), billCustomerName)),
+      };
       if (custChanged) credPatch._custEdited = true;
       setDataSource(prev => prev.map(r => (r.key === billAddEditKey ? {
         ...r,
         ...newRec,
         ...credPatch,
-        customerCode: custChanged ? custCodeNow : (String((r as any).customerCode || '').trim() || custCodeNow),
+        customerCode: credPatch.customerCode,
         receivableAmount: totalAmount - (Number(r.paidAmount) || 0),
         billLog: diffDetail ? appendBillLogEntry(r.billLog, '编辑账单', undefined, diffDetail) : r.billLog,
       } : r)));
@@ -5745,7 +5830,7 @@ const ModuleChildPage: React.FC = () => {
       let existingRows: any[] = [];
       try { const arr = JSON.parse(localStorage.getItem(dupStorageKey) || '[]'); if (Array.isArray(arr)) existingRows = arr; } catch { existingRows = []; }
       const SUP_DONE = ['对账完成', '按采方入账', '不相符'];
-      const cust = String(billAddCustomer || '').trim();
+      const cust = billCustomerName;
       const dups = existingRows.filter((r: any) => String(r?.outboundNo || '').trim() === no &&
         (!cust || String(r?.customerName || '').trim() === cust || String(r?.customerUsername || '').trim() === cust));
       if (dups.length) {
@@ -5754,16 +5839,15 @@ const ModuleChildPage: React.FC = () => {
         message.warning(`单据编号 ${no} 在该客户下已存在 ${dups.length} 张账单，继续新增将产生同号账单，对账时需手动关联`);
       }
     } catch { /* ignore */ }
-    const manualCred = resolveCompanyCred(billAddCustomer);
     const record: Record<string, any> = {
       key: `bill-manual-${Date.now()}`,
       id: `SD-${String(Date.now()).slice(-8)}`,
       outboundNo: no,
-      customerName: billAddCustomer,
-      customerUsername: manualCred?.username || '',
-      customerNo: manualCred?.companyNo || '',
+      customerName: billCustomerName,
+      customerUsername: billCustIdentity.customerUsername || '',
+      customerNo: billCustIdentity.customerNo || '',
       // 客户编码随手工账单行落库：同名客户没有平台凭证时只能靠编码区分归属
-      customerCode: uniqueCustomerCodeByName(getDataOwner(), String(billAddCustomer || '').trim()),
+      customerCode: billCustIdentity.customerCode || uniqueCustomerCodeByName(getDataOwner(), billCustomerName),
       outboundDate,
       createdAt: new Date().toISOString(),
       totalCount: totalQty,
@@ -5797,7 +5881,7 @@ const ModuleChildPage: React.FC = () => {
     setBillAddVisible(false); setBillAddIsReturn(false);
     setBillAddCheckedRows(new Set()); setBillAddBatchQty(null); setBillAddBatchPrice(null);
     message.success(`单据 ${no} 已保存`);
-  }, [billAddNo, billAddCustomer, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn]);
+  }, [billAddNo, billAddCustomer, billAddCustomerCode, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn, resolveOrderCustomerIdentity]);
 
   // 账单明细：对账库存活记录（未撤销）的单据编号集合——行状态滞后时作为「已发出去」的兜底真值源
   // 行内撤回/作废判据与批量撤回共用同一取数源，避免多处各写一套
@@ -5880,6 +5964,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].purchaserReconPerson = '';
               data[idx].confirmTime = '';
               data[idx].lastReconWithdrawAt = withdrawnAt;
+              data[idx]._priceLock = null;
               // 撤回后行不再处于终态，订单金额漂移标记随之失效
               delete data[idx]._orderAmount;
               delete data[idx]._orderDiff;
@@ -5887,7 +5972,7 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, _priceLock: null, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
         if (!silent) {
           const s = loadAutoReconSettings(getDataOwner());
           const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
@@ -5965,6 +6050,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].purchaserReconPerson = '';
               data[idx].confirmTime = '';
               if (withdrawnAt) data[idx].lastReconWithdrawAt = withdrawnAt;
+              data[idx]._priceLock = null;
               data[idx].billLog = newBillLog;
               // 回到非终态后金额不再锁定，订单漂移标记随之失效
               delete data[idx]._orderAmount;
@@ -5973,7 +6059,7 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', ...(withdrawnAt ? { lastReconWithdrawAt: withdrawnAt } : {}), billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', ...(withdrawnAt ? { lastReconWithdrawAt: withdrawnAt } : {}), _priceLock: null, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
         message.success(`账单 ${record.outboundNo || record.id} 已撤回确认，恢复为“${back}”`);
       },
     });
@@ -8134,7 +8220,7 @@ const ModuleChildPage: React.FC = () => {
     const newTotalAmt = productAmount + freight;
     if (isBalancePay) {
       const cn = latestOrder?.customerName || '';
-      const credit = queryCustomerCredit(cn);
+      const credit = queryCustomerCredit(cn, latestOrder?.customerCode);
       if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
       if (st === '已付款') {
         const increase = productAmount - originalAmt;
@@ -9318,10 +9404,15 @@ const ModuleChildPage: React.FC = () => {
         orderTags: Array.isArray(orig.orderTags) ? orig.orderTags.filter((t: string) => t !== '缺货拆分') : orig.orderTags,
       };
       const childIdSet = new Set(childIds);
+      const childKeys = list
+        .filter((o: any) => childIdSet.has(o.id))
+        .map((o: any) => String(o.key || o.id || ''))
+        .filter(Boolean);
       // 永不缩水键显式删除申报：子单行是合法消失（已合并回原单），必须随上传申报 removedIds，
       // 否则服务端会按并集保留子单导致撤回拆分后子单“复活”、数量翻倍
       try {
-        declareShrink(omKey, list.filter((o: any) => childIdSet.has(o.id)).map((o: any) => String(o.key || o.id || '')).filter(Boolean));
+        declareShrink(omKey, childKeys);
+        authorizeBusinessRecordDeletion(omKey, childKeys);
       } catch { /* ignore */ }
       pushRecordToPage(omKey, list.filter((o: any) => !childIdSet.has(o.id)).map((o: any) => o.id === orig.id ? { ...o, ...upd } : o));
       setDataSource(prev => prev.filter((r: any) => !childIdSet.has(r.id)).map((r: any) => r.id === orig.id ? { ...r, ...upd } : r));
@@ -10316,6 +10407,7 @@ const ModuleChildPage: React.FC = () => {
     setBillAddIsReturn(false);
     setBillAddNo('');
     setBillAddCustomer('');
+    setBillAddCustomerCode('');
     setBillAddDate(dayjs());
     setBillAddItems(Array.from({ length: 5 }, () => ({ styleCode: '', productCode: '', quantity: 0, unitPrice: 0 })));
     setBillAddImage('');
@@ -10622,6 +10714,7 @@ const ModuleChildPage: React.FC = () => {
       setBillAddEditKey(record.key || '');
       setBillAddNo(record.outboundNo || '');
       setBillAddCustomer(record.customerName || '');
+      setBillAddCustomerCode(record.customerCode || '');
       setBillAddDate(record.outboundDate ? dayjs(record.outboundDate) : dayjs());
       const master = loadProductMasterMap(getDataOwner());
       const its = Array.isArray(record.items)
@@ -10658,6 +10751,11 @@ const ModuleChildPage: React.FC = () => {
     setSelectedRecord(record);
     // 银行账户：开户日期字符串转 dayjs 对象以适配 DatePicker
     const editValues = { ...record };
+    if (orderCtx) {
+      editValues.customerCode = String(record.customerCode || '').trim();
+      editValues.customerUsername = String(record.customerUsername || '').trim();
+      editValues.customerNo = String(record.customerNo || '').trim();
+    }
     // 订单管理「收款账户」回显：下拉值是银行账户唯一键。新数据读 payAccountKey，
     // 历史数据存的是账户名称则按名称反查唯一键；匹配不到账户（已删账户、采购商推送的
     // 整段账户信息串）时原样回显，保持旧行为
@@ -10682,7 +10780,7 @@ const ModuleChildPage: React.FC = () => {
     }
     // 余额支付：打开编辑时自动查询剩余额度
     if (record.payMethod === '余额支付') {
-      const credit = queryCustomerCredit(record.customerName || '');
+      const credit = queryCustomerCredit(record.customerName || '', record.customerCode);
       setOrderBalanceCredit(credit);
     } else {
       setOrderBalanceCredit(null);
@@ -10882,10 +10980,11 @@ const ModuleChildPage: React.FC = () => {
         const addrComplete = (values.receiverName || '').trim() && (values.receiverPhone || '').trim() && values.province && values.city && values.district && (values.receiverDetail || '').trim();
         if (!addrComplete) { message.error('收货地址信息不完整（需收货人/电话/省市区/详细地址），无法创建订单'); return; }
         if (orderEditItems.filter(it => (it.productCode || '').trim()).length === 0) { message.error('无货品明细，无法创建订单'); return; }
+        const customerIdentity = resolveOrderCustomerIdentity(values);
         // 余额支付校验：剩余额度不足或为空时不允许保存
         if (values.payMethod === '余额支付') {
-          const cn = values.customerName || '';
-          const credit = queryCustomerCredit(cn);
+          const cn = customerIdentity.customerName || values.customerName || '';
+          const credit = queryCustomerCredit(cn, customerIdentity.customerCode);
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           if (credit - productAmt < 0) { message.error(`剩余额度 ¥${credit} 不足以支付货品总额 ¥${productAmt.toFixed(2)}，无法保存`); return; }
@@ -10909,8 +11008,12 @@ const ModuleChildPage: React.FC = () => {
         // 组合收货地址：省+市+区+详细地址
         const _addrParts = [values.province, values.city, values.district, values.receiverDetail].filter(Boolean).map((s: string) => String(s).trim());
         if (_addrParts.length > 0) newRecord.receiverAddress = _addrParts.join(' ');
-        // 第一阶段凭证铺垫：订单落客户账号+公司编号（改名稳定，第二阶段 join 换轨以凭证为准）
-        { const oCred = resolveCompanyCred(String(newRecord.customerName || '')); if (oCred) { newRecord.customerUsername = oCred.username; newRecord.customerNo = oCred.companyNo; } }
+        // 订单客户归属：客户编码为主；合作采购商同时落账号/公司编号（未合作直接客户没有公司编号）
+        newRecord.customerName = customerIdentity.customerName || newRecord.customerName || '';
+        if (customerIdentity.customerName) newRecord.name = customerIdentity.customerName;
+        newRecord.customerCode = customerIdentity.customerCode || '';
+        newRecord.customerUsername = customerIdentity.customerUsername || '';
+        newRecord.customerNo = customerIdentity.customerNo || '';
         const validItems = orderEditItems.filter(it => (it.productCode || '').trim());
         newRecord.orderItems = JSON.stringify(validItems);
         newRecord.sellerImages = sellerImages.filter(s => !!s);
@@ -11017,7 +11120,8 @@ const ModuleChildPage: React.FC = () => {
         const isBalancePay = values.payMethod === '余额支付' || selectedRecord?.payMethod === '余额支付' || String(selectedRecord?.orderTag || '').includes('余额支付');
         if (isBalancePay) {
           const cn = values.customerName || selectedRecord?.customerName || '';
-          const credit = queryCustomerCredit(cn);
+          const identityForCredit = resolveOrderCustomerIdentity({ ...selectedRecord, ...values });
+          const credit = queryCustomerCredit(identityForCredit.customerName || cn, identityForCredit.customerCode);
           if (credit === null) { message.error('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息'); return; }
           const productAmt = orderEditItems.reduce((s, it) => s + (Number(it.price) || 0) * (Number(it.quantity) || 0), 0) + (Number(values.freight) || 0);
           // 已付款状态：仅校验增加的金额是否有足够额度；待付款：校验全额
@@ -11033,6 +11137,9 @@ const ModuleChildPage: React.FC = () => {
           }
         }
       }
+      const editedCustomerIdentity = pageConfig?.title === '订单管理'
+        ? resolveOrderCustomerIdentity({ ...selectedRecord, ...values })
+        : null;
       setDataSource(prev =>
         prev.map(item => {
           if (item.key !== selectedRecord?.key) return item;
@@ -11053,9 +11160,11 @@ const ModuleChildPage: React.FC = () => {
           const _addrParts2 = [values.province || updated.province, values.city || updated.city, values.district || updated.district, values.receiverDetail || updated.receiverDetail].filter(Boolean).map((s: string) => String(s).trim());
           if (_addrParts2.length > 0) updated.receiverAddress = _addrParts2.join(' ');
           // 订单管理：随保存刷新客户凭证（账号+公司编号），换客户或改名后凭证不落伍
-          if (pageConfig?.title === '订单管理') {
-            const eCred = resolveCompanyCred(String(updated.customerName || ''));
-            if (eCred) { updated.customerUsername = eCred.username; updated.customerNo = eCred.companyNo; }
+          if (pageConfig?.title === '订单管理' && editedCustomerIdentity) {
+            updated.customerName = editedCustomerIdentity.customerName || updated.customerName || '';
+            updated.customerCode = editedCustomerIdentity.customerCode || '';
+            updated.customerUsername = editedCustomerIdentity.customerUsername || '';
+            updated.customerNo = editedCustomerIdentity.customerNo || '';
           }
           // 业务员默认为创建人
           if (!updated.person) updated.person = updated.creator || getCurrentUserDisplayName();
@@ -18110,6 +18219,9 @@ const handleBatchAttrsConfirm = () => {
                               <Input size="small" placeholder="买家账号" />
                             </Form.Item>
                           </Col>
+                          <Form.Item name="customerCode" hidden><Input /></Form.Item>
+                          <Form.Item name="customerUsername" hidden><Input /></Form.Item>
+                          <Form.Item name="customerNo" hidden><Input /></Form.Item>
                           <Col span={6}>
                             <Form.Item name="shippingMark" label={<span style={{ fontSize: 12 }}>唛头</span>}>
                               <Input size="small" placeholder="唛头" />
@@ -18417,7 +18529,7 @@ const handleBatchAttrsConfirm = () => {
                                 const pm = e.target.value;
                                 if (pm === '余额支付') {
                                   const cn = editForm.getFieldValue('customerName') || '';
-                                  const credit = queryCustomerCredit(cn);
+                                  const credit = queryCustomerCredit(cn, editForm.getFieldValue('customerCode'));
                                   setOrderBalanceCredit(credit);
                                 } else {
                                   setOrderBalanceCredit(null);
@@ -18525,7 +18637,7 @@ const handleBatchAttrsConfirm = () => {
                                 // 余额支付：校验剩余额度是否足够
                                 if (payMethod === '余额支付') {
                                   const cn = editForm.getFieldValue('customerName') || selectedRecord?.customerName || '';
-                                  const credit = queryCustomerCredit(cn);
+                                  const credit = queryCustomerCredit(cn, editForm.getFieldValue('customerCode') || selectedRecord?.customerCode);
                                   if (credit === null) { 
                                     showCenterMessage('未查询到客户剩余额度，请确认客户名称是否匹配客户基础信息', 'error'); 
                                     return; 
@@ -19469,7 +19581,7 @@ const handleBatchAttrsConfirm = () => {
                               const pm = e.target.value;
                               if (pm === '余额支付') {
                                 const cn = addForm.getFieldValue('customerName') || '';
-                                const credit = queryCustomerCredit(cn);
+                                const credit = queryCustomerCredit(cn, addForm.getFieldValue('customerCode'));
                                 setOrderBalanceCredit(credit);
                               } else {
                                 setOrderBalanceCredit(null);
@@ -23205,7 +23317,10 @@ const handleBatchAttrsConfirm = () => {
             .filter(c => {
               const kw = customerSelectSearch.toLowerCase();
               if (!kw) return true;
-              return (c.name || '').toLowerCase().includes(kw) || (c.id || '').toLowerCase().includes(kw) || (c.contact || '').toLowerCase().includes(kw);
+              return (c.name || '').toLowerCase().includes(kw)
+                || String(c.customerCode || c.id || c.key || '').toLowerCase().includes(kw)
+                || String(c.purchaserNo || c.companyNo || '').toLowerCase().includes(kw)
+                || (c.contact || '').toLowerCase().includes(kw);
             })
             .map(c => (
               <div
@@ -23221,6 +23336,10 @@ const handleBatchAttrsConfirm = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontWeight: 600, fontSize: 14 }}>{c.name || '—'}</span>
                   <Tag color="blue">{c.level || '普通'}</Tag>
+                </div>
+                <div style={{ fontSize: 12, color: '#5a6d85', marginTop: 4 }}>
+                  客户编码：{c.customerCode || c.id || c.key || '—'}
+                  {c.purchaserNo || c.companyNo ? ` · 公司编号：${c.purchaserNo || c.companyNo}` : ''}
                 </div>
                 <div style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
                   联系人：{c.contact || '—'} · 电话：{c.phone || '—'} · 地区：{c.region || '—'}
@@ -24258,6 +24377,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   setBillAddCheckedRows(new Set(rows.map((_: any, i: number) => i)));
                 }
                 if (rec.customerName) setBillAddCustomer(rec.customerName);
+                setBillAddCustomerCode(rec.customerCode || '');
                 message.success(`已填充采购商对账单「${v}」的 ${rows.length} 条明细`);
               }}
               style={{ width: '100%' }}
@@ -24573,7 +24693,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             return list.filter((c: any) => [c.id, c.name, c.contact, c.phone, c.region]
               .some((v: any) => String(v || '').toLowerCase().includes(kw)));
           })()}
-          onRow={(r: any) => ({ onClick: () => { setBillAddCustomer(r.name); setBillAddCustomerPickVisible(false); setBillAddCustomerSearch(''); }, style: { cursor: 'pointer' } })}
+          onRow={(r: any) => ({ onClick: () => {
+            setBillAddCustomer(r.name);
+            setBillAddCustomerCode(String(r.customerCode || r.id || r.key || '').trim());
+            setBillAddCustomerPickVisible(false);
+            setBillAddCustomerSearch('');
+          }, style: { cursor: 'pointer' } })}
           columns={[
             { title: '客户编码', dataIndex: 'id', width: 110 },
             { title: '客户名称', dataIndex: 'name', width: 220 },

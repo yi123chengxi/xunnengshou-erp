@@ -3,7 +3,7 @@
 import {
   RECON_BOOKED, RECON_IN_FLIGHT, RECON_PENDING, reconStateOf, isBookedRow, isOrderDerived,
   orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
-  resolveBillAmountFields, deriveReconState,
+  resolveBillAmountFields, deriveReconState, normalizeBillPriceLock, isPurchaseBillLocked,
   RECON_PUR_DONE, RECON_PUR_CONFIRMED, purReconStateOf, canPurConfirm, canPurRevertConfirm,
 } from '../reconState';
 
@@ -157,6 +157,61 @@ describe('resolveBillAmountFields 金额锁定', () => {
   it('终态行缺 items 时回退订单明细（不因锁定而丢明细）', () => {
     const out = resolveBillAmountFields(bill({ reconResult: '确认无误', totalAmount: 1000 }), derived);
     expect(out.items).toEqual(derived.items);
+  });
+
+  it('不可变快照存在时，即使旧明细被外部同步改写，金额与单价仍保持原值', () => {
+    const locked = resolveBillAmountFields(
+      bill({ reconResult: '对账完成', totalAmount: 1000, items: [{ productCode: 'A', quantity: 10, price: 100 }] }),
+      derived,
+    );
+    const tampered = {
+      ...bill({
+        reconResult: '对账完成', totalAmount: 1200, paidAmount: 300,
+        items: [{ productCode: 'A', quantity: 10, price: 120 }],
+      }),
+      _priceLock: locked._priceLock,
+    };
+    const out = resolveBillAmountFields(tampered, {
+      ...derived,
+      totalAmount: 1200,
+      items: [{ productCode: 'A', quantity: 10, price: 120 }],
+    });
+    expect(out.totalAmount).toBe(1000);
+    expect(out.items).toEqual([{ productCode: 'A', quantity: 10, price: 100 }]);
+    expect(out._priceLock?.totalAmount).toBe(1000);
+  });
+});
+
+describe('采购账单价格锁', () => {
+  const base = {
+    key: 'p1', reconcileResult: '确认无误', totalAmount: 1000, totalQty: 10,
+    items: [{ productCode: 'A', quantity: 10, unitPrice: 100 }],
+    productDetail: 'A×10',
+  };
+
+  it('确认无误/已对账后首次读取会生成价格快照', () => {
+    expect(isPurchaseBillLocked(base)).toBe(true);
+    const locked = normalizeBillPriceLock(base, 'purchaser');
+    expect(locked._priceLock.totalAmount).toBe(1000);
+    expect(locked._priceLock.items[0].unitPrice).toBe(100);
+  });
+
+  it('后续明细被改价时按快照恢复，不被同步或商品资料影响', () => {
+    const locked = normalizeBillPriceLock(base, 'purchaser');
+    const changed = {
+      ...locked,
+      totalAmount: 1200,
+      items: [{ productCode: 'A', quantity: 10, unitPrice: 120 }],
+    };
+    const restored = normalizeBillPriceLock(changed, 'purchaser');
+    expect(restored.totalAmount).toBe(1000);
+    expect(restored.items[0].unitPrice).toBe(100);
+  });
+
+  it('撤回确认或撤回对账后释放价格锁', () => {
+    const locked = normalizeBillPriceLock(base, 'purchaser');
+    const released = normalizeBillPriceLock({ ...locked, reconcileResult: '已发起对账' }, 'purchaser');
+    expect(released._priceLock).toBeNull();
   });
 });
 

@@ -48,6 +48,7 @@ import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 import { loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
+import { normalizeBillPriceLock } from '../utils/reconState';
 
 const { Title, Text, Paragraph } = Typography;
 const { Option } = Select;
@@ -440,7 +441,7 @@ const ReconciliationManage: React.FC = () => {
           }
           if (idx >= 0) {
             const supResult = action === 'entryByPurchaser' ? '按采方入账' : (action === 'mismatch' ? '不相符' : '对账完成');
-            rows[idx] = {
+            const supRow = {
               ...rows[idx],
               reconResult: supResult,
               diffDesc: supDiff,
@@ -450,6 +451,7 @@ const ReconciliationManage: React.FC = () => {
               purchaserReconPerson: purReconPerson || rows[idx].purchaserReconPerson || '',
               billLog: appendBillLogEntry(rows[idx].billLog, logAction, operatorName, logDetail),
             };
+            rows[idx] = normalizeBillPriceLock(supRow, 'supplier');
             localStorage.setItem(key, JSON.stringify(rows));
           } else if (isReturn && action === 'entryBySupplier' && supOwner === getOwner() && !rows.some((x: any) => x.id === r.docNo || String(x.outboundNo || '').trim() === String(r.docNo || '').trim())) {
             // 退货单：仅「按供方入账」完成且本端拥有该键时才补建负数退货行；
@@ -488,7 +490,7 @@ const ReconciliationManage: React.FC = () => {
             const supPerson = resolveSupplierPerson(r);
             if (supPerson && (!bills[idx].supplierReconciler || bills[idx].supplierReconciler === r.supplierName)) update.supplierReconciler = supPerson;
             update.billLog = appendBillLogEntry(bills[idx].billLog, logAction, operatorName, logDetail);
-            bills[idx] = { ...bills[idx], ...update };
+            bills[idx] = normalizeBillPriceLock({ ...bills[idx], ...update }, 'purchaser');
             localStorage.setItem(key, JSON.stringify(bills));
           } else if (isReturn && action === 'entryBySupplier' && purOwner === getOwner() && !bills.some((b: any) => b.key === `bill-${r.docNo}` || String(b.outboundNo || '').trim() === String(r.docNo || '').trim())) {
             // 退货单：仅「按供方入账」完成且本端拥有该键时才补建负数退货账单（发起对账/登记/确认对账/按采方入账/不相符均不建单）
@@ -1160,7 +1162,9 @@ const ReconciliationManage: React.FC = () => {
         const bills = loadBills();
         const idx = findBillIndex(bills, r);
         if (idx >= 0) {
-          bills[idx] = { ...bills[idx], reconcileResult: '已对账', diffNote: '', purchaserReconciler: operatorName };
+          bills[idx] = normalizeBillPriceLock({
+            ...bills[idx], reconcileResult: '已对账', diffNote: '', purchaserReconciler: operatorName,
+          }, 'purchaser');
           saveBills(bills);
         }
         const now = new Date();
@@ -1317,7 +1321,7 @@ const ReconciliationManage: React.FC = () => {
     const idx = findBillIndex(bills, r);
     if (idx >= 0) {
       const curSupRec = bills[idx].supplierReconciler || '';
-      bills[idx] = {
+      bills[idx] = normalizeBillPriceLock({
         ...bills[idx],
         items: supItems,
         totalQty,
@@ -1326,7 +1330,8 @@ const ReconciliationManage: React.FC = () => {
         diffNote: '按供方入账',
         purchaserReconciler: operatorName,
         supplierReconciler: (curSupRec && curSupRec !== r.supplierName) ? curSupRec : (resolveSupplierPerson(r) || curSupRec),
-      };
+        _priceLock: null,
+      }, 'purchaser');
       saveBills(bills);
       completeRecon(r, 'entryBySupplier', operatorName);
       message.success(`已按供方账单入账：采购账单 ${bills[idx].outboundNo || r.docNo} 的商品明细与金额已更新`);
@@ -1349,7 +1354,7 @@ const ReconciliationManage: React.FC = () => {
         purchaserReconciler: operatorName,
         supplierImages: [],
       };
-      bills.push(newBill);
+      bills.push(normalizeBillPriceLock(newBill, 'purchaser'));
       saveBills(bills);
       setDataSource(prev => prev.map(x => (x.key === r.key ? { ...x, matchedBillKey: newBill.key } : x)));
       completeRecon(r, 'entryBySupplier', operatorName);
@@ -1573,7 +1578,9 @@ const ReconciliationManage: React.FC = () => {
                 (b.outboundNo && String(b.outboundNo).trim() === String(r.docNo || '').trim())
               );
               if (purIdx >= 0) {
-                purBills[purIdx] = { ...purBills[purIdx], reconcileResult: '对账完成', diffNote: '供应商按采方入账', purchaserReconciler: operatorName };
+                purBills[purIdx] = normalizeBillPriceLock({
+                  ...purBills[purIdx], reconcileResult: '对账完成', diffNote: '供应商按采方入账', purchaserReconciler: operatorName,
+                }, 'purchaser');
                 localStorage.setItem(purKey, JSON.stringify(purBills));
               }
             }
@@ -1584,7 +1591,7 @@ const ReconciliationManage: React.FC = () => {
           if (!Array.isArray(rows)) rows = [];
           const idx = rows.findIndex(x => (!!r.orderNo && x.id === r.orderNo) || (!!x.outboundNo && String(x.outboundNo).trim() === String(r.docNo || '').trim()));
           if (idx >= 0) {
-            rows[idx] = {
+            rows[idx] = normalizeBillPriceLock({
               ...rows[idx], items, totalQty,
               totalCount: totalQty,
               productDetail: items.map((i: any) => `${i.productCode || ''}×${i.quantity}`).join('，'),
@@ -1592,9 +1599,10 @@ const ReconciliationManage: React.FC = () => {
               reconResult: '按采方入账', diffDesc: '本方未入账，按采方入账',
               supplierReconPerson: operatorName,
               purchaserReconPerson: operatorName,
-            };
+              _priceLock: null,
+            }, 'supplier');
           } else {
-            rows.unshift({
+            rows.unshift(normalizeBillPriceLock({
               id: `SD-${Math.floor(10000000 + Math.random() * 89999999)}`,
               key: `SD-${Date.now()}`,
               _manual: true,
@@ -1614,7 +1622,8 @@ const ReconciliationManage: React.FC = () => {
               supplierReconPerson: operatorName,
               purchaserReconPerson: operatorName,
               confirmTime: '',
-            });
+              _priceLock: null,
+            }, 'supplier'));
           }
           localStorage.setItem(key, JSON.stringify(rows));
         } catch { /* ignore */ }

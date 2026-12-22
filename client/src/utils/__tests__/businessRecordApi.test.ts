@@ -194,6 +194,33 @@ describe('businessRecordApi 记录级同步', () => {
     expect(batches[0].upserts[0].auditStatus).toBe('');
   });
 
+  it('旧页面缺少新订单时不能误报删除，只有明确授权拆分撤回的子单才允许删除', async () => {
+    snapshotPages.orders = [[
+      { key: 'order-1', id: 'MC000001', orderStatus: '待付款' },
+      { key: 'order-2', id: 'MC000007', orderStatus: '待付款' },
+    ]];
+    await api.hydrateBusinessRecord(ORDER_KEY, true);
+    batches = [];
+    // 模拟旧页面只持有 order-1：order-2 必须被保护并恢复到本地镜像。
+    await api.flushBusinessRecordUploadAsync(ORDER_KEY, JSON.stringify([
+      { key: 'order-1', id: 'MC000001', orderStatus: '待付款' },
+    ]));
+    expect(batches.flatMap(body => body.deletes || [])).not.toContain('order-2');
+    expect(JSON.parse(localStorage.getItem(ORDER_KEY) || '[]').some((r: any) => r.key === 'order-2')).toBe(true);
+
+    batches = [];
+    await api.upsertBusinessRecords('orders', OWNER, [
+      { key: 'so-split-1', id: 'MC000010-1', splitFromId: 'MC000010', orderStatus: '已付款' },
+    ]);
+    api.authorizeBusinessRecordDeletion(ORDER_KEY, ['so-split-1']);
+    batches = [];
+    await api.flushBusinessRecordUploadAsync(ORDER_KEY, JSON.stringify([
+      { key: 'order-1', id: 'MC000001', orderStatus: '待付款' },
+      { key: 'order-2', id: 'MC000007', orderStatus: '待付款' },
+    ]));
+    expect(batches.flatMap(body => body.deletes || [])).toContain('so-split-1');
+  });
+
   it('缺少 key/id 的旧记录会生成稳定内部键，不会在迁移时静默丢失', async () => {
     snapshotPages.products = [[{ productCode: 'NO-KEY', shortName: '无主键商品' }]];
     const snap = await api.hydrateBusinessRecord(PRODUCT_KEY, true);

@@ -1934,6 +1934,45 @@ test('22. 订单/账单跨租户记录写要求合作关系和来源凭证', asy
   }, tokA);
   assert.equal(ownPush.status, 200, '已合作采购商应能向供应商桶推送带来源凭证的订单');
 
+  const blockedOrderDelete = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 10,
+    deletes: [order.key],
+    allowBulkDelete: true,
+  }, tokB);
+  assert.equal(blockedOrderDelete.status, 200);
+  assert.equal(blockedOrderDelete.json.data.deleted, 0, '普通订单不能通过记录删除接口删除');
+  assert.ok(
+    blockedOrderDelete.json.data.rejected.some((r: any) => r.key === order.key),
+    '普通订单删除必须被服务端拒绝并返回原因',
+  );
+
+  const splitChild = {
+    key: 'so-split-guard-1',
+    id: `${order.id}-1`,
+    splitFromId: order.id,
+    splitSeq: 1,
+    purchaserUsername: A,
+    pushRef: `${order.id}@${A}`,
+    totalAmount: 20,
+  };
+  const splitPush = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 11,
+    upserts: [splitChild],
+    positions: { [splitChild.key]: 1 },
+  }, tokB);
+  assert.equal(splitPush.status, 200);
+  assert.equal(splitPush.json.data.written, 1);
+  const allowedSplitDelete = await POST('/api/bizdata/orders/batch', {
+    owner: B,
+    updatedAt: Date.now() + 12,
+    deletes: [splitChild.key],
+    allowBulkDelete: true,
+  }, tokB);
+  assert.equal(allowedSplitDelete.status, 200);
+  assert.equal(allowedSplitDelete.json.data.deleted, 1, '撤回拆分时授权删除拆分子单必须成功');
+
   const unrelated = await POST('/api/bizdata/orders/batch', {
     owner: B,
     updatedAt: Date.now() + 1,

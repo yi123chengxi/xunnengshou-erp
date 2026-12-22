@@ -1800,7 +1800,13 @@ router.get('/bank-accounts', verifyJWT, async (req: Request, res: Response) => {
       r.name, r.shortName, r.bankName, r.branchName, r.bankAccountNo, r.accountType, r.status, r.person,
     ].map(v => String(v || '')).join(' ').toLowerCase();
     const hit = q ? rows.filter((r: any) => textOf(r).includes(q)) : rows;
-    const list = hit.slice(0, 100).map((r: any) => {
+    // 按余额升序：欠款（负余额）排最前，欠得越多（越负）越靠前，正余额（存款）排后面。
+    // 余额相同再按账户名排序，保证顺序稳定。
+    const sorted = hit.slice().sort((a: any, b: any) =>
+      ((Number(a.balance) || 0) - (Number(b.balance) || 0)) ||
+      String(a.name || '').localeCompare(String(b.name || ''))
+    );
+    const list = sorted.slice(0, 100).map((r: any) => {
       // 交易流水只读下发（与 Web normalizeBankTxns 口径一致：type 归一 in/out，余额空回 null），精简字段控制体积
       let txns: any[] = [];
       try {
@@ -3807,7 +3813,13 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
     let customersDebtTotal: number | null = null;
     if (page === 'bookkeeping') {
       const rows = await readRows(`daily_bookkeeping_${owner}`);
-      items = rows.map((r: any) => ({
+      // 按记账日期降序（最近的排最上面）；同日按创建时间降序（最近录入的排前面）。
+      // 历史数据无 createdAt 时靠稳定排序保留原顺序（写入恒为 [rec, ...rows]，新记录本就在前）。
+      const sorted = rows.slice().sort((a: any, b: any) =>
+        String(b.bookDate || '').localeCompare(String(a.bookDate || '')) ||
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+      items = sorted.map((r: any) => ({
         key: r.key, title: pick(r.category, r.mainCategory, r.bookType) || '记账',
         tag: r.bookType, tone: r.bookType === '收入' ? 'green' : 'orange',
         amount: Number(r.amount) || 0,
