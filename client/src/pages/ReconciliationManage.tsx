@@ -47,6 +47,7 @@ import { buildSupplierReturnRow, buildPurchaserReturnBill } from '../utils/retur
 import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
+import { analyzeReconDiff, formatReconDiffIssue } from '../utils/reconciliationDiff';
 import { loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { normalizeBillPriceLock } from '../utils/reconState';
 
@@ -220,18 +221,16 @@ function performReconciliation(ourAmount: number, theirAmount: number, details: 
   if (theirAmount === 0) {
     return { reconResult: 'pending', diffDesc: '对方尚未入账，等待确认' };
   }
-  if (ourAmount === theirAmount) {
-    const allMatch = details.every(d => d.match);
-    if (allMatch) {
-      return { reconResult: 'matched', diffDesc: '' };
-    } else {
-      return { reconResult: 'detail_diff', diffDesc: '金额一致，数量与货号不一致' };
-    }
+  const analysis = analyzeReconDiff({ ourAmount, theirAmount, details });
+  if (analysis.amountEqual && analysis.detailsEqual) {
+    return { reconResult: 'matched', diffDesc: '' };
   }
-  const diff = Math.abs(ourAmount - theirAmount);
+  if (analysis.amountEqual) {
+    return { reconResult: 'detail_diff', diffDesc: analysis.summary };
+  }
   return {
     reconResult: 'amount_diff',
-    diffDesc: `金额差异${diff.toLocaleString()}元，需人工核查`,
+    diffDesc: analysis.summary,
   };
 }
 
@@ -954,22 +953,16 @@ const ReconciliationManage: React.FC = () => {
         details.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
         details.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
       );
-      const styleEqual = styleCompare.every(s => s.ourQty === s.theirQty);
-      const amountEqual = Math.abs((r.ourAmount || 0) - theirAmount) < 0.01;
-      const prodEqual = details.every(d => d.match);
-      let reconResult: ReconResult;
-      let diffDesc: string;
-      if (amountEqual && styleEqual && prodEqual) {
-        reconResult = 'matched';
-        diffDesc = '';
-      } else if (amountEqual) {
-        reconResult = 'detail_diff';
-        diffDesc = !styleEqual ? '款式数量不相等' : '金额一致，数量与货号不一致';
-      } else {
-        reconResult = 'amount_diff';
-        diffDesc = `金额差异${Math.abs((r.ourAmount || 0) - theirAmount).toLocaleString()}元，需人工核查`;
-        if (!styleEqual) diffDesc += '；款式数量不相等';
-      }
+      const analysis = analyzeReconDiff({
+        ourAmount: Number(r.ourAmount) || 0,
+        theirAmount,
+        details,
+        styleCompare,
+      });
+      const reconResult: ReconResult = analysis.amountEqual && analysis.detailsEqual
+        ? 'matched'
+        : (analysis.amountEqual ? 'detail_diff' : 'amount_diff');
+      const diffDesc = analysis.summary;
       const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: bill.key, theirAmount, theirEntryDate: bill.date || '-', details, styleCompare, reconResult, diffDesc };
       billUpdates.set(bill.key, {
         reconcileResult: reconResult === 'matched' ? '一致' : '不一致',
@@ -1095,18 +1088,16 @@ const ReconciliationManage: React.FC = () => {
         details.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
         details.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
       );
-      const styleEqual = styleCompare.every(s => s.ourQty === s.theirQty);
-      const amountEqual = Math.abs(ourAmount - (Number(r.theirAmount) || 0)) < 0.01;
-      const prodEqual = details.every(d => d.match);
-      let reconResult: ReconResult;
-      let diffDesc: string;
-      if (amountEqual && styleEqual && prodEqual) { reconResult = 'matched'; diffDesc = ''; }
-      else if (amountEqual) { reconResult = 'detail_diff'; diffDesc = !styleEqual ? '款式数量不相等' : '金额一致，数量与货号不一致'; }
-      else {
-        reconResult = 'amount_diff';
-        diffDesc = `金额差异${Math.abs(ourAmount - (Number(r.theirAmount) || 0)).toLocaleString()}元，需人工核查`;
-        if (!styleEqual) diffDesc += '；款式数量不相等';
-      }
+      const analysis = analyzeReconDiff({
+        ourAmount,
+        theirAmount: Number(r.theirAmount) || 0,
+        details,
+        styleCompare,
+      });
+      const reconResult: ReconResult = analysis.amountEqual && analysis.detailsEqual
+        ? 'matched'
+        : (analysis.amountEqual ? 'detail_diff' : 'amount_diff');
+      const diffDesc = analysis.summary;
       const upd: ReconRecord = { ...r, orderNo: row.id || r.orderNo, ourAmount, ourEntryDate: row.outboundDate || r.ourEntryDate, details, styleCompare, reconResult, diffDesc };
       rowUpdates.set(row.id || row.key, { auxDocNo: r.docNo || '' });
       if (JSON.stringify(upd) !== JSON.stringify(r)) { changed = true; updMap.set(r.key, upd); return upd; }
@@ -1141,7 +1132,16 @@ const ReconciliationManage: React.FC = () => {
 
   /** 采购商：确认入账（仅金额一致可确认；确认后采购账单对账结果→已对账） */
   const handleConfirmEntry = useCallback((r: ReconRecord) => {
-    if (r.reconResult !== 'matched') {
+    const analysis = analyzeReconDiff({
+      ourAmount: r.ourAmount,
+      theirAmount: r.theirAmount,
+      details: r.details,
+      styleCompare: r.styleCompare,
+    });
+    // 特例：总额、数量、货号都一致，仅行级明细（如单价）不同。
+    // 金额相等说明整体已核对平衡，允许查看具体差异后人工确认完整对账。
+    const canConfirmDetailOnly = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
+    if (r.reconResult !== 'matched' && !canConfirmDetailOnly) {
       // 拦截弹窗：「知道了」左侧提供「查看明细」直达明细弹窗（内含按供方账单入账/账单不符操作）
       let inst: ReturnType<typeof Modal.warning> | null = null;
       inst = Modal.warning({
@@ -1158,28 +1158,55 @@ const ReconciliationManage: React.FC = () => {
       });
       return;
     }
+    const finishEntryConfirm = () => {
+      const bills = loadBills();
+      const idx = findBillIndex(bills, r);
+      if (idx >= 0) {
+        bills[idx] = normalizeBillPriceLock({
+          ...bills[idx], reconcileResult: '已对账', diffNote: '', purchaserReconciler: operatorName,
+        }, 'purchaser');
+        saveBills(bills);
+      }
+      const now = new Date();
+      const nowStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      setDataSource(prev => prev.map(x => (x.key === r.key ? { ...x, confirmedBy: operatorName, confirmedAt: nowStr } : x)));
+      completeRecon(r, 'confirm', operatorName);
+      message.success(`单据 ${r.docNo} 已完成对账，采购账单对账结果更新为"已对账"`);
+    };
+    if (canConfirmDetailOnly) {
+      const ourLabel = isPurchaser ? '供应商' : '本方';
+      const theirLabel = isPurchaser ? '采购商' : '对方';
+      Modal.confirm({
+        title: '确认完整对账',
+        width: 560,
+        centered: true,
+        content: (
+          <div>
+            <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
+            <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
+              {analysis.issues.map((issue, index) => (
+                <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                  {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
+                </li>
+              ))}
+            </ul>
+            <p style={{ marginBottom: 0 }}>是否确认完整对账？确认后该单据将标记为已完成对账。</p>
+          </div>
+        ),
+        okText: '确定对账',
+        cancelText: '取消',
+        onOk: finishEntryConfirm,
+      });
+      return;
+    }
     Modal.confirm({
       title: '确认入账',
       content: '是否确认无误完成对账？',
       okText: '确认',
       cancelText: '取消',
-      onOk: () => {
-        const bills = loadBills();
-        const idx = findBillIndex(bills, r);
-        if (idx >= 0) {
-          bills[idx] = normalizeBillPriceLock({
-            ...bills[idx], reconcileResult: '已对账', diffNote: '', purchaserReconciler: operatorName,
-          }, 'purchaser');
-          saveBills(bills);
-        }
-        const now = new Date();
-        const nowStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-        setDataSource(prev => prev.map(x => (x.key === r.key ? { ...x, confirmedBy: operatorName, confirmedAt: nowStr } : x)));
-        completeRecon(r, 'confirm', operatorName);
-        message.success(`单据 ${r.docNo} 已完成对账，采购账单对账结果更新为"已对账"`);
-      },
+      onOk: finishEntryConfirm,
     });
-  }, [resultLabel, loadBills, saveBills, findBillIndex, operatorName, completeRecon, handleView]);
+  }, [resultLabel, loadBills, saveBills, findBillIndex, operatorName, completeRecon, handleView, isPurchaser]);
 
   /** 采购商：账单不符 → 打开账目不符弹窗（原因选项+自定义+备注+图片） */
   const handleBillMismatch = useCallback((r: ReconRecord) => {
@@ -1450,8 +1477,6 @@ const ReconciliationManage: React.FC = () => {
         const rand = Math.random();
         let theirAmount: number;
         let updatedDetails: ReconDetailItem[];
-        let reconResult: ReconResult;
-        let diffDesc: string;
 
         if (rand < 0.7) {
           // 金额完全一致
@@ -1463,8 +1488,6 @@ const ReconciliationManage: React.FC = () => {
             theirSubTotal: d.ourSubTotal,
             match: true,
           }));
-          reconResult = 'matched';
-          diffDesc = '';
         } else if (rand < 0.85) {
           // 金额一致但明细不一致
           theirAmount = record.ourAmount;
@@ -1475,8 +1498,6 @@ const ReconciliationManage: React.FC = () => {
             }
             return { ...d, theirQty: d.ourQty, theirPrice: d.ourPrice, theirSubTotal: d.ourSubTotal, match: true };
           });
-          reconResult = 'detail_diff';
-          diffDesc = '金额一致，数量与货号不一致';
         } else {
           // 金额不一致
           const variance = Math.floor(record.ourAmount * (0.02 + Math.random() * 0.08));
@@ -1488,9 +1509,12 @@ const ReconciliationManage: React.FC = () => {
             }
             return { ...d, theirQty: d.ourQty, theirPrice: d.ourPrice, theirSubTotal: d.ourSubTotal, match: true };
           });
-          reconResult = 'amount_diff';
-          diffDesc = `金额差异${Math.abs(record.ourAmount - theirAmount).toLocaleString()}元，需人工核查`;
         }
+        const analysis = analyzeReconDiff({ ourAmount: record.ourAmount, theirAmount, details: updatedDetails });
+        const reconResult: ReconResult = analysis.amountEqual && analysis.detailsEqual
+          ? 'matched'
+          : (analysis.amountEqual ? 'detail_diff' : 'amount_diff');
+        const diffDesc = analysis.summary;
 
         const now = new Date().toISOString();
         setDataSource(prev => prev.map(item =>
@@ -1527,12 +1551,49 @@ const ReconciliationManage: React.FC = () => {
 
   /** 供应商：确认对账（仅金额一致可确认；确认后供应商账单明细→对账完成并移除对账记录） */
   const handleConfirmRecon = useCallback((r: ReconRecord) => {
-    if (r.reconResult !== 'matched') {
+    const analysis = analyzeReconDiff({
+      ourAmount: r.ourAmount,
+      theirAmount: r.theirAmount,
+      details: r.details,
+      styleCompare: r.styleCompare,
+    });
+    const canConfirmDetailOnly = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
+    if (r.reconResult !== 'matched' && !canConfirmDetailOnly) {
       Modal.warning({
         title: '无法确认对账',
         content: `当前对账结果为“${r.reconResult === 'pending' ? pendingLabel(r) : reconResultLabel[r.reconResult]}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按采购商账单入账”或标记“账目不符”。`,
         centered: true,
         width: 400,
+      });
+      return;
+    }
+    const finishSupplierConfirm = () => {
+      completeRecon(r, 'confirmSupplier', operatorName);
+      message.success(`单据 ${r.docNo} 已确认对账，供应商账单明细更新为"对账完成"`);
+    };
+    if (canConfirmDetailOnly) {
+      const ourLabel = isPurchaser ? '供应商' : '本方';
+      const theirLabel = isPurchaser ? '采购商' : '对方';
+      Modal.confirm({
+        title: '确认完整对账',
+        width: 560,
+        centered: true,
+        content: (
+          <div>
+            <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
+            <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
+              {analysis.issues.map((issue, index) => (
+                <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                  {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
+                </li>
+              ))}
+            </ul>
+            <p style={{ marginBottom: 0 }}>是否确认完整对账？确认后该单据将标记为对账完成。</p>
+          </div>
+        ),
+        okText: '确定对账',
+        cancelText: '取消',
+        onOk: finishSupplierConfirm,
       });
       return;
     }
@@ -1542,12 +1603,9 @@ const ReconciliationManage: React.FC = () => {
       okText: '确认对账',
       cancelText: '取消',
       centered: true,
-      onOk: () => {
-        completeRecon(r, 'confirmSupplier', operatorName);
-        message.success(`单据 ${r.docNo} 已确认对账，供应商账单明细更新为"对账完成"`);
-      },
+      onOk: finishSupplierConfirm,
     });
-  }, [completeRecon, pendingLabel]);
+  }, [completeRecon, pendingLabel, isPurchaser, operatorName]);
 
   /** 供应商：按采购商账单入账（账目不一致/本方无账单时：按采购商账单数据更新或新增供应商账单明细，并标记“按采方入账”） */
   const handleEntryByPurchaser = useCallback((r: ReconRecord) => {
@@ -1889,7 +1947,27 @@ const ReconciliationManage: React.FC = () => {
     },
     {
       title: '差异说明', dataIndex: 'diffDesc', key: 'diffDesc', width: 200, ellipsis: true,
-      render: (v: string) => v ? <Text type={v.includes('一致') ? 'warning' : 'danger'}>{v}</Text> : <Text type="secondary">-</Text>,
+      render: (v: string, r: ReconRecord) => {
+        if (r.reconResult === 'pending') {
+          return v ? <Text type="secondary">{v}</Text> : <Text type="secondary">-</Text>;
+        }
+        const analysis = analyzeReconDiff({
+          ourAmount: r.ourAmount,
+          theirAmount: r.theirAmount,
+          details: r.details,
+          styleCompare: r.styleCompare,
+        });
+        const text = analysis.summary || (r.reconResult === 'matched' ? '' : (v || ''));
+        if (!text) return <Text type="secondary">-</Text>;
+        const specialConfirm = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
+        const detailLines = analysis.issues.map(issue => formatReconDiffIssue(issue));
+        return (
+          <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{[text].concat(detailLines).join('\n')}</span>}>
+            {/* 特殊“仅明细不一致”用橙色提示可人工确认；其余不一致全部红色 */}
+            <Text type={specialConfirm ? 'warning' : 'danger'}>{text}</Text>
+          </Tooltip>
+        );
+      },
     },
     {
       // 对方反馈独立列（差异说明右侧）：显示反馈条数，对方新增内容数量闪烁提示
@@ -1996,6 +2074,14 @@ const ReconciliationManage: React.FC = () => {
     selectedDetails.map(d => ({ styleCode: d.styleCode || '', qty: d.ourQty, price: d.ourPrice })),
     selectedDetails.map(d => ({ styleCode: d.styleCode || '', qty: d.theirQty, price: d.theirPrice })),
   ), [selectedDetails]);
+  const selectedDiffAnalysis = useMemo(() => selectedRecord
+    ? analyzeReconDiff({
+      ourAmount: selectedRecord.ourAmount,
+      theirAmount: selectedRecord.theirAmount,
+      details: selectedDetails,
+      styleCompare: selectedStyleCompare,
+    })
+    : null, [selectedRecord, selectedDetails, selectedStyleCompare]);
   const detailColumns: ColumnsType<ReconDetailItem> = [
     { title: '货号', dataIndex: 'itemNo', key: 'itemNo', width: 120, align: 'center', render: (_v: string, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.styleCode || String(d.itemNo || '').split('-')[0]}</Text> },
     { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 120, align: 'center', render: (_v: unknown, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.itemNo}</Text> },
@@ -2070,6 +2156,13 @@ const ReconciliationManage: React.FC = () => {
       },
     },
   ];
+  const selectedDiffText = selectedRecord
+    ? (selectedRecord.reconResult === 'pending'
+      ? selectedRecord.diffDesc
+      : (selectedDiffAnalysis?.summary || selectedRecord.diffDesc))
+    : '';
+  const selectedDiffCanConfirm = selectedRecord?.reconResult === 'detail_diff'
+    && !!selectedDiffAnalysis?.canConfirmComplete;
 
   return (
     <div>
@@ -2119,7 +2212,7 @@ const ReconciliationManage: React.FC = () => {
               <InfoCircleOutlined style={{ color: '#52c41a', marginRight: 6 }} />
               <Text style={{ color: '#389e0d', fontSize: 12 }}>
                 对账规则：优先按单据编号匹配，比对同一单据金额是否一致。
-                <br />金额一致但明细不一致时标注"金额一致，明细不一致"。
+                <br />金额一致时继续核对数量、货号和单价；数量和货号一致、仅明细单价不一致时可人工确认完整对账，其余差异按具体原因提示。
               </Text>
             </div>
           </Col>
@@ -2466,10 +2559,12 @@ const ReconciliationManage: React.FC = () => {
                     {selectedRecord.theirAmount === 0 ? zeroTheirField : `¥${selectedRecord.theirAmount.toLocaleString()}`}
                   </Text>
                 </Descriptions.Item>
-                {selectedRecord.diffDesc && (
+                {selectedDiffText && (
                   <Descriptions.Item label="差异说明" span={2}>
-                    <Text type={selectedRecord.reconResult === 'detail_diff' ? 'warning' : 'danger'}>
-                      {selectedRecord.diffDesc}
+                    <Text type={selectedRecord.reconResult === 'pending'
+                      ? 'secondary'
+                      : (selectedDiffCanConfirm ? 'warning' : 'danger')}>
+                      {selectedDiffText}
                     </Text>
                   </Descriptions.Item>
                 )}
@@ -2545,7 +2640,9 @@ const ReconciliationManage: React.FC = () => {
                 <DiffOutlined />
                 <span>明细比对</span>
                 {selectedRecord.reconResult === 'detail_diff' && (
-                  <Tag color="orange">金额一致，明细不一致</Tag>
+                  <Tag color={selectedDiffCanConfirm ? 'orange' : 'red'}>
+                    {selectedDiffAnalysis?.summary || '金额一致，明细不一致'}
+                  </Tag>
                 )}
               </Space>
             }>
@@ -2651,7 +2748,7 @@ const ReconciliationManage: React.FC = () => {
                   {selectedStyleCompare.some(s => s.ourQty !== s.theirQty)
                     ? <Tag color="red">款式数量不相等</Tag>
                     : selectedStyleCompare.some(s => s.ourPrice !== s.theirPrice)
-                      ? <Tag color="orange">款式单价不一致</Tag>
+                      ? <Tag color={selectedDiffCanConfirm ? 'orange' : 'red'}>款式单价不一致</Tag>
                       : selectedRecord.reconResult !== 'pending' ? <Tag color="green">数量及单价一致</Tag> : null}
                 </Space>
               }>
@@ -2712,21 +2809,50 @@ const ReconciliationManage: React.FC = () => {
             )}
 
             {/* 差异项高亮提示 */}
-            {selectedRecord.reconResult === 'detail_diff' && (
+            {selectedRecord.reconResult === 'detail_diff' && selectedDiffAnalysis && (
               <Alert
-                type="warning"
-                message="金额一致，明细不一致"
-                description="虽然单据总金额一致，但明细中数量、货号存在差异。红色标注的明细项与对方记录不一致，请核实具体差异原因。"
+                type={selectedDiffCanConfirm ? 'warning' : 'error'}
+                message={selectedDiffAnalysis.summary || '金额一致，明细不一致'}
+                description={(
+                  <div style={{ color: selectedDiffCanConfirm ? '#ad6800' : '#cf1322' }}>
+                    <div>单据总金额一致，但明细存在以下差异：</div>
+                    {selectedDiffAnalysis.issues.length > 0 && (
+                      <ul style={{ paddingLeft: 18, margin: '6px 0 0', color: '#cf1322' }}>
+                        {selectedDiffAnalysis.issues.map((issue, index) => (
+                          <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                            {formatReconDiffIssue(issue, { ourLabel: lblOur, theirLabel: lblTheir })}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {selectedDiffCanConfirm && (
+                      <div style={{ marginTop: 6 }}>数量和货号一致、仅明细不一致，可在操作列点击“确认入账”，核对以上差异后确认完整对账。</div>
+                    )}
+                  </div>
+                )}
                 style={{ marginTop: 16 }}
                 showIcon
                 icon={<ExclamationCircleOutlined />}
               />
             )}
-            {selectedRecord.reconResult === 'amount_diff' && (
+            {selectedRecord.reconResult === 'amount_diff' && selectedDiffAnalysis && (
               <Alert
                 type="error"
                 message="金额不一致"
-                description={`单据总金额存在差异，差额为 ${Math.abs(selectedRecord.ourAmount - selectedRecord.theirAmount).toLocaleString()} 元。红色标注的明细项价格或数量与对方记录不一致，需人工核查并处理。`}
+                description={(
+                  <div style={{ color: '#cf1322' }}>
+                    <div>单据总金额存在差异，差额为 ${selectedDiffAnalysis.amountDiff.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 元，需人工核查并处理。</div>
+                    {selectedDiffAnalysis.issues.length > 0 && (
+                      <ul style={{ paddingLeft: 18, margin: '6px 0 0', color: '#cf1322' }}>
+                        {selectedDiffAnalysis.issues.map((issue, index) => (
+                          <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                            {formatReconDiffIssue(issue, { ourLabel: lblOur, theirLabel: lblTheir })}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
                 style={{ marginTop: 16 }}
                 showIcon
                 icon={<ExclamationCircleOutlined />}
