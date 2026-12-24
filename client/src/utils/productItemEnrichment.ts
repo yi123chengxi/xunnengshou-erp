@@ -5,6 +5,8 @@
  * 容易把 ZGSX-28721-卡黑-35 错显示成款式 ZGSX。这里统一按商品主数据回填，
  * 商品名称没有时保持空字符串，绝不拿商品编码冒充名称。
  */
+import { cleanProductShortName } from './productShortName';
+
 export interface ResolvedProductItemMeta {
   productCode: string;
   styleCode: string;
@@ -64,8 +66,14 @@ export const resolveProductItemMeta = (
   const styleCode = firstText(product?.styleCode, inferredStyle, chosenFallback, explicitStyle);
 
   // 商品列表的“商品名称”兼容商品简称（批量新增只写 shortName，name 通常为空）。
-  const masterName = firstText(product?.shortName, product?.name, product?.productName);
-  const storedName = firstText(item?.shortName, item?.productName, item?.itemName, item?.name);
+  const masterName = cleanProductShortName(
+    firstText(product?.shortName, product?.name, product?.productName),
+    productCode,
+  );
+  const storedName = cleanProductShortName(
+    firstText(item?.shortName, item?.productName, item?.itemName, item?.name),
+    productCode,
+  );
   const rawName = masterName || storedName;
   const productName = rawName && rawName !== productCode && rawName !== item?.itemNo ? rawName : '';
 

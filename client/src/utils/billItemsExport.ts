@@ -5,6 +5,7 @@
  * - 两种模式各自的导出字段可配置（loadExportFieldCfg/saveExportFieldCfg + BillExportFieldModal），未配置时默认全字段；
  * 导出为带 BOM 的 CSV（Excel 直接打开不乱码）。
  */
+import { cleanProductShortName, productStoredShortName } from './productShortName';
 export interface BillItemExportRow {
   billNo: string;
   date: string;
@@ -94,10 +95,12 @@ export const loadProductMasterMap = (owner: string): Map<string, any> => {
 export const resolveItemColorSpec = (it: any, master?: Map<string, any>) => {
   const prod = master?.get(String(it?.productCode || ''));
   const parsed = parseColorSpecFromCode(it?.productCode || '');
+  const code = String(it?.productCode || '');
   return {
     color: it?.color || prod?.color || parsed.color,
     spec: it?.spec || prod?.spec || parsed.spec,
-    productName: it?.shortName || it?.productName || prod?.shortName || prod?.name || '',
+    productName: productStoredShortName(prod)
+      || cleanProductShortName(it?.shortName || it?.productName, code),
   };
 };
 

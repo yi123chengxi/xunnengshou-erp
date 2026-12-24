@@ -13,6 +13,7 @@ import dayjs, { Dayjs } from 'dayjs';
 import FieldConfigModal, { FieldConfigItem } from '../../components/FieldConfigModal';
 import { useDatasetSyncReload } from '../../utils/useDatasetSyncReload';
 import { fetchAnalyticsSources } from '../../utils/analyticsApi';
+import { productStoredShortName } from '../../utils/productShortName';
 
 const { Text, Title } = Typography;
 const { RangePicker } = DatePicker;
@@ -209,7 +210,7 @@ const SalesOutboundStatsPage: React.FC = () => {
       const sc = (p.styleCode || '').trim();
       if (!sc) return;
       const existing = map.get(sc);
-      const name = p.shortName || p.name || '';
+      const name = productStoredShortName(p);
       const code = p.productCode || p.code || '';
       if (existing) {
         if (code && !existing.products.includes(code)) existing.products.push(code);
@@ -227,7 +228,7 @@ const SalesOutboundStatsPage: React.FC = () => {
       const code = (p.productCode || p.code || '').trim();
       if (!code) return;
       if (!map.has(code)) {
-        map.set(code, { productCode: code, styleCode: p.styleCode || '', shortName: p.shortName || p.name || '' });
+        map.set(code, { productCode: code, styleCode: p.styleCode || '', shortName: productStoredShortName(p) });
       }
     });
     return Array.from(map.values()).sort((a, b) => a.productCode.localeCompare(b.productCode));

@@ -1471,14 +1471,14 @@ router.get('/check-products', verifyJWT, async (req: Request, res: Response) => 
       styleMap.get(sc)!.push(r);
     });
     const styles = Array.from(styleMap.entries())
-      .map(([styleCode, items]) => ({ styleCode, count: items.length, name: String(items[0]?.shortName || items[0]?.name || '') }))
+      .map(([styleCode, items]) => ({ styleCode, count: items.length, name: String(items[0]?.shortName || '') }))
       .sort((a, b) => a.styleCode.localeCompare(b.styleCode));
     // 上限 1000 条：盘点选品为全量成品清单，超过时前端搜索仍需带 q 缩小范围；
     // 款式聚合基于全量 hit，不受截断影响（保证按款式选择能带出该款式全部编码）
     const list = hit.slice(0, 1000).map((r: any) => ({
       key: String(r.key || ''),
       productCode: String(r.productCode || ''),
-      shortName: String(r.shortName || r.name || ''),
+      shortName: String(r.shortName || ''),
       styleCode: String(r.styleCode || ''),
       unit: String(r.unit || ''),
       spec: String(r.spec || ''),
@@ -1542,7 +1542,7 @@ router.post('/inventory-check', verifyJWT, async (req: Request, res: Response) =
       products[idx] = { ...products[idx], actualStock: checkQty };
       recItems.push({
         productCode: code,
-        productName: String(it?.productName || products[idx].shortName || products[idx].name || code),
+        productName: String(it?.productName || products[idx].shortName || code),
         unit: String(it?.unit || products[idx].unit || ''),
         spec: String(it?.spec || products[idx].spec || ''),
         systemStock: before,
@@ -1553,7 +1553,7 @@ router.post('/inventory-check', verifyJWT, async (req: Request, res: Response) =
       newLogs.unshift({
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         productCode: code,
-        productName: String(products[idx].shortName || products[idx].name || code),
+        productName: String(products[idx].shortName || code),
         type: '盘点',
         changeQty: diff,
         beforeStock: before,
@@ -3553,12 +3553,12 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
         if (prod) { prod.actualStock = after; }
         stockLogs.unshift({
           id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, productCode: code,
-          productName: String(it.shortName || prod?.shortName || prod?.name || code), type: '出库',
+          productName: String(prod?.shortName || it.shortName || code), type: '出库',
           changeQty: -qty, beforeStock: before, afterStock: after, relatedDocNo: docNo,
           operator, createTime: now, remark: `销售出库 ${id}`,
         });
       }
-      const productName = String(prod?.shortName || prod?.name || it.shortName || it.productName || '');
+      const productName = String(prod?.shortName || it.shortName || it.productName || '');
       return {
         code, qty, name: productName,
         styleCode: String(prod?.styleCode || it.styleCode || ''),

@@ -3,6 +3,7 @@ import {
   enqueueReconciliationRecords,
   fetchReconciliationList,
   flushReconciliationOutbox,
+  initiateReconciliationRecord,
   withdrawReconciliationRecord,
 } from '../reconciliationApi';
 
@@ -99,6 +100,30 @@ describe('对账记录级接口与 outbox', () => {
     expect(String(url)).toContain('/reconciliation/records/rec-1/complete');
     expect(init.method).toBe('POST');
     expect(JSON.parse(init.body)).toEqual({ action: 'entryBySupplier', mismatchReason: '' });
+  });
+
+  it('发起对账等待服务器返回记录，并接受服务器幂等去重结果', async () => {
+    const fetchMock: any = (global as any).fetch;
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 200,
+        data: {
+          created: true,
+          key: 'recon-SD-1',
+          record: { key: 'recon-SD-1', orderNo: 'SD-1', reconResult: 'pending', _rowVersion: 88 },
+          updatedAt: 88,
+        },
+      }),
+    });
+    const result = await initiateReconciliationRecord({ key: 'recon-SD-1', orderNo: 'SD-1' });
+    expect(result.created).toBe(true);
+    expect(result.updatedAt).toBe(88);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/reconciliation/records/initiate');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body).record.orderNo).toBe('SD-1');
   });
 
   it('撤回对账把单据凭证交给服务器校验，不在本机判定能否撤回', async () => {

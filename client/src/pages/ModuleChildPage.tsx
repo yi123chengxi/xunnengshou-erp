@@ -170,11 +170,17 @@ import { resolveLatestCompanyName, resolveCompanyCred, resolveRegisteredParty, b
 import { fetchCustomerRemainingCredit } from '../utils/customerCreditApi';
 import type { CustomerCreditParty } from '../utils/customerCreditApi';
 import { uniqueCustomerCodeByName } from '../utils/entityCode';
-import { productStoredShortName } from '../utils/productShortName';
+import {
+  cleanProductShortName,
+  productStoredShortName,
+} from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
-import { withdrawReconciliationRecord } from '../utils/reconciliationApi';
+import {
+  initiateReconciliationRecord,
+  withdrawReconciliationRecord,
+} from '../utils/reconciliationApi';
 import { normBillDay } from '../utils/billDate';
 import { resolveBarcodeOrderPrefix4, resolveOutboundOrderPrefix } from '../utils/orderPrefix';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
@@ -501,6 +507,8 @@ const CurrentProductImg = ({ recKey, fallback }: { recKey: string; fallback?: st
   );
 };
 const PRIMARY = '#1e4a7e';
+type BillReconPendingAction = 'initiating' | 'withdrawing';
+const billReconPendingKey = (record: any): string => String(record?.key || record?.id || '').trim();
 // 账单明细：对账已完成状态集合（不在此集合内即计入“未完成对账”）
 const BILL_RECON_DONE = ['确认无误', '对账完成', '按采方入账', '不相符'];
 
@@ -3426,7 +3434,8 @@ const ModuleChildPage: React.FC = () => {
     // 新增行统一补齐默认字段（与单条新增口径一致）
     const prepareNewRow = (row: Record<string, any>, idx: number) => {
       row.id = row.id || `PRD-${String(Date.now()).slice(-8)}-${idx}`;
-      row.name = row.name || row.shortName || `产品-${String(row.productCode || '').trim()}`;
+      // 不再把“产品-商品编码”写入 name；它只是旧版占位值，会被误当成商品简称。
+      row.name = row.name || row.shortName || '';
       row.amount = row.suggestedPrice || 0;
       row.quantity = row.actualStock || 0;
       row.date = row.createdAt;
@@ -3601,10 +3610,27 @@ const ModuleChildPage: React.FC = () => {
         customerNo: archive.purchaserNo || archive.companyNo || row.customerNo || '',
       };
     };
+    const sanitizeBillShortNames = (row: any) => {
+      if (!row || !Array.isArray(row.items) || row.items.length === 0) return row;
+      let changed = false;
+      const items = row.items.map((item: any) => {
+        const shortName = cleanProductShortName(item?.shortName, item?.productCode);
+        const productName = cleanProductShortName(item?.productName, item?.productCode);
+        if (shortName === item?.shortName && productName === item?.productName) return item;
+        changed = true;
+        return {
+          ...item,
+          shortName,
+          ...(Object.prototype.hasOwnProperty.call(item || {}, 'productName') ? { productName } : {}),
+        };
+      });
+      return changed ? { ...row, items } : row;
+    };
     // 保留判据兼容仅有 key 的历史行（旧判据 r.id 非空会把缺 id 行在每次重建时静默丢弃）
     const preservedRows = existing
       .filter((r: any) => r && (r.id || r.key) && !orderIds.has(r.id))
       .map(refreshRowCustomerName)
+      .map(sanitizeBillShortNames)
       .map((row: any) => {
         const source = String(row.billSource || '');
         const creator = String(row.creator || '').trim()
@@ -4049,6 +4075,18 @@ const ModuleChildPage: React.FC = () => {
   // 账单明细（会计账薄版本）：监听对账结果与已入账金额变更，自动写入/重写/删除对应会计分录
   const prevReconRef = useRef<Record<string, string>>({});
   const prevReconAmtRef = useRef<Record<string, number>>({});
+  // 发起/撤回对账的网络进行中状态只保存在内存：不把“发起中/撤回中”写进服务器账单。
+  const [pendingBillRecon, setPendingBillRecon] = useState<Record<string, BillReconPendingAction>>({});
+  const pendingBillReconRef = useRef<Record<string, BillReconPendingAction>>({});
+  const markBillReconPending = useCallback((record: any, action: BillReconPendingAction | null) => {
+    const key = billReconPendingKey(record);
+    if (!key) return;
+    const nextRef = { ...pendingBillReconRef.current };
+    if (action) nextRef[key] = action;
+    else delete nextRef[key];
+    pendingBillReconRef.current = nextRef;
+    setPendingBillRecon(nextRef);
+  }, []);
   useEffect(() => {
     if (pageConfig?.title !== '账单明细') { prevReconRef.current = {}; prevReconAmtRef.current = {}; return; }
     const owner = getDataOwner();
@@ -4088,7 +4126,15 @@ const ModuleChildPage: React.FC = () => {
 
   // 账单明细：发起对账核心逻辑（写入对账管理共享存储，采购商平台按单据编号自动匹配核对）
   // silent=true 时不弹单项提示（批量/自动场景），返回 { ok, reason } 供汇总
-  const initReconCore = useCallback((record: Record<string, any>, silent?: boolean, autoInitiated = false): { ok: boolean; reason: string } => {
+  const initReconCore = useCallback(async (
+    record: Record<string, any>,
+    silent?: boolean,
+    autoInitiated = false,
+  ): Promise<{ ok: boolean; reason: string }> => {
+    const pendingKey = billReconPendingKey(record);
+    if (pendingKey && pendingBillReconRef.current[pendingKey]) {
+      return { ok: false, reason: '该账单正在处理对账，请稍候' };
+    }
     const owner = getDataOwner();
     // 已作废的账单不进入对账流程（行内「发起对账」按键同步隐藏，此处兜底批量与自动发起入口）
     if (record.voided) {
@@ -4255,53 +4301,64 @@ const ModuleChildPage: React.FC = () => {
       ...(matchedBillKey ? { matchedBillKey } : {}),
       ...(autoInitiated ? { autoInitiated: true } : {}),
     };
-    // 供应商平台独立对账库查重 + 落库（同时写入采购商侧库，保证双端可见）
-    const existingRecons = loadRoleRecords('supplier', String(rec.supplierUsername || owner));
-    if (existingRecons.some((r: any) => r.source === 'bill' && r.orderNo === record.id)) {
-      if (!silent) message.warning('该账单已发起对账，请勿重复发起');
-      return { ok: false, reason: '已发起对账，请勿重复发起' };
-    }
-    upsertRecords([rec]);
-    // 记录发起对账日志
-    let newBillLog = (record as any).billLog;
+    // 网络期间只在内存显示“发起中”；账单结果列不变，也不会把临时状态上传服务器。
+    markBillReconPending(record, 'initiating');
     try {
-      newBillLog = appendBillLogEntry(newBillLog, '发起对账', undefined, `单据编号 ${rec.docNo} 已发送至采购商对账管理`);
-      const storageKey = `pageData_customer_bill-detail_${owner}`;
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        const data = JSON.parse(saved);
-        const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
-        if (idx >= 0) {
-          data[idx].billLog = newBillLog;
-          data[idx].supplierReconciler = getCurrentUserDisplayName();
-          // 发起必须把在途态一并落库：buildBillDetailRows 重载时按 prev.reconResult 回填，
-          // 只改内存不落库（自动/批量发起后刷新）行会退回「待对账」——
-          // 表现即为撤回对账按钮消失、再点发起被查重挡回「请勿重复发起」的死锁
-          data[idx].reconResult = '已发起对账';
-          // 凭证回填：改名导致名称快照与客户档案分叉时，后续联动一律以账号/公司编号为准
-          if (customerUsername) data[idx].customerUsername = customerUsername;
-          if (customerNo) data[idx].customerNo = customerNo;
-          if (resolvedCustomerName && data[idx].customerName !== resolvedCustomerName) data[idx].customerName = resolvedCustomerName;
-          localStorage.setItem(storageKey, JSON.stringify(data));
+      const initiated = await initiateReconciliationRecord(rec);
+      const serverRecord = {
+        ...(initiated.record || rec),
+        key: initiated.key || rec.key,
+        _rowVersion: initiated.updatedAt || Number(initiated.record?._rowVersion) || 0,
+      };
+      // 服务器已经落库，这里只更新本地兼容镜像，不再重复提交 outbox。
+      upsertRecords([serverRecord], { enqueue: false });
+      let newBillLog = (record as any).billLog;
+      try {
+        newBillLog = appendBillLogEntry(newBillLog, '发起对账', undefined, `单据编号 ${rec.docNo} 已发送至采购商对账管理`);
+        const storageKey = `pageData_customer_bill-detail_${owner}`;
+        const saved = localStorage.getItem(storageKey);
+        if (saved) {
+          const data = JSON.parse(saved);
+          const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
+          if (idx >= 0) {
+            data[idx].billLog = newBillLog;
+            data[idx].supplierReconciler = getCurrentUserDisplayName();
+            data[idx].reconResult = '已发起对账';
+            if (customerUsername) data[idx].customerUsername = customerUsername;
+            if (customerNo) data[idx].customerNo = customerNo;
+            if (resolvedCustomerName && data[idx].customerName !== resolvedCustomerName) data[idx].customerName = resolvedCustomerName;
+            localStorage.setItem(storageKey, JSON.stringify(data));
+          }
         }
+      } catch { /* 本地镜像写入失败不回滚已成功的服务器对账记录 */ }
+      setDataSource(prev => prev.map(r => r.key === record.key ? {
+        ...r, reconResult: '已发起对账', supplierReconciler: getCurrentUserDisplayName(), billLog: newBillLog,
+        customerName: resolvedCustomerName, customerUsername, customerNo,
+      } : r));
+      if (!silent) {
+        message.success(initiated.created
+          ? `已发起对账，单据编号 ${rec.docNo} 已发送至采购商对账管理`
+          : `该账单已有在途对账，已恢复为“已发起对账”`);
       }
-    } catch { /* ignore */ }
-    setDataSource(prev => prev.map(r => r.key === record.key ? {
-      ...r, reconResult: '已发起对账', supplierReconciler: getCurrentUserDisplayName(), billLog: newBillLog,
-      customerName: resolvedCustomerName, customerUsername, customerNo,
-    } : r));
-    if (!silent) message.success(`已发起对账，单据编号 ${rec.docNo} 已发送至采购商对账管理`);
-    return { ok: true, reason: '' };
-  }, [getDataOwner]);
+      return { ok: true, reason: '' };
+    } catch (error: any) {
+      const reason = String(error?.message || '发起对账失败，请检查网络后重试');
+      if (!silent) message.error(reason);
+      return { ok: false, reason };
+    } finally {
+      // 成功时下面的 dataSource 已变成“已发起对账”；失败时数据未改，会恢复“待对账”。
+      markBillReconPending(record, null);
+    }
+  }, [getDataOwner, markBillReconPending]);
 
   // 账单明细：批量发起对账（勾选多条账单一键发起）
-  const handleBatchInitRecon = useCallback(() => {
+  const handleBatchInitRecon = useCallback(async () => {
     if (selectedRowKeys.length === 0) { message.warning('请先勾选要发起对账的账单'); return; }
     const records = dataSource.filter(r => selectedRowKeys.includes(r.key));
     const fails: { name: string; reason: string }[] = [];
     let okCount = 0;
-    records.forEach(r => {
-      const res = initReconCore(r, true);
+    const results = await Promise.all(records.map(async r => ({ r, res: await initReconCore(r, true) })));
+    results.forEach(({ r, res }) => {
       if (res.ok) okCount++;
       else fails.push({ name: `${r.id || ''}${r.customerName ? `（${r.customerName}）` : ''}`, reason: res.reason });
     });
@@ -4590,7 +4647,7 @@ const ModuleChildPage: React.FC = () => {
         const k = item.key || item.code || '';
         const cur = agg.get(k);
         if (cur) cur.perPair = Math.round((cur.perPair + (Number(item.qty) || 1)) * 100000) / 100000;
-        else agg.set(k, { key: k, styleCode: item.styleCode || '', shortName: item.shortName || item.name || '', code: item.code || '', level: item.level || '', unit: item.unit || '', price: Number(item.price) || 0, perPair: Number(item.qty) || 1, parentLabel: item.parentLabel || '' });
+        else agg.set(k, { key: k, styleCode: item.styleCode || '', shortName: cleanProductShortName(item.shortName, item.code || item.productCode), code: item.code || '', level: item.level || '', unit: item.unit || '', price: Number(item.price) || 0, perPair: Number(item.qty) || 1, parentLabel: item.parentLabel || '' });
       };
       // 上级货品显示优先级：商品简称》款式编码》商品编码
       const labelOf = (it: any): string => it?.shortName || it?.styleCode || it?.code || it?.productCode || '—';
@@ -5210,7 +5267,8 @@ const ModuleChildPage: React.FC = () => {
           poId: target.poId,
           splitFrom: target.id,
           styleCode: child.styleCode || prod?.styleCode || '',
-          shortName: child.shortName || child.name || prod?.shortName || '',
+          shortName: cleanProductShortName(child.shortName, child.code || child.productCode)
+            || productStoredShortName(prod || {}),
           productCode: child.code || child.productCode || prod?.productCode || '',
           unit: child.unit || prod?.unit || '',
           perPairQty: perPair,
@@ -5770,7 +5828,11 @@ const ModuleChildPage: React.FC = () => {
   // 自动发起对账执行器：页面打开期间每分钟检查一次，到期账单自动发起
   useEffect(() => {
     if (pageConfig?.title !== '账单明细') return;
-    const run = () => {
+    let running = false;
+    const run = async () => {
+      if (running) return;
+      running = true;
+      try {
       const s = loadAutoReconSettings(getDataOwner());
       if (!s.enabled) return;
       const now = Date.now();
@@ -5785,12 +5847,15 @@ const ModuleChildPage: React.FC = () => {
         return true;
       });
       if (targets.length === 0) return;
-      let okCount = 0;
-      targets.forEach(t => { if (initReconCore(t, true, true).ok) okCount++; });
+      const results = await Promise.all(targets.map(t => initReconCore(t, true, true)));
+      const okCount = results.filter(res => res.ok).length;
       if (okCount > 0) message.success(`自动发起对账：${okCount} 条账单已到延时时间，已自动发起对账`);
+      } finally {
+        running = false;
+      }
     };
-    run();
-    const timer = setInterval(run, 60000);
+    void run();
+    const timer = setInterval(() => { void run(); }, 60000);
     return () => clearInterval(timer);
   }, [pageConfig?.title, dataSource, initReconCore, getDataOwner]);
 
@@ -5849,7 +5914,7 @@ const ModuleChildPage: React.FC = () => {
     const totalAmount = Math.round(valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100;
     const itemsOut = valid.map((it: any) => ({
       styleCode: it.styleCode || '', productCode: it.productCode || '',
-      shortName: it.shortName || '', productType: it.productType || '', color: it.color || '', spec: it.spec || '',
+      shortName: cleanProductShortName(it.shortName, it.productCode), productType: it.productType || '', color: it.color || '', spec: it.spec || '',
       unit: it.unit || '', note: it.note || '',
       quantity: Number(it.quantity) || 0, price: Number(it.unitPrice) || 0,
     }));
@@ -6062,6 +6127,10 @@ const ModuleChildPage: React.FC = () => {
     silent?: boolean,
   ): Promise<{ ok: boolean; reason: string }> => {
     const owner = getDataOwner();
+    const pendingKey = billReconPendingKey(record);
+    if (pendingKey && pendingBillReconRef.current[pendingKey]) {
+      return { ok: false, reason: '该账单正在处理对账，请稍候' };
+    }
     let aliveKey = '';
     try {
       aliveKey = loadRoleRecords('supplier', owner).find((r: any) => (
@@ -6070,6 +6139,7 @@ const ModuleChildPage: React.FC = () => {
           || (!!record.outboundNo && String(r.docNo || '').trim() === String(record.outboundNo).trim()))
       ))?.key || '';
     } catch { /* 服务器仍会按单号和账号校验 */ }
+    markBillReconPending(record, 'withdrawing');
     try {
       // 以服务器状态为唯一依据：已完成/按供方或采方入账的记录会返回 409，本机不得假装撤回成功。
       await withdrawReconciliationRecord({
@@ -6079,6 +6149,7 @@ const ModuleChildPage: React.FC = () => {
       });
     } catch (error: any) {
       const reason = String(error?.message || '撤回对账失败，请刷新后重试');
+      markBillReconPending(record, null);
       if (!silent) message.error(reason);
       return { ok: false, reason };
     }
@@ -6116,8 +6187,8 @@ const ModuleChildPage: React.FC = () => {
           localStorage.setItem(storageKey, JSON.stringify(data));
         }
       }
-      // 拉取服务器已回滚的账单，确保本机不是只靠乐观状态“看起来撤回了”。
-      await hydrateBusinessRecord(storageKey, true).catch(() => undefined);
+      // 服务器已确认撤回成功，后台再回源校准账单镜像，不阻塞“待对账”状态显示。
+      void hydrateBusinessRecord(storageKey, true).catch(() => undefined);
     } catch { /* 页面状态仍按服务器成功结果更新 */ }
     setDataSource(prev => prev.map(r => (r.key === record.key ? {
       ...r,
@@ -6134,6 +6205,7 @@ const ModuleChildPage: React.FC = () => {
       _orderAmount: undefined,
       _orderDiff: undefined,
     } : r)));
+    markBillReconPending(record, null);
     if (!silent) {
       const s = loadAutoReconSettings(owner);
       const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
@@ -6143,7 +6215,7 @@ const ModuleChildPage: React.FC = () => {
       message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回${scheduleTail}`);
     }
     return { ok: true, reason: '' };
-  }, [getDataOwner, setDataSource]);
+  }, [getDataOwner, setDataSource, markBillReconPending]);
 
   // 账单明细：行内撤回对账（先弹确认；自动发起开启时说明撤回后会按延时重新计时）
   const handleWithdrawRecon = useCallback((record: Record<string, any>) => {
@@ -6231,7 +6303,11 @@ const ModuleChildPage: React.FC = () => {
     if (selectedRowKeys.length === 0) { message.warning('请先勾选要撤回对账的账单'); return; }
     const autoSettings = loadAutoReconSettings(getDataOwner());
     const aliveIds = getBillAliveReconIds();
-    const targets = dataSource.filter(r => selectedRowKeys.includes(r.key) && canWithdrawRecon(r, aliveIds.has(String(r.id))));
+    const targets = dataSource.filter(r => (
+      selectedRowKeys.includes(r.key)
+      && !pendingBillReconRef.current[billReconPendingKey(r)]
+      && canWithdrawRecon(r, aliveIds.has(String(r.id)))
+    ));
     if (targets.length === 0) {
       message.warning('勾选的账单中没有可撤回的在途对账（仅「已发起对账 / 确认无误」或已发出未落库的行可撤回）');
       return;
@@ -6836,7 +6912,7 @@ const ModuleChildPage: React.FC = () => {
             ...r,
             orderItems: JSON.stringify(srcItems.map((it: any) => ({
               productCode: it.productCode || it.styleCode || '',
-              shortName: it.shortName || it.productName || '',
+              shortName: cleanProductShortName(it.shortName || it.productName, it.productCode),
               styleCode: it.styleCode || '',
               color: it.color || '',
               spec: it.spec || '',
@@ -10834,7 +10910,7 @@ const ModuleChildPage: React.FC = () => {
           const q = Number(it.quantity) || 0;
           return {
             productCode: it.productCode,
-            productName: p?.shortName || p?.name || it.productCode,
+            productName: productStoredShortName(p || {}) || it.productCode,
             image: p ? (localStorage.getItem(`prodImg_${poOwner}_${p.key}`) || '') : '',
             quantity: q,
             productionQty: q,
@@ -11017,7 +11093,8 @@ const ModuleChildPage: React.FC = () => {
           const prod = master.get(String(it.productCode || ''));
           return {
             styleCode: it.styleCode || '', productCode: it.productCode || '',
-            shortName: it.shortName || cs.productName || '',
+            shortName: cleanProductShortName(it.shortName, it.productCode)
+              || productStoredShortName(prod || {}),
             productType: it.productType || prod?.productType || '',
             color: it.color || cs.color || '', spec: it.spec || cs.spec || '',
             quantity: normalizeEditableBillQuantity(it.quantity, returnBill), unitPrice: Math.max(0, Number(it.price ?? it.unitPrice) || 0),
@@ -12072,7 +12149,7 @@ const ModuleChildPage: React.FC = () => {
                 />
               ) : <span style={{ width: 24, flexShrink: 0 }} />}
               <Tag color={it._cat === '半成品' ? 'blue' : it._cat === '原材料' ? 'green' : 'orange'} style={{ margin: 0, fontSize: 11 }}>{it._cat}</Tag>
-              <span style={{ fontWeight: 500 }}>{it.shortName || it.name || '—'}</span>
+              <span style={{ fontWeight: 500 }}>{cleanProductShortName(it.shortName, it.code || it.productCode) || it.styleCode || it.code || '—'}</span>
               <span style={{ color: '#888' }}>{it.code || ''}</span>
               <span style={{ color: '#666' }}>¥{(Number(it.price) || 0).toFixed(2)} × {Number(it.qty) || 1}</span>
               <span style={{ color: '#389e0d', fontWeight: 500 }}>= ¥{((Number(it.price) || 0) * (Number(it.qty) || 1)).toFixed(2)}</span>
@@ -12222,7 +12299,7 @@ const ModuleChildPage: React.FC = () => {
     };
     const allCols: Record<string, any> = {
       styleCode: { title: '款式编码', dataIndex: 'styleCode', width: 110, render: (v: string, r: any) => v || getProductField(r.key, 'styleCode') || '—' },
-      shortName: { title: '商品简称', dataIndex: 'shortName', width: 100, render: (v: string, r: any) => v || getProductField(r.key, 'shortName') || r.name || '—' },
+      shortName: { title: '商品简称', dataIndex: 'shortName', width: 100, render: (v: string, r: any) => cleanProductShortName(v, r.code || r.productCode) || cleanProductShortName(getProductField(r.key, 'shortName'), r.code || r.productCode) || '—' },
       code: { title: '编码', dataIndex: 'code', width: 100, render: (v: string) => v || '—' },
       color: { title: '颜色', dataIndex: 'color', width: 60, render: (v: string, r: any) => {
         const val = v || getProductField(r.key, 'color');
@@ -12525,7 +12602,7 @@ const ModuleChildPage: React.FC = () => {
     setBomSelectType('semi');
     setSemiBomPickMode(false);
     bomSelectNewForm.setFieldsValue({
-      name: rec.shortName || rec.name || '',
+      name: productStoredShortName(rec),
       styleCode: rec.styleCode || '',
       productCode: rec.productCode || '',
       level: rec.level !== undefined && rec.level !== '' ? String(rec.level) : '1',
@@ -12783,7 +12860,7 @@ const ModuleChildPage: React.FC = () => {
         if (codes.has(code)) { message.error('无法生成唯一编码，请重试'); return; }
         codes.add(code);
         const newKey = `semi-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        const baseName = src.shortName || src.name || src.productName || '半成品';
+        const baseName = productStoredShortName(src) || src.productCode || '半成品';
         const rec: any = {
           ...src,
           key: newKey,
@@ -13262,7 +13339,7 @@ const handleBatchAttrsConfirm = () => {
       appendStockLog({
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         productCode: r.productCode,
-        productName: r.shortName || r.name || r.productCode,
+        productName: productStoredShortName(r) || r.productCode,
         type: '盘点',
         changeQty: newStock - before,
         beforeStock: before,
@@ -14174,7 +14251,7 @@ const handleBatchAttrsConfirm = () => {
               const arr = typeof order.orderItems === 'string' ? JSON.parse(order.orderItems) : order.orderItems;
               names = (Array.isArray(arr) ? arr : []).map((it: any) => {
                 const p = productList.find((pp: any) => pp.productCode === it.productCode);
-                return p?.shortName || p?.name || it.productCode;
+                return productStoredShortName(p) || it.productCode;
               });
             }
           } catch { /* ignore */ }
@@ -14527,7 +14604,15 @@ const handleBatchAttrsConfirm = () => {
       }
       // 账单明细：对账结果彩色Tag
       if (pageConfig?.title === '账单明细' && col.dataIndex === 'reconResult') {
-        baseCol.render = (val: string) => {
+        baseCol.render = (val: string, record: any) => {
+          const pendingAction = pendingBillRecon[billReconPendingKey(record)];
+          if (pendingAction) {
+            return (
+              <Tag color="processing" icon={<SyncOutlined spin />} style={{ fontWeight: 500 }}>
+                {pendingAction === 'initiating' ? '发起中' : '撤回中'}
+              </Tag>
+            );
+          }
           if (!val) return <Text type="secondary">—</Text>;
           const color = val === '确认无误' || val === '对账完成' || val === '按采方入账' ? 'green' : val === '待对账' ? 'orange' : val === '已发起对账' ? 'blue' : 'red';
           return <Tag color={color} style={{ fontWeight: 500 }}>{val}</Tag>;
@@ -14912,7 +14997,10 @@ const handleBatchAttrsConfirm = () => {
           )}
           {/* 账单明细：操作列固定展示「查看 + 确认 + 更多」；发起对账/撤回确认/撤回对账/编辑/作废按状态收进「更多」（不适用的状态直接不出现，「查看」不重复） */}
           {pageConfig?.title === '账单明细' && (() => {
-            const billReconState = reconStateOf(record);
+            const pendingAction = pendingBillRecon[billReconPendingKey(record)];
+            const billReconState = pendingAction
+              ? (pendingAction === 'initiating' ? '发起中' : '撤回中')
+              : reconStateOf(record);
             return (
             <span style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'nowrap' }}>
               <Tooltip title="查看该账单的货品明细">
@@ -14923,20 +15011,21 @@ const handleBatchAttrsConfirm = () => {
               <Tooltip title={record.voided ? '账单已作废，无法确认无误' : canConfirmBill(record) ? '确认该账单对账无误' : `确认该账单对账无误（当前对账状态为“${billReconState}”，点击会提示不可确认的原因）`}>
                 <Button type="link" size="small" icon={<CheckCircleOutlined />}
                   onClick={() => handleBillConfirm(record)}
+                  disabled={!!pendingAction}
                   style={{ color: '#52c41a', fontWeight: 500, paddingInline: 4 }}>确认</Button>
               </Tooltip>
               <Dropdown trigger={['click']} placement="bottomRight" menu={{
                 items: [
-                  ...(canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
-                  ...(canRevertConfirm(record) ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认', disabled: isViewOnly }] : []),
-                  ...(canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
-                  ...(!['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
+                  ...(!pendingAction && canInitRecon(record) && !record.voided ? [{ key: 'initRecon', icon: <SwapOutlined style={{ color: '#722ed1' }} />, label: '发起对账', disabled: isViewOnly }] : []),
+                  ...(!pendingAction && canRevertConfirm(record) ? [{ key: 'revertConfirm', icon: <UndoOutlined style={{ color: '#eb2f96' }} />, label: '撤回确认', disabled: isViewOnly }] : []),
+                  ...(!pendingAction && canWithdrawRecon(record, billAliveReconIds.has(String(record.id))) ? [{ key: 'withdrawRecon', icon: <RollbackOutlined style={{ color: '#fa8c16' }} />, label: '撤回对账' }] : []),
+                  ...(!pendingAction && !['已发起对账', '确认无误', '对账完成', '按采方入账', '不相符'].includes(billReconState) ? [{ key: 'edit', icon: <EditOutlined style={{ color: '#faad14' }} />, label: '编辑', disabled: isViewOnly }] : []),
                   { key: 'log', icon: <FileTextOutlined style={{ color: '#1677ff' }} />, label: '操作日志' },
                   // 作废：已进入对账流程的行不开放（需先撤回对账），已作废的行仍保留「取消作废」入口
-                  ...(!isViewOnly && (record.voided || !canWithdrawRecon(record, billAliveReconIds.has(String(record.id)))) ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
+                  ...(!pendingAction && !isViewOnly && (record.voided || !canWithdrawRecon(record, billAliveReconIds.has(String(record.id)))) ? [{ key: 'void', danger: !record.voided, icon: record.voided ? <RollbackOutlined /> : <StopOutlined />, label: record.voided ? '取消作废' : '作废' }] : []),
                 ],
                 onClick: ({ key }) => {
-                  if (key === 'initRecon') initReconCore(record);
+                  if (key === 'initRecon') void initReconCore(record);
                   else if (key === 'revertConfirm') handleRevertConfirm(record);
                   else if (key === 'withdrawRecon') handleWithdrawRecon(record);
                   else if (key === 'edit') handleEdit(record);
@@ -21945,7 +22034,7 @@ const handleBatchAttrsConfirm = () => {
               <Text strong style={{ fontSize: 12, color: '#722ed1' }}>涉及产品（{prods.length} 个）</Text>
               <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 4, maxHeight: 92, overflowY: 'auto' }}>
                 {prods.map((p: any) => (
-                  <Tag key={p.key} style={{ margin: 0 }}>{[p.styleCode, p.shortName || p.name].filter(Boolean).join('-') || p.productCode}</Tag>
+                  <Tag key={p.key} style={{ margin: 0 }}>{[p.styleCode, productStoredShortName(p)].filter(Boolean).join('-') || p.productCode}</Tag>
                 ))}
               </div>
             </div>
@@ -21955,7 +22044,7 @@ const handleBatchAttrsConfirm = () => {
             {bomProduct.image ? <img src={bomProduct.image} alt="" style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee', flexShrink: 0 }} /> : null}
             <div style={{ fontSize: 12, color: '#595959', lineHeight: '20px' }}>
               <div>
-                <Text strong style={{ fontSize: 13, color: '#000' }}>{[bomProduct.styleCode, bomProduct.shortName || bomProduct.name].filter(Boolean).join('-') || '—'}</Text>
+                <Text strong style={{ fontSize: 13, color: '#000' }}>{[bomProduct.styleCode, productStoredShortName(bomProduct)].filter(Boolean).join('-') || '—'}</Text>
                 {bomProduct.productType ? <Tag color="purple" style={{ marginLeft: 8 }}>{bomProduct.productType}</Tag> : null}
               </div>
               <div>商品编码：{bomProduct.productCode || '—'}　单位：{bomProduct.unit || '—'}　层级：{bomProduct.level || '—'}</div>
@@ -24218,7 +24307,11 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           try { products = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
           const nameOf = (code: string) => {
             const p = products.find((x: any) => x.productCode === code);
-            return p ? (p.shortName || p.productName || p.name || code) : code;
+            return p
+              ? (productStoredShortName(p)
+                || cleanProductShortName(p.productName, code)
+                || code)
+              : code;
           };
           const items: any[] = Array.isArray(billDetailRecord.items) ? billDetailRecord.items : [];
           const isReconDetail = ['对账完成', '按采方入账'].includes(billDetailRecord.reconResult);
@@ -24714,7 +24807,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   return {
                     styleCode: d.styleCode || String(d.itemNo || '').split('-')[0],
                     productCode: d.itemNo || '',
-                    shortName: prod?.shortName || prod?.name || cs.productName || '',
+                    shortName: cleanProductShortName(prod?.shortName, d.itemNo)
+                      || productStoredShortName(prod || {}),
                     productType: prod?.productType || '',
                     color: cs.color || '', spec: cs.spec || '',
                     quantity: normalizeEditableBillQuantity(d.theirQty, billAddIsReturn),
@@ -25239,7 +25333,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Descriptions bordered size="small" column={2} style={{ flex: 1 }}>
                   <Descriptions.Item label="加工单号">{rec.id || '—'}</Descriptions.Item>
                   <Descriptions.Item label="来源生产单号">{rec.poId || '—'}</Descriptions.Item>
-                  <Descriptions.Item label="商品简称">{rec.shortName || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="商品简称">{cleanProductShortName(rec.shortName, rec.productCode) || '—'}</Descriptions.Item>
                   <Descriptions.Item label="款式编码">{rec.styleCode || '—'}</Descriptions.Item>
                   <Descriptions.Item label="商品编码">{rec.productCode || '—'}</Descriptions.Item>
                   <Descriptions.Item label="单位">{rec.unit || '—'}</Descriptions.Item>
@@ -25454,7 +25548,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Descriptions.Item label="明细数">{rec.itemCount || rows.length}</Descriptions.Item>
                 <Descriptions.Item label="创建时间">{rec.createTime || '—'}</Descriptions.Item>
                 <Descriptions.Item label="操作人">{rec.operator || '—'}</Descriptions.Item>
-                <Descriptions.Item label="商品简称">{rec.shortName || '—'}</Descriptions.Item>
+                <Descriptions.Item label="商品简称">{cleanProductShortName(rec.shortName, rec.productCode) || '—'}</Descriptions.Item>
                 <Descriptions.Item label="款式编码">{rec.styleCode || '—'}</Descriptions.Item>
                 <Descriptions.Item label="供应商">{rec.supplierName || '—'}</Descriptions.Item>
               </Descriptions>
@@ -25618,7 +25712,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Descriptions.Item label="加工单号">{mktDetailRec.id || '—'}</Descriptions.Item>
                 <Descriptions.Item label="发布单号">{mo?.id || '—'}</Descriptions.Item>
                 <Descriptions.Item label="市场状态">{mo?.status || '—'}</Descriptions.Item>
-                <Descriptions.Item label="商品简称">{mktDetailRec.shortName || '—'}</Descriptions.Item>
+                <Descriptions.Item label="商品简称">{productStoredShortName(mktDetailRec) || '—'}</Descriptions.Item>
                 <Descriptions.Item label="款式编码">{mktDetailRec.styleCode || '—'}</Descriptions.Item>
                 <Descriptions.Item label="商品编码">{mktDetailRec.productCode || '—'}</Descriptions.Item>
                 <Descriptions.Item label="需求数量">{mktDetailRec.totalQty || 0} {mktDetailRec.unit || '件'}</Descriptions.Item>
@@ -25689,7 +25783,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               </Descriptions>
               <Descriptions bordered size="small" column={2} title="报价内容" style={{ marginBottom: 16 }}>
                 <Descriptions.Item label="加工单号">{r.id || '—'}</Descriptions.Item>
-                <Descriptions.Item label="商品简称">{r.shortName || '—'}</Descriptions.Item>
+                <Descriptions.Item label="商品简称">{productStoredShortName(r) || '—'}</Descriptions.Item>
                 <Descriptions.Item label="款式编码">{r.styleCode || '—'}</Descriptions.Item>
                 <Descriptions.Item label="需求数量">{r.totalQty || 0} {r.unit || '件'}</Descriptions.Item>
                 <Descriptions.Item label="报价单价"><Text strong style={{ color: '#f5222d' }}>¥{q.unitPrice || 0}</Text></Descriptions.Item>
@@ -25934,7 +26028,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 const cs = resolveItemColorSpec(p);
                 return {
                   styleCode: p.styleCode || '', productCode: p.productCode || '',
-                  shortName: p.shortName || p.name || cs.productName || '',
+                  shortName: productStoredShortName(p),
                   productType: p.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
                   quantity: normalizeEditableBillQuantity(1, billAddIsReturn), unitPrice: Number(p.suggestedPrice) || 0,
@@ -26559,7 +26653,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 const cs = resolveItemColorSpec({ productCode: it.productCode }, master);
                 return {
                   styleCode: '', productCode: it.productCode,
-                  shortName: prod?.shortName || prod?.name || cs.productName || '',
+                  shortName: productStoredShortName(prod || {}),
                   productType: prod?.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
                   quantity: normalizeEditableBillQuantity(it.quantity, billAddIsReturn), unitPrice: it.price,
@@ -27150,7 +27244,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             const kw = billProductCodePickSearch.trim().toLowerCase();
             if (!kw) return unique;
             return unique.filter((p: any) =>
-              `${p.productCode || ''}${p.shortName || ''}${p.name || ''}`.toLowerCase().includes(kw)
+              `${p.productCode || ''}${productStoredShortName(p)}`.toLowerCase().includes(kw)
             );
           })()}
           rowSelection={{
@@ -28985,7 +29079,7 @@ function WarehouseManagePage() {
           onChange={e => setPickSearch(e.target.value)} />
         <Table
           size="small" bordered rowKey="key"
-          dataSource={pickProducts.filter((p: any) => !pickSearch || `${p.productCode || ''}${p.shortName || ''}${p.name || ''}`.toLowerCase().includes(pickSearch.trim().toLowerCase()))}
+          dataSource={pickProducts.filter((p: any) => !pickSearch || `${p.productCode || ''}${productStoredShortName(p)}`.toLowerCase().includes(pickSearch.trim().toLowerCase()))}
           pagination={{ defaultPageSize: 8, pageSizeOptions: ['8', '10', '20', '50', '100'], showSizeChanger: true, size: 'small', showTotal: t => `共 ${t} 个商品` }}
           locale={{ emptyText: <Empty description="暂无商品" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
           columns={[

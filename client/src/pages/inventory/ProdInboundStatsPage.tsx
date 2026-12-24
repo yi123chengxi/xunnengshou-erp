@@ -14,6 +14,7 @@ import type { StockLogEntry } from '../../utils/stockUtils';
 import { getCurrentUserDisplayName } from '../../utils/billLog';
 import { reloadAfterPull } from '../../utils/serverSync';
 import { useDatasetSyncReload, applyIfChanged } from '../../utils/useDatasetSyncReload';
+import { productStoredShortName } from '../../utils/productShortName';
 
 const { Text, Paragraph } = Typography;
 const { RangePicker } = DatePicker;
@@ -181,7 +182,7 @@ const ProdInboundStatsPage: React.FC = () => {
     }, owner);
     const rec: PisRecord = {
       key: `${docNo}-${Date.now()}`, id: docNo,
-      productName: prod?.shortName || prod?.name || formProduct, productCode: formProduct,
+      productName: productStoredShortName(prod) || formProduct, productCode: formProduct,
       quantity: formQty, woNo: formWoNo, warehouse: formWarehouse,
       date: formDate.format('YYYY-MM-DD'), person: getCurrentUserDisplayName(),
       status: '已入库', source: 'manual', createTime: new Date().toLocaleString('zh-CN'),
@@ -333,7 +334,7 @@ const ProdInboundStatsPage: React.FC = () => {
             <Text type="secondary">入库商品</Text>
             <Select showSearch optionFilterProp="label" value={formProduct || undefined} onChange={setFormProduct}
               placeholder="搜索商品编码/简称选择" style={{ width: '100%' }}
-              options={productList.map((p: any) => ({ value: p.productCode, label: `${p.productCode} ${p.shortName || p.name || ''}` }))} />
+              options={productList.map((p: any) => ({ value: p.productCode, label: `${p.productCode} ${productStoredShortName(p)}`.trim() }))} />
           </Col>
           <Col span={8} style={{ marginBottom: 12 }}>
             <Text type="secondary">入库数量</Text>
@@ -394,7 +395,7 @@ const ProdInboundStatsPage: React.FC = () => {
             {viewProduct && (
               <Card size="small" title="商品当前库存" style={{ marginBottom: 12 }} bodyStyle={{ padding: '8px 12px' }}>
                 <Descriptions size="small" column={3}>
-                  <Descriptions.Item label="商品简称">{viewProduct.shortName || viewProduct.name || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="商品简称">{productStoredShortName(viewProduct) || '—'}</Descriptions.Item>
                   <Descriptions.Item label="当前实际库存"><Text strong>{viewProduct.actualStock ?? 0}</Text></Descriptions.Item>
                   <Descriptions.Item label="成本价">¥{Number(viewProduct.costPrice || 0).toFixed(2)}</Descriptions.Item>
                 </Descriptions>

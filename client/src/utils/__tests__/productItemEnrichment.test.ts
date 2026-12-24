@@ -33,6 +33,19 @@ describe('productItemEnrichment.resolveProductItemMeta', () => {
     expect(meta.productName).toBe('');
   });
 
+  it('导入占位名称和历史假简称不会被当作商品简称回填', () => {
+    const index = buildProductMasterIndex([{
+      productCode: 'BN019-黄色-37',
+      name: '产品-BN019-黄色-37',
+      shortName: '',
+    }]);
+    expect(resolveProductItemMeta({
+      productCode: 'BN019-黄色-37',
+      shortName: '产品-BN019-黄色-37',
+      productName: '产品-BN019-黄色-37',
+    }, index).productName).toBe('');
+  });
+
   it('基础商品编码没有独立商品记录时，可从款式候选推断完整款式编码', () => {
     const index = buildProductMasterIndex([
       { productCode: 'ZGSX-28721-卡黑-35', styleCode: 'ZGSX-28721', shortName: '半拖' },

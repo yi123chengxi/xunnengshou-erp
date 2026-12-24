@@ -101,4 +101,28 @@ describe('reconHeal 完成记录恢复', () => {
     const row = JSON.parse(localStorage.getItem(billKey) || '[]')[0];
     expect(row.reconResult).toBe('待对账');
   });
+
+  it('同单号存在旧终态账单时，不再由浏览器自动隐藏新发起的对账记录', () => {
+    const active = {
+      key: 'recon-SD-99594497-1798099999999',
+      docNo: '69-6511995',
+      orderNo: 'SD-99594497',
+      source: 'bill',
+      reconResult: 'pending',
+      supplierUsername: owner,
+      customerName: '测试2',
+    };
+    localStorage.setItem(`recon_db_supplier_${owner}`, JSON.stringify([active]));
+    localStorage.setItem(`purchaser_bills_${owner}`, JSON.stringify([{
+      key: 'old-bill',
+      outboundNo: '69-6511995',
+      reconcileResult: '对账完成',
+    }]));
+
+    healReconTerminalLinks();
+    const remain = JSON.parse(localStorage.getItem(`recon_db_supplier_${owner}`) || '[]');
+    expect(remain).toHaveLength(1);
+    expect(remain[0].key).toBe(active.key);
+    expect(remain[0].delisted).not.toBe(true);
+  });
 });

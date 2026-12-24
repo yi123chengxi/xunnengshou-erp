@@ -15,6 +15,7 @@ import { getDataOwner } from '../utils/brandAuth';
 import { loadPoTemplates, poToWfOrder, poPlanQty, poNodesOf, poCurrentNodeOverdue } from '../utils/poWorkflow';
 import FeedbackAnnouncementRow from '../components/FeedbackAnnouncementRow';
 import { fetchAnalyticsSources, fetchAnalyticsSummary } from '../utils/analyticsApi';
+import { productStoredShortName } from '../utils/productShortName';
 
 // 按需打包图表组件（echarts/core + 柱/环）懒加载：chunk 在首屏之后并行下载，不阻塞 KPI 卡与表格首帧
 const EChartsLite = React.lazy(() => import('../components/EChartsLite'));
@@ -395,7 +396,7 @@ const Dashboard: React.FC = () => {
               <div style={{ maxHeight: 260, overflow: 'auto' }}>
                 {stats.stockout.slice(0, 10).map((p: any) => (
                   <div key={p.key || p.productCode} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, padding: '6px 4px', borderBottom: '1px dashed #eee' }}>
-                    <Text style={{ fontSize: 12 }} ellipsis>{p.productCode} {p.shortName || p.name || ''}</Text>
+                    <Text style={{ fontSize: 12 }} ellipsis>{p.productCode} {productStoredShortName(p)}</Text>
                     <Tag color="red" style={{ marginRight: 0 }}>库存 {Number(p.actualStock) || 0}</Tag>
                   </div>
                 ))}

@@ -2,6 +2,8 @@
  * 采购申请单/物料清单行用最新商品档案补齐展示字段。
  * 采购申请单里的 items 是生成时快照，不能假设其中的款式编码、简称始终是最新的。
  */
+import { cleanProductShortName, productStoredShortName } from './productShortName';
+
 function norm(value: unknown): string {
   return String(value ?? '').trim().toUpperCase();
 }
@@ -21,15 +23,15 @@ export function enrichBomRowFromProduct<T extends Record<string, any>>(row: T, p
   if (!product) return row;
   const productCode = String(product.productCode || row.productCode || row.code || '').trim();
   const styleCode = String(product.styleCode || row.styleCode || '').trim();
-  const productShortName = String(product.shortName || product.name || product.productName || '').trim();
-  const snapshotShortName = String(row.shortName || '').trim();
+  const productShortName = productStoredShortName(product);
+  const snapshotShortName = cleanProductShortName(row.shortName, productCode);
   const shortName = productShortName || (snapshotShortName === '新记录' ? '' : snapshotShortName);
   return {
     ...row,
     code: row.code || productCode,
     productCode: row.productCode || productCode,
     styleCode,
-    shortName: shortName || snapshotShortName,
+    shortName,
     unit: product.unit || row.unit || '',
     supplierName: row.supplierName || product.supplierName || '',
   };
@@ -51,7 +53,10 @@ export function formatExpandedBomItem(item: any, products: any[], category: stri
   const enriched = enrichBomRowFromProduct(item || {}, products);
   const code = String(enriched.productCode || enriched.code || '').trim();
   const styleCode = String(enriched.styleCode || '').trim();
-  const rawShort = String(enriched.shortName || '').trim();
+  const rawShort = cleanProductShortName(
+    enriched.shortName,
+    enriched.productCode || enriched.code,
+  );
   const shortName = rawShort && rawShort !== '新记录' ? rawShort : '';
   return {
     primary: styleCode || shortName || code || '—',
@@ -85,8 +90,9 @@ export function resolveExpandedBomProductFields(
 ): { key: ExpandedBomProductFieldKey; label: string; value: string }[] {
   const product = findProductForBomRow(products, item);
   const snapshot = item || {};
-  const snapshotShortName = clean(snapshot.shortName);
-  const productShortName = clean(product?.shortName || product?.name || product?.productName);
+  const productCode = clean(product?.productCode || product?.code) || clean(snapshot.productCode || snapshot.code);
+  const snapshotShortName = cleanProductShortName(snapshot.shortName, productCode);
+  const productShortName = productStoredShortName(product);
   const values: Record<ExpandedBomProductFieldKey, string> = {
     styleCode: clean(product?.styleCode) || clean(snapshot.styleCode),
     shortName: productShortName || (snapshotShortName === '新记录' ? '' : snapshotShortName),

@@ -116,4 +116,12 @@ describe('物料清单行按最新商品档案补齐', () => {
       { key: 'unit', label: '单位', value: '双' },
     ]);
   });
+
+  it('导入自动生成的 产品-商品编码 不能当成 BOM 商品简称', () => {
+    const result = resolveExpandedBomProductFields(
+      { key: 'p-import', code: 'BN019-黄色-37', shortName: '产品-BN019-黄色-37' },
+      [{ key: 'p-import', productCode: 'BN019-黄色-37', name: '产品-BN019-黄色-37', shortName: '' }],
+    );
+    expect(result.find(field => field.key === 'shortName')?.value).toBe('');
+  });
 });

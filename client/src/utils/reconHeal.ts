@@ -15,7 +15,6 @@ const SUP_ROW_TERMINAL = ['对账完成', '按采方入账', '不相符'];
 import {
   isReconciliationHistoryStatus,
   loadAllReconRecordsUnion,
-  upsertRecords,
 } from './reconStore';
 import { appendBillLogEntry } from './billLog';
 import { normalizeBillPriceLock } from './reconState';
@@ -402,8 +401,6 @@ export function healReconTerminalLinks(): boolean {
       });
       if (ch) { try { localStorage.setItem(billKeys[bi], JSON.stringify(billsAll[bi])); wrote = true; } catch { /* ignore */ } }
     });
-    // 2) 存活 pending 记录 + 任一侧已终态 → delisted 墓碑（服务端合并保护墓碑不被复活）
-    const recs = recsAll;
     // 3) 采购商账单修复：供应商字段误写为本方公司名/简称 → 按对账记录纠正；
     //    供应商对账人为空或为公司名 → 人名规则（记录供方发起人 → 供应商法人 → 主账号姓名）
     try {
@@ -432,79 +429,9 @@ export function healReconTerminalLinks(): boolean {
         if (ch) { try { localStorage.setItem(bk, JSON.stringify(list)); wrote = true; } catch { /* ignore */ } }
       });
     } catch { /* ignore */ }
-    if (recs.length === 0) return wrote;
-    const today = new Date().toISOString().slice(0, 10);
-    // 单据键：同一单据可能因多次发起生成不同 key 的重复记录，墓碑归属需按单据+双方凭证判定
-    const pairOf = (r: any): string => [
-      String(r?.docNo || '').trim(),
-      String(r?.supplierUsername || r?.supplierName || '').trim(),
-      String(r?.customerUsername || r?.customerName || '').trim(),
-    ].join('|');
-    const tombByPair = new Map<string, any>();
-    recs.forEach((r: any) => {
-      // 仅完成墓碑参与重复记录收敛；撤回墓碑不得把存活记录置为完成
-      if (!r || !r.delisted || !r.docNo || !isCompletionTomb(r)) return;
-      const ts = keyTs(r.key) || (Date.parse(String(r.delistedAt || '')) || 0);
-      const pk = pairOf(r);
-      const prev = tombByPair.get(pk);
-      if (!prev || ts >= (prev.__ts || 0)) tombByPair.set(pk, { ...r, __ts: ts });
-    });
-    let chR = false;
-    const changedRecs: any[] = [];
-    recs.forEach((r: any) => {
-      if (!r || isReconciliationHistoryStatus(r) || String(r.reconResult || 'pending') !== 'pending') return r;
-      const no = String(r.docNo || '').trim();
-      // 同单据同双方已存在更新的完成墓碑 → 本次为旧端重复记录，直接补齐墓碑，避免「删除后刷新又出现」
-      const dupTomb = tombByPair.get(pairOf(r));
-      if (dupTomb && (keyTs(r.key) || 0) <= (dupTomb.__ts || 0)) {
-        chR = true;
-        const tombRec = {
-          ...r,
-          delisted: true,
-          delistedAt: new Date().toISOString(),
-          reconResult: 'matched',
-          theirEntryDate: !r.theirEntryDate || r.theirEntryDate === '-' ? (dupTomb.theirEntryDate || today) : r.theirEntryDate,
-          ourEntryDate: !r.ourEntryDate || r.ourEntryDate === '-' ? (dupTomb.ourEntryDate || today) : r.ourEntryDate,
-          supResult: dupTomb.supResult || '对账完成',
-          supDiff: dupTomb.supDiff || '',
-          purPerson: dupTomb.purPerson || '',
-          supPerson: dupTomb.supPerson || '',
-        };
-        changedRecs.push(tombRec);
-        return tombRec;
-      }
-      const hitBill = billsAll.map(list => list.find((b: any) =>
-        BILL_TERMINAL.includes(String(b?.reconcileResult || '')) &&
-        ((r.matchedBillKey && b.key === r.matchedBillKey) || (!!no && String(b?.outboundNo || '').trim() === no)))).find(Boolean) as any;
-      const rowHitPlain = !hitBill && details.some(d => d.rows.some((row: any) =>
-        SUP_ROW_TERMINAL.includes(String(row?.reconResult || '')) &&
-        ((r.orderNo && row.id === r.orderNo) || (!!no && String(row?.outboundNo || '').trim() === no))));
-      // 新周期保护：同单据已存在比本存活记录更早的完成墓碑 → 完成后重新发起的新对账，不得被旧证据收敛
-      const ct = tombs.find((t: any) => isCompletionTomb(t) &&
-        ((t.orderNo && r.orderNo && t.orderNo === r.orderNo) || (!!t.docNo && !!no && String(t.docNo).trim() === no))) || null;
-      const evTs = ct ? (keyTs(ct.key) || (Date.parse(String(ct.delistedAt || '')) || 0)) : 0;
-      const reInitiated = !!ct && (keyTs(r.key) || 0) > evTs;
-      const billHit = !!hitBill && !reInitiated;
-      const rowHit = !billHit && rowHitPlain && !reInitiated;
-      if (!billHit && !rowHit) return r;
-      chR = true;
-      const healed = {
-        ...r,
-        delisted: true,
-        delistedAt: new Date().toISOString(),
-        reconResult: 'matched',
-        theirEntryDate: !r.theirEntryDate || r.theirEntryDate === '-' ? today : r.theirEntryDate,
-        ourEntryDate: !r.ourEntryDate || r.ourEntryDate === '-' ? today : r.ourEntryDate,
-        // 墓碑携带回写断言，供任一端（含供应商浏览器）自愈明细行
-        supResult: '对账完成',
-        supDiff: hitBill ? diffOfBill(String(hitBill.reconcileResult)) : '按供方入账，采购商已确认',
-        purPerson: hitBill?.purchaserReconciler || '',
-        supPerson: hitBill?.supplierReconciler || '',
-      };
-      changedRecs.push(healed);
-      return healed;
-    });
-    if (chR) { upsertRecords(changedRecs); wrote = true; }
+    // 对账记录只能由服务器发起/完成/撤回接口变更。
+    // 旧实现会按“同出库单号存在终态账单”在浏览器里自动生成完成墓碑，容易误隐藏重新发起的新申请，
+    // 现仅保留上方账单展示修复，不再由客户端删除或隐藏对账记录。
   } catch { /* ignore */ }
   return wrote;
 }

@@ -36,6 +36,7 @@ import {
   filterProductPrintPicker,
 } from '../utils/productPrintPicker';
 import type { ProductPrintPickFilters, ProductPrintPickTab } from '../utils/productPrintPicker';
+import { cleanProductShortName, productStoredShortName } from '../utils/productShortName';
 
 // 成品列标题→数据键映射：建议零售价/其它属性1等列标题字段自动关联商品列表记录
 const PRODUCT_LABEL_KEY: Record<string, string> = {};
@@ -401,7 +402,8 @@ const ProductPrintPage: React.FC = () => {
     const map: Record<string, string> = {
       '打印人': getCurrentUserDisplayName(), '操作人': getCurrentUserDisplayName(),
       '打印时间': printTime, '打印日期': printDate,
-      '商品名称': p.name || p.shortName || '', '商品简称': p.shortName || p.name || '',
+      '商品名称': cleanProductShortName(p.name, p.productCode) || productStoredShortName(p) || '',
+      '商品简称': productStoredShortName(p),
       '商品编码': p.productCode || '', '条形码': p.barcode || '', '出库单号': p.outboundNo || '', '联系电话': p.receiverPhone || p.phone || '', '颜色': p.color || '',
       '规格': p.spec || '', '款式编码': p.styleCode || '', '品牌': p.brand || '', '商品图片': p.key ? productImgSync(owner, p.key, p.image) : (p.image || ''),
       // 成品列表图片列标题为“图片”，与“商品图片”同义，两个键都须命中同一取图逻辑
@@ -518,7 +520,7 @@ const ProductPrintPage: React.FC = () => {
       if (type === 'wash') {
         const custom = customContents.find((c: any) => c.name === selCustom)?.content || '';
         return `<div class="pg" style="padding:5mm;font-size:9pt;line-height:1.7;">
-          <div style="font-size:11pt;font-weight:bold;">${esc(p.shortName || p.name || '')}</div>
+          <div style="font-size:11pt;font-weight:bold;">${esc(productStoredShortName(p) || p.productCode || '')}</div>
           <div>商品编码：${esc(p.productCode || '')}</div>
           <div>颜色/规格：${esc(p.color || '')} / ${esc(p.spec || '')}</div>
           <div>款式：${esc(p.styleCode || '')}</div>
@@ -541,7 +543,7 @@ const ProductPrintPage: React.FC = () => {
       const bcCode = p.barcode || p.productCode || '';
       const bcSvg = buildBarcodeSvg(bcCode, 12);
       return `<div class="pg" style="padding:6mm;text-align:center;">
-        <div style="font-size:13pt;font-weight:bold;">${esc(p.shortName || p.name || '')}</div>
+        <div style="font-size:13pt;font-weight:bold;">${esc(productStoredShortName(p) || p.productCode || '')}</div>
         <div style="font-size:9pt;margin-top:2mm;">${esc(p.styleCode || '')} ${esc(p.color || '')} ${esc(p.spec || '')}</div>
         <div style="margin-top:3mm;">${bcSvg ? `<div style="width:50mm;height:12mm;line-height:0;">${bcSvg}</div>` : ''}<div style="text-align:center;font-size:8pt;">${esc(bcCode)}</div></div>
         ${multiInfo ? `<div style="font-size:8pt;margin-top:2mm;">单件订单：${orderStats.orderCount} 单 / 多件订单：${orderStats.totalQty} 件</div>` : ''}
@@ -740,7 +742,7 @@ const ProductPrintPage: React.FC = () => {
   const rowFromProduct = (p: any, qty: number): GridRow => ({
     key: genKey(), productCode: p.productCode || '', qty,
     styleCode: p.styleCode || '', colorSpec: [p.color, p.spec].filter(Boolean).join(':'),
-    name: p.shortName || p.name || '', image: p.image || '',
+    name: productStoredShortName(p), image: p.image || '',
     attr1: '', attr2: '', attr3: '', attr4: p.shoeSole || '', attr5: p.shoeUpper || '',
   });
   const appendRows = (rows: GridRow[]) => {
@@ -763,7 +765,7 @@ const ProductPrintPage: React.FC = () => {
       let items: any[] = [];
       try { items = Array.isArray(po.planItems) ? po.planItems : JSON.parse(po.planItems || '[]'); } catch { items = []; }
       if (!items.length) return;
-      const details = items.map((it: any) => ({ productCode: it.productCode || '', qty: Number(it.quantity) || 1, name: it.shortName || it.name || '' }));
+      const details = items.map((it: any) => ({ productCode: it.productCode || '', qty: Number(it.quantity) || 1, name: productStoredShortName(it) || it.productCode || '' }));
       out.push({
         key: po.id, poId: po.id,
         itemCount: details.length,
@@ -882,7 +884,7 @@ const ProductPrintPage: React.FC = () => {
       if (x.key !== r.key) return x;
       const nx = { ...x, productCode: e.target.value };
       const p = products.find((pp: any) => pp.productCode === e.target.value);
-      if (p) { nx.styleCode = p.styleCode || ''; nx.colorSpec = [p.color, p.spec].filter(Boolean).join(':'); nx.name = p.shortName || p.name || ''; nx.image = p.image || ''; nx.attr4 = p.shoeSole || ''; nx.attr5 = p.shoeUpper || ''; }
+      if (p) { nx.styleCode = p.styleCode || ''; nx.colorSpec = [p.color, p.spec].filter(Boolean).join(':'); nx.name = productStoredShortName(p); nx.image = p.image || ''; nx.attr4 = p.shoeSole || ''; nx.attr5 = p.shoeUpper || ''; }
       return nx;
     }))} /> },
     { title: '数量', dataIndex: 'qty', width: 80, align: 'center', render: (v: number, r: GridRow) => <InputNumber size="small" min={1} value={v} onChange={n => setGrid(prev => prev.map(x => x.key === r.key ? { ...x, qty: Number(n) || 1 } : x))} /> },
@@ -1023,7 +1025,7 @@ const ProductPrintPage: React.FC = () => {
                 : <div style={{ width: 184, height: 184, background: '#fff', border: '1px solid #e3e8ee', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bfbfbf', fontSize: 12 }}>暂无图片</div>}
               {(() => {
                 const infoFields = [
-                  { l: '商品名称', v: selProduct ? (selProduct.shortName || selProduct.name || '') : '' },
+                  { l: '商品名称', v: selProduct ? (productStoredShortName(selProduct) || selProduct.productCode || '') : '' },
                   { l: '商品编码', v: selProduct?.productCode || '' },
                   { l: '款式编码', v: selProduct?.styleCode || '' },
                   { l: '库存数量', v: selProduct ? String(Number(selProduct.actualStock) || 0) : '' },
@@ -1130,7 +1132,7 @@ const ProductPrintPage: React.FC = () => {
             <Table bordered size="small" dataSource={cartonGrid} rowKey="key" pagination={false}
               rowSelection={{ selectedRowKeys: cartonChecked, onChange: k => setCartonChecked(k as string[]) }}
               columns={[
-                { title: '商品编码', dataIndex: 'productCode', width: 170, render: (v: string, r: any) => <Input size="small" value={v} onChange={e => { const code = e.target.value; const p = products.find((x: any) => x.productCode === code); setCartonGrid(prev => prev.map(x => x.key === r.key ? { ...x, productCode: code, name: p ? (p.shortName || p.name || '') : x.name } : x)); }} /> },
+                { title: '商品编码', dataIndex: 'productCode', width: 170, render: (v: string, r: any) => <Input size="small" value={v} onChange={e => { const code = e.target.value; const p = products.find((x: any) => x.productCode === code); setCartonGrid(prev => prev.map(x => x.key === r.key ? { ...x, productCode: code, name: p ? productStoredShortName(p) : x.name } : x)); }} /> },
                 { title: '商品名称', dataIndex: 'name', width: 170, render: (v: string, r: any) => <Input size="small" value={v} onChange={e => setCartonGrid(prev => prev.map(x => x.key === r.key ? { ...x, name: e.target.value } : x))} /> },
                 { title: '每箱数量', dataIndex: 'qtyPerCarton', width: 90, align: 'center', render: (v: number, r: any) => <InputNumber size="small" min={1} value={v} onChange={n => setCartonGrid(prev => prev.map(x => x.key === r.key ? { ...x, qtyPerCarton: Number(n) || 1 } : x))} /> },
                 { title: '外箱尺寸(长*宽*高cm)', dataIndex: 'cartonSize', width: 180, render: (v: string, r: any) => <Input size="small" value={v} onChange={e => setCartonGrid(prev => prev.map(x => x.key === r.key ? { ...x, cartonSize: e.target.value } : x))} /> },
@@ -1177,7 +1179,7 @@ const ProductPrintPage: React.FC = () => {
             <div style={{ position: 'sticky', bottom: 0, zIndex: 5, background: '#fff', borderTop: '1px solid #e3e8ee', padding: '8px 4px', display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 }}>
               <Select showSearch allowClear size="small" style={{ width: 280 }} placeholder="选择商品（可选，编码/名称搜索）" value={customProduct || undefined}
                 onChange={v => setCustomProduct(v || '')} filterOption={(inp, opt: any) => String(opt?.label || '').toLowerCase().includes(inp.toLowerCase())}
-                options={products.map((p: any) => ({ value: p.productCode, label: `${p.productCode} ${p.shortName || p.name || ''}` }))} />
+                options={products.map((p: any) => ({ value: p.productCode, label: `${p.productCode} ${productStoredShortName(p)}`.trim() }))} />
               <Select size="small" style={{ width: 220 }} value={printer} onChange={setPrinter} onDropdownVisibleChange={open => { if (open) reloadPrinters(); }} options={printerOptions} />
               <Text style={{ fontSize: 12 }}>数量:</Text>
               <InputNumber size="small" min={1} style={{ width: 70 }} value={customQty} onChange={n => setCustomQty(Number(n) || 1)} />
@@ -1246,7 +1248,7 @@ const ProductPrintPage: React.FC = () => {
           columns={[
             { title: '商品编码', dataIndex: 'productCode', width: 150 },
             { title: '款式编码', dataIndex: 'styleCode', width: 110 },
-            { title: '商品名称', width: 140, render: (_: any, r: any) => r.shortName || r.name || r.productName || '' },
+            { title: '商品名称', width: 140, render: (_: any, r: any) => productStoredShortName(r) },
             { title: '供应商', width: 150, render: (_: any, r: any) => r.supplierName || r.supplier || '' },
             { title: '单位', dataIndex: 'unit', width: 70, align: 'center' },
             { title: '颜色', dataIndex: 'color', width: 90 },

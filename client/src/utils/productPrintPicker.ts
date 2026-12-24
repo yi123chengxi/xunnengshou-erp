@@ -1,3 +1,5 @@
+import { productStoredShortName } from './productShortName';
+
 export type ProductPrintPickTab = 'finished' | 'raw';
 
 export interface ProductPrintPickFilters {
@@ -45,7 +47,7 @@ export function filterProductPrintPicker(
     if (tab === 'raw' ? !raw : raw) return false;
     if (!includes(product?.productCode, normalized.code)) return false;
     if (!includes(product?.styleCode, normalized.style)) return false;
-    if (!includes(product?.shortName || product?.name || product?.productName, normalized.name)) return false;
+    if (!includes(productStoredShortName(product), normalized.name)) return false;
     if (!includes(product?.supplierName || product?.supplier, normalized.supplier)) return false;
     if (!includes(product?.color, normalized.color)) return false;
     if (!includes(product?.spec, normalized.spec)) return false;

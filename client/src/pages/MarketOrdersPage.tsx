@@ -21,6 +21,7 @@ import {
 } from '../utils/priceStrategy';
 import type { CustomerRef, PriceRoundSettings, PriceStrategy } from '../utils/priceStrategy';
 import { nextPurchaserOrderNo } from '../utils/purchaserOrderNo';
+import { cleanProductShortName, productStoredShortName } from '../utils/productShortName';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -506,7 +507,7 @@ const MarketOrdersPage: React.FC = () => {
     const a = pkApplied;
     if (a.code) { const kw = a.code.toLowerCase(); result = result.filter((r: any) => String(r.productCode || '').toLowerCase().includes(kw)); }
     if (a.style) { const kw = a.style.toLowerCase(); result = result.filter((r: any) => String(r.styleCode || '').toLowerCase().includes(kw)); }
-    if (a.name) { const kw = a.name.toLowerCase(); result = result.filter((r: any) => `${r.shortName || ''} ${r.name || ''}`.toLowerCase().includes(kw)); }
+    if (a.name) { const kw = a.name.toLowerCase(); result = result.filter((r: any) => `${productStoredShortName(r)} ${cleanProductShortName(r.name, r.productCode)}`.toLowerCase().includes(kw)); }
     if (a.brand) { const kw = a.brand.toLowerCase(); result = result.filter((r: any) => String(r.brand || '').toLowerCase().includes(kw)); }
     if (a.priceMin) { const min = Number(a.priceMin); if (!isNaN(min)) result = result.filter((r: any) => pickPriceOf(r) >= min); }
     if (a.priceMax) { const max = Number(a.priceMax); if (!isNaN(max)) result = result.filter((r: any) => pickPriceOf(r) <= max); }
@@ -1214,7 +1215,7 @@ const MarketOrdersPage: React.FC = () => {
       const qty = Number(pickQtyMap[p.__key]) || 1;
       return {
         productCode: p.productCode || '',
-        shortName: p.shortName || p.name || '',
+        shortName: productStoredShortName(p),
         styleCode: p.styleCode || '',
         color: p.color || '',
         spec: p.spec || '',
@@ -1856,7 +1857,7 @@ const MarketOrdersPage: React.FC = () => {
                 { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110,
                   render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
                 { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90, render: (v: string) => v || '-' },
-                { title: '商品简称', key: 'shortName', width: 110, render: (_: any, r: any) => r.shortName || r.name || '' },
+                { title: '商品简称', key: 'shortName', width: 110, render: (_: any, r: any) => productStoredShortName(r) },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60, render: (v: string) => v || '-' },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
                 { title: '品牌', dataIndex: 'brand', key: 'brand', width: 70, render: (v: string) => v || '-' },

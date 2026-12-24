@@ -65,7 +65,7 @@ export async function calculateProductionMaterialSummary(
     agg.set(key, {
       key,
       styleCode: textOf(item?.styleCode),
-      shortName: textOf(item?.shortName || item?.name),
+      shortName: textOf(item?.shortName),
       code: textOf(item?.code),
       level: textOf(item?.level),
       unit: textOf(item?.unit),

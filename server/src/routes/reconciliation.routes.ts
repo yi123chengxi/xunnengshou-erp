@@ -20,6 +20,7 @@ import {
 import { ReconciliationRole } from '../database/reconciliation-store';
 import {
   applyReconciliationWorkflowAction,
+  isReconciliationHistoryRecord,
   withdrawReconciliationWorkflow,
   type ReconciliationWorkflowAction,
   type ReconciliationWorkflowFailure,
@@ -146,6 +147,67 @@ router.get('/records/:key', async (req: Request, res: Response) => {
       return;
     }
     res.json({ code: 200, data: { record } });
+  } catch (err: any) { failure(res, err); }
+});
+
+/**
+ * POST /api/reconciliation/records/initiate
+ * 发起对账专用入口：只有服务器保存成功才返回 200；同一账单已有在途记录时直接返回原记录，
+ * 避免请求超时重试产生两条对账申请。
+ */
+router.post('/records/initiate', async (req: Request, res: Response) => {
+  try {
+    const { actorRoot } = await actorContext(req);
+    const record = req.body?.record && typeof req.body.record === 'object'
+      ? { ...req.body.record }
+      : null;
+    if (!record) {
+      res.status(400).json({ code: 400, message: '缺少对账记录内容' });
+      return;
+    }
+    const orderNo = String(record.orderNo || '').trim();
+    if (!orderNo) {
+      res.status(400).json({ code: 400, message: '对账记录缺少账单行编号 orderNo' });
+      return;
+    }
+    const current = await listReconciliationRecordsForRole(actorRoot, 'supplier', { limit: 20000 });
+    const existing = current.list.find((row: any) => (
+      row
+      && !isReconciliationHistoryRecord(row)
+      && String(row.source || '') === 'bill'
+      && String(row.orderNo || '').trim() === orderNo
+    ));
+    if (existing) {
+      res.json({
+        code: 200,
+        data: {
+          created: false,
+          key: String(existing.key || ''),
+          record: existing,
+          updatedAt: Number(existing._rowVersion) || 0,
+        },
+      });
+      return;
+    }
+    const saved = await saveReconciliationRecordForActor(actorRoot, 'supplier', record);
+    if (!saved.ok) {
+      res.status(saved.status).json({
+        code: saved.status,
+        message: saved.message,
+        data: { current: saved.current || null },
+      });
+      return;
+    }
+    notifyRecordChanged(saved.record.key, saved.targets);
+    res.json({
+      code: 200,
+      data: {
+        created: true,
+        key: saved.record.key,
+        record: saved.record,
+        updatedAt: saved.updatedAt,
+      },
+    });
   } catch (err: any) { failure(res, err); }
 });
 

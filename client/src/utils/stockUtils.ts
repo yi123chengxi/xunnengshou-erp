@@ -3,6 +3,7 @@
  * 共享存储键: stock_change_log_${owner}
  */
 import { readProductListSync, writeProductList } from './dataStore';
+import { productStoredShortName } from './productShortName';
 
 export interface StockLogEntry {
   id: string;
@@ -70,7 +71,7 @@ export const updateProductStock = (
     const list = [...readProductListSync(o)];
     const idx = list.findIndex((p: any) => p.productCode === productCode);
     if (idx >= 0) {
-      productName = list[idx].shortName || list[idx].name || productCode;
+      productName = productStoredShortName(list[idx]) || productCode;
       list[idx] = { ...list[idx], actualStock: newStock };
       writeProductList(o, list);
     }

@@ -370,7 +370,7 @@ const InventoryCheckPage: React.FC = () => {
           const checkQty = hasQty ? qtyNum : scanDefaultQty;
           merged.set(code, {
             productCode: code,
-            productName: (nameCol && String(r[nameCol] ?? '').trim()) || prod.shortName || prod.name || '',
+            productName: (nameCol && String(r[nameCol] ?? '').trim()) || productStoredShortName(prod),
             unit: (unitCol && String(r[unitCol] ?? '').trim()) || prod.unit || '',
             spec: prod.spec || '', systemStock: sysStock, checkQty, diff: checkQty - sysStock, remark,
           });

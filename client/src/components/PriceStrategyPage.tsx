@@ -23,6 +23,7 @@ import {
   STRATEGY_MODE_LABEL, PRICE_MODE_LABEL,
 } from '../utils/priceStrategy';
 import { canFn, usePermTick } from '../utils/perm';
+import { cleanProductShortName, productStoredShortName } from '../utils/productShortName';
 
 const { Text } = Typography;
 const { RangePicker } = DatePicker;
@@ -133,8 +134,8 @@ const PriceStrategyPage: React.FC = () => {
     message.success(`等级 ${GRADE_LABEL(g)} 采购价规则已清除`);
   };
   const productOptions = useMemo(() => products.map((p: any) => ({
-    value: p.productCode || '', label: `${p.productCode || ''} ${p.shortName || p.name || ''}`.trim(),
-    productName: p.shortName || p.name || '', styleCode: p.styleCode || '',
+    value: p.productCode || '', label: `${p.productCode || ''} ${productStoredShortName(p)}`.trim(),
+    productName: productStoredShortName(p), styleCode: p.styleCode || '',
   })).filter(o => o.value), [products]);
   const productByCode = useMemo(() => {
     const m = new Map<string, any>();
@@ -533,12 +534,13 @@ const PriceStrategyPage: React.FC = () => {
                 dataSource={(draft.items || []).filter(i => {
                   const t = itemSearch.trim();
                   if (!t) return true;
-                  const name = i.productName || productByCode.get(i.productCode)?.shortName || productByCode.get(i.productCode)?.name || '';
+                  const name = cleanProductShortName(i.productName, i.productCode)
+                    || productStoredShortName(productByCode.get(i.productCode) || {});
                   return String(i.productCode || '').includes(t) || String(name).includes(t);
                 })}
                 columns={[
                   { title: '商品编码', dataIndex: 'productCode', width: 140 },
-                  { title: '商品名称', dataIndex: 'productName', width: 160, ellipsis: true, render: (v: string, r: StrategyItem) => v || productByCode.get(r.productCode)?.shortName || productByCode.get(r.productCode)?.name || '-' },
+                  { title: '商品名称', dataIndex: 'productName', width: 160, ellipsis: true, render: (v: string, r: StrategyItem) => cleanProductShortName(v, r.productCode) || productStoredShortName(productByCode.get(r.productCode) || {}) || '-' },
                   { title: '行级计价规则', key: 'rule', width: 260, render: (_: any, r: StrategyItem) => ruleEditor(r.rule, nr => upsertItem(r.productCode, { rule: nr }), productByCode.get(r.productCode)) },
                   { title: '操作', key: 'op', width: 70, render: (_: any, r: StrategyItem) => (
                     <Button type="link" size="small" danger onClick={() => setDraft(d => ({ ...d, items: (d.items || []).filter(i => i.productCode !== r.productCode) }))}>删除</Button>
@@ -565,7 +567,7 @@ const PriceStrategyPage: React.FC = () => {
             pagination={{ pageSize: 8, size: 'small', showTotal: t => `共 ${t} 条` }}
             columns={[
               { title: '商品编码', dataIndex: 'productCode', width: 130 },
-              { title: '商品名称', key: 'name', width: 170, ellipsis: true, render: (_: any, r: any) => r.shortName || r.name || '-' },
+              { title: '商品名称', key: 'name', width: 170, ellipsis: true, render: (_: any, r: any) => productStoredShortName(r) || '-' },
               { title: '款式编码', dataIndex: 'styleCode', width: 100, render: (v: string) => v || '-' },
               { title: '颜色/规格', key: 'cs', width: 110, render: (_: any, r: any) => [r.color, r.spec].filter(Boolean).join('/') || '-' },
               { title: '基础售价', dataIndex: 'suggestedPrice', width: 90, align: 'right', render: (v: any) => (v ? `¥${Number(v).toFixed(2)}` : '-') },

@@ -40,6 +40,7 @@ import { resolveLatestCompanyName } from '../utils/nameSync';
 import { appMatchesSupplierEntry, purchaserNoOf, myCompanyNo, findUserByNoOrUniqueName, noFromUsername } from '../utils/cooperationCred';
 import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { resolveProductItemMeta } from '../utils/productItemEnrichment';
+import { productStoredShortName } from '../utils/productShortName';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 
 const { Text } = Typography;
@@ -940,7 +941,7 @@ const PurchaserBillPage: React.FC = () => {
     let result = ownProducts;
     if (apAppliedCode) { const kw = apAppliedCode.toLowerCase(); result = result.filter((r: any) => String(r.productCode || '').toLowerCase().includes(kw)); }
     if (apAppliedStyle) { const kw = apAppliedStyle.toLowerCase(); result = result.filter((r: any) => String(r.styleCode || '').toLowerCase().includes(kw)); }
-    if (apAppliedShort) { const kw = apAppliedShort.toLowerCase(); result = result.filter((r: any) => `${r.shortName || ''}${r.name || ''}`.toLowerCase().includes(kw)); }
+    if (apAppliedShort) { const kw = apAppliedShort.toLowerCase(); result = result.filter((r: any) => productStoredShortName(r).toLowerCase().includes(kw)); }
     if (apAppliedSupplier) { const kw = apAppliedSupplier.toLowerCase(); result = result.filter((r: any) => String(r.supplierName || '').toLowerCase().includes(kw)); }
     return result;
   }, [ownProducts, apAppliedCode, apAppliedStyle, apAppliedShort, apAppliedSupplier]);
@@ -948,7 +949,7 @@ const PurchaserBillPage: React.FC = () => {
     let result = rawProducts;
     if (apAppliedCode) { const kw = apAppliedCode.toLowerCase(); result = result.filter((r: any) => String(r.productCode || '').toLowerCase().includes(kw)); }
     if (apAppliedStyle) { const kw = apAppliedStyle.toLowerCase(); result = result.filter((r: any) => String(r.styleCode || '').toLowerCase().includes(kw)); }
-    if (apAppliedShort) { const kw = apAppliedShort.toLowerCase(); result = result.filter((r: any) => `${r.shortName || ''}${r.name || ''}`.toLowerCase().includes(kw)); }
+    if (apAppliedShort) { const kw = apAppliedShort.toLowerCase(); result = result.filter((r: any) => productStoredShortName(r).toLowerCase().includes(kw)); }
     if (apAppliedSupplier) { const kw = apAppliedSupplier.toLowerCase(); result = result.filter((r: any) => String(r.supplierName || '').toLowerCase().includes(kw)); }
     return result;
   }, [rawProducts, apAppliedCode, apAppliedStyle, apAppliedShort, apAppliedSupplier]);
@@ -2838,7 +2839,7 @@ const PurchaserBillPage: React.FC = () => {
                     onChange={v => setAddQtyMap(prev => ({ ...prev, [r.key]: Number(v) || 0 }))} />
                 )},
                 { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110 },
-                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (v: string) => v ? <Text strong>{v}</Text> : '' },
+                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (_: string, r: any) => productStoredShortName(r) ? <Text strong>{productStoredShortName(r)}</Text> : '' },
                 { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60 },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70 },
@@ -2887,7 +2888,7 @@ const PurchaserBillPage: React.FC = () => {
                     onChange={v => setAddQtyMap(prev => ({ ...prev, [r.key]: Number(v) || 0 }))} />
                 )},
                 { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110 },
-                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (v: string) => v ? <Text strong>{v}</Text> : '' },
+                { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120, render: (_: string, r: any) => productStoredShortName(r) ? <Text strong>{productStoredShortName(r)}</Text> : '' },
                 { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
                 { title: '颜色', dataIndex: 'color', key: 'color', width: 60 },
                 { title: '规格', dataIndex: 'spec', key: 'spec', width: 70 },
@@ -2977,7 +2978,7 @@ const PurchaserBillPage: React.FC = () => {
                   )},
                   { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 110, render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
                   { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 90 },
-                  { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 100, render: (v: string) => v || '' },
+                  { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 100, render: (_: string, r: any) => productStoredShortName(r) },
                   { title: '颜色', dataIndex: 'color', key: 'color', width: 60, render: (v: string) => v || '-' },
                   { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
                   { title: '品牌', dataIndex: 'brand', key: 'brand', width: 70, render: (v: string) => v || '-' },
@@ -3190,7 +3191,7 @@ const PurchaserBillPage: React.FC = () => {
               render: (v: string) => v ? <Tag color="blue">{v}</Tag> : '-' },
             { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 100 },
             { title: '商品简称', dataIndex: 'shortName', key: 'shortName', width: 120,
-              render: (v: string) => v || '-' },
+              render: (_: string, r: any) => productStoredShortName(r) || '-' },
             { title: '颜色', dataIndex: 'color', key: 'color', width: 80,
               render: (v: string) => v || '-' },
             { title: '规格', dataIndex: 'spec', key: 'spec', width: 100,

@@ -194,6 +194,34 @@ export async function saveReconciliationRecord(
   };
 }
 
+/** 发起对账：等待服务器响应，并按账单行 orderNo 幂等去重。 */
+export async function initiateReconciliationRecord(record: any): Promise<{
+  created: boolean;
+  key: string;
+  record: any;
+  updatedAt: number;
+}> {
+  const data = await requestJson<{
+    created: boolean;
+    key: string;
+    record: any;
+    updatedAt: number;
+  }>(
+    '/reconciliation/records/initiate',
+    {
+      method: 'POST',
+      body: JSON.stringify({ record }),
+    },
+    60000,
+  );
+  return {
+    created: !!data?.created,
+    key: String(data?.key || record?.key || ''),
+    record: data?.record || record,
+    updatedAt: Number(data?.updatedAt) || 0,
+  };
+}
+
 /** 服务器事务完成对账：更新对账记录及双方账单，客户端不得自行写对方账单。 */
 export async function completeReconciliationAction(
   key: string,

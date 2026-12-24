@@ -43,6 +43,7 @@ import {
   removeBomOverrideSubtree, resolveScopedSubBom, updateBomOverride,
 } from '../utils/bomLayers';
 import type { BomData, BomLayerInput, BomMigrationPlan, BomScope } from '../utils/bomLayers';
+import { cleanProductShortName, productStoredShortName } from '../utils/productShortName';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -1365,7 +1366,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         const variantNodes = items.map((v: any) => {
           const bom = bomMap[v.key] || { semiProducts: [], rawMaterials: [], processes: [] };
           // BOM子节点名称显示优先级：商品简称 》 款式编码 》 名称 》 商品编码（均空时回退—）
-          const bomLabel = (b: any) => b.shortName || b.styleCode || b.name || b.productCode || b.code || '—';
+          const bomLabel = (b: any) => productStoredShortName(b) || b.styleCode || cleanProductShortName(b.name, b.productCode) || b.productCode || b.code || '—';
           const bomChildren: any[] = [
             ...(bom.semiProducts || []).map((b: any) => ({
               key: `${v.key}-semi-${b.key}`,
@@ -1861,7 +1862,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         (t.code && (s.productCode === t.code || s.code === t.code)) ||
         (t.name && (s.shortName === t.name || s.name === t.name)));
       if (dup) {
-        message.error(`不能添加：「${dup.shortName || dup.name || dup.productCode || dup.key}」与当前被添加的半成品「${t.name}」重复`);
+        message.error(`不能添加：「${productStoredShortName(dup) || cleanProductShortName(dup.name, dup.productCode) || dup.productCode || dup.key}」与当前被添加的半成品「${t.name}」重复`);
         return;
       }
     }
@@ -1884,7 +1885,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       }
       // 半成品自动计算BOM层级（仅对当前BOM有效），原材料保留产品原有层级
       const bomLevel = bomSelectType === 'semi' ? String(_bomDepth) : (item.level || '');
-      return { key: item.key, name: [item.shortName || item.name, item.color, item.spec].filter(Boolean).join('-'), shortName: item.shortName || item.name || '', styleCode: item.styleCode || '', code: item.productCode || item.code || '', productCode: item.productCode || '', color: item.color || '', spec: item.spec || '', image: item.image || '', supplierName: item.supplierName || '', level: bomLevel, unit: item.unit || '', price, qty: 1 };
+      return { key: item.key, name: [productStoredShortName(item), item.color, item.spec].filter(Boolean).join('-'), shortName: productStoredShortName(item), styleCode: item.styleCode || '', code: item.productCode || item.code || '', productCode: item.productCode || '', color: item.color || '', spec: item.spec || '', image: item.image || '', supplierName: item.supplierName || '', level: bomLevel, unit: item.unit || '', price, qty: 1 };
     });
 
     // 新增半成品模式：添加到新半成品的物料清单
@@ -2467,7 +2468,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
   // 打开半成品编辑弹窗（复用新增半成品弹窗）：回显简称/款式编码/商品编码/层级/单位/成本价 + 图片 + 物料清单
   const openSemiEditForm = useCallback(async (rec: any) => {
     setSemiEditKey(rec.key);
-    setNewSemiName(rec.shortName || rec.name || '');
+    setNewSemiName(productStoredShortName(rec));
     setNewSemiStyleCode(rec.styleCode || '');
     setNewSemiCode(rec.productCode || '');
     setNewSemiLevel(rec.level !== undefined && rec.level !== '' ? String(rec.level) : '1');
@@ -2510,7 +2511,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       if (codes.has(code)) { message.error('无法生成唯一编码，请重试'); return; }
       codes.add(code);
       const newKey = `semi-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-      const baseName = src.shortName || src.name || '半成品';
+      const baseName = productStoredShortName(src) || src.code || src.productCode || '半成品';
       const rec: any = {
         ...src,
         key: newKey,
@@ -2683,7 +2684,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
       // 非子BOM模式下，直接添加到批量BOM的半成品列表（自动计算BOM层级）
       if (!batchSubBomTarget) {
         const _newBomLevel = subBomEditorStack.length > 0 ? String((Number(subBomEditorStack[subBomEditorStack.length - 1].target?.level) || subBomEditorStack.length) + 1) : '1';
-        const bomItem = { key: record.key, name: [record.shortName || record.name, record.color, record.spec].filter(Boolean).join('-'), shortName: record.shortName || '', styleCode: record.styleCode || '', code: record.productCode || '', level: _newBomLevel, unit: record.unit || '', price: Number(record.costPrice) || 0, qty: 1 };
+      const bomItem = { key: record.key, name: [productStoredShortName(record), record.color, record.spec].filter(Boolean).join('-'), shortName: productStoredShortName(record), styleCode: record.styleCode || '', code: record.productCode || '', level: _newBomLevel, unit: record.unit || '', price: Number(record.costPrice) || 0, qty: 1 };
         setBomSemiProducts(prev => prev.some(p => p.key === bomItem.key) ? prev : [...prev, bomItem]);
       }
       setNewSemiVisible(false);
@@ -3666,7 +3667,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
                 {selectedProduct.color && (
                   <span style={{ display: 'inline-block', width: 14, height: 14, borderRadius: '50%', background: selectedProduct.color, border: '1px solid #d9d9d9' }} />
                 )}
-                <Text strong style={{ fontSize: 13 }}>{[selectedProduct.shortName || selectedProduct.name, selectedProduct.color, selectedProduct.spec].filter(Boolean).join('-')}</Text>
+                <Text strong style={{ fontSize: 13 }}>{[productStoredShortName(selectedProduct), selectedProduct.color, selectedProduct.spec].filter(Boolean).join('-')}</Text>
                 <Tag color="blue" style={{ margin: 0 }}>{selectedProduct.productCode}</Tag>
                 <Tag style={{ margin: 0 }}>层级 {selectedProduct.level || '0'}</Tag>
               </div>
@@ -3907,7 +3908,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
             <div style={{ flex: 1, minHeight: 0 }}>
               <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 12, gap: 12 }}>
                 <div>
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>{selectedProduct.shortName || selectedProduct.name} - {selectedProduct.color} {selectedProduct.spec}</div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>{productStoredShortName(selectedProduct) || selectedProduct.styleCode || selectedProduct.productCode} - {selectedProduct.color} {selectedProduct.spec}</div>
                   <Space size={4} wrap style={{ marginTop: 6 }}>
                     <Tag color="blue" style={{ margin: 0 }}>公共 BOM {isScopedBomProduct(selectedProduct) ? inheritedBomLayers.common.semiProducts.length + inheritedBomLayers.common.rawMaterials.length + inheritedBomLayers.common.processes.length : 0} 项</Tag>
                     <Tag color="cyan" style={{ margin: 0 }}>{bomColorValue(selectedProduct.color) ? `${bomColorValue(selectedProduct.color)}专属` : '颜色专属'} {isScopedBomProduct(selectedProduct) ? inheritedBomLayers.color.semiProducts.length + inheritedBomLayers.color.rawMaterials.length + inheritedBomLayers.color.processes.length : 0} 项</Tag>
@@ -4244,8 +4245,8 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         {bomMigrationPreview && (() => {
           const { plan } = bomMigrationPreview;
           const itemNames = (bom: BomData) => [
-            ...(bom.semiProducts || []).map((i: any) => i.shortName || i.name || i.code || i.key || '半成品'),
-            ...(bom.rawMaterials || []).map((i: any) => i.shortName || i.name || i.code || i.key || '原材料'),
+            ...(bom.semiProducts || []).map((i: any) => productStoredShortName(i) || i.code || i.key || '半成品'),
+            ...(bom.rawMaterials || []).map((i: any) => productStoredShortName(i) || i.code || i.key || '原材料'),
             ...(bom.processes || []).map((i: any) => i.name || i.code || i.key || '工序'),
           ];
           const rows: any[] = [
@@ -4648,7 +4649,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
             // 半成品/原材料：四字段已应用态 AND 组合模糊匹配（回车/点查询才生效）
             if (bomSelectType !== 'process') {
               const qn = safeSearchText(bomSelectAppliedQ.name);
-              if (qn && !safeSearchText(d?.shortName || d?.name).includes(qn)) return false;
+              if (qn && !safeSearchText(`${productStoredShortName(d)} ${cleanProductShortName(d?.name, d?.productCode)}`).includes(qn)) return false;
               const qs = safeSearchText(bomSelectAppliedQ.style);
               if (qs && !safeSearchText(d?.styleCode).includes(qs)) return false;
               const qc = safeSearchText(bomSelectAppliedQ.code);
@@ -4661,7 +4662,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
             const q = safeSearchText(bomSelectAppliedSearch);
             const field = bomSelectAppliedField;
             if (field === 'name') {
-              return safeSearchText(d?.shortName || d?.name || d?.processName).includes(q);
+              return safeSearchText(`${productStoredShortName(d)} ${cleanProductShortName(d?.name, d?.productCode)} ${d?.processName || ''}`).includes(q);
             } else if (field === 'code') {
               return safeSearchText(d?.productCode || d?.processCode || d?.code).includes(q);
             }
@@ -5677,7 +5678,7 @@ const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }
         title={
           <span style={{ color: PRIMARY }}>
             <FileTextOutlined style={{ marginRight: 8 }} />
-            物料清单 — {selectedProduct?._isGroup ? (selectedProduct.styleCode + (selectedProduct._colorGroup ? ` > ${selectedProduct._colorGroup}` : '')) : (selectedProduct?.shortName || selectedProduct?.name || '')}
+            物料清单 — {selectedProduct?._isGroup ? (selectedProduct.styleCode + (selectedProduct._colorGroup ? ` > ${selectedProduct._colorGroup}` : '')) : (productStoredShortName(selectedProduct) || selectedProduct?.productCode || '')}
             <span style={{ fontSize: 12, color: '#8c8c8c', marginLeft: 8 }}>(半成品{materialListSemi.length} / 原材料{materialListRaw.length} / 工艺{materialListProc.length})</span>
           </span>
         }
