@@ -14,6 +14,7 @@ import {
   removeRestoredRowsFromRecycleBin,
   stripRecycleMetadata,
 } from '../utils/productRecycleBin';
+import { sortByProductCodeAsc } from '../utils/productCodeSort';
 
 const { Text, Title } = Typography;
 
@@ -62,11 +63,11 @@ const ProductRecycleBinPage: React.FC = () => {
 
   const filtered = useMemo(() => {
     const q = appliedSearch.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(row => [
+    const matched = !q ? rows : rows.filter(row => [
       row.productCode, row.styleCode, row.shortName, row.name, row.productType,
       row.supplierName, row.unit,
     ].some(value => String(value || '').toLowerCase().includes(q)));
+    return sortByProductCodeAsc(matched);
   }, [rows, appliedSearch]);
   const pagedRows = useMemo(
     () => filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize),

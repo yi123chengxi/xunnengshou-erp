@@ -8,6 +8,7 @@ import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined, PictureOutlined,
   ProfileOutlined, FileTextOutlined, BankOutlined, SearchOutlined, SettingOutlined,
   BarChartOutlined, ShopOutlined, QuestionCircleOutlined, ClearOutlined, SendOutlined, UploadOutlined,
+  CopyOutlined, EyeOutlined, EyeInvisibleOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -23,6 +24,19 @@ import { resolveSupplier, upsertInboxEntry, nextApplyNo, resolveApplicantCompany
 import InvoiceRecordPage from './InvoiceRecordPage';
 import { sendPrintClientNotification } from '../utils/pushNotification';
 import { compressImageFile } from '../utils/imageCompress';
+import { absoluteImageUrl } from '../utils/imageSpace';
+import { copyText } from '../utils/clipboard';
+import { bankAccountKey, loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
+import {
+  isBusinessLicenseDataImage,
+  migrateBusinessLicenseImages,
+  uploadBusinessLicenseImage,
+} from '../utils/businessLicenseImageMigration';
+import {
+  buildBasicBankAccountMap,
+  buildBusinessLicenseCopyText,
+  maskBusinessLicenseBankAccount,
+} from '../utils/businessLicenseBank';
 import * as XLSX from 'xlsx';
 import {
   businessLicenseImportField,
@@ -47,6 +61,18 @@ interface SalesRecord {
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
+const SCOPED_SYNC_EVENT = 'sync-keys-updated';
+const BIZ_LICENSE_HIDDEN_BY_DEFAULT = new Set(['bankName', 'bankAccountNo']);
+const BIZ_LICENSE_FIELD_DEFAULTS_VERSION = 2;
+const LICENSE_SYNC_PREFIXES = [
+  'business_license_',
+  'invoice_record_',
+  'invoice_apply_requests_',
+  'invoice_apply_settings_',
+  'shop_info_',
+  'sales_stats_',
+  'accounting_companies_',
+];
 
 // 发票预览卡片样式（仿纸质发票排版）
 const INV_CELL_LABEL: React.CSSProperties = { border: '1px solid #bfbfbf', padding: '6px 12px', fontWeight: 700, width: 130, background: '#fdf8e4' };
@@ -81,6 +107,7 @@ interface BusinessLicense {
   inputInvoices?: string;
   outputInvoices?: string;
   image: string;
+  imageId?: string;
   createdAt: string;
 }
 
@@ -91,16 +118,40 @@ const subTabs = [
   { key: 'sales', label: '销售额统计', icon: <BarChartOutlined /> },
 ];
 
+const FillHeightTableHost: React.FC<{
+  className?: string;
+  children: (scrollY: number) => React.ReactNode;
+}> = ({ className, children }) => {
+  const { ref, scrollY } = useFillTableHeight<HTMLDivElement>();
+  return (
+    <div
+      ref={ref}
+      className={className}
+      style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}
+    >
+      {children(scrollY)}
+    </div>
+  );
+};
+
 // ===================== 主组件 =====================
 const BusinessLicensePage: React.FC = () => {
   const [activeTab, setActiveTab] = useState('license');
   const owner = useDataOwner();
+  const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
   const storageKey = `business_license_${owner}`;
+  const financeBankAccountKey = bankAccountKey(owner);
   const reloadSeq = useRef(0);
   const salesReloadSeq = useRef(0);
   const { ref: licenseTableRef, scrollY: licenseTableScrollY } = useFillTableHeight<HTMLDivElement>();
+  const recordsRef = useRef<BusinessLicense[]>([]);
+  const legacyImageAttemptedRef = useRef<Set<string>>(new Set());
+  const legacyImageMigrationPromiseRef = useRef<Promise<BusinessLicense[]> | null>(null);
 
   const [records, setRecords] = useState<BusinessLicense[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<any[]>([]);
+  const [revealedBankAccountKeys, setRevealedBankAccountKeys] = useState<Record<string, boolean>>({});
+  useEffect(() => { setRevealedBankAccountKeys({}); }, [owner]);
   const [searchText, setSearchText] = useState('');
   const [searchLegalPerson, setSearchLegalPerson] = useState('');
   const [searchRegisteredAddress, setSearchRegisteredAddress] = useState('');
@@ -140,6 +191,7 @@ const BusinessLicensePage: React.FC = () => {
   const [salesTaskVisible, setSalesTaskVisible] = useState(false);
   const [salesTaskSelected, setSalesTaskSelected] = useState<string[]>([]);
   const [salesTaskMonths, setSalesTaskMonths] = useState<string[]>([]);
+  const [salesTaskStatsFilter, setSalesTaskStatsFilter] = useState<'all' | 'done' | 'pending'>('all');
   const salesTaskStatusKey = `sales_task_status_${owner}`;
 
   // 生成最近12个月选项
@@ -185,22 +237,15 @@ const BusinessLicensePage: React.FC = () => {
     setSalesTaskVisible(false);
     setSalesTaskSelected([]);
     setSalesTaskMonths([]);
+    setSalesTaskStatsFilter('all');
   }, [shops, salesTaskSelected, salesTaskStatusKey, salesTaskMonths]);
 
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
     const seq = ++reloadSeq.current;
-    try {
-      const parsed = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      applyIfChanged(setRecords, Array.isArray(parsed) ? parsed : []);
-    } catch { applyIfChanged(setRecords, []); }
-    try { applyIfChanged(setInvoiceRecords, JSON.parse(localStorage.getItem(`invoice_record_${owner}`) || '[]')); } catch { applyIfChanged(setInvoiceRecords, []); }
-    try { applyIfChanged(setShops, JSON.parse(localStorage.getItem(`shop_info_${owner}`) || '[]')); } catch { applyIfChanged(setShops, []); }
-    try { applyIfChanged(setAccountingCompanies, JSON.parse(localStorage.getItem(acStorageKey) || '[]')); } catch { applyIfChanged(setAccountingCompanies, []); }
     // localStorage 只有约 5MB。营业执照/开票数据含图片时可能只落到 IndexedDB 主存，
-    // 这里对页面依赖的全部清单按时间戳补读，避免次日缓存被清理后页面变空。
-    const freshSalesKey = `sales_stats_${owner}`;
-    const keys = [storageKey, `invoice_record_${owner}`, `shop_info_${owner}`, acStorageKey, freshSalesKey];
+    // 单次读取最新副本后统一比较，避免先读 LS 再读 IDB 导致同一张表连续渲染两次。
+    const keys = [storageKey, `invoice_record_${owner}`, `shop_info_${owner}`, acStorageKey];
     void Promise.all(keys.map(k => readFreshDataset(k).catch(() => null))).then((raws) => {
       if (seq !== reloadSeq.current) return;
       const parse = (raw: string | null): any[] => {
@@ -210,9 +255,29 @@ const BusinessLicensePage: React.FC = () => {
       applyIfChanged(setInvoiceRecords, parse(raws[1]));
       applyIfChanged(setShops, parse(raws[2]));
       applyIfChanged(setAccountingCompanies, parse(raws[3]).map((v: any) => String(v || '')).filter(Boolean));
-      applyIfChanged(setSalesRecords, parse(raws[4]));
     }).catch(() => { /* 保留已显示结果 */ });
   }, [storageKey, owner, acStorageKey]);
+
+  const refreshBankAccounts = useCallback(() => {
+    const apply = (list: any[]) => {
+      if (Array.isArray(list)) applyIfChanged(setBankAccounts, list);
+    };
+    apply(readLocalBankAccounts(owner));
+    void loadBankAccountsAsync(owner).then(apply).catch(() => { /* 保留本地缓存 */ });
+  }, [owner]);
+  useEffect(() => { refreshBankAccounts(); }, [refreshBankAccounts]);
+  useEffect(() => {
+    const onKeysUpdated = (event: Event) => {
+      const keys = (event as CustomEvent)?.detail?.keys;
+      if (!Array.isArray(keys) || !keys.some(key => {
+        const value = String(key || '');
+        return value === financeBankAccountKey || value.startsWith('pageData_finance_bank-account_');
+      })) return;
+      refreshBankAccounts();
+    };
+    window.addEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
+    return () => window.removeEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
+  }, [financeBankAccountKey, refreshBankAccounts]);
 
   // 查询按钮触发：只有点击查询后才应用筛选条件
   const [appliedSearchText, setAppliedSearchText] = useState('');
@@ -232,12 +297,13 @@ const BusinessLicensePage: React.FC = () => {
   const handleSearch = useCallback(() => {
     // 重读存储：开票记录等在「开票记录」标签页的增改不会同步到本页状态，查询时强制刷新进项票/销项票合计；再拉服务端兼顾跨端新增
     reloadAfterPull(reload, refreshKeys);
+    refreshBankAccounts();
     setAppliedSearchText(searchText);
     setAppliedSearchLegalPerson(searchLegalPerson);
     setAppliedSearchRegisteredAddress(searchRegisteredAddress);
     setAppliedSearchCompanyType(searchCompanyType);
     setAppliedSearchAcCompany(searchAcCompany);
-  }, [searchText, searchLegalPerson, searchRegisteredAddress, searchCompanyType, searchAcCompany, reload, refreshKeys]);
+  }, [searchText, searchLegalPerson, searchRegisteredAddress, searchCompanyType, searchAcCompany, reload, refreshKeys, refreshBankAccounts]);
   const handleReset = useCallback(() => {
     setSearchText('');
     setSearchLegalPerson('');
@@ -262,6 +328,8 @@ const BusinessLicensePage: React.FC = () => {
     { key: 'taxpayerCode', label: '纳税人识别码' },
     { key: 'legalPerson', label: '法人代表' },
     { key: 'registeredAddress', label: '注册地址' },
+    { key: 'bankName', label: '开户银行', defaultVisible: false },
+    { key: 'bankAccountNo', label: '银行账号', defaultVisible: false },
     { key: 'companyType', label: '公司类型' },
     { key: 'vatRate', label: '增值税税率' },
     { key: 'storeCount', label: '开店数量' },
@@ -284,7 +352,21 @@ const BusinessLicensePage: React.FC = () => {
           // 补充新增字段（旧配置中不存在的）
           const allKeys = ALL_FIELDS.map(f => f.key);
           const newKeys = allKeys.filter(k => !arr.includes(k));
-          return [...arr, ...newKeys];
+          const merged = [...arr];
+          newKeys.forEach(key => {
+            if (key === 'bankName' && merged.includes('registeredAddress')) {
+              merged.splice(merged.indexOf('registeredAddress') + 1, 0, key);
+            } else if (key === 'bankAccountNo') {
+              const insertAt = merged.includes('bankName')
+                ? merged.indexOf('bankName') + 1
+                : merged.includes('registeredAddress') ? merged.indexOf('registeredAddress') + 1 : -1;
+              if (insertAt >= 0) merged.splice(insertAt, 0, key);
+              else merged.push(key);
+            } else {
+              merged.push(key);
+            }
+          });
+          return merged;
         }
       }
     } catch { /* ignore */ }
@@ -292,12 +374,33 @@ const BusinessLicensePage: React.FC = () => {
   });
   const [fieldVisibility, setFieldVisibility] = useState<Record<string, boolean>>(() => {
     let def: Record<string, boolean> = {};
+    let defaultsVersion = 0;
+    const visibilityKey = `bizLicenseFieldVisibility_${owner}`;
+    const versionKey = `bizLicenseFieldDefaultsVersion_${owner}`;
     try {
-      const saved = localStorage.getItem(`bizLicenseFieldVisibility_${owner}`);
-      if (saved) def = JSON.parse(saved);
+      const saved = localStorage.getItem(visibilityKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') def = parsed;
+      }
     } catch { /* ignore */ }
-    // 确保所有字段都有可见性设置（新增字段默认为 true）
-    ALL_FIELDS.forEach(f => { if (def[f.key] === undefined) def[f.key] = true; });
+    try {
+      defaultsVersion = Number(localStorage.getItem(versionKey) || 0) || 0;
+    } catch { /* ignore */ }
+    // 开户银行、银行账号默认隐藏；旧缓存即使自动补过 true，本版本也先迁回隐藏一次。
+    if (defaultsVersion < BIZ_LICENSE_FIELD_DEFAULTS_VERSION) {
+      BIZ_LICENSE_HIDDEN_BY_DEFAULT.forEach(key => { def[key] = false; });
+    }
+    // 确保所有字段都有可见性设置（新增字段使用其默认值）
+    ALL_FIELDS.forEach(f => {
+      if (def[f.key] === undefined) def[f.key] = f.defaultVisible !== false && !BIZ_LICENSE_HIDDEN_BY_DEFAULT.has(f.key);
+    });
+    if (defaultsVersion < BIZ_LICENSE_FIELD_DEFAULTS_VERSION) {
+      try {
+        localStorage.setItem(visibilityKey, JSON.stringify(def));
+        localStorage.setItem(versionKey, String(BIZ_LICENSE_FIELD_DEFAULTS_VERSION));
+      } catch { /* ignore */ }
+    }
     return def;
   });
   const saveFieldConfig = (order: string[] = fieldOrder, vis: Record<string, boolean> = fieldVisibility) => {
@@ -317,9 +420,10 @@ const BusinessLicensePage: React.FC = () => {
   const [formAccountingCompany, setFormAccountingCompany] = useState('');
   const [formRemark, setFormRemark] = useState('');
   const [formImage, setFormImage] = useState('');
+  const [saving, setSaving] = useState(false);
 
   // ===================== 数据加载挂载与切签重读 =====================
-  useEffect(() => { reload(); }, [reload]);
+  useEffect(() => { void reloadAfterPull(reload, refreshKeys); }, [reload, refreshKeys]);
   // 切回营业执照列表标签页时自动重读（开票记录标签页增改后无需换页面即可刷新合计）
   const previousTabRef = useRef(activeTab);
   useEffect(() => {
@@ -327,17 +431,20 @@ const BusinessLicensePage: React.FC = () => {
     previousTabRef.current = activeTab;
     if (switchedBack) reload();
   }, [activeTab, reload]);
-  // 本页不做定时刷新/回焦自动拉取；仅响应保存后的广播与手动“查询/刷新”。
+  // 只响应营业执照页真正依赖的数据键；其他业务同步不会令整页重载。
   useEffect(() => {
     let timer = 0;
-    const scheduleReload = () => {
+    const onKeysUpdated = (event: Event) => {
+      const keys = (event as CustomEvent)?.detail?.keys;
+      if (!Array.isArray(keys) || !keys.some(key =>
+        LICENSE_SYNC_PREFIXES.some(prefix => String(key).startsWith(prefix)))) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(reload, 80);
+      timer = window.setTimeout(reload, 120);
     };
-    window.addEventListener('sync-data-updated', scheduleReload);
+    window.addEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener('sync-data-updated', scheduleReload);
+      window.removeEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
     };
   }, [reload]);
 
@@ -351,6 +458,13 @@ const BusinessLicensePage: React.FC = () => {
       salesRecords.some(r => r.shopName === shopName && r.month === m)
     );
   }, [salesTaskMonths, salesRecords]);
+  const salesTaskFilteredShops = useMemo(() => {
+    if (salesTaskMonths.length === 0 || salesTaskStatsFilter === 'all') return shops;
+    const expectDone = salesTaskStatsFilter === 'done';
+    return shops.filter((shop: any) =>
+      getShopStatsStatus(String(shop.shopName || '')) === expectDone
+    );
+  }, [shops, salesTaskMonths.length, salesTaskStatsFilter, getShopStatsStatus]);
   // 店铺选择弹窗
   const [salesShopPickerVisible, setSalesShopPickerVisible] = useState(false);
   const [salesShopPickerSearch, setSalesShopPickerSearch] = useState('');
@@ -403,14 +517,21 @@ const BusinessLicensePage: React.FC = () => {
     const seq = ++salesReloadSeq.current;
     void fetchAnalyticsSources<{ salesStats: SalesRecord[] }>(['salesStats']).then(data => {
       if (seq !== salesReloadSeq.current) return;
-      setSalesRecords(data.salesStats || []);
+      applyIfChanged(setSalesRecords, data.salesStats || []);
     }).catch(() => { /* 保留上一次服务端统计结果 */ });
   }, []);
   useEffect(() => { reloadSales(); }, [reloadSales]);
   useEffect(() => {
-    const onSync = () => reloadSales();
-    window.addEventListener('sync-data-updated', onSync);
-    return () => window.removeEventListener('sync-data-updated', onSync);
+    const onKeysUpdated = (event: Event) => {
+      const keys = (event as CustomEvent)?.detail?.keys;
+      if (!Array.isArray(keys) || !keys.some(key => {
+        const value = String(key);
+        return value.startsWith('sales_stats_') || value.startsWith('shop_info_');
+      })) return;
+      reloadSales();
+    };
+    window.addEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
+    return () => window.removeEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
   }, [reloadSales]);
   // 搜索
   const [salesSearchShopName, setSalesSearchShopName] = useState('');
@@ -538,6 +659,7 @@ const BusinessLicensePage: React.FC = () => {
     });
     return map;
   }, [shops]);
+  const basicBankAccountMap = useMemo(() => buildBasicBankAccountMap(bankAccounts), [bankAccounts]);
 
   // 从开票记录计算每个公司的进项票/销售发票总额（按月份筛选；仅统计手工记录，开票申请记录由 applyStats 单独统计）
   const invoiceTotals = useMemo(() => {
@@ -757,10 +879,72 @@ const BusinessLicensePage: React.FC = () => {
     safeSetItem(storageKey, json);
     safeSetItem(`${storageKey}_ts`, String(Date.now()));
     saveDataset(storageKey, json);
+    recordsRef.current = list;
     setRecords(list);
     broadcastLocalDataChange();
     void flushDatasetUploadAsync(storageKey, json).catch(() => false);
   }, [storageKey]);
+
+  useEffect(() => {
+    recordsRef.current = records;
+  }, [records]);
+
+  /**
+   * 历史图片迁移到图片空间：兼容旧版直接把压缩后的 Base64 写进 business_license_ 的记录。
+   * 全部迁移完成后才整体落盘，避免把仍含 Base64 的大 JSON 再次写爆 localStorage。
+   */
+  const migrateLegacyImages = useCallback((): Promise<BusinessLicense[]> => {
+    if (legacyImageMigrationPromiseRef.current) return legacyImageMigrationPromiseRef.current;
+    const snapshot = recordsRef.current || [];
+    const pending = snapshot.filter(record => isBusinessLicenseDataImage(record.image));
+    if (pending.length === 0) return Promise.resolve(snapshot);
+    pending.forEach(record => legacyImageAttemptedRef.current.add(`${owner}:${String(record.key || '')}`));
+
+    const task = (async () => {
+      const result = await migrateBusinessLicenseImages(snapshot, { strict: true });
+      const originalByKey = new Map(
+        pending.map(record => [String(record.key || ''), record] as const),
+      );
+      const migratedByKey = new Map(
+        result.list
+          .filter(record => originalByKey.has(String(record.key || '')))
+          .map(record => [String(record.key || ''), record] as const),
+      );
+      const latest = recordsRef.current || [];
+      const merged = latest.map(item => {
+        const original = originalByKey.get(String(item.key || ''));
+        const migrated = migratedByKey.get(String(item.key || ''));
+        if (!original || !migrated || String(item.image || '') !== String(original.image || '')) return item;
+        return { ...item, image: migrated.image || '', imageId: migrated.imageId || '' };
+      });
+      saveRecords(merged);
+      return merged;
+    })().finally(() => {
+      if (legacyImageMigrationPromiseRef.current === task) legacyImageMigrationPromiseRef.current = null;
+    });
+    legacyImageMigrationPromiseRef.current = task;
+    return task;
+  }, [owner, saveRecords]);
+
+  useEffect(() => {
+    const pending = records.filter(record =>
+      isBusinessLicenseDataImage(record.image)
+      && !legacyImageAttemptedRef.current.has(`${owner}:${String(record.key || '')}`),
+    );
+    if (pending.length === 0) return;
+    const before = records.filter(record => isBusinessLicenseDataImage(record.image)).length;
+    const timer = window.setTimeout(() => {
+      void migrateLegacyImages()
+        .then((next) => {
+          const remaining = next.filter(record => isBusinessLicenseDataImage(record.image)).length;
+          if (remaining < before) message.info(`已将 ${before - remaining} 张历史营业执照图片迁移到图片空间`);
+        })
+        .catch((err: any) => {
+          console.warn('[business-license-image] 历史图片自动迁移失败:', err?.message || err);
+        });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [owner, records, migrateLegacyImages]);
 
   // ===================== CRUD =====================
   const openAdd = useCallback(() => {
@@ -823,14 +1007,16 @@ const BusinessLicensePage: React.FC = () => {
     return touched;
   }, [owner, storageKey]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (saving) return;
     if (!formName.trim()) { message.warning('请输入公司名称'); return; }
+    const existingRecords = recordsRef.current.length > 0 ? recordsRef.current : records;
     const candidate = {
       key: editingRecord?.key,
       companyName: formName.trim(),
       taxpayerCode: normalizeBusinessLicenseTaxpayer(formTaxpayerCode),
     };
-    const duplicate = findBusinessLicenseDuplicate(records, candidate, editingRecord?.key || '');
+    const duplicate = findBusinessLicenseDuplicate(existingRecords, candidate, editingRecord?.key || '');
     if (duplicate) {
       message.error(
         duplicate.field === 'companyName'
@@ -839,40 +1025,71 @@ const BusinessLicensePage: React.FC = () => {
       );
       return;
     }
-    const list = [...records];
-    const data = {
-      companyName: candidate.companyName,
-      taxpayerCode: candidate.taxpayerCode,
-      legalPerson: formLegalPerson.trim(),
-      registeredAddress: formRegisteredAddress.trim(),
-      companyType: formCompanyType,
-      vatRate: formVatRate === null ? undefined : formVatRate,
-      accountingCompany: formAccountingCompany.trim(),
-      remark: formRemark.trim(),
-      image: formImage,
-    };
-    const oldName = editingRecord ? editingRecord.companyName : '';
-    if (editingRecord) {
-      const idx = list.findIndex(r => r.key === editingRecord.key);
-      if (idx >= 0) list[idx] = { ...list[idx], ...data };
-    } else {
-      list.push({ key: `bl-${Date.now()}`, ...data, createdAt: new Date().toLocaleString('zh-CN') });
+    setSaving(true);
+    try {
+      let working = existingRecords;
+      if (working.some(record => isBusinessLicenseDataImage(record.image))) {
+        working = await migrateLegacyImages();
+      }
+      const recordKey = editingRecord?.key || `bl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let image = formImage;
+      let imageId = editingRecord?.imageId || '';
+      if (editingRecord && formImage === editingRecord.image) {
+        const migratedRecord = working.find(record => record.key === recordKey);
+        image = migratedRecord?.image || image;
+        imageId = migratedRecord?.imageId || imageId;
+      } else if (!formImage) {
+        imageId = '';
+      }
+      if (isBusinessLicenseDataImage(image)) {
+        const uploaded = await uploadBusinessLicenseImage(image, {
+          recordKey,
+          companyName: candidate.companyName,
+        });
+        image = uploaded.url;
+        imageId = uploaded.imageId;
+      }
+
+      const list = [...working];
+      const data = {
+        companyName: candidate.companyName,
+        taxpayerCode: candidate.taxpayerCode,
+        legalPerson: formLegalPerson.trim(),
+        registeredAddress: formRegisteredAddress.trim(),
+        companyType: formCompanyType,
+        vatRate: formVatRate === null ? undefined : formVatRate,
+        accountingCompany: formAccountingCompany.trim(),
+        remark: formRemark.trim(),
+        image,
+        imageId,
+      };
+      const oldName = editingRecord ? editingRecord.companyName : '';
+      if (editingRecord) {
+        const idx = list.findIndex(r => r.key === editingRecord.key);
+        if (idx >= 0) list[idx] = { ...list[idx], ...data };
+      } else {
+        list.push({ key: recordKey, ...data, createdAt: new Date().toLocaleString('zh-CN') });
+      }
+      saveRecords(list);
+      // 公司名称变更时级联更新其他页面的关联数据（店铺列表/销售额统计/开票记录等）
+      if (editingRecord && oldName && data.companyName !== oldName) {
+        const touched = cascadeRenameCompany(oldName, data.companyName);
+        reload();
+        reloadSales();
+        if (touched > 0) message.info(`公司名称已修改，${touched} 个关联数据集已自动同步为新名称`);
+      }
+      setEditVisible(false);
+      message.success(editingRecord ? '记录已更新' : '记录已添加');
+    } catch (err: any) {
+      message.error(err?.message || '营业执照保存失败，请稍后重试');
+    } finally {
+      setSaving(false);
     }
-    saveRecords(list);
-    // 公司名称变更时级联更新其他页面的关联数据（店铺列表/销售额统计/开票记录等）
-    if (editingRecord && oldName && data.companyName !== oldName) {
-      const touched = cascadeRenameCompany(oldName, data.companyName);
-      reload();
-      reloadSales();
-      if (touched > 0) message.info(`公司名称已修改，${touched} 个关联数据集已自动同步为新名称`);
-    }
-    setEditVisible(false);
-    message.success(editingRecord ? '记录已更新' : '记录已添加');
   };
 
   const handleImportLicenses = (file: File) => {
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const wb = XLSX.read(new Uint8Array(reader.result as ArrayBuffer), { type: 'array', cellFormula: true });
         const ws = wb.Sheets[wb.SheetNames[0]];
@@ -894,7 +1111,15 @@ const BusinessLicensePage: React.FC = () => {
           return;
         }
 
-        const existing = [...records];
+        let existing = [...(recordsRef.current.length > 0 ? recordsRef.current : records)];
+        if (existing.some(record => isBusinessLicenseDataImage(record.image))) {
+          try {
+            existing = await migrateLegacyImages();
+          } catch (err: any) {
+            message.error(err?.message || '历史营业执照图片迁移失败，请稍后重试');
+            return;
+          }
+        }
         const imported: BusinessLicense[] = [];
         let duplicateRows = 0;
         let missingRows = 0;
@@ -937,7 +1162,7 @@ const BusinessLicensePage: React.FC = () => {
           });
         });
 
-        if (imported.length > 0) saveRecords([...records, ...imported]);
+        if (imported.length > 0) saveRecords([...existing, ...imported]);
         const summary = `导入完成：成功 ${imported.length} 条；重复 ${duplicateRows} 条；缺少公司名称 ${missingRows} 条；`
           + `跳过公式单元格 ${formulaCellsSkipped} 个、派生字段列 ${skippedDerivedColumns} 个`;
         if (imported.length > 0) message.success(summary);
@@ -950,12 +1175,21 @@ const BusinessLicensePage: React.FC = () => {
     return false;
   };
 
-  const handleDelete = useCallback((key: string) => {
+  const handleDelete = useCallback(async (key: string) => {
     // 营业执照使用防止整表缩水的并集保存；删除必须显式申报，服务端才会移除目标行。
+    let working = recordsRef.current.length > 0 ? recordsRef.current : records;
+    if (working.some(record => isBusinessLicenseDataImage(record.image))) {
+      try {
+        working = await migrateLegacyImages();
+      } catch (err: any) {
+        message.error(err?.message || '历史营业执照图片迁移失败，请稍后重试');
+        return;
+      }
+    }
     declareShrink(storageKey, [key]);
-    saveRecords(records.filter(r => r.key !== key));
+    saveRecords(working.filter(r => r.key !== key));
     message.success('记录已删除');
-  }, [records, saveRecords, storageKey]);
+  }, [records, saveRecords, storageKey, migrateLegacyImages]);
 
   // 图片粘贴上传
   const handleImagePaste = useCallback((e: React.ClipboardEvent) => {
@@ -1027,6 +1261,34 @@ const BusinessLicensePage: React.FC = () => {
       render: (v: string) => v ? <Text strong>{v}</Text> : <Text type="secondary">—</Text> },
     registeredAddress: { title: '注册地址', dataIndex: 'registeredAddress', key: 'registeredAddress', width: 240, align: 'left',
       render: (v: string) => v ? <Text>{v}</Text> : <Text type="secondary">—</Text> },
+    bankName: { title: tipTitle('开户银行', '引用银行账户列表中账户名称为当前公司、且账户类型为“基本账户”的开户银行'), key: 'bankName', width: 160, align: 'center',
+      render: (_: any, r: BusinessLicense) => {
+        const bankName = basicBankAccountMap.get(String(r.companyName || '').trim())?.bankName;
+        return bankName ? <Text>{bankName}</Text> : <Text type="secondary">—</Text>;
+      } },
+    bankAccountNo: { title: tipTitle('银行账号', '引用银行账户列表中账户名称为当前公司、且账户类型为“基本账户”的银行账号'), key: 'bankAccountNo', width: 190, align: 'center',
+      render: (_: any, r: BusinessLicense) => {
+        const accountNo = basicBankAccountMap.get(String(r.companyName || '').trim())?.bankAccountNo;
+        if (!accountNo) return <Text type="secondary">—</Text>;
+        const shown = isAdmin && !!revealedBankAccountKeys[r.key];
+        return (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontFamily: 'monospace', fontSize: 12 }}>
+            <span>{shown ? accountNo : maskBusinessLicenseBankAccount(accountNo)}</span>
+            {isAdmin && (
+              <a
+                onClick={e => {
+                  e.stopPropagation();
+                  setRevealedBankAccountKeys(prev => ({ ...prev, [r.key]: !prev[r.key] }));
+                }}
+                title={shown ? '点击隐藏完整账号' : '点击显示完整账号'}
+                style={{ color: shown ? PRIMARY : '#8c8c8c' }}
+              >
+                {shown ? <EyeInvisibleOutlined style={{ fontSize: 12 }} /> : <EyeOutlined style={{ fontSize: 12 }} />}
+              </a>
+            )}
+          </span>
+        );
+      } },
     companyType: { title: '公司类型', dataIndex: 'companyType', key: 'companyType', width: 120, align: 'center',
       render: (v: string) => {
         if (!v) return <Text type="secondary">—</Text>;
@@ -1158,21 +1420,40 @@ const BusinessLicensePage: React.FC = () => {
       } },
     image: { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center',
       render: (v: string) => v ? (
-        <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }}
+        <Image src={absoluteImageUrl(v)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }}
           preview={{ mask: <PictureOutlined /> }} />
       ) : <Text type="secondary">—</Text> },
     createdAt: { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: 160, align: 'center' },
   };
   const actionColumn = {
-    title: '操作', key: 'action', width: 140, fixed: 'right' as const, align: 'center' as const,
-    render: (_: any, r: BusinessLicense) => (
-      <Space size="small">
-        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>编辑</Button>
-        <Popconfirm title="确认删除此记录？" onConfirm={() => handleDelete(r.key)} okText="确认" cancelText="取消">
-          <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
-        </Popconfirm>
-      </Space>
-    ),
+    title: '操作', key: 'action', width: 220, fixed: 'right' as const, align: 'center' as const,
+    render: (_: any, r: BusinessLicense) => {
+      const storeCount = shopStatsByCompany[r.companyName]?.count || 0;
+      return (
+        <Space size="small">
+          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>编辑</Button>
+          <Tooltip title="复制公司名称、纳税人识别码、开户银行、银行账号、法人代表、注册地址">
+            <Button
+              type="link"
+              size="small"
+              icon={<CopyOutlined />}
+              onClick={() => {
+                const account = basicBankAccountMap.get(String(r.companyName || '').trim());
+                void copyText(buildBusinessLicenseCopyText(r, account, { maskBankAccount: !isAdmin })).then(ok => {
+                  if (ok) message.success('营业执照信息已复制');
+                  else message.error('复制失败，请手动复制');
+                });
+              }}
+            >复制</Button>
+          </Tooltip>
+          {storeCount === 0 && (
+            <Popconfirm title="确认删除此记录？" onConfirm={() => handleDelete(r.key)} okText="确认" cancelText="取消">
+              <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
+            </Popconfirm>
+          )}
+        </Space>
+      );
+    },
   };
   // 根据字段控制和排序构建最终列
   return [
@@ -1180,7 +1461,8 @@ const BusinessLicensePage: React.FC = () => {
     actionColumn,
   ];
   }, [
-    applyStats, fieldOrder, fieldVisibility, handleDelete, invoiceTotals,
+    applyStats, basicBankAccountMap, fieldOrder, fieldVisibility, handleDelete, invoiceTotals,
+    isAdmin, revealedBankAccountKeys,
     openApplyModal, openEdit, recentSalesTotals, shopStatsByCompany,
     storeSalesTotals, tipTitle,
   ]);
@@ -1192,9 +1474,41 @@ const BusinessLicensePage: React.FC = () => {
       minHeight: 0,
       display: 'flex',
       flexDirection: 'column',
-      overflow: activeTab === 'license' ? 'hidden' : 'auto',
+      overflow: 'hidden',
       padding: 0,
     }}>
+      <style>{`
+        .biz-fill-table,
+        .biz-fill-table .ant-table-wrapper,
+        .biz-fill-table .ant-spin-nested-loading,
+        .biz-fill-table .ant-spin-container {
+          height: 100%;
+          min-height: 0;
+        }
+        .biz-fill-table .ant-spin-container {
+          display: flex;
+          flex-direction: column;
+        }
+        .biz-fill-table .ant-table {
+          flex: 1;
+          min-height: 0;
+        }
+        .biz-fill-table .ant-table-container {
+          min-height: 0;
+        }
+        .biz-fill-table .ant-table-body {
+          overflow-y: auto !important;
+        }
+        .biz-fill-table .ant-pagination {
+          flex-shrink: 0;
+          margin: 8px 0 0 !important;
+        }
+        .biz-license-table .ant-table-cell {
+          white-space: normal !important;
+          word-break: break-all;
+          overflow-wrap: anywhere;
+        }
+      `}</style>
       {/* 横向菜单栏 */}
       <div style={{
         display: 'flex',
@@ -1204,6 +1518,7 @@ const BusinessLicensePage: React.FC = () => {
         marginBottom: 16,
         padding: '0 12px',
         height: 42,
+        flexShrink: 0,
         borderBottom: '1px solid #e8ecf1',
         gap: 4,
       }}>
@@ -1238,7 +1553,7 @@ const BusinessLicensePage: React.FC = () => {
 
       {/* 营业执照列表标签页 */}
       {activeTab === 'license' && (<>
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '16px 24px' }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '16px 24px' }}>
         <Row justify="space-between" align="middle">
           <Col>
             <Space>
@@ -1296,7 +1611,7 @@ const BusinessLicensePage: React.FC = () => {
               })()}
               <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} style={{ color: '#fff' }}>查询</Button>
               <Button icon={<ClearOutlined />} onClick={handleReset}>重置</Button>
-              <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
+              <Button icon={<ReloadOutlined />} onClick={() => { refreshBankAccounts(); void reloadAfterPull(reload, refreshKeys); }}>刷新</Button>
               <Upload accept=".xlsx,.xls,.csv" showUploadList={false} beforeUpload={handleImportLicenses}>
                 <Button icon={<UploadOutlined />}>导入</Button>
               </Upload>
@@ -1308,38 +1623,10 @@ const BusinessLicensePage: React.FC = () => {
       </Card>
 
       <Card
-        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
       >
-        <style>{`
-          .biz-license-table .ant-table-cell { white-space: normal !important; word-break: break-all; overflow-wrap: anywhere; }
-          .biz-license-table,
-          .biz-license-table .ant-table-wrapper,
-          .biz-license-table .ant-spin-nested-loading,
-          .biz-license-table .ant-spin-container {
-            height: 100%;
-            min-height: 0;
-          }
-          .biz-license-table .ant-spin-container {
-            display: flex;
-            flex-direction: column;
-          }
-          .biz-license-table .ant-table {
-            flex: 1;
-            min-height: 0;
-          }
-          .biz-license-table .ant-table-container {
-            min-height: 0;
-          }
-          .biz-license-table .ant-table-body {
-            overflow-y: auto !important;
-          }
-          .biz-license-table .ant-pagination {
-            flex-shrink: 0;
-            margin: 8px 0 0 !important;
-          }
-        `}</style>
-        <div ref={licenseTableRef} className="biz-license-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
+        <div ref={licenseTableRef} className="biz-fill-table biz-license-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         <Table<BusinessLicense>
           bordered
           columns={wrappedLicenseColumns}
@@ -1355,7 +1642,8 @@ const BusinessLicensePage: React.FC = () => {
 
       {/* 新增/编辑弹窗 */}
       <Modal title={editingRecord ? '编辑营业执照' : '新增营业执照'} open={editVisible}
-        onCancel={() => setEditVisible(false)} onOk={handleSave}
+        onCancel={() => { if (!saving) setEditVisible(false); }} onOk={() => { void handleSave(); }}
+        confirmLoading={saving} maskClosable={!saving} closable={!saving}
         okText={editingRecord ? '保存' : '添加'} cancelText="取消" width={560}>
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>公司名称 <Text type="danger">*</Text></Text></div>
@@ -1415,7 +1703,7 @@ const BusinessLicensePage: React.FC = () => {
           <div style={{ marginBottom: 6 }}><Text>图片 <Text type="secondary" style={{ fontSize: 12 }}>（支持粘贴 Ctrl+V）</Text></Text></div>
           {formImage ? (
             <div style={{ position: 'relative', display: 'inline-block' }}>
-              <Image src={formImage} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
+              <Image src={absoluteImageUrl(formImage)} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
               <Button size="small" danger type="text" icon={<DeleteOutlined />}
                 onClick={() => setFormImage('')}
                 style={{ position: 'absolute', top: -8, right: -8 }} />
@@ -1580,7 +1868,7 @@ const BusinessLicensePage: React.FC = () => {
 
       {/* 销售额统计标签页 */}
       {activeTab === 'sales' && (<>
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '16px 24px' }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '16px 24px' }}>
         <Row justify="space-between" align="middle">
           <Col>
             <Space>
@@ -1592,7 +1880,7 @@ const BusinessLicensePage: React.FC = () => {
           <Col>
             <Space wrap>
               <Button type="primary" icon={<PlusOutlined />} onClick={openSalesAdd}>新增记录</Button>
-              <Button icon={<SendOutlined />} onClick={() => { setSalesTaskSelected([]); setSalesTaskMonths([]); setSalesTaskVisible(true); }}>发起销售额统计任务</Button>
+              <Button icon={<SendOutlined />} onClick={() => { setSalesTaskSelected([]); setSalesTaskMonths([]); setSalesTaskStatsFilter('all'); setSalesTaskVisible(true); }}>发起销售额统计任务</Button>
               <Button icon={<SettingOutlined />} onClick={() => setSalesFieldConfigVisible(true)}>显示字段</Button>
               <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reloadSales, [`sales_stats_${owner}`, `shop_info_${owner}`])}>刷新</Button>
             </Space>
@@ -1601,7 +1889,7 @@ const BusinessLicensePage: React.FC = () => {
       </Card>
 
       {/* 搜索栏 */}
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '12px 24px' }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '12px 24px' }}>
         <Space wrap>
           <Input placeholder="店铺名称" value={salesSearchShopName} onChange={e => setSalesSearchShopName(e.target.value)} allowClear style={{ width: 140 }} />
           <Input placeholder="店铺编号" value={salesSearchShopNo} onChange={e => setSalesSearchShopNo(e.target.value)} allowClear style={{ width: 130 }} />
@@ -1612,42 +1900,49 @@ const BusinessLicensePage: React.FC = () => {
         </Space>
       </Card>
 
-      <Card style={{ borderRadius: 8 }} bodyStyle={{ padding: 0 }}>
-        <Table<SalesRecord>
-          bordered
-          columns={wrapSalesColumns([
-            ...salesFieldOrder.filter(k => salesFieldVisibility[k]).map(k => {
-              const colMap: Record<string, any> = {
-                shopName: { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 160, align: 'center' as const,
-                  render: (v: string) => <Text strong>{v}</Text> },
-                shopNo: { title: '店铺编号', dataIndex: 'shopNo', key: 'shopNo', width: 130, align: 'center' as const,
-                  render: (v: string) => v ? <Tag>{v}</Tag> : <Text type="secondary">—</Text> },
-                companyName: { title: '公司名称', dataIndex: 'companyName', key: 'companyName', width: 160, align: 'center' as const },
-                month: { title: '月份', dataIndex: 'month', key: 'month', width: 120, align: 'center' as const,
-                  render: (v: string) => v ? <Tag color="blue">{v}</Tag> : <Text type="secondary">—</Text> },
-                salesAmount: { title: '销售额', dataIndex: 'salesAmount', key: 'salesAmount', width: 140, align: 'center' as const,
-                  render: (v: number) => v ? <Text strong style={{ color: '#1677ff' }}>¥{v.toFixed(2)}</Text> : <Text type="secondary">—</Text> },
-              };
-              return colMap[k];
-            }).filter(Boolean),
-            { title: '操作', key: 'action', width: 130, fixed: 'right' as const, align: 'center' as const,
-              render: (_: any, r: SalesRecord) => (
-                <Space size="small">
-                  <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openSalesEdit(r)}>编辑</Button>
-                  <Popconfirm title="确认删除？" onConfirm={() => handleSalesDelete(r.key)} okText="确认" cancelText="取消">
-                    <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
-                  </Popconfirm>
-                </Space>
-              ),
-            },
-          ])}
-          dataSource={salesFiltered}
-          rowKey="key"
-          scroll={{ y: 'calc(100vh - 380px)' }}
-          pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条记录` }}
-          size="middle"
-          locale={{ emptyText: '暂无记录，请点击“新增记录”添加' }}
-        />
+      <Card
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+      >
+        <FillHeightTableHost className="biz-fill-table">
+          {(salesTableScrollY) => (
+            <Table<SalesRecord>
+              bordered
+              columns={wrapSalesColumns([
+                ...salesFieldOrder.filter(k => salesFieldVisibility[k]).map(k => {
+                  const colMap: Record<string, any> = {
+                    shopName: { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 160, align: 'center' as const,
+                      render: (v: string) => <Text strong>{v}</Text> },
+                    shopNo: { title: '店铺编号', dataIndex: 'shopNo', key: 'shopNo', width: 130, align: 'center' as const,
+                      render: (v: string) => v ? <Tag>{v}</Tag> : <Text type="secondary">—</Text> },
+                    companyName: { title: '公司名称', dataIndex: 'companyName', key: 'companyName', width: 160, align: 'center' as const },
+                    month: { title: '月份', dataIndex: 'month', key: 'month', width: 120, align: 'center' as const,
+                      render: (v: string) => v ? <Tag color="blue">{v}</Tag> : <Text type="secondary">—</Text> },
+                    salesAmount: { title: '销售额', dataIndex: 'salesAmount', key: 'salesAmount', width: 140, align: 'center' as const,
+                      render: (v: number) => v ? <Text strong style={{ color: '#1677ff' }}>¥{v.toFixed(2)}</Text> : <Text type="secondary">—</Text> },
+                  };
+                  return colMap[k];
+                }).filter(Boolean),
+                { title: '操作', key: 'action', width: 130, fixed: 'right' as const, align: 'center' as const,
+                  render: (_: any, r: SalesRecord) => (
+                    <Space size="small">
+                      <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openSalesEdit(r)}>编辑</Button>
+                      <Popconfirm title="确认删除？" onConfirm={() => handleSalesDelete(r.key)} okText="确认" cancelText="取消">
+                        <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
+                      </Popconfirm>
+                    </Space>
+                  ),
+                },
+              ])}
+              dataSource={salesFiltered}
+              rowKey="key"
+              scroll={{ y: salesTableScrollY }}
+              pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条记录` }}
+              size="middle"
+              locale={{ emptyText: '暂无记录，请点击“新增记录”添加' }}
+            />
+          )}
+        </FillHeightTableHost>
       </Card>
 
       {/* 新增/编辑弹窗 */}
@@ -1735,34 +2030,54 @@ const BusinessLicensePage: React.FC = () => {
       <Modal
         title={<span><SendOutlined style={{ marginRight: 8 }} />发起销售额统计任务</span>}
         open={salesTaskVisible}
-        onCancel={() => { setSalesTaskVisible(false); setSalesTaskSelected([]); setSalesTaskMonths([]); }}
+        onCancel={() => { setSalesTaskVisible(false); setSalesTaskSelected([]); setSalesTaskMonths([]); setSalesTaskStatsFilter('all'); }}
         onOk={handleLaunchSalesTask}
         okText="发起任务" cancelText="取消"
         width={780}
         bodyStyle={{ padding: '16px 24px' }}
       >
-        <div style={{ marginBottom: 12 }}>
-          <span style={{ marginRight: 8, fontSize: 13 }}>统计月份：</span>
-          <Select
-            mode="multiple"
-            style={{ width: 360 }}
-            placeholder="请选择要统计的月份（可多选）"
-            value={salesTaskMonths}
-            onChange={setSalesTaskMonths}
-            options={recentMonthOptions}
-            maxTagCount={4}
-          />
-        </div>
+        <Space size={16} wrap style={{ marginBottom: 12 }}>
+          <Space size={8}>
+            <span style={{ fontSize: 13 }}>统计月份：</span>
+            <Select
+              mode="multiple"
+              style={{ width: 360 }}
+              placeholder="请选择要统计的月份（可多选）"
+              value={salesTaskMonths}
+              onChange={(months: string[]) => {
+                setSalesTaskMonths(months);
+                if (months.length === 0) setSalesTaskStatsFilter('all');
+              }}
+              options={recentMonthOptions}
+              maxTagCount={4}
+            />
+          </Space>
+          <Space size={8}>
+            <span style={{ fontSize: 13 }}>统计状态：</span>
+            <Select
+              style={{ width: 130 }}
+              value={salesTaskStatsFilter}
+              disabled={salesTaskMonths.length === 0}
+              onChange={setSalesTaskStatsFilter}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'done', label: '已统计' },
+                { value: 'pending', label: '未统计' },
+              ]}
+            />
+          </Space>
+        </Space>
         <Table
           rowKey="key"
           size="small"
           bordered
           pagination={false}
           scroll={{ y: 320 }}
-          dataSource={shops}
+          dataSource={salesTaskFilteredShops}
           rowSelection={{
             selectedRowKeys: salesTaskSelected,
             onChange: (keys) => setSalesTaskSelected(keys as string[]),
+            preserveSelectedRowKeys: true,
           }}
           columns={[
             { title: '店铺名称', dataIndex: 'shopName', key: 'shopName', width: 160,

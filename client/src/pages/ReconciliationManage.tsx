@@ -5,7 +5,7 @@ import {
   Popconfirm, Badge, Tooltip, Tabs, Steps, Divider, Alert, Result,
   InputNumber, DatePicker, Timeline, Popover, Checkbox, Upload, Image, Switch,
 } from 'antd';
-import { reloadAfterPull, fetchServerDataset, serverAvailable } from '../utils/serverSync';
+import { reloadAfterPull } from '../utils/serverSync';
 import {
   SearchOutlined,
   ReloadOutlined,
@@ -40,8 +40,17 @@ import type { ColumnsType } from 'antd/es/table';
 import { appendBillLogEntry } from '../utils/billLog';
 import { compressImageFile } from '../utils/imageCompress';
 import { resolveLatestCompanyName } from '../utils/nameSync';
-import { reconDbKey, loadRoleAll, loadRoleRecords, upsertRecords, migrateLegacyReconRecords, dedupeLiveRecords, setRegistryCache } from '../utils/reconStore';
-import { readFreshDataset, saveDataset, productListKey, readProductListSync, loadProductListLatest } from '../utils/dataStore';
+import { upsertRecords, cacheRoleReconciliationMirror, setRegistryCache } from '../utils/reconStore';
+import {
+  fetchReconciliationList,
+  fetchReconciliationChanges,
+  flushReconciliationOutbox,
+  hasPendingReconciliationKey,
+  updatePendingReconciliationVersion,
+  type ReconciliationRole,
+} from '../utils/reconciliationApi';
+import { REMOTE_UPDATE_EVENT } from '../utils/chatSocket';
+import { productListKey, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { safeSetItem } from '../utils/storageQuota';
 import { buildSupplierReturnRow, buildPurchaserReturnBill } from '../utils/returnRegister';
 import { hydrateBusinessRecord } from '../utils/businessRecordApi';
@@ -63,6 +72,39 @@ const isReturnDoc = (r: any): boolean => String(r?.docNo || '').trim().startsWit
 // 手动关联弹窗用：账单侧对账结果取值集合（采购账单 reconcileResult 与供应商账单明细 reconResult 的并集）
 const LINK_RECON_GREEN = ['一致', '已对账', '对账完成', '确认无误', '按供方入账', '按采方入账'];
 const LINK_RECON_RED = ['不一致', '不相符'];
+
+const RECON_CACHE_PREFIX = 'recon_snapshot_v2_';
+
+/** 稳定序列化：忽略页面临时版本字段，避免对象属性顺序变化被误判成记录变化。 */
+function stableJson(value: any): string {
+  const walk = (input: any): any => {
+    if (Array.isArray(input)) return input.map(walk);
+    if (!input || typeof input !== 'object') return input;
+    const out: Record<string, any> = {};
+    Object.keys(input).sort().forEach(key => {
+      if (key === '_rowVersion' || key === '_localOnly') return;
+      out[key] = walk(input[key]);
+    });
+    return out;
+  };
+  return JSON.stringify(walk(value));
+}
+
+function readReconCache(role: string, owner: string): { list: any[]; updatedAt: number } | null {
+  try {
+    const raw = localStorage.getItem(`${RECON_CACHE_PREFIX}${role}_${owner}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.list)) return null;
+    return { list: parsed.list, updatedAt: Number(parsed.updatedAt) || 0 };
+  } catch { return null; }
+}
+
+function writeReconCache(role: string, owner: string, list: any[], updatedAt: number): void {
+  try {
+    safeSetItem(`${RECON_CACHE_PREFIX}${role}_${owner}`, JSON.stringify({ list, updatedAt }));
+  } catch { /* 配额不足时保持内存态 */ }
+}
 
 /** 手动关联弹窗：把账单的对账结果渲染成带色标记（空/待对账视为待对账） */
 const linkReconTagOf = (v: any) => {
@@ -248,9 +290,12 @@ const ReconciliationManage: React.FC = () => {
   const zeroOurField = isPurchaser ? '对方未入账' : '本方未入账';
   const zeroTheirField = isPurchaser ? '本方未入账' : '对方未入账';
   // pending 未入账方随发起方：采购商发起→供应商未入账；供应商发起→采购商未入账
-  const pendingLabel = (r: ReconRecord) => (r.initiator === 'purchaser' ? (isPurchaser ? '对方未入账' : '本方未入账') : (isPurchaser ? '本方未入账' : '对方未入账'));
+  const pendingLabel = useCallback((r: ReconRecord) => (r.initiator === 'purchaser' ? (isPurchaser ? '对方未入账' : '本方未入账') : (isPurchaser ? '本方未入账' : '对方未入账')), [isPurchaser]);
   // 待入账标签随视角：供应商平台未入账方为采购商（对方）；采购商平台未入账方为采购商自己（本方）
-  const resultLabel: Record<ReconResult, string> = { ...reconResultLabel, pending: isPurchaser ? '本方未入账' : '对方未入账' };
+  const resultLabel = useMemo<Record<ReconResult, string>>(
+    () => ({ ...reconResultLabel, pending: isPurchaser ? '本方未入账' : '对方未入账' }),
+    [isPurchaser],
+  );
 
   // 注册账号表新鲜读：registeredUsers 是数百 KB 大键，localStorage 仅是缓存，被预算淘汰后
   // 同步直读拿到空表 → 我方公司名为空 → 角色过滤（本行是否属于本公司）大面积失配，
@@ -258,43 +303,34 @@ const ReconciliationManage: React.FC = () => {
   const [registryUsers, setRegistryUsers] = useState<any[]>(() => {
     try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); return Array.isArray(u) ? u : []; } catch { return []; }
   });
-  useEffect(() => {
-    let alive = true;
-    const loadRegistry = () => {
-      void (async () => {
-        // 服务端为主：先请求服务端真实账号表（dataset 接口即该表的服务端数据库通道）；
-        // 成功回写 IndexedDB + localStorage 作缓存；失败才回退离线缓存（LS/IDB 取较新者）
-        try {
-          const rec = await fetchServerDataset('registeredUsers');
-          if (!alive) return;
-          if (rec && typeof rec.json === 'string') {
-            const parsed = JSON.parse(rec.json || '[]');
-            if (Array.isArray(parsed)) {
-              setRegistryUsers(parsed);
-              setRegistryCache(parsed); // 回灌 reconStore 会话缓存：LS 大键被淘汰时 upsertRecords 归属解析兜底
-              try { saveDataset('registeredUsers', rec.json); safeSetItem('registeredUsers', rec.json); } catch { /* ignore */ }
-              return;
-            }
-          }
-        } catch { /* ignore */ }
-        try {
-          const fresh = await readFreshDataset('registeredUsers');
-          if (!alive) return;
-          const parsed = JSON.parse(fresh || '[]');
-          if (Array.isArray(parsed)) { setRegistryUsers(parsed); setRegistryCache(parsed); }
-        } catch { /* ignore */ }
-      })();
-    };
-    loadRegistry();
-    const onStorage = (e: StorageEvent) => { if (e.key === 'registeredUsers') loadRegistry(); };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener('sync-data-updated', loadRegistry);
-    return () => {
-      alive = false;
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener('sync-data-updated', loadRegistry);
-    };
+  const registrySigRef = useRef(stableJson(registryUsers));
+  const applyRegistryUsers = useCallback((parsed: any[]) => {
+    const next = Array.isArray(parsed) ? parsed : [];
+    const sig = stableJson(next);
+    if (sig === registrySigRef.current) return;
+    registrySigRef.current = sig;
+    setRegistryUsers(next);
+    setRegistryCache(next);
   }, []);
+  useEffect(() => {
+    const applyLocalRegistry = () => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+        if (Array.isArray(parsed)) applyRegistryUsers(parsed);
+      } catch { /* ignore */ }
+    };
+    // 启动同步已负责拉取 registeredUsers；这里只消费已落盘缓存，
+    // 权限变化由 perm-changed/storage 事件触发，不再对每个同步事件重复下载 630KB 注册表。
+    applyLocalRegistry();
+    const onStorage = (e: StorageEvent) => { if (e.key === 'registeredUsers') applyLocalRegistry(); };
+    const onPerm = () => applyLocalRegistry();
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('perm-changed', onPerm);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('perm-changed', onPerm);
+    };
+  }, [applyRegistryUsers]);
 
   // 当前登录账号名称（对账操作人，回写采购账单的采购商对账人字段）
   const operatorName = useMemo(() => {
@@ -353,7 +389,6 @@ const ReconciliationManage: React.FC = () => {
     } catch { return true; }
   });
   const releasedSyncKeys = useRef<Set<string>>(new Set());
-  const syncedReconRef = useRef<Record<string, ReconRecord>>({});
   const releaseSync = useCallback((key: string) => { releasedSyncKeys.current.add(key); }, []);
 
   // 自动对账开关（按平台+账号存储）：开启后对账结果完全一致（金额一致且明细全部一致）的单据自动完成对账，
@@ -511,7 +546,7 @@ const ReconciliationManage: React.FC = () => {
     // 墓碑：完成记录以 delisted 形式留在共享存储（服务端合并保护墓碑），旧端 PUT 的存活版本会被强制降级，杜绝复活；
     // 墓碑携带供应商侧回写断言（supResult/supDiff/双方对账人），使任一端（含供应商浏览器）自愈时能精确回写账单明细行
     const todayStr = new Date().toISOString().slice(0, 10);
-    tombsRef.current.set(r.key, {
+    const tomb = {
       ...r,
       delisted: true,
       delistedAt: new Date().toISOString(),
@@ -524,7 +559,9 @@ const ReconciliationManage: React.FC = () => {
       supDiff,
       supPerson: supReconPerson,
       purPerson: purReconPerson,
-    } as ReconRecord);
+    } as ReconRecord;
+    // 记录级真表立即写墓碑；其它端收到 reconciliation_record:* 后按增量删除该行。
+    upsertRecords([tomb]);
   }, [resolveSupplierPerson, findBillIndex, getOwner]);
 
   // ==================== 对方反馈 / 账单不符弹窗 / 明细显示字段 状态 ====================
@@ -547,146 +584,301 @@ const ReconciliationManage: React.FC = () => {
 
   // 跨标签页同步对方反馈（effect 移至 selectedRecord 声明之后）
 
-  // 对账记录分平台独立存储：供应商平台读 recon_db_supplier_<账号>，采购商平台读 recon_db_purchaser_<账号>；
-  // delisted 墓碑记录不入列表，仅随存储写入防复活
-  const tombsRef = useRef<Map<string, ReconRecord>>(new Map());
+  // 记录级真表：首次只拉当前角色的存活记录，后续按 since 增量同步；
+  // 旧 recon_db_* 整库不再由前端读取或上传（服务端负责一次性迁移）。
+  const reconRole: ReconciliationRole = isPurchaser ? 'purchaser' : 'supplier';
   const [dataSource, setDataSource] = useState<ReconRecord[]>(() => {
     try {
-      const role = location.pathname.startsWith('/purchaser') ? 'purchaser' : 'supplier';
-      const u0 = localStorage.getItem('username') || '';
-      const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || u0) : u0;
-      // 本平台库尚不存在时先做旧全局键存量迁移（幂等）
-      if (!localStorage.getItem(reconDbKey(role, owner0))) migrateLegacyReconRecords();
-      const all = loadRoleAll(role, owner0);
-      if (all.length > 0) return (all as ReconRecord[]).filter(r => !(r as any).delisted);
-      if (localStorage.getItem('recon_records')) return [];
-    } catch { /* ignore */ }
-    return initialReconData;
+      const cache = readReconCache(reconRole, getOwner());
+      return Array.isArray(cache?.list) ? cache!.list.filter(r => r && r.key && !r.delisted) : initialReconData;
+    } catch { return initialReconData; }
   });
-  // 挂载时回填墓碑表（保证后续存储写入持续携带墓碑）
-  useEffect(() => {
-    try {
-      const role = location.pathname.startsWith('/purchaser') ? 'purchaser' : 'supplier';
-      const u0 = localStorage.getItem('username') || '';
-      const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || u0) : u0;
-      const arr = loadRoleAll(role, owner0);
-      const m = new Map<string, ReconRecord>();
-      arr.forEach((r: any) => { if (r && r.delisted && r.key) m.set(r.key, r); });
-      tombsRef.current = m;
-    } catch { /* ignore */ }
-  }, []);
+  const dataSourceRef = useRef<ReconRecord[]>(dataSource);
+  dataSourceRef.current = dataSource;
+  const reconBaselineRef = useRef<Map<string, { sig: string; version: number }>>(new Map());
+  const reconPendingSigRef = useRef<Map<string, string>>(new Map());
+  const reconSinceRef = useRef(0);
+  const reconHydratedRef = useRef(false);
+  const [reconHydrated, setReconHydrated] = useState(false);
+  const [offlineCache, setOfflineCache] = useState(false);
+  const offlineWarnAtRef = useRef(0);
 
   // 自动对账：开关开启时对“完全一致”单据自动完成（completeRecon 会移除记录并回写账单，dataSource 收敛后 effect 自然终止）
   useEffect(() => {
-    if (!autoRecon) return;
+    if (!autoRecon || !reconHydrated) return;
     // 退货单不参与自动核对自动完成：对方退货单为镜像/补建副本，自匹配恒成立，须由采购商人工确认或按供方入账
     const targets = dataSource.filter(r => r.reconResult === 'matched' && !isReturnDoc(r));
     if (!targets.length) return;
     targets.forEach(r => completeRecon(r, 'auto', '系统自动核对'));
-  }, [autoRecon, dataSource, completeRecon]);
+  }, [autoRecon, reconHydrated, dataSource, completeRecon]);
 
-  // 持久化对账记录（实时同步关闭时：本方为响应方的记录仅本地保留，释放后才写入共享存储）；
-  // 写入时携带墓碑并对状态中被复活的同 key 记录强制替换为墓碑版本
-  useEffect(() => {
-    try {
-      const gated = (r: ReconRecord) => (isPurchaser ? (r.initiator || 'supplier') === 'supplier' : r.initiator === 'purchaser');
-      const base = realTimeSync
-        ? dataSource
-        : dataSource.map(r => (gated(r) && !releasedSyncKeys.current.has(r.key) && syncedReconRef.current[r.key]) ? syncedReconRef.current[r.key] : r);
-      const withTombs = base.map(r => (tombsRef.current.has(r.key) ? { ...tombsRef.current.get(r.key)! } : r));
-      const inOut = new Set(withTombs.map(r => r.key));
-      const extra = Array.from(tombsRef.current.values()).filter(t => !inOut.has(t.key));
-      const out = [...withTombs, ...extra];
-      // 分平台库落库：记录同时写入供应商侧与采购商侧库（墓碑优先、按 key 覆盖）
-      upsertRecords(out);
-      syncedReconRef.current = Object.fromEntries(out.map(r => [r.key, r]));
-    } catch { /* ignore */ }
-  }, [dataSource, realTimeSync, isPurchaser]);
-
-  // 订阅同步事件：服务端/他端更新后即时重读共享存储（保留实时同步关闭时本方未释放的本地版本）
-  useEffect(() => {
-    const onUpd = () => {
-      try {
-        const role = isPurchaser ? 'purchaser' : 'supplier';
-        const u0 = localStorage.getItem('username') || '';
-        const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || u0) : u0;
-        const arr = loadRoleAll(role, owner0);
-        if (!Array.isArray(arr)) return;
-        arr.forEach((r: any) => { if (r && r.delisted && r.key) tombsRef.current.set(r.key, r); });
-        // 并集带入的重复副本就地去重：多余存活副本转墓碑回写，防列表再显重复
-        const dup = dedupeLiveRecords(arr);
-        if (dup.tombs.length > 0) { dup.tombs.forEach((t: any) => tombsRef.current.set(t.key, t)); upsertRecords(dup.tombs); }
-        const gatedLocal = (r: ReconRecord) => (isPurchaser ? (r.initiator || 'supplier') === 'supplier' : r.initiator === 'purchaser') && !realTimeSync && !releasedSyncKeys.current.has(r.key) && !!syncedReconRef.current[r.key];
-        setDataSource(prev => {
-          // 墓碑 key 的存活版本视为复活残留，不入列表（持久化 effect 会重新压回墓碑）
-          const live = (arr as ReconRecord[]).filter(r => !(r as any).delisted && !tombsRef.current.has(r.key));
-          const byKey = new Map(live.map(r => [r.key, r]));
-          const out = live.map(r => {
-            const local = prev.find(p => p.key === r.key);
-            return local && gatedLocal(local) ? local : r;
-          });
-          prev.forEach(p => { if (!byKey.has(p.key) && !tombsRef.current.has(p.key)) out.push(p); });
-          return out;
-        });
-      } catch { /* ignore */ }
-    };
-    window.addEventListener('sync-data-updated', onUpd);
-    return () => window.removeEventListener('sync-data-updated', onUpd);
-  }, [isPurchaser, realTimeSync]);
-
-  // 服务端为主：列表基准 = 服务端 recon_db 副本（去重后）；本地 localStorage/IndexedDB 仅作缓存。
-  // 服务端不可达 → 回退离线缓存并在顶部提示；成功则把服务端副本回写本地缓存。
-  // 去重：同单号+双方名称的存活记录只保留最完整的一条，其余转墓碑——服务端并集只增不删，
-  // 历史重复副本只能靠墓碑传播在全端同步隐藏；墓碑优先合并杜绝旧端复活
-  const [offlineCache, setOfflineCache] = useState(false);
-  const loadReconServerFirst = useCallback(async (): Promise<'server' | 'cache'> => {
-    const role = isPurchaser ? 'purchaser' : 'supplier';
+  const commitReconSnapshot = useCallback((records: any[], updatedAt: number) => {
     const owner = getOwner();
-    // 先探可达性：区分「服务端不可达（回退离线缓存+横幅）」与「可达但键不存在（新账号，服务端基准=空）」
-    let reachable = false;
-    try { reachable = await serverAvailable(); } catch { reachable = false; }
-    let serverRows: any[] | null = null;
-    if (reachable) {
-      try {
-        const rec = await fetchServerDataset(reconDbKey(role, owner));
-        const parsed = rec && typeof rec.json === 'string' ? JSON.parse(rec.json || '[]') : [];
-        serverRows = Array.isArray(parsed) ? parsed : [];
-      } catch { serverRows = null; }
-    }
-    const localAll = loadRoleAll(role, owner);
-    // 服务端为主：同 key 以服务端版本为准（双端字段级并集最全）；
-    // 本地独有存活行（待上传的新写入）补入避免瞬隐；服务端不可达 → 本地缓存为基准
-    let base: any[];
-    if (serverRows !== null) {
-      const serverKeys = new Set(serverRows.map((r: any) => r && r.key).filter(Boolean));
-      base = [...serverRows, ...localAll.filter((r: any) => r && r.key && !serverKeys.has(r.key))];
-    } else {
-      base = localAll;
-    }
-    const dup = dedupeLiveRecords(base);
-    if (dup.tombs.length > 0) {
-      dup.tombs.forEach((t: any) => tombsRef.current.set(t.key, t));
-      upsertRecords(dup.tombs); // 墓碑回写本地立即生效 + 防抖上传传播服务端并集全端隐藏
-    }
-    if (serverRows !== null && serverRows.length > 0) upsertRecords(serverRows); // 服务端副本 → 本地缓存（按 key 合并、墓碑优先）
-    setOfflineCache(serverRows === null);
-    setDataSource(prev => {
-      // 实时同步关闭时本方未释放的本地记录不得因服务端基准而丢失
-      const gatedLocal = (r: ReconRecord) => (isPurchaser ? (r.initiator || 'supplier') === 'supplier' : r.initiator === 'purchaser') && !realTimeSync && !releasedSyncKeys.current.has(r.key) && !!syncedReconRef.current[r.key];
-      const live = base.filter((r: any) => r && r.key && r.delisted !== true && !tombsRef.current.has(r.key));
-      const byKey = new Map(live.map((r: any) => [r.key, r]));
-      const out = live.map((r: any) => {
-        const local = prev.find(p => p.key === r.key);
-        return local && gatedLocal(local) ? local : r;
+    const live = (Array.isArray(records) ? records : [])
+      .filter(r => r && r.key && r.delisted !== true)
+      .map(r => ({ ...r }));
+    const baseline = new Map<string, { sig: string; version: number }>();
+    live.forEach(r => {
+      baseline.set(String(r.key), {
+        sig: stableJson(r),
+        version: Number((r as any)._rowVersion) || 0,
       });
-      prev.forEach(p => { if (!byKey.has(p.key) && gatedLocal(p)) out.push(p); });
-      return out;
     });
-    return serverRows !== null ? 'server' : 'cache';
-  }, [isPurchaser, getOwner, realTimeSync]);
+    reconBaselineRef.current = baseline;
+    reconSinceRef.current = Math.max(0, Number(updatedAt) || 0);
+    dataSourceRef.current = live;
+    setDataSource(live);
+    writeReconCache(reconRole, owner, live, reconSinceRef.current);
+    cacheRoleReconciliationMirror(reconRole, owner, live);
+    reconHydratedRef.current = true;
+    setReconHydrated(true);
+  }, [getOwner, reconRole]);
 
-  // 挂载即服务端为主加载：首屏与服务端库对齐，不再由本地缓存拼合
-  useEffect(() => { void loadReconServerFirst(); }, [loadReconServerFirst]);
+  const loadReconciliationFromServer = useCallback(async (showError = true): Promise<boolean> => {
+    reconHydratedRef.current = false;
+    setReconHydrated(false);
+    await flushReconciliationOutbox();
+    try {
+      const data = await fetchReconciliationList(reconRole);
+      commitReconSnapshot(data.list, data.updatedAt);
+      setOfflineCache(false);
+      return true;
+    } catch (error: any) {
+      console.warn('[reconciliation] 记录级加载失败:', error?.message || error);
+      const cache = readReconCache(reconRole, getOwner());
+      if (cache) commitReconSnapshot(cache.list, cache.updatedAt);
+      else commitReconSnapshot([], 0);
+      setOfflineCache(true);
+      if (showError && Date.now() - offlineWarnAtRef.current > 60000) {
+        offlineWarnAtRef.current = Date.now();
+        message.warning('对账数据服务暂时不可用，当前使用本机缓存，恢复后会自动同步');
+      }
+      return false;
+    }
+  }, [commitReconSnapshot, getOwner, reconRole]);
+
+  const pullReconciliationChanges = useCallback(async () => {
+    if (!reconHydratedRef.current) return;
+    try {
+      const data = await fetchReconciliationChanges(reconRole, reconSinceRef.current);
+      const current = dataSourceRef.current;
+      const map = new Map(current.map(record => [record.key, record]));
+      let changed = false;
+      data.list.forEach(record => {
+        if (!record?.key || record.delisted) return;
+        if (hasPendingReconciliationKey(record.key)) return;
+        const key = String(record.key);
+        const prev = map.get(key);
+        const version = Number(record._rowVersion) || 0;
+        const next = prev && stableJson(prev) === stableJson(record)
+          ? (Number((prev as any)._rowVersion) !== version ? { ...prev, _rowVersion: version } : prev)
+          : { ...record };
+        reconBaselineRef.current.set(key, { sig: stableJson(next), version });
+        if (next !== prev) {
+          map.set(key, next as ReconRecord);
+          changed = true;
+        }
+      });
+      data.deletes.forEach(key => {
+        if (hasPendingReconciliationKey(key)) return;
+        if (map.delete(key)) changed = true;
+        reconBaselineRef.current.delete(key);
+        reconPendingSigRef.current.delete(key);
+      });
+      reconSinceRef.current = Math.max(reconSinceRef.current, Number(data.updatedAt) || 0);
+      if (changed) {
+        const next = Array.from(map.values());
+        dataSourceRef.current = next;
+        setDataSource(next);
+        const owner = getOwner();
+        writeReconCache(reconRole, owner, next, reconSinceRef.current);
+        cacheRoleReconciliationMirror(reconRole, owner, next);
+      }
+    } catch (error: any) {
+      console.warn('[reconciliation] 增量同步失败:', error?.message || error);
+    }
+  }, [getOwner, reconRole]);
+
+  useEffect(() => {
+    void loadReconciliationFromServer();
+  }, [loadReconciliationFromServer]);
+
+  // 对账页依赖的账单已改走记录级接口，由 SyncGate 的 hydrateBusinessRecordsForPath 拉到本地镜像；
+  // 镜像更新后只递增一个轻量 tick，让自动核对 effect 重新跑一次，不再订阅全站 sync-data-updated。
+  const [billsRefreshTick, setBillsRefreshTick] = useState(0);
+  useEffect(() => {
+    let timer: any = null;
+    const bump = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; setBillsRefreshTick(tick => tick + 1); }, 80);
+    };
+    const onStorage = (e: StorageEvent) => {
+      const key = String(e.key || '');
+      if (key.includes('customer_bill-detail_') || key.startsWith('purchaser_bills_')) bump();
+    };
+    window.addEventListener('bizdata-hydrated', bump);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('bizdata-hydrated', bump);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  // 其它浏览器/另一端完成或修改对账记录时，只增量拉变化，不再整库下载。
+  useEffect(() => {
+    let timer: any = null;
+    const onRemote = (e: Event) => {
+      const key = String((e as CustomEvent)?.detail?.key || '');
+      const legacyKey = key.startsWith('recon_db_') || key === 'recon_records';
+      if (!key.startsWith('reconciliation_record:') && !legacyKey) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (legacyKey) void loadReconciliationFromServer(false);
+        else void pullReconciliationChanges();
+      }, 160);
+    };
+    window.addEventListener(REMOTE_UPDATE_EVENT, onRemote);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener(REMOTE_UPDATE_EVENT, onRemote);
+    };
+  }, [pullReconciliationChanges, loadReconciliationFromServer]);
+
+  // 断线恢复或长时间后台回来时做一次增量兜底（15 秒冷却），不整库重拉。
+  useEffect(() => {
+    let lastAt = 0;
+    const wake = () => {
+      const now = Date.now();
+      if (now - lastAt < 15000) return;
+      lastAt = now;
+      if (!reconHydratedRef.current) void loadReconciliationFromServer(false);
+      else void pullReconciliationChanges();
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') wake(); };
+    window.addEventListener('online', wake);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', wake);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [loadReconciliationFromServer, pullReconciliationChanges]);
+
+  // 记录级写入结果：只把版本号补回当前记录；若本地又有更新编辑，则推进 outbox 版本等待下一次保存。
+  useEffect(() => {
+    const updateList = (mutate: (map: Map<string, ReconRecord>) => boolean) => {
+      const map = new Map(dataSourceRef.current.map(record => [record.key, record]));
+      if (!mutate(map)) return;
+      const next = Array.from(map.values());
+      dataSourceRef.current = next;
+      setDataSource(next);
+      const owner = getOwner();
+      writeReconCache(reconRole, owner, next, reconSinceRef.current);
+      cacheRoleReconciliationMirror(reconRole, owner, next);
+    };
+    const onSaved = (e: Event) => {
+      const applied = Array.isArray((e as CustomEvent)?.detail?.applied) ? (e as CustomEvent).detail.applied : [];
+      if (applied.length === 0) return;
+      updateList(map => {
+        let changed = false;
+        applied.forEach((item: any) => {
+          const key = String(item?.key || '');
+          const record = item?.record;
+          const version = Number(item?.updatedAt) || 0;
+          if (!key || !record) return;
+          const savedSig = stableJson(record);
+          reconBaselineRef.current.set(key, { sig: savedSig, version });
+          reconSinceRef.current = Math.max(reconSinceRef.current, version);
+          const local = map.get(key);
+          if (!local) {
+            reconPendingSigRef.current.delete(key);
+            return;
+          }
+          const localSig = stableJson(local);
+          if (localSig === savedSig) {
+            reconPendingSigRef.current.delete(key);
+            if (Number((local as any)._rowVersion) !== version) {
+              map.set(key, { ...local, _rowVersion: version } as ReconRecord);
+              changed = true;
+            }
+          } else {
+            reconPendingSigRef.current.set(key, localSig);
+            updatePendingReconciliationVersion(key, version);
+            map.set(key, { ...local, _rowVersion: version } as ReconRecord);
+            changed = true;
+          }
+        });
+        return changed;
+      });
+    };
+    const onConflict = (e: Event) => {
+      const conflicts = Array.isArray((e as CustomEvent)?.detail?.conflicts) ? (e as CustomEvent).detail.conflicts : [];
+      if (conflicts.length === 0) return;
+      updateList(map => {
+        let changed = false;
+        conflicts.forEach((item: any) => {
+          const key = String(item?.key || '');
+          if (!key) return;
+          reconPendingSigRef.current.delete(key);
+          const current = item?.current;
+          if (current && !current.delisted) {
+            map.set(key, { ...current, key });
+            reconBaselineRef.current.set(key, { sig: stableJson(current), version: Number(current._rowVersion) || 0 });
+          } else {
+            map.delete(key);
+            reconBaselineRef.current.delete(key);
+          }
+          changed = true;
+        });
+        return changed;
+      });
+      message.warning('对账记录已被其他设备修改，当前内容已更新为服务器最新版本');
+    };
+    const onRejected = (e: Event) => {
+      const rejected = Array.isArray((e as CustomEvent)?.detail?.rejected) ? (e as CustomEvent).detail.rejected : [];
+      if (rejected.length === 0) return;
+      rejected.forEach((item: any) => { if (item?.key) reconPendingSigRef.current.delete(String(item.key)); });
+      message.error(rejected[0]?.reason || '对账记录保存被拒绝');
+    };
+    let syncWarnAt = 0;
+    const onSyncError = () => {
+      if (Date.now() - syncWarnAt < 15000) return;
+      syncWarnAt = Date.now();
+      message.warning('对账记录暂未同步到服务器，已进入自动重试队列');
+    };
+    window.addEventListener('reconciliation-saved', onSaved);
+    window.addEventListener('reconciliation-conflict', onConflict);
+    window.addEventListener('reconciliation-rejected', onRejected);
+    window.addEventListener('reconciliation-sync-error', onSyncError);
+    return () => {
+      window.removeEventListener('reconciliation-saved', onSaved);
+      window.removeEventListener('reconciliation-conflict', onConflict);
+      window.removeEventListener('reconciliation-rejected', onRejected);
+      window.removeEventListener('reconciliation-sync-error', onSyncError);
+    };
+  }, [getOwner, reconRole]);
+
+  // 仅对真正变化的记录做单条/小批量写回；初次服务端快照不会反向再次上传。
+  useEffect(() => {
+    if (!reconHydratedRef.current) return;
+    const gated = (r: ReconRecord) => (isPurchaser
+      ? (r.initiator || 'supplier') === 'supplier'
+      : r.initiator === 'purchaser');
+    const changed: ReconRecord[] = [];
+    dataSource.forEach(record => {
+      if (!record?.key) return;
+      if (!realTimeSync && gated(record) && !releasedSyncKeys.current.has(record.key)) return;
+      const sig = stableJson(record);
+      const baseline = reconBaselineRef.current.get(record.key);
+      const pendingSig = reconPendingSigRef.current.get(record.key);
+      if ((!baseline || baseline.sig !== sig) && pendingSig !== sig) {
+        changed.push(record);
+        reconPendingSigRef.current.set(record.key, sig);
+      }
+    });
+    if (changed.length > 0) upsertRecords(changed);
+  }, [dataSource, realTimeSync, reconHydrated, isPurchaser]);
   const [activeTab, setActiveTab] = useState<string>('all');
   const [searchText, setSearchText] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('');
@@ -792,6 +984,37 @@ const ReconciliationManage: React.FC = () => {
 
   const roleData = useMemo(() => dataSource.filter(r => (isPurchaser ? isMineAsPurchaser(r) : isMineAsSupplier(r))), [dataSource, isPurchaser, isMineAsPurchaser, isMineAsSupplier]);
 
+  // 反馈数据只在记录/反馈变更时解析一次，表格渲染不再逐行读取 localStorage。
+  const feedbackInfoMap = useMemo(() => {
+    const out = new Map<string, { count: number; unseen: number }>();
+    let threads: Record<string, FeedbackEntry[]> = {};
+    let seenMap: Record<string, string> = {};
+    try { threads = JSON.parse(localStorage.getItem(FEEDBACK_KEY) || '{}') || {}; } catch { threads = {}; }
+    try { seenMap = JSON.parse(localStorage.getItem('recon_feedback_seen_' + mySide) || '{}') || {}; } catch { seenMap = {}; }
+    roleData.forEach(record => {
+      const tid = feedbackThreadId(record);
+      const entries = Array.isArray(threads[tid]) ? threads[tid] : [];
+      const seen = seenMap[tid] || '';
+      const unseen = entries.filter(entry => entry.side !== mySide && entry.time > seen).length;
+      out.set(record.key, { count: entries.length, unseen });
+    });
+    return out;
+  }, [roleData, mySide, feedbackTick]);
+
+  const diffAnalysisMap = useMemo(() => {
+    const out = new Map<string, ReturnType<typeof analyzeReconDiff>>();
+    roleData.forEach(record => {
+      if (record.reconResult === 'pending') return;
+      out.set(record.key, analyzeReconDiff({
+        ourAmount: record.ourAmount,
+        theirAmount: record.theirAmount,
+        details: record.details,
+        styleCompare: record.styleCompare,
+      }));
+    });
+    return out;
+  }, [roleData]);
+
   // 对方名称取值口径（与表格「对方名称」列一致）：采购商平台对方=供应商；供应商平台对方=客户（采购商发起的请求显示采购商公司）
   const cpNameOf = useCallback((r: ReconRecord) => String(
     (isPurchaser ? (r.supplierName || r.counterparty) : (r.initiator === 'purchaser' ? (r.customerName || r.counterparty) : r.counterparty)) || ''
@@ -804,7 +1027,7 @@ const ReconciliationManage: React.FC = () => {
   }, [roleData, cpNameOf]);
 
   // 异常单据口径：对方反馈字段有信息（对方提交过反馈/不符原因），与「对方反馈」列计数同源
-  const hasFeedbackInfo = useCallback((r: ReconRecord) => loadFeedbackThread(feedbackThreadId(r)).length > 0, []);
+  const hasFeedbackInfo = useCallback((r: ReconRecord) => (feedbackInfoMap.get(r.key)?.count || 0) > 0, [feedbackInfoMap]);
 
   // ==================== 统计 ====================
   // 口径（与业务确认）：「已对账一致」= 金额一致的记录（含明细不一致者，与「明细差异」同时计数）；
@@ -841,7 +1064,7 @@ const ReconciliationManage: React.FC = () => {
       const matchCp = !cpKw || cpNameOf(item).includes(cpKw);
       return matchSearch && matchType && matchResult && matchCp;
     });
-  }, [roleData, activeTab, searchText, typeFilter, resultFilter, cpFilter, cpNameOf, isPurchaser, hasFeedbackInfo, feedbackTick]);
+  }, [roleData, activeTab, searchText, typeFilter, resultFilter, cpFilter, cpNameOf, hasFeedbackInfo]);
 
   // 采购商平台：按单据编号自动匹配采购账单，核对明细与总金额（款式编码汇总核对数量）
   useEffect(() => {
@@ -850,6 +1073,23 @@ const ReconciliationManage: React.FC = () => {
     let bills: any[] = [];
     try { bills = JSON.parse(localStorage.getItem('purchaser_bills_' + owner) || '[]'); } catch { /* ignore */ }
     if (!Array.isArray(bills)) bills = [];
+    const billsByKey = new Map<string, any>();
+    const billsByDoc = new Map<string, any[]>();
+    const billsByAux = new Map<string, any[]>();
+    bills.forEach((bill: any) => {
+      if (!bill) return;
+      if (bill.key) billsByKey.set(String(bill.key), bill);
+      const docNo = String(bill.outboundNo || '').trim();
+      if (docNo) {
+        if (!billsByDoc.has(docNo)) billsByDoc.set(docNo, []);
+        billsByDoc.get(docNo)!.push(bill);
+      }
+      const auxNo = String(bill.auxDocNo || '').trim();
+      if (auxNo) {
+        if (!billsByAux.has(auxNo)) billsByAux.set(auxNo, []);
+        billsByAux.get(auxNo)!.push(bill);
+      }
+    });
     const billUpdates = new Map<string, { reconcileResult: string; diffNote: string; auxDocNo?: string }>();
     let changed = false;
     // 逐键更新映射：最终用函数式 setDataSource 应用，避免同提交内自动对账删除的记录被直接值覆盖复活
@@ -864,10 +1104,13 @@ const ReconciliationManage: React.FC = () => {
       const sameCp = (b: any) => !cpSupplier || String(b.supplier || '').trim() === cpSupplier || latestNameOf(b.supplier || '') === latestNameOf(cpSupplier) || (!!r.supplierUsername && b.supplierUsername === r.supplierUsername);
       // 匹配采购账单：凭证优先（采购商发起时 orderNo 即本方账单 key；其次 matchedBillKey），
       // 单号/辅助单号回退仅当同号唯一；重复时不链（留待手动关联），避免两张同号单误链同一张
-      const byCredential = (r.orderNo ? bills.find(b => b.key === r.orderNo && sameCp(b)) : undefined)
-        || (r.matchedBillKey ? bills.find(b => b.key === r.matchedBillKey && sameCp(b)) : undefined);
-      const docHits = bills.filter(b => sameCp(b) && b.outboundNo && String(b.outboundNo).trim() === String(r.docNo || '').trim());
-      const auxHits = bills.filter(b => sameCp(b) && b.auxDocNo && String(b.auxDocNo).trim() === String(r.docNo || '').trim());
+      const byOrderNo = r.orderNo ? billsByKey.get(String(r.orderNo)) : undefined;
+      const byMatchedKey = r.matchedBillKey ? billsByKey.get(String(r.matchedBillKey)) : undefined;
+      const byCredential = (byOrderNo && sameCp(byOrderNo) ? byOrderNo : undefined)
+        || (byMatchedKey && sameCp(byMatchedKey) ? byMatchedKey : undefined);
+      const docKey = String(r.docNo || '').trim();
+      const docHits = docKey ? (billsByDoc.get(docKey) || []).filter(sameCp) : [];
+      const auxHits = docKey ? (billsByAux.get(docKey) || []).filter(sameCp) : [];
       const bill = byCredential
         || (docHits.length === 1 ? docHits[0] : undefined)
         || (auxHits.length === 1 ? auxHits[0] : undefined);
@@ -884,7 +1127,7 @@ const ReconciliationManage: React.FC = () => {
           return { ...d, styleCode: meta.styleCode, itemName: meta.productName };
         });
         const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: undefined, theirAmount: 0, theirEntryDate: '-', details, reconResult: 'pending', diffDesc: '未匹配到采购账单，可手动关联单据' };
-        if (JSON.stringify(upd) !== JSON.stringify(r)) { changed = true; return upd; }
+        if (stableJson(upd) !== stableJson(r)) { changed = true; updMap.set(r.key, upd); return upd; }
         return r;
       }
       const billItems: any[] = Array.isArray(bill.items) ? bill.items : [];
@@ -964,27 +1207,40 @@ const ReconciliationManage: React.FC = () => {
         : (analysis.amountEqual ? 'detail_diff' : 'amount_diff');
       const diffDesc = analysis.summary;
       const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: bill.key, theirAmount, theirEntryDate: bill.date || '-', details, styleCompare, reconResult, diffDesc };
-      billUpdates.set(bill.key, {
-        reconcileResult: reconResult === 'matched' ? '一致' : '不一致',
-        diffNote: diffDesc,
-        auxDocNo: r.docNo || '',
-      });
-      if (JSON.stringify(upd) !== JSON.stringify(r)) { changed = true; updMap.set(r.key, upd); return upd; }
+      const finalStates = ['已对账', '按供方入账', '不相符', '已发起对账'];
+      if (bill.key && !finalStates.includes(String(bill.reconcileResult || ''))) {
+        const billPatch = {
+          reconcileResult: reconResult === 'matched' ? '一致' : '不一致',
+          diffNote: diffDesc,
+          auxDocNo: r.docNo || '',
+        };
+        const nextBill = { ...bill, ...billPatch };
+        if (stableJson(nextBill) !== stableJson(bill)) billUpdates.set(bill.key, billPatch);
+      }
+      if (stableJson(upd) !== stableJson(r)) { changed = true; updMap.set(r.key, upd); return upd; }
       return r;
     });
     // 核对结果回写采购账单（对账结果/差异说明）；终态（已对账/按供方入账/不相符）不被自动核对覆盖
     if (billUpdates.size > 0) {
       try {
-        const finalStates = ['已对账', '按供方入账', '不相符', '已发起对账'];
-        localStorage.setItem('purchaser_bills_' + owner, JSON.stringify(bills.map(b => {
+        const nextBills = bills.map(b => {
           if (!billUpdates.has(b.key)) return b;
-          if (finalStates.includes(String(b.reconcileResult || ''))) return b;
           return { ...b, ...billUpdates.get(b.key) };
-        })));
+        });
+        localStorage.setItem('purchaser_bills_' + owner, JSON.stringify(nextBills));
       } catch { /* ignore */ }
     }
-    if (changed) setDataSource(prev => prev.map(x => updMap.get(x.key) || x));
-  }, [isPurchaser, dataSource, getOwner, myCompanyName, isMineAsPurchaser, supplierProductMasters]);
+    if (changed) setDataSource(prev => {
+      let any = false;
+      const next = prev.map(x => {
+        const upd = updMap.get(x.key);
+        if (!upd || stableJson(upd) === stableJson(x)) return x;
+        any = true;
+        return upd;
+      });
+      return any ? next : prev;
+    });
+  }, [isPurchaser, dataSource, getOwner, myCompanyName, isMineAsPurchaser, supplierProductMasters, billsRefreshTick]);
 
   // 供应商平台：按账单凭据回填本方数据并核验；同时修正历史记录里按编码前缀误判的款式/名称
   useEffect(() => {
@@ -993,6 +1249,23 @@ const ReconciliationManage: React.FC = () => {
     let rows: any[] = [];
     try { rows = JSON.parse(localStorage.getItem(`pageData_customer_bill-detail_${owner}`) || '[]'); } catch { /* ignore */ }
     if (!Array.isArray(rows)) rows = [];
+    const rowsById = new Map<string, any>();
+    const rowsByOutbound = new Map<string, any[]>();
+    const rowsByAux = new Map<string, any[]>();
+    rows.forEach((row: any) => {
+      if (!row) return;
+      if (row.id) rowsById.set(String(row.id), row);
+      const outboundNo = String(row.outboundNo || '').trim();
+      if (outboundNo) {
+        if (!rowsByOutbound.has(outboundNo)) rowsByOutbound.set(outboundNo, []);
+        rowsByOutbound.get(outboundNo)!.push(row);
+      }
+      const auxNo = String(row.auxDocNo || '').trim();
+      if (auxNo) {
+        if (!rowsByAux.has(auxNo)) rowsByAux.set(auxNo, []);
+        rowsByAux.get(auxNo)!.push(row);
+      }
+    });
     const rowUpdates = new Map<string, { auxDocNo: string }>();
     let changed = false;
     // 逐键更新映射：函数式应用，保留同提交内自动对账的删除结果
@@ -1008,9 +1281,11 @@ const ReconciliationManage: React.FC = () => {
         || (!!r.customerNo && x.customerNo === r.customerNo);
       // 匹配供应商账单明细：凭证优先 orderNo/id 精确；单号/辅助单号回退仅当同号唯一，
       // 重复时不链（留待手动关联），避免两张同号行误链同一行
-      const byId = r.orderNo ? rows.find(x => x.id === r.orderNo && sameCp(x)) : undefined;
-      const docHits = rows.filter(x => sameCp(x) && !!x.outboundNo && String(x.outboundNo).trim() === String(r.docNo || '').trim());
-      const auxHits = rows.filter(x => sameCp(x) && x.auxDocNo && String(x.auxDocNo).trim() === String(r.docNo || '').trim());
+      const byIdRaw = r.orderNo ? rowsById.get(String(r.orderNo)) : undefined;
+      const byId = byIdRaw && sameCp(byIdRaw) ? byIdRaw : undefined;
+      const docKey = String(r.docNo || '').trim();
+      const docHits = docKey ? (rowsByOutbound.get(docKey) || []).filter(sameCp) : [];
+      const auxHits = docKey ? (rowsByAux.get(docKey) || []).filter(sameCp) : [];
       const row = byId
         || (docHits.length === 1 ? docHits[0] : undefined)
         || (auxHits.length === 1 ? auxHits[0] : undefined);
@@ -1099,8 +1374,10 @@ const ReconciliationManage: React.FC = () => {
         : (analysis.amountEqual ? 'detail_diff' : 'amount_diff');
       const diffDesc = analysis.summary;
       const upd: ReconRecord = { ...r, orderNo: row.id || r.orderNo, ourAmount, ourEntryDate: row.outboundDate || r.ourEntryDate, details, styleCompare, reconResult, diffDesc };
-      rowUpdates.set(row.id || row.key, { auxDocNo: r.docNo || '' });
-      if (JSON.stringify(upd) !== JSON.stringify(r)) { changed = true; updMap.set(r.key, upd); return upd; }
+      if (String(row.auxDocNo || '').trim() !== String(r.docNo || '').trim()) {
+        rowUpdates.set(row.id || row.key, { auxDocNo: r.docNo || '' });
+      }
+      if (stableJson(upd) !== stableJson(r)) { changed = true; updMap.set(r.key, upd); return upd; }
       return r;
     });
     // 辅助单据号回写供应商账单明细
@@ -1112,8 +1389,17 @@ const ReconciliationManage: React.FC = () => {
         })));
       } catch { /* ignore */ }
     }
-    if (changed) setDataSource(prev => prev.map(x => updMap.get(x.key) || x));
-  }, [isPurchaser, dataSource, getOwner, isMineAsSupplier, latestNameOf, productMaster]);
+    if (changed) setDataSource(prev => {
+      let any = false;
+      const next = prev.map(x => {
+        const upd = updMap.get(x.key);
+        if (!upd || stableJson(upd) === stableJson(x)) return x;
+        any = true;
+        return upd;
+      });
+      return any ? next : prev;
+    });
+  }, [isPurchaser, dataSource, getOwner, isMineAsSupplier, latestNameOf, productMaster, billsRefreshTick]);
 
   // ==================== 操作函数 ====================
 
@@ -1250,8 +1536,6 @@ const ReconciliationManage: React.FC = () => {
     saveFeedbackThread(feedbackThreadId(r), entries);
     setMismatchVisible(false);
     setFeedbackTick(t => t + 1);
-    // 触发 gating effect 重新运行，将账目不符状态同步到对方
-    setDataSource(prev => [...prev]);
     message.success(`单据 ${r.docNo} 已标记为"不相符"，不符原因已反馈给供应商`);
   }, [mismatchRecord, mismatchReasons, mismatchNote, mismatchImage, loadBills, saveBills, findBillIndex, operatorName]);
 
@@ -1306,15 +1590,8 @@ const ReconciliationManage: React.FC = () => {
     setFeedbackImage('');
     setFeedbackSeen(mySide, feedbackThreadId(r));
     setFeedbackTick(t => t + 1);
-    // 触发 gating effect 重新运行，将反馈状态同步到对方
-    setDataSource(prev => [...prev]);
     message.success('反馈已提交，对方平台同步可见');
   }, [feedbackReasons, feedbackNote, feedbackImage, mySide, operatorName]);
-
-  const unseenFeedbackCount = useCallback((r: ReconRecord) => {
-    const seen = getFeedbackSeen(mySide, feedbackThreadId(r));
-    return loadFeedbackThread(feedbackThreadId(r)).filter(e => e.side !== mySide && e.time > seen).length;
-  }, [mySide]);
 
   /** 采购商：按供方账单入账（不一致→用供方明细覆盖采购账单明细；本方未入账→自动新增采购账单） */
   const handleEntryBySupplier = useCallback((r: ReconRecord) => {
@@ -1768,7 +2045,6 @@ const ReconciliationManage: React.FC = () => {
     if (!linkRecord || !linkPick) { message.warning(isPurchaser ? '请选择要关联的采购账单' : '请选择要关联的供应商账单'); return; }
     // 不调用 releaseSync，而是直接更新快照：关联变更保留，但后续自动核对结果仍受实时同步开关控制
     const updatedRecord = isPurchaser ? { ...linkRecord, matchedBillKey: linkPick } : { ...linkRecord, orderNo: linkPick };
-    syncedReconRef.current[linkRecord.key] = updatedRecord;
     setDataSource(prev => prev.map(r => (r.key === linkRecord.key ? updatedRecord : r)));
     // 填充辅助单据号（重新关联时清除旧单号，写入新单号）
     try {
@@ -1889,7 +2165,7 @@ const ReconciliationManage: React.FC = () => {
   }, [tableScrollY, filteredData.length]);
 
   // ==================== 表格列 ====================
-  const columns: ColumnsType<ReconRecord> = [
+  const columns = useMemo<ColumnsType<ReconRecord>>(() => [
     { title: '单据编号', dataIndex: 'docNo', key: 'docNo', width: 160, fixed: 'left' },
     {
       title: '对账类型', dataIndex: 'reconType', key: 'reconType', width: 100,
@@ -1951,16 +2227,11 @@ const ReconciliationManage: React.FC = () => {
         if (r.reconResult === 'pending') {
           return v ? <Text type="secondary">{v}</Text> : <Text type="secondary">-</Text>;
         }
-        const analysis = analyzeReconDiff({
-          ourAmount: r.ourAmount,
-          theirAmount: r.theirAmount,
-          details: r.details,
-          styleCompare: r.styleCompare,
-        });
-        const text = analysis.summary || (r.reconResult === 'matched' ? '' : (v || ''));
+        const analysis = diffAnalysisMap.get(r.key);
+        const text = analysis?.summary || (r.reconResult === 'matched' ? '' : (v || ''));
         if (!text) return <Text type="secondary">-</Text>;
-        const specialConfirm = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
-        const detailLines = analysis.issues.map(issue => formatReconDiffIssue(issue));
+        const specialConfirm = r.reconResult === 'detail_diff' && !!analysis?.canConfirmComplete;
+        const detailLines = (analysis?.issues || []).map(issue => formatReconDiffIssue(issue));
         return (
           <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{[text].concat(detailLines).join('\n')}</span>}>
             {/* 特殊“仅明细不一致”用橙色提示可人工确认；其余不一致全部红色 */}
@@ -1973,8 +2244,9 @@ const ReconciliationManage: React.FC = () => {
       // 对方反馈独立列（差异说明右侧）：显示反馈条数，对方新增内容数量闪烁提示
       title: '对方反馈', key: 'feedback', width: 110, align: 'center',
       render: (_: unknown, record: ReconRecord) => {
-        const count = loadFeedbackThread(feedbackThreadId(record)).length;
-        const unseen = unseenFeedbackCount(record);
+        const stat = feedbackInfoMap.get(record.key);
+        const count = stat?.count || 0;
+        const unseen = stat?.unseen || 0;
         return (
           <Badge count={unseen} className={unseen > 0 ? 'recon-badge-blink' : ''}>
             <Button type="link" size="small" icon={<MessageOutlined />} onClick={() => openFeedback(record)}>
@@ -2046,7 +2318,11 @@ const ReconciliationManage: React.FC = () => {
         </div>
       ),
     },
-  ];
+  ], [
+    isPurchaser, lblOur, lblTheir, zeroOurField, zeroTheirField, pendingLabel, resultLabel,
+    diffAnalysisMap, feedbackInfoMap, handleView, handleConfirmEntry, handleBillMismatch,
+    handleOpenLink, handleConfirmRecon, openFeedback,
+  ]);
 
   // ==================== 明细对账表格列 ====================
   const ourBg = '#e6f7ff'; // 本方列蓝色底色
@@ -2347,14 +2623,8 @@ const ReconciliationManage: React.FC = () => {
             {/* 自动对账/实时同步/导出报表移至查询、重置按键右侧（原独立一行工具条） */}
             <Space wrap>
               <Button type="primary" icon={<SearchOutlined />} onClick={() => {
-                // 查询时自动刷新表单数据（重读对账记录共享存储）+ 拉服务端兼顾跨端新增
-                const rl = () => {
-                  // 重读本平台独立库（供应商平台=供方身份记录，采购商平台=采方身份记录）
-                  setDataSource(loadRoleRecords(isPurchaser ? 'purchaser' : 'supplier', getOwner()) as ReconRecord[]);
-                };
-                reloadAfterPull(rl);
-                // 查询 = 服务端为主加载：优先请求服务端对账库作列表基准（含去重），失败回退离线缓存
-                void loadReconServerFirst();
+                // 查询 = 记录级真表重新拉取（先补传 outbox，避免本地修改未提交就被服务端旧版覆盖）
+                void loadReconciliationFromServer();
               }}>查询</Button>
               <Button icon={<ReloadOutlined />} onClick={handleReset}>重置</Button>
               <Tooltip title="功能说明：开启后，对账结果完全一致（金额一致且明细全部一致）的单据将自动完成对账，并在双方账单写明“自动核对（金额与明细完全一致）”；关闭后仍需人工确认入账/确认对账。">
@@ -2429,7 +2699,7 @@ const ReconciliationManage: React.FC = () => {
             {selectedRecord && (
               <Space>
                 {/* 对方反馈（供应商/采购商完全同步；对方新增内容数量闪烁提示） */}
-                <Badge count={unseenFeedbackCount(selectedRecord)} className={unseenFeedbackCount(selectedRecord) > 0 ? 'recon-badge-blink' : ''}>
+                <Badge count={feedbackInfoMap.get(selectedRecord.key)?.unseen || 0} className={(feedbackInfoMap.get(selectedRecord.key)?.unseen || 0) > 0 ? 'recon-badge-blink' : ''}>
                   <Button icon={<MessageOutlined />} onClick={() => openFeedback(selectedRecord)}>对方反馈</Button>
                 </Badge>
                 {/* 采购商：对账结果存在不一致/未入账时，可按供方账单入账 */}
@@ -3184,7 +3454,7 @@ const ReconciliationManage: React.FC = () => {
           </Col>
           <Col span={4}>
             <Space size={4}>
-              <Button size="small" type="primary" icon={<SearchOutlined />} onClick={() => { reloadAfterPull(() => { setDataSource(loadRoleRecords(isPurchaser ? 'purchaser' : 'supplier', getOwner()) as ReconRecord[]); }); setLinkSearchApplied({ ...linkSearch }); }}>查询</Button>
+              <Button size="small" type="primary" icon={<SearchOutlined />} onClick={() => { reloadAfterPull(() => { void loadReconciliationFromServer(false); }); setLinkSearchApplied({ ...linkSearch }); }}>查询</Button>
               <Button size="small" icon={<ReloadOutlined />} onClick={() => { setLinkSearch({ ...emptyLinkSearch }); setLinkSearchApplied({ ...emptyLinkSearch }); setLinkPick(''); }}>重置</Button>
             </Space>
           </Col>

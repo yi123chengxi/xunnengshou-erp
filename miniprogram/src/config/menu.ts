@@ -3,6 +3,7 @@
 import Taro from '@tarojs/taro'
 import { getWxMenus } from '../services/api'
 import { isPreviewMode } from '../services/auth'
+import { isGuestMode } from '../services/session'
 export interface MenuChild { key: string; title: string }
 export interface MenuModule { key: string; title: string; icon: string; children: MenuChild[] }
 
@@ -159,11 +160,15 @@ export const CHILD_MENU_KEYS: Record<string, string[]> = {
 
 // 菜单权限会话级缓存：首次拉取后复用，避免每个页面重复请求导致菜单栏闪烁；
 // 正常模式接口异常/perms 未下发 resolve null（权限未知），调用方按 fail-closed 渲染中性态，不再默认全可见；
-// 预览模式（服务端未部署、无真实数据源）按 CHILD_MENU_KEYS 生成全 true 权限表保留布局预览
+// 预览模式（服务端未部署）与游客模式（未登录浏览布局）按 CHILD_MENU_KEYS 生成全 true 权限表，
+// 避免未登录时打需要 JWT 的 /wx/menus 吃 401 后被误显示为「菜单权限加载失败」。
 let menuPermCache: Promise<Record<string, boolean> | null> | null = null
+// 最近一次权限加载失败的真实原因，供页面展示，避免把网络故障伪装成权限不足
+let lastMenuPermError = ''
+export const getMenuPermError = (): string => lastMenuPermError
 export function loadMenuPerms(): Promise<Record<string, boolean> | null> {
   if (!menuPermCache) {
-    if (isPreviewMode()) {
+    if (isPreviewMode() || isGuestMode()) {
       const allowAll: Record<string, boolean> = {}
       Object.values(CHILD_MENU_KEYS).forEach(ks => ks.forEach(k => { allowAll[k] = true }))
       menuPermCache = Promise.resolve(allowAll)
@@ -172,8 +177,17 @@ export function loadMenuPerms(): Promise<Record<string, boolean> | null> {
       // 旧实现把偶发失败的 null 钉死在会话级缓存里，后续每个页面复用后 fail-closed 永久卡「加载中」
       menuPermCache = getWxMenus()
         .then(d => (d && d.perms) || null)
-        .catch(() => getWxMenus().then(d => (d && d.perms) || null).catch(() => null))
-        .then(p => { if (!p) menuPermCache = null; return p })
+        .catch((e1: any) => getWxMenus()
+          .then(d => (d && d.perms) || null)
+          .catch((e2: any) => {
+            lastMenuPermError = String(e2?.message || e1?.message || '网络异常，请检查网络后重试')
+            return null
+          }))
+        .then(p => {
+          if (!p) menuPermCache = null
+          else lastMenuPermError = ''
+          return p
+        })
     }
   }
   return menuPermCache
@@ -182,6 +196,7 @@ export function loadMenuPerms(): Promise<Record<string, boolean> | null> {
 /** 清空菜单权限缓存：页面重试按钮在加载失败后重新拉取用 */
 export function invalidateMenuPerms(): void {
   menuPermCache = null
+  lastMenuPermError = ''
 }
 
 /** 子菜单是否可见（fail-closed）：已映射菜单点须显式允许（perms[k]===true），缺失或权限未知一律不可见；

@@ -215,6 +215,16 @@ const ECOMMERCE_PREFIXES = [
   'ws_',
 ];
 
+const BUSINESS_LICENSE_PREFIXES = [
+  'business_license_',
+  'invoice_record_',
+  'invoice_apply_requests_',
+  'invoice_apply_settings_',
+  'shop_info_',
+  'sales_stats_',
+  'accounting_companies_',
+];
+
 const WAREHOUSE_STATS_PREFIXES = [
   'ws_',
   'shop_info_',
@@ -286,6 +296,27 @@ function startsWithAny(key: string, prefixes: string[]): boolean {
   return prefixes.some(prefix => key === prefix || key.startsWith(prefix));
 }
 
+const normalizePath = (rawPath: string): string =>
+  String(rawPath || '/').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+
+let embeddedSyncPath = '';
+
+/**
+ * 店铺管理这类“外壳页面”通过内部菜单切换子页时，地址栏不会变化。
+ * 由外壳把当前真实子页路径登记到同步层，避免全局轮询按外层路径误判。
+ */
+export function setEmbeddedSyncPath(rawPath: string): void {
+  embeddedSyncPath = rawPath ? normalizePath(rawPath) : '';
+}
+
+export function clearEmbeddedSyncPath(expectedPath?: string): void {
+  if (!expectedPath || embeddedSyncPath === normalizePath(expectedPath)) embeddedSyncPath = '';
+}
+
+export function effectiveSyncPath(rawPath: string): string {
+  return embeddedSyncPath || normalizePath(rawPath);
+}
+
 function merged(base: string[], extra: string[] = []): string[] {
   return Array.from(new Set([...base, ...UI_CONFIG_PREFIXES, ...extra]));
 }
@@ -309,14 +340,22 @@ export function isBootstrapSyncKey(key: string, identity?: SyncScopeIdentity): b
 }
 
 export function syncScopeForPath(rawPath: string): string[] {
-  const path = String(rawPath || '/').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  const path = normalizePath(effectiveSyncPath(rawPath));
 
+  // 对账管理已迁记录级真表：普通同步只保留反馈线程；对账记录/账单分别走
+  // /api/reconciliation 与 /api/bizdata 记录级接口，避免路由拉取几十个无关整库键。
+  if (path === '/customer/reconciliation' || path === '/purchaser/suppliers/reconciliation') {
+    return ['recon_feedback'];
+  }
   if (/^\/(shared|brand-apply|brand-cert|cooperation-confirm|purchaser-invite)(\/|$)/.test(path)) {
     return merged(SHARE_PREFIXES);
   }
   if (path.startsWith('/xunnengs')) return merged(DEV_PREFIXES);
   if (/^\/(?:purchaser\/)?finance\/(simple-ledger|daily-bookkeeping|daily-bookkeeping-stats)/.test(path)) {
     return merged(LEDGER_PREFIXES);
+  }
+  if (/(?:^|\/)shop-management\/business-license$/.test(path)) {
+    return merged(BUSINESS_LICENSE_PREFIXES);
   }
   if (path === '/ecommerce/warehouse-stats') {
     return merged(WAREHOUSE_STATS_PREFIXES);
@@ -402,11 +441,12 @@ export function isKeyInPathScope(key: string, rawPath: string, identity?: SyncSc
   // 已迁移记录级真表的数据键不再参与整键拉取。
   if (key.startsWith('ws_orderLabel_')) return false;
   if (isBootstrapSyncKey(key, identity)) return true;
-  const inScope = startsWithAny(key, syncScopeForPath(rawPath));
+  const syncPath = effectiveSyncPath(rawPath);
+  const inScope = startsWithAny(key, syncScopeForPath(syncPath));
   if (!inScope) return false;
   // 权限覆写只允许设置页按服务端校验范围批量加载；普通业务页只加载本人/主账号自己的覆写。
   if (key.startsWith('user_perm_overrides_')) {
-    return /^\/(?:purchaser\/|factory\/)?settings(\/|$)/.test(rawPath.split('?')[0]) || isOwnPermissionOverride(key, identity);
+    return /^\/(?:purchaser\/|factory\/)?settings(\/|$)/.test(syncPath) || isOwnPermissionOverride(key, identity);
   }
   return true;
 }
@@ -417,6 +457,6 @@ export function isKeyInPathScope(key: string, rawPath: string, identity?: SyncSc
  * 因此跳过这里的周期轮询与回焦拉取；初始进入页面的一次拉取和手动刷新仍正常执行。
  */
 export function shouldAutoPollPath(rawPath: string): boolean {
-  const path = String(rawPath || '').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  const path = normalizePath(effectiveSyncPath(rawPath));
   return !/(?:^|\/)shop-management\/business-license$/.test(path);
 }

@@ -29,10 +29,15 @@ import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
 import { isBroadbandCompanyConflict, normalizeBroadbandAccount } from '../utils/broadbandAccount';
 import {
   buildBankAccountOptions, filterBankAccountOption, findBankAccountByKey,
-  bankAccountUniqueValue,
+  bankAccountUniqueValue, bankAccountTypeColor,
 } from '../utils/bankAccountDisplay';
 import { bankAccountKey, loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
 import { absoluteImageUrl, attachImageToRecord } from '../utils/imageSpace';
+import {
+  isBusinessLicenseDataImage,
+  migrateBusinessLicenseImages,
+  uploadBusinessLicenseImage,
+} from '../utils/businessLicenseImageMigration';
 import {
   clipboardImageFailureText, imageFileFromPasteEvent, readClipboardImage,
 } from '../utils/clipboard';
@@ -195,6 +200,8 @@ const ShopListPage: React.FC = () => {
   const [deStoreBankAccounts, setDeStoreBankAccounts] = useState<any[]>([]);
   const [deStoreSubmitting, setDeStoreSubmitting] = useState(false);
   const [deStoreUploading, setDeStoreUploading] = useState(false);
+  const [deStoreCompleteTarget, setDeStoreCompleteTarget] = useState<ShopInfo | null>(null);
+  const [deStoreCompleting, setDeStoreCompleting] = useState(false);
   const deStoreBankLoadSeq = useRef(0);
 
   const refreshDeStoreBankAccounts = useCallback(() => {
@@ -286,34 +293,63 @@ const ShopListPage: React.FC = () => {
   const [licFormCompanyType, setLicFormCompanyType] = useState<string>('');
   const [licFormRemark, setLicFormRemark] = useState('');
   const [licFormImage, setLicFormImage] = useState('');
+  const [licenseSaving, setLicenseSaving] = useState(false);
 
-  const handleLicenseSave = useCallback(() => {
-    if (!licFormName.trim()) { message.warning('请输入公司名称'); return; }
+  const handleLicenseSave = useCallback(async () => {
+    if (licenseSaving) return;
+    const companyName = licFormName.trim();
+    if (!companyName) { message.warning('请输入公司名称'); return; }
+    setLicenseSaving(true);
     try {
-      const list = JSON.parse(localStorage.getItem(licenseKey) || '[]');
+      let list: any[] = [];
+      const freshRaw = await readFreshDataset(licenseKey).catch(() => null);
+      try {
+        const parsed = JSON.parse(freshRaw ?? localStorage.getItem(licenseKey) ?? '[]');
+        if (Array.isArray(parsed)) list = parsed;
+      } catch { list = []; }
+      if (list.some(item => isBusinessLicenseDataImage(item?.image))) {
+        list = (await migrateBusinessLicenseImages(list, { strict: true })).list;
+      }
+
+      const recordKey = `bl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let image = licFormImage;
+      let imageId = '';
+      if (isBusinessLicenseDataImage(image)) {
+        const uploaded = await uploadBusinessLicenseImage(image, { recordKey, companyName });
+        image = uploaded.url;
+        imageId = uploaded.imageId;
+      }
+
       const newRecord = {
-        key: `bl-${Date.now()}`,
-        companyName: licFormName.trim(),
+        key: recordKey,
+        companyName,
         taxpayerCode: licFormTaxpayerCode.trim(),
         companyType: licFormCompanyType,
         accountingCompany: '',
         remark: licFormRemark.trim(),
-        image: licFormImage,
+        image,
+        imageId,
         createdAt: new Date().toLocaleString('zh-CN'),
       };
       list.push(newRecord);
-      localStorage.setItem(licenseKey, JSON.stringify(list));
+      const json = JSON.stringify(list);
+      safeSetItem(licenseKey, json);
+      safeSetItem(`${licenseKey}_ts`, String(Date.now()));
+      saveDataset(licenseKey, json);
+      void flushDatasetUploadAsync(licenseKey, json).catch(() => false);
       // 刷新公司名称列表并自动选中新公司
       setCompanyNames(list.map((l: any) => l.companyName).filter(Boolean));
-      setFormCompany(licFormName.trim());
+      setFormCompany(companyName);
       setLicenseAddVisible(false);
       setLicFormName(''); setLicFormTaxpayerCode(''); setLicFormCompanyType('');
       setLicFormRemark(''); setLicFormImage('');
       message.success('营业执照已添加，已自动选择该公司');
-    } catch {
-      message.error('保存失败');
+    } catch (err: any) {
+      message.error(err?.message || '营业执照保存失败');
+    } finally {
+      setLicenseSaving(false);
     }
-  }, [licenseKey, licFormName, licFormTaxpayerCode, licFormCompanyType, licFormRemark, licFormImage]);
+  }, [licenseKey, licFormName, licFormTaxpayerCode, licFormCompanyType, licFormRemark, licFormImage, licenseSaving]);
 
   const saveBroadbandCatalog = useCallback(async (list: BroadbandAccountRecord[]) => {
     const json = JSON.stringify(list);
@@ -622,34 +658,47 @@ const ShopListPage: React.FC = () => {
     }
   };
 
-  const handleCompleteDeStore = async (shop: ShopInfo): Promise<void> => {
+  const handleCompleteDeStore = async (): Promise<void> => {
+    const shop = deStoreCompleteTarget;
+    if (!shop || deStoreCompleting) return;
     const editable = canEditShopData(owner, shop.person);
     const allowed = canFn(permScope, shopMenuKey, 'complete-de-store');
     if (!canCompleteDeStore(shop, allowed, editable)) {
       message.warning('没有完成退店权限，或该店铺当前不处于退店中');
+      setDeStoreCompleteTarget(null);
       return;
     }
-    const latest = await latestShopsAfterPull();
-    const index = latest.findIndex(item => item.key === shop.key);
-    if (index < 0) {
-      message.error('店铺已不存在或已被其他账号删除，请刷新列表');
-      return;
+    setDeStoreCompleting(true);
+    try {
+      const latest = await latestShopsAfterPull();
+      const index = latest.findIndex(item => item.key === shop.key);
+      if (index < 0) {
+        message.error('店铺已不存在或已被其他账号删除，请刷新列表');
+        setDeStoreCompleteTarget(null);
+        return;
+      }
+      if (!isDeStoreApplying(latest[index])) {
+        message.warning('店铺退店状态已发生变化，请刷新后重试');
+        setDeStoreCompleteTarget(null);
+        return;
+      }
+      const updated = [...latest];
+      updated[index] = {
+        ...updated[index],
+        deStoreStatus: 'completed',
+        deStoreCompletedAt: new Date().toISOString(),
+        deStoreCompletedBy: getCurrentUsername(),
+        updatedAt: Date.now(),
+      };
+      const synced = await saveShops(updated);
+      setDeStoreCompleteTarget(null);
+      if (synced) message.success('退店已完成，现已允许删除该店铺');
+      else message.warning('退店完成状态已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
+    } catch (err) {
+      message.error(`完成退店失败：${(err as Error)?.message || '请稍后重试'}`);
+    } finally {
+      setDeStoreCompleting(false);
     }
-    if (!isDeStoreApplying(latest[index])) {
-      message.warning('店铺退店状态已发生变化，请刷新后重试');
-      return;
-    }
-    const updated = [...latest];
-    updated[index] = {
-      ...updated[index],
-      deStoreStatus: 'completed',
-      deStoreCompletedAt: new Date().toISOString(),
-      deStoreCompletedBy: getCurrentUsername(),
-      updatedAt: Date.now(),
-    };
-    const synced = await saveShops(updated);
-    if (synced) message.success('退店已完成，现已允许删除该店铺');
-    else message.warning('退店完成状态已保存到本机，服务器同步暂未成功，系统会自动重试', 6);
   };
 
   // ===================== CRUD =====================
@@ -976,10 +1025,13 @@ const ShopListPage: React.FC = () => {
         <Space size="small" wrap>
           <Button type="link" size="small" icon={<EditOutlined />} disabled={!editable} onClick={() => openEdit(r)}>编辑</Button>
           {completeAllowed && (
-            <Popconfirm title="确认完成退店？" description="完成后店铺名称将不再显示“退店中”，并开放删除入口。"
-              onConfirm={() => handleCompleteDeStore(r)} okText="确认完成" cancelText="取消">
-              <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#389e0d' }}>完成退店</Button>
-            </Popconfirm>
+            <Button
+              type="link"
+              size="small"
+              icon={<CheckCircleOutlined />}
+              style={{ color: '#389e0d' }}
+              onClick={() => setDeStoreCompleteTarget(r)}
+            >完成退店</Button>
           )}
           {showDelete && (
             <Popconfirm title="确认删除此店铺？" description="删除后相关数据不会自动删除"
@@ -1397,6 +1449,80 @@ const ShopListPage: React.FC = () => {
         </div>
       </Modal>
 
+      {/* 完成退店：核对申请信息 */}
+      <Modal
+        title={<span><CheckCircleOutlined style={{ marginRight: 8, color: '#389e0d' }} />完成退店{deStoreCompleteTarget ? ` · ${deStoreCompleteTarget.shopName}` : ''}</span>}
+        open={Boolean(deStoreCompleteTarget)}
+        onCancel={() => { if (!deStoreCompleting) setDeStoreCompleteTarget(null); }}
+        onOk={() => { void handleCompleteDeStore(); }}
+        confirmLoading={deStoreCompleting}
+        maskClosable={!deStoreCompleting}
+        closable={!deStoreCompleting}
+        okText="确认完成退店"
+        cancelText="取消"
+        width={640}
+        destroyOnClose
+      >
+        {deStoreCompleteTarget && (
+          <>
+            <Descriptions bordered column={1} size="small" labelStyle={{ width: 140, fontWeight: 600 }}>
+              <Descriptions.Item label="店铺名称">
+                <Text strong>{deStoreCompleteTarget.shopName || '—'}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="申请时间">
+                {deStoreCompleteTarget.deStoreAppliedAt
+                  ? dayjs(deStoreCompleteTarget.deStoreAppliedAt).format('YYYY-MM-DD HH:mm')
+                  : <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="预计退店完成时间">
+                {deStoreCompleteTarget.deStoreExpectedCompleteAt
+                  ? dayjs(deStoreCompleteTarget.deStoreExpectedCompleteAt).format('YYYY-MM-DD HH:mm')
+                  : <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="申请人">
+                {deStoreCompleteTarget.deStoreAppliedBy
+                  ? (resolveShopPersonDisplayName(owner, deStoreCompleteTarget.deStoreAppliedBy) || deStoreCompleteTarget.deStoreAppliedBy)
+                  : <Text type="secondary">—</Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="保证金退回账户">
+                {(() => {
+                  const account = deStoreCompleteTarget.deStoreRefundAccount;
+                  if (!account) return <Text type="secondary">未记录</Text>;
+                  const typeColor = bankAccountTypeColor(account.accountType);
+                  return (
+                    <Space wrap size={6}>
+                      <Text strong>{account.name || '未命名账户'}</Text>
+                      <Text type="secondary" style={{ fontFamily: 'monospace' }}>尾号{account.tail || '—'}</Text>
+                      <Text>{account.bankName || '—'}</Text>
+                      {account.accountType ? (
+                        <Tag style={{
+                          margin: 0,
+                          ...(typeColor ? { background: typeColor, color: '#fff', border: 'none', fontWeight: 500 } : {}),
+                        }}>
+                          {account.accountType}
+                        </Tag>
+                      ) : <Text type="secondary">—</Text>}
+                    </Space>
+                  );
+                })()}
+              </Descriptions.Item>
+              <Descriptions.Item label="退店截图">
+                {deStoreCompleteTarget.deStoreScreenshot ? (
+                  <Image
+                    src={absoluteImageUrl(deStoreCompleteTarget.deStoreScreenshot)}
+                    width={220}
+                    style={{ maxHeight: 260, objectFit: 'contain', borderRadius: 8, border: '1px solid #f0f0f0' }}
+                  />
+                ) : <Text type="secondary">未上传</Text>}
+              </Descriptions.Item>
+            </Descriptions>
+            <div style={{ marginTop: 12, color: '#8c8c8c', fontSize: 12 }}>
+              确认完成后，店铺名称将不再显示“退店中”，并开放删除入口。
+            </div>
+          </>
+        )}
+      </Modal>
+
       {/* 导入弹窗 */}
       <Modal title={<span><ImportOutlined style={{ marginRight: 8, color: PRIMARY }} />导入店铺</span>}
         open={importVisible} onCancel={() => setImportVisible(false)} onOk={handleImportConfirm}
@@ -1615,7 +1741,9 @@ const ShopListPage: React.FC = () => {
 
       {/* 营业执照新增弹窗 */}
       <Modal title="新增营业执照" open={licenseAddVisible}
-        onCancel={() => setLicenseAddVisible(false)} onOk={handleLicenseSave}
+        onCancel={() => { if (!licenseSaving) setLicenseAddVisible(false); }}
+        onOk={() => { void handleLicenseSave(); }}
+        confirmLoading={licenseSaving} maskClosable={!licenseSaving} closable={!licenseSaving}
         okText="添加" cancelText="取消" width={560}>
         <div style={{ marginBottom: 16 }}>
           <div style={{ marginBottom: 6 }}><Text>公司名称 <Text type="danger">*</Text></Text></div>
@@ -1647,7 +1775,7 @@ const ShopListPage: React.FC = () => {
           <div style={{ marginBottom: 6 }}><Text>图片 <Text type="secondary" style={{ fontSize: 12 }}>（支持粘贴 Ctrl+V）</Text></Text></div>
           {licFormImage ? (
             <div style={{ position: 'relative', display: 'inline-block' }}>
-              <Image src={licFormImage} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
+              <Image src={absoluteImageUrl(licFormImage)} width={120} height={120} style={{ objectFit: 'cover', borderRadius: 8 }} />
               <Button size="small" danger type="text" icon={<DeleteOutlined />}
                 onClick={() => setLicFormImage('')}
                 style={{ position: 'absolute', top: -8, right: -8 }} />

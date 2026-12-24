@@ -19,6 +19,7 @@ import NewStyleProgressPage from './NewStyleProgressPage';
 import type { AnalyticsPlatform } from '../utils/devStore';
 import { canFn, usePermTick } from '../utils/perm';
 import { SHOP_MENU_KEY, PURCHASER_SHOP_MENU_KEY } from '../config/permRegistry';
+import { clearEmbeddedSyncPath, setEmbeddedSyncPath } from '../utils/syncScope';
 
 const { Sider, Content } = Layout;
 
@@ -93,6 +94,13 @@ const ShopManagementPage: React.FC = () => {
     if (analyticsPages.some(p => p.key === activeKey) && !visibleAnalytics.some(p => p.key === activeKey)) return 'list';
     return activeKey;
   }, [activeKey, analyticsPages, visibleAnalytics]);
+  useEffect(() => {
+    const basePath = String(window.location.pathname || '/finance/shop-management').replace(/\/+$/, '');
+    const licensePath = `${basePath}/business-license`;
+    if (effectiveActiveKey === 'business-license') setEmbeddedSyncPath(licensePath);
+    else clearEmbeddedSyncPath(licensePath);
+    return () => clearEmbeddedSyncPath(licensePath);
+  }, [effectiveActiveKey]);
   const ActiveComponent = useMemo(() => {
     const shopMatch = shopPages.find(p => p.key === effectiveActiveKey);
     if (shopMatch) return shopMatch.component;

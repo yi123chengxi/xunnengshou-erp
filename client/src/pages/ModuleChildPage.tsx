@@ -89,6 +89,7 @@ import {
 } from '@ant-design/icons';
 import { modules } from '../layouts/MainLayout';
 import { basicDataPages } from '../config/pageConfig';
+import { compareProductCodeAsc, sortByProductCodeAsc } from '../utils/productCodeSort';
 import { customerPages } from '../config/pageConfig';
 import { salesPages } from '../config/pageConfig';
 import { productionPages, purchasePages, inventoryPages, financePages, dashboardPages, settingsPages } from '../config/pageConfig2';
@@ -7775,8 +7776,10 @@ const ModuleChildPage: React.FC = () => {
       };
       return list.slice().sort((a, b) => ts(b) - ts(a) || String(b.createTime || '').localeCompare(String(a.createTime || '')));
     }
+    // 基础信息所有表单：只要记录带商品编码，默认按商品编码自然升序；无商品编码的记录保持原顺序。
+    if (moduleKey === 'basic-data') return sortByProductCodeAsc(list);
     return list;
-  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBankAccountSearch, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick, reconcileFilterMonth, reconcileResults]);
+  }, [dataSource, appliedSearchText, appliedStatusFilter, pageConfig, appliedDynamicFilters, appliedBankNameFilter, appliedBankAccountSearch, appliedBillProductCodes, appliedBillStyleCodes, jgApplied, legacyPickList, pickAppliedFilters, pickFieldCfg, poShowCompleted, billUnreconOnly, billRange, appliedOrderCodes, appliedOrderStyles, appliedOrderAddr, pickTimeRangeApplied, poAppliedFilters, poStatusQuick, reconcileFilterMonth, reconcileResults, moduleKey]);
 
   // 订单管理：客户名称/负责人点击选择弹窗候选（订单数据源已有值去重，支持关键字过滤）
   const orderFieldPickOptions = useMemo(() => {
@@ -13473,7 +13476,12 @@ const handleBatchAttrsConfirm = () => {
         );
       }
       if (col.fixed) baseCol.fixed = col.fixed;
-      if (pageConfig?.title === '银行账户' && BANK_ACCOUNT_SORTABLE_FIELDS.has(String(col.dataIndex))) {
+      if (isProductList && col.dataIndex === 'productCode') {
+        baseCol.sorter = compareProductCodeAsc;
+        baseCol.defaultSortOrder = 'ascend';
+        baseCol.sortDirections = ['ascend', 'descend'];
+        baseCol.showSorterTooltip = { title: '按商品编码排序' };
+      } else if (pageConfig?.title === '银行账户' && BANK_ACCOUNT_SORTABLE_FIELDS.has(String(col.dataIndex))) {
         baseCol.sorter = (a: any, b: any) => {
           const av = a[col.dataIndex];
           const bv = b[col.dataIndex];

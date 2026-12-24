@@ -10,21 +10,29 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
+import useFillTableHeight from '../hooks/useFillTableHeight';
 import { safeSetItem } from '../utils/storageQuota';
 import { readFreshDataset, saveDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { applyIfChanged } from '../utils/useDatasetSyncReload';
 import { updateInboxStatus, readInbox, upsertInboxEntry, normInvoiceStatus, resolveSupplier, resolveApplicantCompany } from '../utils/invoiceApply';
 import { getSessionOwner } from '../utils/dataOwner';
 import {
-  extractBusinessLicenseCompanyNames,
   loadFreshBusinessLicenseCompanyNames,
   parseDatasetArray,
 } from '../utils/businessLicenseCompanies';
+import { calculateAverageUnitPrice } from '../utils/invoiceRecordCalc';
 import dayjs from 'dayjs';
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
 const PRIMARY = '#1e4a7e';
+const SCOPED_SYNC_EVENT = 'sync-keys-updated';
+const INVOICE_RECORD_SYNC_PREFIXES = [
+  'invoice_record_',
+  'business_license_',
+  'purchaser_suppliers_',
+];
 
 // ===================== 类型定义 =====================
 interface InvoiceRecord {
@@ -104,6 +112,7 @@ const resolveDisplayName = (username: string): string => {
 const InvoiceRecordPage: React.FC = () => {
   const owner = useDataOwner();
   const storageKey = `invoice_record_${owner}`;
+  const { ref: invoiceTableRef, scrollY: invoiceTableScrollY } = useFillTableHeight<HTMLDivElement>();
   const refreshKeys = useMemo(() => [
     storageKey,
     `business_license_${owner}`,
@@ -148,9 +157,6 @@ const InvoiceRecordPage: React.FC = () => {
   // ===================== 数据加载 =====================
   const reload = useCallback(() => {
     const seq = ++reloadSeq.current;
-    const readLocal = (key: string): string | null => {
-      try { return localStorage.getItem(key); } catch { return null; }
-    };
     const applySupplierCoop = (raw: string | null) => {
       const sup = parseDatasetArray(raw);
       const m: Record<string, any> = {};
@@ -158,13 +164,8 @@ const InvoiceRecordPage: React.FC = () => {
         if (s.supplierName) m[s.supplierName] = s;
         if (s.shortName && !m[s.shortName]) m[s.shortName] = s;
       });
-      setSupplierCoop(m);
+      applyIfChanged(setSupplierCoop, m);
     };
-
-    // 先同步渲染本机缓存，避免弹窗首帧空白
-    setRecords(parseDatasetArray(readLocal(storageKey)) as InvoiceRecord[]);
-    setCompanyNames(extractBusinessLicenseCompanyNames(readLocal(`business_license_${owner}`)));
-    applySupplierCoop(readLocal(`purchaser_suppliers_${owner}`));
 
     // 营业执照可能因配额只保存在 IndexedDB 或由服务端同步落地，必须再从新鲜数据源补读
     setCompanyLoading(true);
@@ -179,8 +180,8 @@ const InvoiceRecordPage: React.FC = () => {
       readResult(suppliersKey),
     ]).then(([freshRecords, freshCompanyNames, freshSuppliers]) => {
       if (seq !== reloadSeq.current) return;
-      if (freshRecords.ok) setRecords(parseDatasetArray(freshRecords.raw) as InvoiceRecord[]);
-      if (freshCompanyNames !== null) setCompanyNames(freshCompanyNames);
+      if (freshRecords.ok) applyIfChanged(setRecords, parseDatasetArray(freshRecords.raw) as InvoiceRecord[]);
+      if (freshCompanyNames !== null) applyIfChanged(setCompanyNames, freshCompanyNames);
       if (freshSuppliers.ok) applySupplierCoop(freshSuppliers.raw);
     }).catch(() => {
       // 保留本机同步缓存结果，不让异步读取异常清空已显示的数据
@@ -188,12 +189,23 @@ const InvoiceRecordPage: React.FC = () => {
       if (seq === reloadSeq.current) setCompanyLoading(false);
     });
   }, [storageKey, owner]);
-  useEffect(() => { reload(); }, [reload]);
-  // 服务器同步落地（供应商侧开票完成回写拉取后）自动刷新，避免状态停留旧值
+  // 进入“开票记录”时先主动向服务器确认当前主账号的记录，再读取最新本地副本。
+  useEffect(() => { void reloadAfterPull(reload, refreshKeys); }, [reload, refreshKeys]);
+  // 仅响应本页依赖的数据键；供应商侧回写开票状态也会触发对应记录刷新。
   useEffect(() => {
-    const onSync = () => reload();
-    window.addEventListener('sync-data-updated', onSync);
-    return () => window.removeEventListener('sync-data-updated', onSync);
+    let timer = 0;
+    const onKeysUpdated = (event: Event) => {
+      const keys = (event as CustomEvent)?.detail?.keys;
+      if (!Array.isArray(keys) || !keys.some(key =>
+        INVOICE_RECORD_SYNC_PREFIXES.some(prefix => String(key).startsWith(prefix)))) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(reload, 120);
+    };
+    window.addEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener(SCOPED_SYNC_EVENT, onKeysUpdated);
+    };
   }, [reload]);
 
   const saveRecords = (list: InvoiceRecord[]): Promise<boolean> => {
@@ -225,7 +237,7 @@ const InvoiceRecordPage: React.FC = () => {
     setFormCompany(r.companyName);
     setFormType(r.invoiceType);
     setFormQuantity(r.quantity || 0);
-    setFormPrice(r.unitPrice || 0);
+    setFormPrice(calculateAverageUnitPrice(r.amount, r.quantity));
     setFormAmount(r.amount || 0);
     setFormDate(r.date || '');
     setFormCreator(resolveDisplayName(r.creator) || '');
@@ -241,12 +253,14 @@ const InvoiceRecordPage: React.FC = () => {
     if (!formCompany.trim()) { message.warning('请选择公司名称'); return; }
     if (!formType) { message.warning('请选择发票类型'); return; }
     const list = [...records];
+    const quantity = Number(formQuantity) || 0;
+    const amount = Number(formAmount) || 0;
     const data = {
       companyName: formCompany.trim(),
       invoiceType: formType,
-      quantity: formQuantity || 0,
-      unitPrice: formPrice || 0,
-      amount: formAmount || 0,
+      quantity,
+      unitPrice: calculateAverageUnitPrice(amount, quantity),
+      amount,
       date: formDate,
       creator: formCreator.trim(),
       remark: formRemark.trim(),
@@ -319,16 +333,16 @@ const InvoiceRecordPage: React.FC = () => {
     message.success('推送状态已更新');
   };
 
-  // 自动计算金额
+  // 平均单价 = 金额 / 数量：数量或金额变化时自动重算
   const handleQuantityChange = (v: number | null) => {
     const q = v || 0;
     setFormQuantity(q);
-    setFormAmount(Math.round(q * formPrice * 100) / 100);
+    setFormPrice(calculateAverageUnitPrice(formAmount, q));
   };
-  const handlePriceChange = (v: number | null) => {
-    const p = v || 0;
-    setFormPrice(p);
-    setFormAmount(Math.round(formQuantity * p * 100) / 100);
+  const handleAmountChange = (v: number | null) => {
+    const a = v || 0;
+    setFormAmount(a);
+    setFormPrice(calculateAverageUnitPrice(a, formQuantity));
   };
 
   // 图片粘贴上传
@@ -449,8 +463,15 @@ const InvoiceRecordPage: React.FC = () => {
   ];
 
   return (
-    <div style={{ padding: 0 }}>
-      <Card style={{ marginBottom: 16, borderRadius: 8 }} bodyStyle={{ padding: '16px 24px' }}>
+    <div style={{
+      flex: 1,
+      minHeight: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      overflow: 'hidden',
+      padding: 0,
+    }}>
+      <Card style={{ marginBottom: 16, borderRadius: 8, flexShrink: 0 }} bodyStyle={{ padding: '16px 24px' }}>
         <Row align="middle">
           <Col>
             <Space>
@@ -485,17 +506,49 @@ const InvoiceRecordPage: React.FC = () => {
         </div>
       </Card>
 
-      <Card style={{ borderRadius: 8 }} bodyStyle={{ padding: 0 }}>
-        <Table<InvoiceRecord>
-          bordered
-          columns={wrapColumns(columns)}
-          dataSource={filtered}
-          rowKey="key"
-          scroll={{ y: 'calc(100vh - 360px)' }}
-          pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条记录` }}
-          size="middle"
-          locale={{ emptyText: '暂无记录，请点击"新增"添加' }}
-        />
+      <Card
+        style={{ borderRadius: 8, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        bodyStyle={{ padding: 0, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+      >
+        <style>{`
+          .invoice-fill-table,
+          .invoice-fill-table .ant-table-wrapper,
+          .invoice-fill-table .ant-spin-nested-loading,
+          .invoice-fill-table .ant-spin-container {
+            height: 100%;
+            min-height: 0;
+          }
+          .invoice-fill-table .ant-spin-container {
+            display: flex;
+            flex-direction: column;
+          }
+          .invoice-fill-table .ant-table {
+            flex: 1;
+            min-height: 0;
+          }
+          .invoice-fill-table .ant-table-container {
+            min-height: 0;
+          }
+          .invoice-fill-table .ant-table-body {
+            overflow-y: auto !important;
+          }
+          .invoice-fill-table .ant-pagination {
+            flex-shrink: 0;
+            margin: 8px 0 0 !important;
+          }
+        `}</style>
+        <div ref={invoiceTableRef} className="invoice-fill-table" style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' }}>
+          <Table<InvoiceRecord>
+            bordered
+            columns={wrapColumns(columns)}
+            dataSource={filtered}
+            rowKey="key"
+            scroll={{ y: invoiceTableScrollY }}
+            pagination={{ defaultPageSize: 20, showSizeChanger: true, showTotal: t => `共 ${t} 条记录` }}
+            size="middle"
+            locale={{ emptyText: '暂无记录，请点击"新增"添加' }}
+          />
+        </div>
       </Card>
 
       {/* 新增/编辑弹窗 */}
@@ -531,14 +584,22 @@ const InvoiceRecordPage: React.FC = () => {
           </Col>
           <Col span={8}>
             <div style={{ marginBottom: 16 }}>
-              <div style={{ marginBottom: 6 }}><Text>平均单价</Text></div>
-              <InputNumber value={formPrice} onChange={handlePriceChange} min={0} precision={2} style={{ width: '100%' }} placeholder="单价" />
+              <div style={{ marginBottom: 6 }}><Text>平均单价 <Text type="secondary" style={{ fontSize: 12 }}>（金额÷数量）</Text></Text></div>
+              <InputNumber
+                value={formPrice}
+                readOnly
+                controls={false}
+                min={0}
+                precision={2}
+                style={{ width: '100%', background: '#f5f5f5' }}
+                placeholder="自动计算"
+              />
             </div>
           </Col>
           <Col span={8}>
             <div style={{ marginBottom: 16 }}>
               <div style={{ marginBottom: 6 }}><Text>金额</Text></div>
-              <InputNumber value={formAmount} onChange={v => setFormAmount(v || 0)} min={0} precision={2} style={{ width: '100%' }} placeholder="金额" />
+              <InputNumber value={formAmount} onChange={handleAmountChange} min={0} precision={2} style={{ width: '100%' }} placeholder="金额" />
             </div>
           </Col>
         </Row>

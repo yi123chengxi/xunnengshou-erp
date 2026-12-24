@@ -29,7 +29,6 @@ import { findDuplicateOutboundBills } from '../utils/billDuplicateCheck';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
-import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { compressImageFile } from '../utils/imageCompress';
 import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
@@ -253,11 +252,12 @@ const PurchaserBillPage: React.FC = () => {
     };
     load();
     window.addEventListener('sync-data-updated', load);
-    document.addEventListener('visibilitychange', load);
+    const onVisibility = () => { if (document.visibilityState === 'visible') load(); };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
       window.removeEventListener('sync-data-updated', load);
-      document.removeEventListener('visibilitychange', load);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
   // 退货登记弹窗开关（声明在此处：供应商候选 supplierOptions 需要以它作为重新取数的时机）
@@ -323,8 +323,10 @@ const PurchaserBillPage: React.FC = () => {
   const { wrapColumns } = useResizableColumns<BillRecord>(`colWidths_purchaserBill_${getDataOwner()}`);
 
   const [bills, setBills] = useState<BillRecord[]>([]);
+  const billsSignatureRef = useRef<string>('[]');
   // 对账记录（判断供应商是否已发起对账）
   const [reconRecords, setReconRecords] = useState<any[]>([]);
+  const reconRecordsSignatureRef = useRef<string>('[]');
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   // 采购账单列表每页显示数量（受控 + 按账号持久化；pageSize 传常量不配 onChange 会令 size changer 静默失效）
   const [billPageSize, setBillPageSize] = useState<number>(() => { try { return Number(localStorage.getItem(`purchaserBillPageSize_${getDataOwner()}`)) || 10; } catch { return 10; } });
@@ -1027,6 +1029,16 @@ const PurchaserBillPage: React.FC = () => {
     });
   }, [storageKey]);
 
+  /** 只有账单内容真的变化时才更新 React 状态，避免同步事件触发无意义重绘。 */
+  const applyBillsIfChanged = useCallback((next: BillRecord[]) => {
+    const normalized = Array.isArray(next) ? next : [];
+    const signature = JSON.stringify(normalized);
+    if (signature === billsSignatureRef.current) return false;
+    billsSignatureRef.current = signature;
+    setBills(normalized);
+    return true;
+  }, []);
+
   /** 本地镜像缺失时从 IndexedDB 主存补读一次。
    * localStorage 只是「尽力缓存」，存储配额清理会把采购账单这种大键整键删掉（主存与服务端不受影响），
    * 而本页取数是同步读镜像的，不补读就会直接显示「暂无采购账单」。 */
@@ -1036,9 +1048,9 @@ const PurchaserBillPage: React.FC = () => {
       if (!rec || !rec.json) return;
       const rows = JSON.parse(rec.json);
       if (!Array.isArray(rows) || rows.length === 0) return;
-      setBills(rows);
+      applyBillsIfChanged(rows);
     } catch { /* 主存不可用时由服务端回灌兜底 */ }
-  }, [storageKey]);
+  }, [storageKey, applyBillsIfChanged]);
 
   const reload = useCallback(() => {
     try {
@@ -1116,11 +1128,23 @@ const PurchaserBillPage: React.FC = () => {
         return next;
       });
       if (metaChanged) commitBills(list);
-      setBills(list);
+      applyBillsIfChanged(list);
       if (list.length === 0) void restoreBillsFromMainStorage();
-    } catch { setBills([]); }
-    try { setReconRecords(loadRoleRecords('purchaser', getDataOwner())); } catch { setReconRecords([]); }
-  }, [storageKey, restoreBillsFromMainStorage, commitBills]);
+    } catch { applyBillsIfChanged([]); }
+    try {
+      const nextRecon = loadRoleRecords('purchaser', getDataOwner());
+      const reconSignature = JSON.stringify(nextRecon);
+      if (reconSignature !== reconRecordsSignatureRef.current) {
+        reconRecordsSignatureRef.current = reconSignature;
+        setReconRecords(nextRecon);
+      }
+    } catch {
+      if (reconRecordsSignatureRef.current !== '[]') {
+        reconRecordsSignatureRef.current = '[]';
+        setReconRecords([]);
+      }
+    }
+  }, [storageKey, restoreBillsFromMainStorage, commitBills, applyBillsIfChanged]);
   useEffect(() => { reload(); }, [reload]);
   // 开放页签实时收敛：同步完成（含自愈回写）或其他标签页写入本账单键时重载，避免显示陈旧对账结果
   useEffect(() => {
@@ -1130,32 +1154,6 @@ const PurchaserBillPage: React.FC = () => {
     window.addEventListener('storage', onStorage);
     return () => { window.removeEventListener('sync-data-updated', onUpd); window.removeEventListener('storage', onStorage); };
   }, [reload, storageKey]);
-
-  // 服务端权威回源（与账单明细「写后即时水合」同机制）：采购账单已迁 /api/bizdata/purchases
-  // 记录级真表，旧整键拉取通道不再覆盖本键，改按记录级增量水合（携 since 游标，无变化时只是一次轻量查询）。
-  // 不依赖 WebSocket 广播目标覆盖（子账号/多机场景广播可能不达）；脏键（本机尚未推上去的编辑）
-  // 由水合内部的「本机优先」分支保住，不会被服务端副本覆盖。
-  useEffect(() => {
-    let cancelled = false;
-    const revalidate = () => {
-      void (async () => {
-        try {
-          if (cancelled) return;
-          await hydrateBusinessRecord(storageKey);
-          if (!cancelled) reload();
-        } catch { /* 回源失败下轮重试 */ }
-      })();
-    };
-    const timer = setInterval(revalidate, 15000);
-    window.addEventListener('focus', revalidate);
-    document.addEventListener('visibilitychange', revalidate);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-      window.removeEventListener('focus', revalidate);
-      document.removeEventListener('visibilitychange', revalidate);
-    };
-  }, [storageKey, reload]);
 
   // ==== 会计账薄联动：对账结果变更为终态时自动生成会计分录（借：原材料/自定义科目，贷：应付账款）====
   const [acctDebitSubject, setAcctDebitSubject] = useState<string>(() => {

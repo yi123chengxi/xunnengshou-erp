@@ -33,6 +33,13 @@ describe('财务域同步白名单', () => {
     expect(isSyncKey('supplier_pay_summary_owner1')).toBe(false);
   });
 
+  it('对账旧整库键退出普通同步，记录级接口接管', () => {
+    expect(isSyncKey('recon_db_supplier_owner1')).toBe(false);
+    expect(isSyncKey('recon_db_purchaser_owner2')).toBe(false);
+    expect(isSyncKey('recon_records')).toBe(false);
+    expect(isSyncKey('recon_feedback')).toBe(true);
+  });
+
   it('客户数据四键已迁 /api/customer 权威真表，退出全局键同步（customerApi 专用通道接管）', () => {
     expect(isSyncKey('customers_owner1')).toBe(false);
     expect(isSyncKey('customer_archive_owner1')).toBe(false);
@@ -64,7 +71,7 @@ describe('财务域同步白名单', () => {
       'recharge_record_owner1', 'recharge_finance_manager_owner1', 'month_end_check_owner1', 'month_end_check_task_status_owner1',
       'withdrawal_record_owner1', 'withdrawal_task_status_owner1',
       'shop_info_owner1', 'shop_profit_owner1', 'business_license_owner1',
-      'accounting_companies_owner1', 'sales_stats_owner1', 'sales_task_status_owner1',
+      'accounting_companies_owner1', 'sales_stats_owner1', 'sales_task_status_owner1', 'invoice_record_owner1',
       'platform_labor_pricing_owner1',
     ];
     TODO_KEYS.forEach(k => {

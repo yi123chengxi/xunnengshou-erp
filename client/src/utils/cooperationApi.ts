@@ -106,6 +106,8 @@ function snapshotToMirrors(data: any): boolean {
 // ============ 读：拉取权威快照并回灌镜像 ============
 let hydrating: Promise<boolean> | null = null;
 export async function hydrateCooperation(force = false): Promise<boolean> {
+  // 登录页/退出态没有令牌时服务端必然 401，直接跳过，避免启动阶段刷错误请求。
+  try { if (!localStorage.getItem('token')) return false; } catch { return false; }
   if (!force && hydrating) return hydrating;
   const p = (async () => {
     try {

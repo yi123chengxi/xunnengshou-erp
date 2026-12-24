@@ -129,6 +129,9 @@ const SYNC_EXACT = ['registeredUsers', 'subscription_orders', 'storage_orders', 
 // 读取靠 fetchMarketListings 水合，避免旧全局键整键替换/墓碑并集把权威数据覆盖
 // 图片块体积大，不参与跨浏览器同步（各浏览器独立）
 const EXCLUDE_PREFIXES = ['prodImg_', 'thumb_', 'payShot_', 'mold_img_',
+  // 对账管理已迁 /api/reconciliation 记录级真表：旧 recon_db_* / recon_records 退出整库同步，
+  // 否则打开对账页会被路由范围带入数十个旧整库键并触发重复拉取。
+  'recon_db_', 'recon_records',
   // 仓库统计“导入数据源”已迁移 /api/warehouse/order-labels 记录级真表，本地仅保留镜像缓存
   'ws_orderLabel_',
   // 商品、订单、账单已迁移 /api/bizdata/* 记录级真表；旧整键只作首次迁移来源。
@@ -208,7 +211,7 @@ const TODO_NOTIFY_PREFIXES = [
   'recharge_record_', 'recharge_finance_manager_', 'month_end_check_', 'month_end_ship_', 'month_end_return_',
   'withdrawal_record_', 'withdrawal_task_status_',
   'shop_info_', 'shop_phone_list_', 'shop_profit_', 'business_license_', 'accounting_companies_',
-  'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_',
+  'sales_stats_', 'sales_task_status_', 'platform_labor_pricing_', 'invoice_record_',
 ];
 
 export function isTodoNotifyKey(key: string): boolean {
@@ -329,6 +332,7 @@ export function canUploadKey(key: string): boolean {
 
 // ============ 服务器可用性探测（15s 缓存，超时 1.5s）============
 let serverState: { ok: boolean; at: number } = { ok: false, at: 0 };
+let serverProbeInFlight: Promise<boolean> | null = null;
 
 // ============ 离线告警全局去重 ============
 // 网络抖动时商品页/扫尾对账/弹窗取数等多处各自弹「无法连接服务器」，叠成告警墙；
@@ -343,16 +347,23 @@ export function shouldWarnOffline(): boolean {
 export async function serverAvailable(): Promise<boolean> {
   const now = Date.now();
   if (now - serverState.at < 15000) return serverState.ok;
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 5000); // 360浏览器等较慢环境给 5s 超时
-    const res = await fetch(`${API_BASE}/health`, { signal: ctrl.signal });
-    clearTimeout(t);
-    serverState = { ok: res.ok, at: now };
-  } catch {
-    serverState = { ok: false, at: now };
-  }
-  return serverState.ok;
+  if (serverProbeInFlight) return serverProbeInFlight;
+  const task = (async () => {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000); // 360浏览器等较慢环境给 5s 超时
+      const res = await fetch(`${API_BASE}/health`, { signal: ctrl.signal });
+      clearTimeout(t);
+      serverState = { ok: res.ok, at: Date.now() };
+    } catch {
+      serverState = { ok: false, at: Date.now() };
+    }
+    return serverState.ok;
+  })().finally(() => {
+    if (serverProbeInFlight === task) serverProbeInFlight = null;
+  });
+  serverProbeInFlight = task;
+  return task;
 }
 
 async function fetchWithTimeout(url: string, opts: RequestInit = {}, ms = 5000): Promise<Response> {
@@ -1296,7 +1307,20 @@ export interface PullDatasetOptions {
   force?: boolean;
 }
 
-export async function pullAllDatasets(options: PullDatasetOptions = {}): Promise<number> {
+// 全局串行化同步任务：启动、路由、权限和 WebSocket 触发的拉取不再并发抢 6 条浏览器连接，
+// 后到的任务等待前一个完成后按最新 meta 版本跳过已同步键。
+let pullExecutionChain: Promise<void> = Promise.resolve();
+function runPullExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const run = pullExecutionChain.catch(() => undefined).then(task);
+  pullExecutionChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+export function pullAllDatasets(options: PullDatasetOptions = {}): Promise<number> {
+  return runPullExclusive(() => pullAllDatasetsCore(options));
+}
+
+async function pullAllDatasetsCore(options: PullDatasetOptions = {}): Promise<number> {
   if (options.maintenance !== false) scheduleSyncMaintenance();
   if (!(await serverAvailable())) return 0;
   let meta: Record<string, number> = {};
@@ -1784,7 +1808,11 @@ export async function serverDatasetNewerThanLocal(key: string): Promise<boolean>
  * 在线端（其他浏览器里的主账号/子账号）收到后调用本函数，
  * 即可在 1 秒级把角色、独立权限、个人覆写、分组权限、开发者白名单全部刷新到本地。
  */
-export async function pullPermDatasets(): Promise<number> {
+export function pullPermDatasets(): Promise<number> {
+  return runPullExclusive(() => pullPermDatasetsCore());
+}
+
+async function pullPermDatasetsCore(): Promise<number> {
   if (!(await serverAvailable())) return 0;
   // 增量拉取只看与本账号权限相关的键：
   // dev_ 下还有大量开发者后台数据（客户名单/跟进/日志等），全拉一遍代价过大，

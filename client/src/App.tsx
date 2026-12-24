@@ -16,7 +16,7 @@ import {
   isBusinessRecordKey,
 } from './utils/businessRecordApi';
 import { reconcileAllLocalDatasets } from './utils/serverFirstDataset';
-import { isKeyInPathScope, shouldAutoPollPath } from './utils/syncScope';
+import { effectiveSyncPath, isKeyInPathScope, shouldAutoPollPath } from './utils/syncScope';
 import { getSessionOwner, getSessionUsername, syncOwnerFromToken } from './utils/dataOwner';
 import { startNewVersionWatch } from './utils/newVersionWatch';
 import { lazyRouteWithRetry } from './utils/lazyRoute';
@@ -183,6 +183,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const intervalRef = React.useRef<any>(null);
   const routeRef = React.useRef(location.pathname);
   routeRef.current = location.pathname;
+  const currentSyncPath = () => effectiveSyncPath(routeRef.current);
 
   const gatedPull = React.useCallback(() => {
     // getSessionOwner 启动时会优先使用上次服务端确认值，其次 JWT owner，
@@ -206,9 +207,10 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (!startedRef.current) { startedRef.current = true; gatedPull(); }
       if (!intervalRef.current) {
         intervalRef.current = setInterval(() => {
-          if (!shouldAutoPollPath(routeRef.current)) return;
-          void pullDatasetsForPath(routeRef.current);
-          void hydrateBusinessRecordsForPath(routeRef.current);
+          const syncPath = currentSyncPath();
+          if (!shouldAutoPollPath(syncPath)) return;
+          void pullDatasetsForPath(syncPath);
+          void hydrateBusinessRecordsForPath(syncPath);
         }, 60000);
       }
       // 服务端为主全键对账：登录拉取完成后的空闲期对本机全部同步键逐个与服务端裁决，
@@ -218,7 +220,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         const scheduleIdle = () => setTimeout(() => {
           void reconcileAllLocalDatasets(() => {
             if (shouldWarnOffline()) message.warning('无法连接服务器：各页面当前展示本地缓存数据，网络恢复后将自动回到服务端权威数据');
-          }, key => isKeyInPathScope(key, routeRef.current, {
+          }, key => isKeyInPathScope(key, currentSyncPath(), {
             username: getSessionUsername(),
             owner: getSessionOwner(),
           })).then(n => {
@@ -262,9 +264,10 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       const now = Date.now();
       if (now - lastPullTs < 30000) return; // 30秒冷却
       lastPullTs = now;
-      if (!shouldAutoPollPath(routeRef.current)) return;
-      void pullDatasetsForPath(routeRef.current);
-      void hydrateBusinessRecordsForPath(routeRef.current);
+      const syncPath = currentSyncPath();
+      if (!shouldAutoPollPath(syncPath)) return;
+      void pullDatasetsForPath(syncPath);
+      void hydrateBusinessRecordsForPath(syncPath);
     };
     const onVisibility = () => { if (document.visibilityState === 'visible') onWake(); };
     document.addEventListener('visibilitychange', onVisibility);
@@ -306,7 +309,7 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (!key) return;
       // 服务端现在会对所有成功落库的业务数据集广播；这里仍按当前路由范围过滤，
       // 只刷新用户正打开页面会消费的数据，其他页面等进入时再强制回源。
-      if (!isKeyInPathScope(key, routeRef.current, {
+      if (!isKeyInPathScope(key, currentSyncPath(), {
         username: getSessionUsername(),
         owner: getSessionOwner(),
       })) return;
@@ -326,7 +329,13 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
         // 权限键走轻量增量；待办键走整表增量，落地后自动派发 sync-data-updated，
         // 保活页列表与布局层待办弹窗复检随即跟上
         if (permissionChanged) void pullPermDatasets();
-        if (genericKeys.length > 0) void pullDatasetsForKeys(genericKeys, { force: true });
+        if (genericKeys.length > 0) {
+          void pullDatasetsForKeys(genericKeys, { force: true }).then(applied => {
+            if (applied > 0) {
+              window.dispatchEvent(new CustomEvent('sync-keys-updated', { detail: { keys: genericKeys } }));
+            }
+          });
+        }
         if (businessKeys.length > 0) {
           void Promise.all(businessKeys.map(key => hydrateBusinessRecord(key).catch(() => null)));
         }
@@ -384,7 +393,11 @@ function App() {
           <Route path="storage-pricing" element={<StoragePricing />} />
           {/* 生产流程模板管理 */}
           <Route path="production/workflow-templates" element={<WorkflowTemplatePage />} />
-          {/* 聚水潭数据对接调试页 */}
+          {/* 聚水潭多租户授权、只读同步与数据页面 */}
+          <Route path="jst/shop" element={<JstDataPage type="data-shop" />} />
+          <Route path="jst/product" element={<JstDataPage type="data-product" />} />
+          <Route path="jst/logistics" element={<JstDataPage type="data-refund" />} />
+          <Route path="jst/data-refund" element={<JstDataPage type="data-refund" />} />
           <Route path="jst/shop-product" element={<JstDataPage type="shop-product" />} />
           <Route path="jst/data-order" element={<JstDataPage type="data-order" />} />
           <Route path="jst/data-inventory" element={<JstDataPage type="data-inventory" />} />

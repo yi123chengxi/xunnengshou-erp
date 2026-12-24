@@ -1,194 +1,394 @@
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
-  Card, Table, Button, Input, Tag, message, Space, Typography, Alert, InputNumber, Collapse,
+  Alert,
+  Button,
+  Card,
+  Drawer,
+  Input,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
 } from 'antd';
-import { ReloadOutlined, CloudSyncOutlined, KeyOutlined } from '@ant-design/icons';
-import axios from 'axios';
+import {
+  CloudSyncOutlined,
+  EyeOutlined,
+  ReloadOutlined,
+} from '@ant-design/icons';
+import {
+  jstErrorMessage,
+  jstGet,
+  type JstConnection,
+} from '../utils/jstApi';
 
 const { Text, Paragraph } = Typography;
-import { API_BASE } from '../utils/apiBase';
+const { Search } = Input;
 
-interface ColDef { key: string; label: string; }
-
-interface DataTypeCfg {
-  title: string;
-  apiPath: string;
-  desc: string;
-  preferred: ColDef[];
-  buildBiz: (pageIndex: number, pageSize: number) => any;
+interface ColumnDef {
+  key: string;
+  label: string;
+  money?: boolean;
 }
 
-// 近6天时间范围（聚水潭部分查询接口限制时间间隔不能超过7天）
-const range6 = () => {
-  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
-  return { modified_begin: fmt(new Date(Date.now() - 6 * 24 * 3600 * 1000)), modified_end: fmt(new Date()) };
-};
+interface DataConfig {
+  resource: string;
+  title: string;
+  description: string;
+  preferred: ColumnDef[];
+}
 
-// 各数据页对应的聚水潭查询接口与优先展示字段
-const DATA_CFG: Record<string, DataTypeCfg> = {
-  'shop-product': {
-    title: '店铺商品',
-    apiPath: '/open/skumap/query',
-    desc: '查询店铺商品资料（对应商品API-店铺商品资料）',
+const DATA_CONFIG: Record<string, DataConfig> = {
+  'data-shop': {
+    resource: 'shop',
+    title: '店铺',
+    description: '聚水潭授权公司下的店铺资料',
     preferred: [
-      { key: 'sku_id', label: '商品编码' }, { key: 'i_id', label: '款式编码' }, { key: 'name', label: '商品名称' },
-      { key: 'shop_id', label: '店铺ID' }, { key: 'shop_price', label: '店铺售价' }, { key: 'shop_qty', label: '店铺库存' },
-      { key: 'enabled', label: '状态' }, { key: 'properties_value', label: '属性' },
+      { key: 'shop_id', label: '店铺编号' },
+      { key: 'shop_name', label: '店铺名称' },
+      { key: 'nick', label: '平台昵称' },
+      { key: 'shop_site', label: '所属平台' },
+      { key: 'co_id', label: '公司编号' },
+      { key: 'enabled', label: '启用状态' },
     ],
-    buildBiz: (pi, ps) => ({ ...range6(), page_index: pi, page_size: ps }),
   },
-  'data-order': {
-    title: '订单',
-    apiPath: '/open/orders/single/query',
-    desc: '查询聚水潭订单（对应订单API-订单查询）',
+  'data-product': {
+    resource: 'product',
+    title: '普通商品',
+    description: '聚水潭普通商品资料',
     preferred: [
-      { key: 'so_id', label: '线上订单号' }, { key: 'o_id', label: '内部单号' }, { key: 'shop_name', label: '店铺' },
-      { key: 'order_date', label: '订单日期' }, { key: 'pay_amount', label: '应付金额' }, { key: 'freight', label: '运费' },
-      { key: 'status', label: '状态' }, { key: 'receiver_name', label: '收件人' }, { key: 'receiver_state', label: '省' }, { key: 'receiver_city', label: '市' },
+      { key: 'i_id', label: '款式编码' },
+      { key: 'sku_id', label: '商品编码' },
+      { key: 'name', label: '商品名称' },
+      { key: 'short_name', label: '商品简称' },
+      { key: 'properties_value', label: '规格属性' },
+      { key: 'enabled', label: '启用状态' },
     ],
-    buildBiz: (pi, ps) => ({ ...range6(), page_index: pi, page_size: ps }),
+  },
+  'shop-product': {
+    resource: 'shop_sku',
+    title: '店铺商品',
+    description: '聚水潭店铺商品与平台商品编码映射',
+    preferred: [
+      { key: 'shop_id', label: '店铺编号' },
+      { key: 'i_id', label: '款式编码' },
+      { key: 'sku_id', label: '商品编码' },
+      { key: 'shop_sku_id', label: '平台商品编码' },
+      { key: 'name', label: '商品名称' },
+      { key: 'shop_price', label: '店铺售价', money: true },
+      { key: 'shop_qty', label: '店铺库存' },
+      { key: 'enabled', label: '启用状态' },
+    ],
   },
   'data-inventory': {
-    title: '库存管理',
-    apiPath: '/open/inventory/query',
-    desc: '查询实时库存（对应库存API-库存查询）',
+    resource: 'inventory',
+    title: '库存',
+    description: '聚水潭库存快照（只读）',
     preferred: [
-      { key: 'sku_id', label: '商品编码' }, { key: 'i_id', label: '款式编码' }, { key: 'name', label: '名称' },
-      { key: 'qty', label: '库存数' }, { key: 'lock_qty', label: '锁定数' }, { key: 'warehouse', label: '仓库' },
+      { key: 'wms_name', label: '仓库' },
+      { key: 'i_id', label: '款式编码' },
+      { key: 'sku_id', label: '商品编码' },
+      { key: 'name', label: '商品名称' },
+      { key: 'qty', label: '库存数量' },
+      { key: 'lock_qty', label: '锁定数量' },
     ],
-    buildBiz: (pi, ps) => ({ ...range6(), page_index: pi, page_size: ps }),
+  },
+  'data-order': {
+    resource: 'order',
+    title: '电商订单',
+    description: '聚水潭电商订单只读暂存；不保存买家姓名、电话和收货地址',
+    preferred: [
+      { key: 'so_id', label: '线上订单号' },
+      { key: 'o_id', label: '内部订单号' },
+      { key: 'shop_name', label: '店铺' },
+      { key: 'order_date', label: '订单时间' },
+      { key: 'pay_amount', label: '应付金额', money: true },
+      { key: 'freight', label: '运费', money: true },
+      { key: 'status_zh', label: '状态' },
+      { key: 'status', label: '状态编码' },
+      { key: 'items', label: '商品明细' },
+    ],
   },
   'data-outbound': {
-    title: '出库单',
-    apiPath: '/open/orders/out/simple/query',
-    desc: '查询销售出库单（对应出库API-出库发货）',
+    resource: 'outbound',
+    title: '销售出库',
+    description: '聚水潭销售出库单（只读）',
     preferred: [
-      { key: 'so_id', label: '线上订单号' }, { key: 'o_id', label: '内部单号' }, { key: 'io_id', label: '出库单号' },
-      { key: 'shop_name', label: '店铺' }, { key: 'logistics_company', label: '物流公司' }, { key: 'l_id', label: '运单号' },
-      { key: 'io_date', label: '出库时间' }, { key: 'receiver_name', label: '收件人' }, { key: 'qty', label: '数量' }, { key: 'pay_amount', label: '应付金额' }, { key: 'status', label: '状态' },
+      { key: 'io_id', label: '出库单号' },
+      { key: 'o_id', label: '内部订单号' },
+      { key: 'so_id', label: '线上订单号' },
+      { key: 'shop_name', label: '店铺' },
+      { key: 'io_date', label: '出库时间' },
+      { key: 'logistics_company', label: '物流公司' },
+      { key: 'l_id', label: '运单号' },
+      { key: 'pay_amount', label: '金额', money: true },
+      { key: 'status_zh', label: '状态' },
+      { key: 'status', label: '状态编码' },
     ],
-    buildBiz: (pi, ps) => ({ ...range6(), page_index: pi, page_size: ps }),
+  },
+  'data-refund': {
+    resource: 'refund',
+    title: '退款售后',
+    description: '聚水潭退款/售后单（只读）',
+    preferred: [
+      { key: 'as_id', label: '售后单号' },
+      { key: 'refund_id', label: '退款单号' },
+      { key: 'o_id', label: '内部订单号' },
+      { key: 'so_id', label: '线上订单号' },
+      { key: 'shop_name', label: '店铺' },
+      { key: 'type', label: '类型' },
+      { key: 'status_zh', label: '状态' },
+      { key: 'refund_fee', label: '退款金额', money: true },
+      { key: 'created', label: '申请时间' },
+    ],
   },
 };
 
-// 从聚水潭响应中提取数据行（不同接口列表键不同：datas/orders/skus/shops 等）
-const extractRows = (jst: any): any[] => {
-  if (!jst) return [];
-  const d = jst.data;
-  if (Array.isArray(d)) return d;
-  if (d && typeof d === 'object') {
-    for (const k of ['datas', 'orders', 'data', 'list', 'items', 'stocks', 'skus', 'shops']) {
-      if (Array.isArray((d as any)[k])) return (d as any)[k];
-    }
-    for (const v of Object.values(d)) if (Array.isArray(v)) return v as any[];
-  }
-  return [];
-};
+interface JstRecordRow {
+  key: string;
+  connectionId: string;
+  coId: string;
+  resource: string;
+  shopId: string;
+  docNo: string;
+  status: string;
+  title: string;
+  amountCents: number;
+  currency: string;
+  occurredAt: string;
+  modifiedAt: string;
+  updatedAt: number;
+  raw: Record<string, any>;
+}
 
-// 沙箱无真实记录时用于演示字段布局的示例数据（明确标注，非真实）
-const buildSample = (type: string): any[] => {
-  const mk = (i: number): any => {
-    switch (type) {
-      case 'data-order': return { so_id: `SO20260901000${i}`, o_id: `${12340 + i}`, shop_name: '测试店铺', order_date: `2026-09-01 10:0${i}:00`, pay_amount: (147 + i * 10).toFixed(2), freight: '0.00', status: '已付款', receiver_name: '小易', receiver_state: '浙江省', receiver_city: '温州市' };
-      case 'data-inventory': return { sku_id: `6980-蓝色-${34 + i}`, i_id: '6980', name: `运动鞋 蓝色 ${34 + i}`, qty: 20 + i * 5, lock_qty: i, warehouse: '主仓' };
-      case 'data-outbound': return { so_id: `SO20260901000${i}`, o_id: `${12340 + i}`, io_id: `IO2026090100${i}`, shop_name: '测试店铺', logistics_company: 'ZTO', l_id: `ZT2026090100${i}`, io_date: `2026-09-01 11:0${i}:00`, receiver_name: '小易', qty: 2, pay_amount: (147 + i * 10).toFixed(2), status: '已发货' };
-      default: return { sku_id: `6980-蓝色-${34 + i}`, i_id: '6980', name: `运动鞋 蓝色 ${34 + i}`, shop_id: '121', shop_price: '59.00', shop_qty: 20 + i * 2, enabled: 'true', properties_value: `蓝色/${34 + i}` };
+function formatValue(value: any, column: ColumnDef, raw: Record<string, any>): React.ReactNode {
+  if (value === null || value === undefined || value === '') return <Text type="secondary">-</Text>;
+  if (Array.isArray(value)) return <Tag>{value.length} 项</Tag>;
+  if (typeof value === 'object') {
+    return <Text type="secondary">{JSON.stringify(value).slice(0, 80)}</Text>;
+  }
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (column.money) {
+    const n = Number(value);
+    if (Number.isFinite(n)) {
+      const currency = String(raw?.currency || raw?.currency_code || '').trim();
+      return `${currency ? `${currency} ` : ''}${(n / 100).toFixed(2)}`;
     }
-  };
-  return Array.from({ length: 5 }, (_, i) => ({ ...mk(i + 1), _k: `sample-${i}` }));
-};
+  }
+  if ((column.key === 'enabled') && typeof value === 'string') {
+    if (['true', '1', 'y', 'yes'].includes(value.toLowerCase())) return <Tag color="green">启用</Tag>;
+    if (['false', '0', 'n', 'no'].includes(value.toLowerCase())) return <Tag>停用</Tag>;
+  }
+  return String(value);
+}
 
 const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
-  const cfg = DATA_CFG[type] || DATA_CFG['shop-product'];
-  const [accessToken, setAccessToken] = useState<string>(() => localStorage.getItem('jst_access_token') || '');
-  const [pageIndex, setPageIndex] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const navigate = useNavigate();
+  const cfg = DATA_CONFIG[type] || DATA_CONFIG['data-order'];
+  const [connections, setConnections] = useState<JstConnection[]>([]);
+  const [connectionId, setConnectionId] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [queryNonce, setQueryNonce] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [rows, setRows] = useState<JstRecordRow[]>([]);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [rows, setRows] = useState<any[]>([]);
-  const [raw, setRaw] = useState<any>(null);
-  const [error, setError] = useState<string>('');
-  const [isSample, setIsSample] = useState(false);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<JstRecordRow | null>(null);
 
-  const handleQuery = useCallback(async () => {
-    setLoading(true); setError(''); setRows([]);
+  useEffect(() => {
+    setSearchInput('');
+    setAppliedSearch('');
+    setConnectionId('');
+    setPage(1);
+    setRows([]);
+    setTotal(0);
+    setSelected(null);
+  }, [cfg.resource]);
+
+  useEffect(() => {
+    try { localStorage.removeItem('jst_access_token'); } catch { /* ignore */ }
+    jstGet<{ data: JstConnection[] }>('/jst/connections')
+      .then(result => setConnections(result.data || []))
+      .catch(() => setConnections([]));
+  }, []);
+
+  const loadRecords = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
-      const r = await axios.post(`${API_BASE}/jst/call`, { path: cfg.apiPath, biz: cfg.buildBiz(pageIndex, pageSize), accessToken });
-      const jst = r.data?.data;
-      setRaw(jst);
-      if (jst && Number(jst.code) === 0) {
-        const list = extractRows(jst);
-        setRows(list.map((x, i) => ({ ...x, _k: x?.sku_id || x?.so_id || x?.o_id || i })));
-        setIsSample(false);
-        if (list.length === 0) message.info('接口调用成功，但沙箱暂无该时间范围内的数据（可点“加载示例数据”预览字段）');
-        else message.success(`获取到 ${list.length} 条测试数据`);
-      } else {
-        setError(`接口返回：code=${jst?.code}，${jst?.msg || ''}（${jst?.code === 130 ? '缺少 access_token，请先授权或粘贴 token' : '请检查参数/授权'}）`);
-      }
-    } catch (e: any) {
-      setError('后端代理调用失败：' + (e?.message || ''));
+      const result = await jstGet<{ data: { rows: JstRecordRow[]; total: number } }>('/jst/records', {
+        resource: cfg.resource,
+        connectionId: connectionId || undefined,
+        search: appliedSearch || undefined,
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
+      });
+      setRows(result.data?.rows || []);
+      setTotal(Number(result.data?.total) || 0);
+    } catch (err: any) {
+      setError(jstErrorMessage(err, '加载聚水潭同步数据失败'));
     } finally {
       setLoading(false);
     }
-  }, [cfg, pageIndex, pageSize, accessToken]);
+  }, [cfg.resource, connectionId, appliedSearch, page, pageSize, queryNonce]);
 
-  // 动态列：优先展示配置字段（存在的），否则取数据前若干键
+  useEffect(() => {
+    void loadRecords();
+  }, [loadRecords]);
+
+  const submitSearch = (value: string) => {
+    setPage(1);
+    setAppliedSearch(String(value || '').trim());
+    setQueryNonce(nonce => nonce + 1);
+  };
+
   const columns = useMemo(() => {
-    const sample = rows[0] || {};
-    const keys = Object.keys(sample).filter(k => k !== '_k');
-    const present = cfg.preferred.filter(c => keys.includes(c.key));
-    const base = present.length > 0 ? present : keys.slice(0, 8).map(k => ({ key: k, label: k }));
-    return base.map(c => ({
-      title: c.label, dataIndex: c.key, key: c.key, ellipsis: true,
-      render: (v: any) => (v === null || v === undefined || v === '' ? <Text type="secondary">-</Text> : String(v)),
+    const base: any[] = cfg.preferred.map(column => ({
+      title: column.label,
+      key: column.key,
+      width: column.key === 'items' ? 100 : undefined,
+      ellipsis: true,
+      render: (_: any, row: JstRecordRow) => formatValue(row.raw?.[column.key], column, row.raw || {}),
     }));
-  }, [rows, cfg]);
+    base.push({
+      title: '操作',
+      key: 'action',
+      width: 85,
+      fixed: 'right',
+      render: (_: any, row: JstRecordRow) => (
+        <Button size="small" type="link" icon={<EyeOutlined />} onClick={() => setSelected(row)}>
+          查看
+        </Button>
+      ),
+    });
+    return base;
+  }, [cfg]);
 
   return (
     <div style={{ padding: 16, background: '#f0f2f5', minHeight: '100%' }}>
       <Card size="small" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <CloudSyncOutlined style={{ fontSize: 20, color: '#1e4a7e' }} />
-          <span style={{ fontWeight: 700, fontSize: 16, color: '#1e4a7e' }}>聚水潭数据 — {cfg.title}</span>
-          <Tag color="blue">{cfg.apiPath}</Tag>
+          <span style={{ fontWeight: 700, fontSize: 16, color: '#1e4a7e' }}>
+            聚水潭同步数据 — {cfg.title}
+          </span>
+          <Tag color="blue">只读暂存</Tag>
         </div>
-        <Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 12 }}>{cfg.desc}。使用沙箱公共测试账号调用，获取测试数据。</Paragraph>
+        <Paragraph type="secondary" style={{ margin: '6px 0 0', fontSize: 12 }}>
+          {cfg.description}。此处数据不会自动改动本软件的销售订单、库存或财务账目。
+        </Paragraph>
       </Card>
 
       <Card size="small">
         <Space wrap style={{ marginBottom: 12 }}>
-          <span style={{ fontSize: 12 }}><KeyOutlined /> access_token：</span>
-          <Input style={{ width: 280 }} value={accessToken} placeholder="粘贴 access_token（空=未授权）"
-            onChange={e => { setAccessToken(e.target.value); localStorage.setItem('jst_access_token', e.target.value); }} />
-          <span style={{ fontSize: 12 }}>页码</span>
-          <InputNumber min={1} value={pageIndex} onChange={v => setPageIndex(v || 1)} style={{ width: 70 }} />
-          <span style={{ fontSize: 12 }}>每页</span>
-          <InputNumber min={1} max={100} value={pageSize} onChange={v => setPageSize(v || 20)} style={{ width: 70 }} />
-          <Button type="primary" icon={<ReloadOutlined />} loading={loading} onClick={handleQuery}>查询/同步数据</Button>
-          <Button onClick={() => { setRows(buildSample(type)); setIsSample(true); setRaw(null); setError(''); message.info('已加载示例演示数据（非真实沙箱数据）'); }}>加载示例数据(演示)</Button>
+          <Select
+            allowClear
+            style={{ width: 260 }}
+            placeholder="全部聚水潭公司"
+            value={connectionId || undefined}
+            onChange={value => {
+              setConnectionId(value || '');
+              setPage(1);
+            }}
+            options={connections.map(item => ({
+              value: item.connectionId,
+              label: `${item.companyName || '聚水潭公司'}${item.coId ? `（${item.coId}）` : ''}`,
+            }))}
+          />
+          <Search
+            allowClear
+            enterButton="查询"
+            style={{ width: 360 }}
+            value={searchInput}
+            placeholder="搜索单号、名称、状态或店铺编号，按回车查询"
+            onChange={event => setSearchInput(event.target.value)}
+            onSearch={submitSearch}
+          />
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadRecords()}>
+            刷新
+          </Button>
+          {connections.length === 0 && !loading && (
+            <Button type="link" onClick={() => navigate('/jst/order')}>
+              去授权聚水潭
+            </Button>
+          )}
         </Space>
 
-        {isSample && <Alert type="info" showIcon style={{ marginBottom: 12 }} message="示例演示数据" description="沙箱当前无该模块真实记录，以下为用于预览字段布局的示例数据，非真实接口返回。" />}
-
-        {error && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="调用提示" description={error} />}
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="这是聚水潭同步的独立只读数据"
+          description="买家姓名、手机号、收货地址等个人信息在服务端入库前已主动剔除；金额按聚水潭分值除以 100 展示，币种以接口返回为准。点击“查看”可看完整业务字段和商品明细。"
+        />
+        {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
 
         <Table
           size="small"
-          rowKey="_k"
+          rowKey="key"
           loading={loading}
           columns={columns as any}
           dataSource={rows}
-          scroll={{ x: true }}
-          pagination={{ pageSize, total: rows.length, showSizeChanger: false }}
-          locale={{ emptyText: '暂无数据（点击"查询/同步数据"拉取测试数据）' }}
+          scroll={{ x: Math.max(1000, cfg.preferred.length * 150) }}
+          onRow={row => ({
+            onClick: () => setSelected(row),
+            style: { cursor: 'pointer' },
+          })}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            pageSizeOptions: ['20', '50', '100', '200'],
+            showTotal: count => `共 ${count} 条`,
+            onChange: (nextPage, nextSize) => {
+              setPage(nextPage);
+              setPageSize(nextSize);
+            },
+          }}
+          locale={{
+            emptyText: connections.length === 0
+              ? '尚未授权聚水潭，请先到“授权与同步”页面连接'
+              : '暂无已同步记录（后台默认每 5 分钟同步，也可在主账号授权页面点击立即同步）',
+          }}
         />
-
-        {raw && (
-          <Collapse size="small" items={[{
-            key: 'raw', label: '原始响应 JSON',
-            children: <pre style={{ background: '#0f1e33', color: '#d6e4ff', borderRadius: 6, padding: 10, fontSize: 11, maxHeight: 300, overflow: 'auto', margin: 0, whiteSpace: 'pre-wrap' }}>{JSON.stringify(raw, null, 2)}</pre>,
-          }]} />
-        )}
       </Card>
+
+      <Drawer
+        width={760}
+        title={`${cfg.title}详情${selected?.docNo ? ` — ${selected.docNo}` : ''}`}
+        open={!!selected}
+        onClose={() => setSelected(null)}
+      >
+        {selected && (
+          <>
+            <Space wrap style={{ marginBottom: 12 }}>
+              <Tag>连接：{selected.connectionId}</Tag>
+              {selected.coId && <Tag>公司编号：{selected.coId}</Tag>}
+              <Tag>最近同步：{new Date(selected.updatedAt).toLocaleString('zh-CN', { hour12: false })}</Tag>
+            </Space>
+            <pre style={{
+              background: '#0f1e33',
+              color: '#d6e4ff',
+              borderRadius: 6,
+              padding: 12,
+              fontSize: 12,
+              maxHeight: 'calc(100vh - 180px)',
+              overflow: 'auto',
+              margin: 0,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+            }}>
+              {JSON.stringify(selected.raw, null, 2)}
+            </pre>
+          </>
+        )}
+      </Drawer>
     </div>
   );
 };

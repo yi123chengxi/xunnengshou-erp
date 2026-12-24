@@ -1,6 +1,15 @@
-import { isBootstrapSyncKey, isKeyInPathScope, shouldAutoPollPath } from '../syncScope';
+import {
+  clearEmbeddedSyncPath,
+  effectiveSyncPath,
+  isBootstrapSyncKey,
+  isKeyInPathScope,
+  setEmbeddedSyncPath,
+  shouldAutoPollPath,
+  syncScopeForPath,
+} from '../syncScope';
 
 describe('syncScope', () => {
+  afterEach(() => clearEmbeddedSyncPath());
   it('启动只加载账号、权限和菜单必需数据', () => {
     expect(isBootstrapSyncKey('registeredUsers')).toBe(true);
     expect(isBootstrapSyncKey('accounts_main001')).toBe(true);
@@ -77,6 +86,22 @@ describe('syncScope', () => {
     expect(shouldAutoPollPath('/purchaser/ecommerce/manage')).toBe(true);
   });
 
+  it('店铺管理内嵌营业执照页时，外层路由也按真实子页关闭轮询并收窄同步键', () => {
+    const outerPath = '/finance/shop-management';
+    const licensePath = '/finance/shop-management/business-license';
+    setEmbeddedSyncPath(licensePath);
+    expect(effectiveSyncPath(outerPath)).toBe(licensePath);
+    expect(shouldAutoPollPath(outerPath)).toBe(false);
+    expect(isKeyInPathScope('business_license_main001', outerPath)).toBe(true);
+    expect(isKeyInPathScope('invoice_record_main001', outerPath)).toBe(true);
+    expect(isKeyInPathScope('sales_stats_main001', outerPath)).toBe(true);
+    expect(isKeyInPathScope('ws_stock_main001', outerPath)).toBe(false);
+    expect(isKeyInPathScope('pageData_sales_order-manage_main001', outerPath)).toBe(false);
+    expect(isKeyInPathScope('pageData_customer_bill-detail_main001', outerPath)).toBe(false);
+    clearEmbeddedSyncPath(licensePath);
+    expect(shouldAutoPollPath(outerPath)).toBe(true);
+  });
+
   it('设置页仍可加载服务端允许的成员权限覆写', () => {
     expect(isKeyInPathScope('user_perm_overrides_sub001', '/settings/account-manage', {
       username: 'main001',
@@ -91,5 +116,15 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('stock_change_log_main001', path)).toBe(true);
     expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(false);
     expect(isKeyInPathScope('ws_orderLabel_main001', path)).toBe(false);
+  });
+
+  it('对账管理路由只同步反馈线程，不再把几十个旧对账库/模板键纳入普通拉取', () => {
+    ['/customer/reconciliation', '/purchaser/suppliers/reconciliation'].forEach(path => {
+      expect(syncScopeForPath(path)).toEqual(['recon_feedback']);
+      expect(isKeyInPathScope('recon_feedback', path)).toBe(true);
+      expect(isKeyInPathScope('recon_db_supplier_main001', path)).toBe(false);
+      expect(isKeyInPathScope('print_template_tag_main001', path)).toBe(false);
+      expect(isKeyInPathScope('visible_columns_sales_order-manage_main001', path)).toBe(false);
+    });
   });
 });

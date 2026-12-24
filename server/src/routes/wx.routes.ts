@@ -36,6 +36,11 @@ import { supplierPaySummary, customerCreditSummary, buildServerPartyIndex } from
 import { matchSupplierPayStats } from '../services/supplierPayMatch';
 import { listDecoratedListings, mergeQuote } from '../services/market-listings';
 import { mergeBomLayers, normalizeBom, productBomDatasetKeys } from '../services/bomLayers';
+import {
+  listReconciliationRecordsForRole,
+  reconcileRecordTargetKey,
+  saveReconciliationBatchForActor,
+} from '../services/reconciliation-records';
 
 dotenv.config();
 
@@ -2601,8 +2606,8 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
-    const rows = await readRows(`recon_db_supplier_${owner}`);
-    const list = rows.filter((r: any) => r && !r.delisted).map((r: any) => ({
+    const data = await listReconciliationRecordsForRole(owner, 'supplier');
+    const list = data.list.map((r: any) => ({
       key: String(r.key || ''), docNo: String(r.docNo || ''),
       customerName: String(r.customerName || (String(r.initiator || '') === 'supplier' ? (r.counterparty || '') : '') || ''),
       supplierName: String(r.supplierName || (String(r.initiator || '') === 'purchaser' ? (r.counterparty || '') : '') || ''),
@@ -2950,8 +2955,8 @@ router.get('/purchaser-recon', verifyJWT, async (req: Request, res: Response) =>
     if (!(await requirePurchaserMenu(req, res, 'purchaser/suppliers/reconciliation'))) return;
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
-    const rows = await readRows(`recon_db_purchaser_${owner}`);
-    const list = rows.filter((r: any) => r && !r.delisted).map((r: any) => ({
+    const data = await listReconciliationRecordsForRole(owner, 'purchaser');
+    const list = data.list.map((r: any) => ({
       key: String(r.key || ''), docNo: String(r.docNo || ''),
       // 采购商视角的「对方」恒为供应商
       supplierName: String(r.supplierName || r.counterparty || ''),
@@ -2975,11 +2980,10 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const operator = await displayNameOf(user.username);
-    const dbKey = `recon_db_supplier_${owner}`;
-    const rows = await readRows(dbKey);
-    const idx = rows.findIndex((r: any) => String(r.key || '') === String(req.params.key || '') && !r.delisted);
-    if (idx < 0) { res.status(404).json({ code: 404, message: '对账记录不存在或已完成' }); return; }
-    const r: any = { ...rows[idx] };
+    const recordData = await listReconciliationRecordsForRole(owner, 'supplier');
+    const hit = recordData.list.find((row: any) => String(row.key || '') === String(req.params.key || ''));
+    if (!hit) { res.status(404).json({ code: 404, message: '对账记录不存在或已完成' }); return; }
+    const r: any = { ...hit };
     const supDiff = '金额一致，双方对账完成';
     const purDiff = supDiff;
     const logAction = '确认对账';
@@ -3063,7 +3067,7 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
         notifyWebReload([pbKey], purOwner);
       }
     }
-    // 3) 完成墓碑落双方对账库（delisted+supResult+confirmedAt，对方端经同步/自愈收敛）
+    // 3) 完成墓碑写记录级真表（双方共用一条记录，对方端收到 reconciliation_record:* 后增量删除）
     const tomb: any = {
       ...r, delisted: true, delistedAt: nowIso, reconResult: 'matched',
       theirEntryDate: !r.theirEntryDate || r.theirEntryDate === '-' ? todayStr : r.theirEntryDate,
@@ -3071,17 +3075,16 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
       confirmedBy: operator || r.confirmedBy, confirmedAt: nowIso.slice(0, 19).replace('T', ' '),
       supResult: '对账完成', supDiff, supPerson: operator, purPerson: r.purPerson || '',
     };
-    rows[idx] = tomb;
-    await writeRows(dbKey, rows, owner);
-    notifyWebReload([dbKey], owner);
-    if (purOwner) {
-      const pDb = `recon_db_purchaser_${purOwner}`;
-      const pRows = await readRows(pDb);
-      const pi = pRows.findIndex((x: any) => String(x.key || '') === String(tomb.key || ''));
-      if (pi >= 0) pRows[pi] = { ...pRows[pi], ...tomb }; else pRows.unshift(tomb);
-      await writeRows(pDb, pRows, purOwner);
-      notifyWebReload([pDb], purOwner);
+    const tombSaved = await saveReconciliationBatchForActor(owner, 'supplier', [{
+      key: String(tomb.key || req.params.key || ''),
+      record: tomb,
+      expectedVersion: Number(r._rowVersion) || undefined,
+    }], []);
+    if (tombSaved.conflicts.length > 0) {
+      res.status(409).json({ code: 409, message: tombSaved.conflicts[0]?.reason || '对账记录已被其他设备修改' });
+      return;
     }
+    try { notifyDatasetUpdated([owner, purOwner].filter(Boolean), reconcileRecordTargetKey(String(tomb.key || req.params.key || ''))); } catch { /* ignore */ }
     res.json({ code: 200, data: { saved: true } });
   } catch (err: any) {
     console.error('[wx] recon confirm error:', err.message);

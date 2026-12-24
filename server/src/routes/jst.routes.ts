@@ -1,143 +1,276 @@
 import { Router, Request, Response } from 'express';
-import crypto from 'crypto';
-
 import { verifyJWT } from './auth.routes';
+import { currentSyncUser, type SyncUser } from '../middleware/syncGuard';
+import { resolveCompanyRoot } from '../services/storageUsage';
+import {
+  getJstConnectionForTenant,
+  jstConnectionStats,
+  listJstConnections,
+  listJstRecords,
+  listJstSyncLogs,
+  type JstResource,
+} from '../database/jst-store';
+import {
+  completeJstOAuthCallback,
+  createJstAuthorizationUrl,
+  revokeTenantJstConnection,
+  testJstConnection,
+  toPublicJstConnection,
+} from '../services/jst-integration';
+import { isJstAppConfigured, jstPublicConfig } from '../services/jushuitan-client';
+import { isJstTokenEncryptionConfigured } from '../services/jst-token-crypto';
+import { JST_RESOURCES, syncJstConnection } from '../services/jst-sync';
+
 const router = Router();
-// 安全加固：全路由强制 JWT（历史匿名可读写的遗留接口面）
+
+const RESOURCE_LABELS: Record<JstResource, string> = {
+  shop: '店铺',
+  product: '普通商品',
+  shop_sku: '店铺商品',
+  inventory: '库存',
+  order: '电商订单',
+  outbound: '销售出库',
+  refund: '退款售后',
+};
+
+function noStore(res: Response): void {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, max-age=0, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+}
+
+function fail(res: Response, err: any): void {
+  const status = Math.max(400, Math.min(599, Number(err?.status) || 500));
+  if (status >= 500) {
+    // 只输出错误消息，绝不输出请求体、Token、Secret 或签名。
+    console.error('[jst] request error:', String(err?.message || err).slice(0, 500));
+  }
+  res.status(status).json({
+    code: status,
+    message: String(err?.message || '聚水潭对接操作失败').slice(0, 500),
+  });
+}
+
+function isResource(value: unknown): value is JstResource {
+  return typeof value === 'string' && (JST_RESOURCES as string[]).includes(value);
+}
+
+function connectionIdOf(req: Request): string {
+  return String(req.params.id || '').trim().slice(0, 64);
+}
+
+function callbackUrl(req: Request): string {
+  const configured = String(process.env.JST_OAUTH_CALLBACK_URL || '').trim();
+  if (configured) return configured;
+  return `${req.protocol}://${req.get('host')}/api/jst/oauth/callback`;
+}
+
+async function actorOf(req: Request): Promise<{ owner: string; username: string; user: SyncUser }> {
+  const user = currentSyncUser(req);
+  if (!user?.username) throw Object.assign(new Error('未登录'), { status: 401 });
+  const owner = await resolveCompanyRoot(user.username).catch(() => user.owner || user.username);
+  return { owner, username: user.username, user };
+}
+
+async function mainAccountOf(req: Request): Promise<{ owner: string; username: string }> {
+  const actor = await actorOf(req);
+  if (actor.owner !== actor.username) {
+    throw Object.assign(new Error('仅租户主账号可以授权、同步或解除聚水潭连接'), { status: 403 });
+  }
+  return { owner: actor.owner, username: actor.username };
+}
+
+// ============ 公开 OAuth 回调（必须位于 verifyJWT 之前） ============
+router.get('/oauth/callback', async (req: Request, res: Response) => {
+  noStore(res);
+  try {
+    await completeJstOAuthCallback({ query: req.query as Record<string, unknown> });
+    // 聚水潭平台要求成功响应严格为 {"code":0}，否则未来 10 分钟会重试 10 次。
+    res.status(200).json({ code: 0 });
+  } catch (err: any) {
+    // 不记录回调 query（可能含 code 与签名）。
+    console.warn('[jst] OAuth 回调失败:', String(err?.message || '未知错误').slice(0, 300));
+    const status = Number(err?.status) || 400;
+    res.status(status).json({ code: status, message: String(err?.message || '授权回调失败').slice(0, 300) });
+  }
+});
+
+// ============ 以下接口全部要求登录 ============
 router.use(verifyJWT);
-
-// ============ 聚水潭开放平台配置（凭据仅从环境变量读取，绝不再硬编码默认值） ============
-// P1 任务12：删除源码内置的沙箱 appKey/appSecret/access_token 默认值——内置值随仓库泄露即等同凭据外泄，
-// 且会把“未配置”误当“已配置”而用内置 Token 出站。未配置时相关接口一律 503，绝不回退内置凭据。网关地址非机密，保留默认便于联调。
-const JST_SERVER_URL = process.env.JST_SERVER_URL || 'https://dev-api.jushuitan.com';
-const JST_OPENWEB_URL = process.env.JST_OPENWEB_URL || 'https://openweb.jushuitan.com';
-const JST_APP_KEY = String(process.env.JST_APP_KEY || '');
-const JST_APP_SECRET = String(process.env.JST_APP_SECRET || '');
-const JST_ACCESS_TOKEN = String(process.env.JST_ACCESS_TOKEN || '');
-// appKey + appSecret 齐全才算已配置（签名依赖二者）
-const jstConfigured = (): boolean => !!(JST_APP_KEY && JST_APP_SECRET);
-
-// 兼容 Node18+ 全局 fetch
-const doFetch: any = (globalThis as any).fetch;
-
-// ============ 签名算法（与聚水潭开放平台一致） ============
-// 规则：参数名 ASCII 升序排序，拼接 secret + key1 + value1 + key2 + value2 ...，MD5 32位小写
-function jstSign(params: Record<string, string>, secret: string): string {
-  const keys = Object.keys(params).sort();
-  let s = secret;
-  for (const k of keys) {
-    const v = params[k];
-    if (k && v) s += k + v;
-  }
-  return crypto.createHash('md5').update(s, 'utf8').digest('hex');
-}
-
-function nowSec(): string {
-  return String(Math.floor(Date.now() / 1000));
-}
-
-// 表单编码 POST
-async function postForm(url: string, params: Record<string, string>): Promise<any> {
-  const body = Object.entries(params)
-    .filter(([, v]) => v !== undefined && v !== null && v !== '')
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-    .join('&');
-  const res = await doFetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
-    body,
-  });
-  const text = await res.text();
-  try { return JSON.parse(text); } catch { return { raw: text, status: res.status }; }
-}
-
-// ============ 接口 ============
-
-// 返回当前配置（供前端展示，secret 打码）
-router.get('/config', (_req: Request, res: Response) => {
-  const configured = jstConfigured();
-  res.json({
-    code: 200,
-    data: {
-      configured,
-      serverUrl: JST_SERVER_URL,
-      openWebUrl: JST_OPENWEB_URL,
-      // 未配置时不回显任何 appKey/secret；已配置时 appKey 非机密可回显，secret 仅打码
-      appKey: configured ? JST_APP_KEY : '',
-      appSecretMasked: configured ? (JST_APP_SECRET.slice(0, 6) + '******' + JST_APP_SECRET.slice(-4)) : '',
-      hasDefaultToken: !!JST_ACCESS_TOKEN,
-      env: configured ? '已配置' : '未配置(需在 server/.env 设置 JST_APP_KEY/JST_APP_SECRET)',
-    },
-  });
+router.use((_req: Request, res: Response, next) => {
+  noStore(res);
+  next();
 });
 
-// 生成业务授权 URL（商家登录授权后回调返回 code）
-router.post('/authUrl', (req: Request, res: Response) => {
-  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
+router.get('/status', async (req: Request, res: Response) => {
   try {
-    const state = req.body?.state || 'factory-erp';
-    const params: Record<string, string> = {
-      app_key: JST_APP_KEY,
-      timestamp: nowSec(),
-      charset: 'utf-8',
-      state,
-    };
-    params.sign = jstSign(params, JST_APP_SECRET);
-    const qs = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
-    res.json({ code: 200, data: { url: `${JST_OPENWEB_URL}/auth?${qs}` } });
-  } catch (e: any) {
-    res.status(500).json({ code: 500, message: e.message });
+    const { owner, username } = await actorOf(req);
+    const connections = await listJstConnections(owner);
+    const publicCfg = jstPublicConfig();
+    const intervalRaw = Number(process.env.JST_SYNC_INTERVAL_MINUTES);
+    res.json({
+      code: 200,
+      data: {
+        appConfigured: isJstAppConfigured(),
+        encryptionConfigured: isJstTokenEncryptionConfigured(),
+        ready: isJstAppConfigured() && isJstTokenEncryptionConfigured(),
+        canManage: owner === username,
+        apiBase: publicCfg.apiBase,
+        callbackUrl: callbackUrl(req),
+        syncIntervalMinutes: Number.isFinite(intervalRaw)
+          ? Math.max(1, Math.min(1440, Math.floor(intervalRaw)))
+          : 5,
+        initialSyncDays: Math.max(1, Math.min(7, Number(process.env.JST_INITIAL_SYNC_DAYS) || 7)),
+        activeConnectionCount: connections.filter(item => item.status === 'active').length,
+        connectionCount: connections.length,
+        resources: JST_RESOURCES.map(resource => ({
+          key: resource,
+          label: RESOURCE_LABELS[resource],
+        })),
+      },
+    });
+  } catch (err) {
+    fail(res, err);
   }
 });
 
-// 用授权 code 换取 access_token
-router.post('/token', async (req: Request, res: Response) => {
-  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
+router.get('/connections', async (req: Request, res: Response) => {
   try {
-    const { code } = req.body || {};
-    if (!code) return res.status(400).json({ code: 400, message: '缺少授权 code' });
-    const params: Record<string, string> = {
-      app_key: JST_APP_KEY,
-      timestamp: nowSec(),
-      grant_type: 'authorization_code',
-      charset: 'utf-8',
-      code,
-    };
-    params.sign = jstSign(params, JST_APP_SECRET);
-    const data = await postForm(`${JST_SERVER_URL}/openWeb/auth/accessToken`, params);
-    res.json({ code: 200, data });
-  } catch (e: any) {
-    res.status(500).json({ code: 500, message: e.message });
-  }
-});
-
-// 通用业务接口代理：{ path, biz, accessToken }
-router.post('/call', async (req: Request, res: Response) => {
-  if (!jstConfigured()) { res.status(503).json({ code: 503, message: '未配置聚水潭凭据（JST_APP_KEY/JST_APP_SECRET）' }); return; }
-  try {
-    const { path, biz, accessToken } = req.body || {};
-    if (!path) return res.status(400).json({ code: 400, message: '缺少接口路径 path' });
-    // SSRF 加固：path 必须是单斜杠开头的相对路径，禁止 //host、\、@ 等改写目标主机与 .. 穿越
-    if (typeof path !== 'string' || !/^\/[^/\\@]/.test(path) || path.includes('..')) {
-      return res.status(400).json({ code: 400, message: 'path 非法：仅允许 / 开头的聚水潭接口路径' });
+    const { owner } = await actorOf(req);
+    const [connections, logs] = await Promise.all([
+      listJstConnections(owner),
+      listJstSyncLogs(owner, undefined, 300),
+    ]);
+    const latestByConnection = new Map<string, any>();
+    for (const log of logs) {
+      if (!latestByConnection.has(log.connection_id)) latestByConnection.set(log.connection_id, log);
     }
-    // P1 任务12：未传 accessToken 且服务端未配置 JST_ACCESS_TOKEN 时 503，绝不用内置 Token
-    const tok = String(accessToken || JST_ACCESS_TOKEN || '');
-    if (!tok) return res.status(503).json({ code: 503, message: '缺少 access_token（未传入且服务端未配置 JST_ACCESS_TOKEN）' });
-    const bizStr = typeof biz === 'string' ? biz : JSON.stringify(biz || {});
-    const params: Record<string, string> = {
-      app_key: JST_APP_KEY,
-      access_token: tok,
-      timestamp: nowSec(),
-      version: '2',
-      charset: 'utf-8',
-      biz: bizStr,
-    };
-    params.sign = jstSign(params, JST_APP_SECRET);
-    const data = await postForm(`${JST_SERVER_URL}${path}`, params);
+    const items = await Promise.all(connections.map(async connection => ({
+      ...toPublicJstConnection(connection),
+      stats: await jstConnectionStats(owner, connection.connection_id).catch(() => ({})),
+      lastSync: latestByConnection.get(connection.connection_id) || null,
+    })));
+    res.json({ code: 200, data: items });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.post('/connections/authorize-url', async (req: Request, res: Response) => {
+  try {
+    const { owner, username } = await mainAccountOf(req);
+    const data = await createJstAuthorizationUrl(owner, username);
     res.json({ code: 200, data });
-  } catch (e: any) {
-    res.status(500).json({ code: 500, message: e.message });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.post('/connections/:id/test', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await mainAccountOf(req);
+    const data = await testJstConnection(owner, connectionIdOf(req));
+    res.json({ code: 200, data });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.post('/connections/:id/sync', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await mainAccountOf(req);
+    const connectionId = connectionIdOf(req);
+    const connection = await getJstConnectionForTenant(owner, connectionId);
+    if (!connection) {
+      res.status(404).json({ code: 404, message: '聚水潭连接不存在' });
+      return;
+    }
+    const publicConnection = toPublicJstConnection(connection);
+    if (publicConnection.status !== 'active' || publicConnection.tokenExpired) {
+      res.status(409).json({ code: 409, message: '聚水潭授权不可用，请租户主账号重新授权' });
+      return;
+    }
+    const requestedResource = req.body?.resource;
+    if (requestedResource !== undefined && requestedResource !== '' && !isResource(requestedResource)) {
+      res.status(400).json({ code: 400, message: '不支持的聚水潭资源类型' });
+      return;
+    }
+    const task = syncJstConnection(owner, connection, {
+      action: 'manual',
+      resources: isResource(requestedResource) ? [requestedResource] : undefined,
+    });
+    // 大租户首次同步可能超过 Nginx 的 5 分钟代理超时，因此默认立即返回任务已启动，
+    // 前端根据 /logs 中的 resource_type=all 主任务日志轮询完成状态。调试调用可传 wait=true。
+    if (req.body?.wait === true) {
+      const data = await task;
+      res.json({ code: 200, data });
+      return;
+    }
+    void task.catch((err: any) => {
+      console.error('[jst] background manual sync failed:', String(err?.message || err).slice(0, 500));
+    });
+    res.status(202).json({
+      code: 200,
+      data: {
+        started: true,
+        connectionId,
+        startedAt: Date.now(),
+        resource: isResource(requestedResource) ? requestedResource : undefined,
+      },
+    });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.post('/connections/:id/revoke', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await mainAccountOf(req);
+    const connectionId = connectionIdOf(req);
+    const connection = await getJstConnectionForTenant(owner, connectionId);
+    if (!connection) {
+      res.status(404).json({ code: 404, message: '聚水潭连接不存在' });
+      return;
+    }
+    const revoked = await revokeTenantJstConnection(owner, connectionId);
+    res.json({ code: 200, data: { revoked } });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.get('/records', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await actorOf(req);
+    const resource = String(req.query.resource || '');
+    if (!isResource(resource)) {
+      res.status(400).json({ code: 400, message: 'resource 参数必须是有效的聚水潭资源类型' });
+      return;
+    }
+    const data = await listJstRecords({
+      tenantOwner: owner,
+      resource,
+      connectionId: String(req.query.connectionId || '').trim().slice(0, 64) || undefined,
+      search: String(req.query.search || '').trim().slice(0, 191) || undefined,
+      limit: Number(req.query.limit) || 50,
+      offset: Number(req.query.offset) || 0,
+    });
+    res.json({ code: 200, data });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.get('/logs', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await actorOf(req);
+    const data = await listJstSyncLogs(
+      owner,
+      String(req.query.connectionId || '').trim().slice(0, 64) || undefined,
+      Number(req.query.limit) || 50,
+    );
+    res.json({ code: 200, data });
+  } catch (err) {
+    fail(res, err);
   }
 });
 

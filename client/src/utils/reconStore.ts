@@ -6,13 +6,15 @@
  * - recon_db_purchaser_<username>：该账号以【采购商】身份参与的对账记录
  *   （供应商发起的、或自己发起的），为采购商平台对账管理的唯一数据源。
  *
- * 两个键均为全局同步键（跨浏览器/跨租户同步）：任一端写入后，对方浏览器经
- * serverSync 拉取即可见；写入统一走 upsertRecords（按记录 key 覆盖、墓碑优先），
- * 只更新涉及的记录，不会抹掉键内其他对手方的记录，也不会复活已墓碑记录。
+ * 现在权威数据已迁到服务端记录级真表 reconciliation_documents（/api/reconciliation）。
+ * 这里的两个 localStorage 键退化为旧页面兼容镜像：upsertRecords 使用原生写入避免
+ * 触发 serverSync 整库上传，并把真实变更送入 reconciliationApi outbox 批量写记录接口。
  *
  * 旧全局键 recon_records 仅作为存量迁移来源（migrateLegacyReconRecords 幂等迁移），
  * 迁移后所有读写均以分平台键为准。
  */
+import { getOriginalSetItem } from './storageQuota';
+import { enqueueReconciliationRecords } from './reconciliationApi';
 
 /** 分平台对账库键名 */
 export const reconDbKey = (role: 'supplier' | 'purchaser', username: string): string =>
@@ -117,7 +119,7 @@ export const dedupeLiveRecords = (rows: any[]): { kept: any[]; tombs: any[] } =>
  * 把记录写入其归属的分平台库（供应商侧 + 采购商侧同时落库，保证双端可见）。
  * 墓碑优先：库内已有同 key 墓碑时，存活版本不得复活它。
  */
-export const upsertRecords = (records: any[]): void => {
+export const upsertRecords = (records: any[], options: { enqueue?: boolean } = {}): void => {
   if (!Array.isArray(records) || records.length === 0) return;
   const plan = new Map<string, any[]>();
   records.forEach((r: any) => {
@@ -161,8 +163,11 @@ export const upsertRecords = (records: any[]): void => {
       const cur = map.get(k);
       if (cur) { out.push(cur); seen.add(k); }
     });
-    try { localStorage.setItem(dbName, JSON.stringify(out)); } catch { /* ignore */ }
+    // 本地分平台库仅作旧页面兼容镜像，使用原生写入绕开 serverSync 钩子；
+    // 权威数据统一由记录级接口 /api/reconciliation 持久化。
+    try { getOriginalSetItem()(dbName, JSON.stringify(out)); } catch { /* ignore */ }
   });
+  if (options.enqueue !== false) enqueueReconciliationRecords(records);
 };
 
 /** 存量迁移：旧全局键 recon_records 的记录幂等迁入分平台库（墓碑优先，可重复执行） */
@@ -170,7 +175,15 @@ export const migrateLegacyReconRecords = (): void => {
   let legacy: any[] = [];
   try { legacy = JSON.parse(localStorage.getItem('recon_records') || '[]'); } catch { return; }
   if (!Array.isArray(legacy) || legacy.length === 0) return;
-  upsertRecords(legacy);
+  // 仅回填本机兼容镜像；服务端启动/首访会把旧 recon_db_* 迁入记录级真表。
+  upsertRecords(legacy, { enqueue: false });
+};
+
+/** 服务端记录级结果 → 本机旧页面兼容镜像（原生写入，不触发上传）。 */
+export const cacheRoleReconciliationMirror = (role: 'supplier' | 'purchaser', username: string, records: any[]): void => {
+  const dbName = reconDbKey(role, username);
+  const list = (Array.isArray(records) ? records : []).filter(record => record && record.key);
+  try { getOriginalSetItem()(dbName, JSON.stringify(list)); } catch { /* ignore */ }
 };
 
 /** 本机全部对账库键（recon_db_* + 旧键）记录的并集（同 key 墓碑优先），供自愈/名称同步扫描 */

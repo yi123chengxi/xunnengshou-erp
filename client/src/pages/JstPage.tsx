@@ -1,267 +1,541 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Card, Row, Col, Button, Input, Select, Typography, Tag, message, Spin, Space, Descriptions, Alert, Divider,
+  Alert,
+  Button,
+  Card,
+  Descriptions,
+  Popconfirm,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
 } from 'antd';
 import {
-  ApiOutlined, SendOutlined, LinkOutlined, KeyOutlined, ReloadOutlined,
+  ApiOutlined,
+  CheckCircleOutlined,
+  DisconnectOutlined,
+  LinkOutlined,
+  ReloadOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
-import axios from 'axios';
+import {
+  jstErrorMessage,
+  jstGet,
+  jstPost,
+  type JstConnection,
+  type JstSyncLog,
+} from '../utils/jstApi';
 
 const { Title, Text, Paragraph } = Typography;
-const { TextArea } = Input;
 
-import { API_BASE } from '../utils/apiBase';
-
-interface JstAction {
-  key: string;
-  label: string;
-  path: string;
-  desc: string;
-  defaultBiz: any;
+interface JstStatus {
+  appConfigured: boolean;
+  encryptionConfigured: boolean;
+  ready: boolean;
+  canManage: boolean;
+  apiBase: string;
+  callbackUrl: string;
+  syncIntervalMinutes: number;
+  initialSyncDays: number;
+  activeConnectionCount: number;
+  connectionCount: number;
+  resources: Array<{ key: string; label: string }>;
 }
 
-interface JstModule {
-  title: string;
-  business: string;
-  actions: JstAction[];
+const RESOURCE_LABELS: Record<string, string> = {
+  all: '全部数据',
+  shop: '店铺',
+  product: '普通商品',
+  shop_sku: '店铺商品',
+  inventory: '库存',
+  order: '电商订单',
+  outbound: '销售出库',
+  refund: '退款售后',
+};
+
+function formatTime(value?: number): string {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '-';
+  return date.toLocaleString('zh-CN', { hour12: false });
 }
 
-// ============ 聚水潭各接口模块定义（对应开放平台 API 路径） ============
-const jstRange6 = () => {
-  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
-  return { modified_begin: fmt(new Date(Date.now() - 6 * 24 * 3600 * 1000)), modified_end: fmt(new Date()) };
-};
+function statusTag(connection: JstConnection): React.ReactNode {
+  if (connection.status === 'active' && !connection.tokenExpired) {
+    return <Tag color="green">已授权</Tag>;
+  }
+  if (connection.status === 'expired' || connection.tokenExpired) {
+    return <Tag color="orange">授权已过期</Tag>;
+  }
+  if (connection.status === 'revoked') return <Tag>已解除</Tag>;
+  return <Tag color="red">异常</Tag>;
+}
 
-const JST_MODULES: Record<string, JstModule> = {
-  order: {
-    title: '订单API',
-    business: '分销商订单同步到ERP',
-    actions: [
-      { key: 'query', label: '订单查询', path: '/open/orders/single/query', desc: '按条件查询聚水潭订单（限7天内）', defaultBiz: { ...jstRange6(), page_index: 1, page_size: 10 } },
-      { key: 'upload', label: '订单上传', path: '/open/jushuitan/orders/upload', desc: '上传/推送订单到聚水潭', defaultBiz: { o_id: `TEST${Date.now()}`, shop_id: '1', shop_name: '测试店铺', items: [] } },
-    ],
-  },
-  inventory: {
-    title: '库存API',
-    business: '实时查询可用库存',
-    actions: [
-      { key: 'query', label: '库存查询', path: '/open/inventory/query', desc: '查询实时可用库存', defaultBiz: { ...jstRange6(), page_index: 1, page_size: 20 } },
-      { key: 'sync', label: '库存同步', path: '/open/jushuitan/inventoryv2/upload', desc: '同步库存到聚水潭', defaultBiz: { items: [] } },
-    ],
-  },
-  product: {
-    title: '商品API',
-    business: '商品信息同步',
-    actions: [
-      { key: 'query', label: '商品查询', path: '/open/skumap/query', desc: '查询店铺商品资料', defaultBiz: { ...jstRange6(), page_index: 1, page_size: 20 } },
-      { key: 'upload', label: '商品上传', path: '/open/jushuitan/itemsku/upload', desc: '上传普通商品资料', defaultBiz: { skus: [] } },
-      { key: 'shopupload', label: '店铺商品资料上传', path: '/open/jushuitan/skumap/upload', desc: '上传店铺商品资料', defaultBiz: { items: [] } },
-    ],
-  },
-  logistics: {
-    title: '物流API',
-    business: '查询物流状态',
-    actions: [
-      { key: 'query', label: '发货信息查询', path: '/open/logistic/query', desc: '查询物流/发货跟踪信息', defaultBiz: { ...jstRange6(), page_index: 1, page_size: 10 } },
-    ],
-  },
-  outbound: {
-    title: '出库API',
-    business: '发货回传',
-    actions: [
-      { key: 'query', label: '销售出库查询', path: '/open/orders/out/simple/query', desc: '查询销售出库单', defaultBiz: { ...jstRange6(), page_index: 1, page_size: 10 } },
-      { key: 'out', label: '出库发货', path: '/open/orders/wms/sent/upload', desc: '出库发货回传', defaultBiz: { o_id: '', so_id: '', logistics_company: 'ZTO', l_id: '' } },
-    ],
-  },
-  shop: {
-    title: '店铺API',
-    business: '获取店铺编码',
-    actions: [
-      { key: 'query', label: '店铺查询', path: '/open/shops/query', desc: '查询店铺列表及编码', defaultBiz: { page_index: 1, page_size: 100 } },
-    ],
-  },
-  'logistics-company': {
-    title: '物流公司API',
-    business: '获取快递编码',
-    actions: [
-      { key: 'query', label: '快递公司编码查询', path: '/open/logisticscompany/query', desc: '查询快递公司编码', defaultBiz: { page_index: 1, page_size: 100 } },
-    ],
-  },
-};
+async function waitForJstSync(
+  connectionId: string,
+  startedAt: number,
+  maxWaitMs = 20 * 60_000,
+): Promise<{ main: JstSyncLog; resources: JstSyncLog[] } | null> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise<void>(resolve => window.setTimeout(resolve, 1_500));
+    try {
+      const response = await jstGet<{ data: JstSyncLog[] }>('/jst/logs', {
+        connectionId,
+        limit: 80,
+      });
+      const rows = response.data || [];
+      const latestMain = rows.find(log => log.resource_type === 'all');
+      if (!latestMain) continue;
+      // 手动请求可能与正在运行的后台任务合并；只要主任务尚未结束就继续等。
+      if (latestMain.status === 'running') continue;
+      if (Number(latestMain.finished_at) < startedAt) continue;
+      const resources = rows.filter(log => (
+        log.resource_type !== 'all'
+        && Number(log.started_at) >= Number(latestMain.started_at)
+        && Number(log.started_at) <= Number(latestMain.finished_at || Date.now())
+      ));
+      return { main: latestMain, resources };
+    } catch (error: any) {
+      const status = Number(error?.response?.status);
+      if (status === 401 || status === 403) throw error;
+      // 短暂网络抖动时继续轮询。
+    }
+  }
+  return null;
+}
 
 const JstPage: React.FC = () => {
-  const { childKey = 'order' } = useParams();
-  const mod = JST_MODULES[childKey] || JST_MODULES.order;
-
-  const [config, setConfig] = useState<any>(null);
-  const [accessToken, setAccessToken] = useState<string>(() => localStorage.getItem('jst_access_token') || '');
-  const [authUrl, setAuthUrl] = useState('');
-  const [authCode, setAuthCode] = useState('');
-
-  const [actionKey, setActionKey] = useState(mod.actions[0]?.key || '');
-  const [path, setPath] = useState(mod.actions[0]?.path || '');
-  const [biz, setBiz] = useState(JSON.stringify(mod.actions[0]?.defaultBiz || {}, null, 2));
+  const [status, setStatus] = useState<JstStatus | null>(null);
+  const [connections, setConnections] = useState<JstConnection[]>([]);
+  const [logs, setLogs] = useState<JstSyncLog[]>([]);
   const [loading, setLoading] = useState(false);
-  const [response, setResponse] = useState<any>(null);
+  const [loadError, setLoadError] = useState('');
+  const [authorizing, setAuthorizing] = useState(false);
+  const [authLink, setAuthLink] = useState('');
+  const [awaitingAuthSince, setAwaitingAuthSince] = useState(0);
+  const [authWaitClientStart, setAuthWaitClientStart] = useState(0);
+  const [busyAction, setBusyAction] = useState('');
 
-  // 切换模块时重置为该模块第一个接口
-  useEffect(() => {
-    const first = mod.actions[0];
-    setActionKey(first?.key || '');
-    setPath(first?.path || '');
-    setBiz(JSON.stringify(first?.defaultBiz || {}, null, 2));
-    setResponse(null);
-  }, [childKey]);
-
-  // 加载配置
-  useEffect(() => {
-    axios.get(`${API_BASE}/jst/config`).then(r => setConfig(r.data?.data)).catch(() => setConfig(null));
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const [statusRes, connectionRes, logRes] = await Promise.all([
+        jstGet<{ data: JstStatus }>('/jst/status'),
+        jstGet<{ data: JstConnection[] }>('/jst/connections'),
+        jstGet<{ data: JstSyncLog[] }>('/jst/logs', { limit: 100 }),
+      ]);
+      setStatus(statusRes.data);
+      setConnections(connectionRes.data || []);
+      setLogs(logRes.data || []);
+      setLoadError('');
+      return connectionRes.data || [];
+    } catch (error: any) {
+      setLoadError(jstErrorMessage(error, '加载聚水潭对接状态失败'));
+      return null;
+    } finally {
+      if (!silent) setLoading(false);
+    }
   }, []);
 
-  const handleSelectAction = (key: string) => {
-    setActionKey(key);
-    const act = mod.actions.find(a => a.key === key);
-    if (act) {
-      setPath(act.path);
-      setBiz(JSON.stringify(act.defaultBiz || {}, null, 2));
-    }
-  };
+  useEffect(() => {
+    try { localStorage.removeItem('jst_access_token'); } catch { /* ignore */ }
+    void loadAll();
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void loadAll(true);
+    };
+    window.addEventListener('focus', refresh);
+    const timer = window.setInterval(refresh, 30_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.clearInterval(timer);
+    };
+  }, [loadAll]);
 
-  const handleGetAuthUrl = async () => {
-    try {
-      const r = await axios.post(`${API_BASE}/jst/authUrl`, { state: 'factory-erp' });
-      const url = r.data?.data?.url || '';
-      setAuthUrl(url);
-      if (url) message.success('授权链接已生成（15分钟内有效）');
-    } catch (e: any) {
-      message.error('生成授权链接失败：' + (e?.message || ''));
-    }
-  };
-
-  const handleExchangeToken = async () => {
-    if (!authCode.trim()) { message.warning('请先填写授权回调返回的 code'); return; }
-    try {
-      const r = await axios.post(`${API_BASE}/jst/token`, { code: authCode.trim() });
-      const data = r.data?.data || {};
-      const token = data?.data?.access_token || data?.access_token;
-      if (token) {
-        setAccessToken(token);
-        localStorage.setItem('jst_access_token', token);
-        message.success('access_token 获取成功');
-      } else {
-        message.warning('未获取到 access_token：' + JSON.stringify(data));
+  // 授权完成后无需手动刷新：原页面每 5 秒检查一次新连接，最长等待 3 分钟。
+  useEffect(() => {
+    if (!awaitingAuthSince) return undefined;
+    let cancelled = false;
+    const check = async () => {
+      const rows = await loadAll(true);
+      if (cancelled || !rows) return;
+      const finished = rows.some(item => Number(item.authorizedAt) >= awaitingAuthSince);
+      if (finished) {
+        setAwaitingAuthSince(0);
+        setAuthWaitClientStart(0);
+        message.success('聚水潭授权成功，已可以开始同步');
+      } else if (Date.now() - authWaitClientStart > 3 * 60_000) {
+        setAwaitingAuthSince(0);
+        setAuthWaitClientStart(0);
       }
-    } catch (e: any) {
-      message.error('换取 token 失败：' + (e?.message || ''));
+    };
+    const timer = window.setInterval(() => { void check(); }, 5_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [awaitingAuthSince, authWaitClientStart, loadAll]);
+
+  const handleAuthorize = async () => {
+    setAuthorizing(true);
+    setAuthLink('');
+    const popup = window.open('about:blank', '_blank');
+    if (popup) {
+      try {
+        popup.document.title = '正在连接聚水潭…';
+        popup.document.body.innerText = '正在生成聚水潭授权链接，请稍候…';
+      } catch { /* about:blank 之外无法访问时忽略 */ }
+    }
+    try {
+      const result = await jstPost<{
+        data: { url: string; expiresAt: number; requestedAt: number; connectionId: string };
+      }>(
+        '/jst/connections/authorize-url',
+      );
+      const url = result?.data?.url;
+      if (!url) throw new Error('服务器未返回授权链接');
+      setAuthLink(url);
+      setAwaitingAuthSince(Number(result.data.requestedAt) || Date.now());
+      setAuthWaitClientStart(Date.now());
+      if (popup) {
+        popup.opener = null;
+        popup.location.href = url;
+      } else {
+        message.info('浏览器拦截了新窗口，请点击页面中的“打开聚水潭授权页”');
+      }
+    } catch (error: any) {
+      popup?.close();
+      message.error(jstErrorMessage(error, '生成聚水潭授权链接失败'));
+    } finally {
+      setAuthorizing(false);
     }
   };
 
-  const handleSend = useCallback(async () => {
-    if (!path.trim()) { message.warning('请填写接口路径'); return; }
-    let bizObj: any = {};
-    try { bizObj = biz.trim() ? JSON.parse(biz) : {}; } catch { message.error('业务参数 biz 不是合法 JSON'); return; }
-    setLoading(true);
-    setResponse(null);
-    const started = Date.now();
+  const runAction = async (id: string, action: 'sync' | 'test') => {
+    setBusyAction(`${id}:${action}`);
     try {
-      const r = await axios.post(`${API_BASE}/jst/call`, { path: path.trim(), biz: bizObj, accessToken });
-      setResponse({ ok: true, ms: Date.now() - started, data: r.data });
-    } catch (e: any) {
-      setResponse({ ok: false, ms: Date.now() - started, data: e?.response?.data || { message: e?.message } });
+      if (action === 'test') {
+        const result = await jstPost<any>(
+          `/jst/connections/${encodeURIComponent(id)}/test`,
+          {},
+          120_000,
+        );
+        message.success(
+          `连接正常${result?.data?.firstShopName ? `，店铺：${result.data.firstShopName}` : ''}`,
+        );
+      } else {
+        const started = await jstPost<any>(
+          `/jst/connections/${encodeURIComponent(id)}/sync`,
+          { wait: false },
+          30_000,
+        );
+        const startedAt = Number(started?.data?.startedAt) || Date.now();
+        message.info('同步任务已启动，正在拉取数据…');
+        const outcome = await waitForJstSync(id, startedAt);
+        if (!outcome) {
+          message.warning('同步仍在后台执行，可稍后在同步日志中查看结果');
+          await loadAll(true);
+          return;
+        }
+        const fetched = outcome.resources.reduce((sum, log) => sum + Number(log.fetched || 0), 0);
+        const upserted = outcome.resources.reduce((sum, log) => sum + Number(log.upserted || 0), 0);
+        const failed = outcome.resources
+          .filter(log => log.status === 'error')
+          .map(log => `${RESOURCE_LABELS[log.resource_type] || log.resource_type}：${log.error}`)
+          .join('；');
+        if (outcome.main.status === 'success' && failed.length === 0) {
+          message.success(`同步完成：读取 ${fetched} 条，写入 ${upserted} 条`);
+        } else {
+          message.warning(`同步部分完成或失败${failed ? `：${failed}` : ''}`);
+        }
+      }
+      await loadAll(true);
+    } catch (error: any) {
+      message.error(jstErrorMessage(error, action === 'test' ? '连接测试失败' : '立即同步失败'));
+      await loadAll(true);
     } finally {
-      setLoading(false);
+      setBusyAction('');
     }
-  }, [path, biz, accessToken]);
+  };
 
-  const respText = useMemo(() => (response ? JSON.stringify(response.data, null, 2) : ''), [response]);
+  const handleRevoke = async (connection: JstConnection) => {
+    setBusyAction(`${connection.connectionId}:revoke`);
+    try {
+      await jstPost(`/jst/connections/${encodeURIComponent(connection.connectionId)}/revoke`);
+      message.success('已解除本租户的聚水潭连接');
+      await loadAll(true);
+    } catch (error: any) {
+      message.error(jstErrorMessage(error, '解除连接失败'));
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const connectionColumns = useMemo(() => [
+    {
+      title: '聚水潭公司',
+      key: 'company',
+      render: (_: any, row: JstConnection) => (
+        <div>
+          <Text strong>{row.companyName || '聚水潭授权公司'}</Text>
+          <div><Text type="secondary" style={{ fontSize: 12 }}>co_id：{row.coId || '待同步补齐'}</Text></div>
+        </div>
+      ),
+    },
+    {
+      title: '状态',
+      key: 'status',
+      width: 120,
+      render: (_: any, row: JstConnection) => statusTag(row),
+    },
+    {
+      title: '授权到期时间',
+      dataIndex: 'tokenExpiresAt',
+      key: 'tokenExpiresAt',
+      width: 180,
+      render: (value: number) => formatTime(value),
+    },
+    {
+      title: '已同步记录',
+      key: 'stats',
+      render: (_: any, row: JstConnection) => {
+        const entries = Object.entries(row.stats || {});
+        if (entries.length === 0) return <Text type="secondary">尚未同步</Text>;
+        return (
+          <Space size={[4, 4]} wrap>
+            {entries.map(([key, count]) => (
+              <Tag key={key}>{RESOURCE_LABELS[key] || key} {count}</Tag>
+            ))}
+          </Space>
+        );
+      },
+    },
+    {
+      title: '最近同步',
+      key: 'lastSync',
+      width: 220,
+      render: (_: any, row: JstConnection) => row.lastSync ? (
+        <div>
+          <Tag color={row.lastSync.status === 'success' ? 'green' : row.lastSync.status === 'running' ? 'blue' : 'red'}>
+            {row.lastSync.status === 'success' ? '成功' : row.lastSync.status === 'running' ? '同步中' : '失败'}
+          </Tag>
+          <Text style={{ fontSize: 12 }}>{formatTime(row.lastSync.started_at)}</Text>
+          {row.lastSync.error && (
+            <div><Text type="danger" style={{ fontSize: 12 }}>{row.lastSync.error}</Text></div>
+          )}
+        </div>
+      ) : <Text type="secondary">-</Text>,
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 270,
+      render: (_: any, row: JstConnection) => {
+        const disabled = row.status !== 'active' || row.tokenExpired || !status?.canManage;
+        return (
+          <Space size={4} wrap>
+            <Button
+              size="small"
+              type="primary"
+              icon={<SyncOutlined />}
+              disabled={disabled}
+              loading={busyAction === `${row.connectionId}:sync`}
+              onClick={() => runAction(row.connectionId, 'sync')}
+            >
+              立即同步
+            </Button>
+            <Button
+              size="small"
+              icon={<CheckCircleOutlined />}
+              disabled={disabled}
+              loading={busyAction === `${row.connectionId}:test`}
+              onClick={() => runAction(row.connectionId, 'test')}
+            >
+              测试
+            </Button>
+            <Popconfirm
+              title="解除聚水潭连接？"
+              description="会删除本软件保存的授权令牌，已同步的只读记录仍保留。"
+              okText="确认解除"
+              cancelText="取消"
+              onConfirm={() => handleRevoke(row)}
+            >
+              <Button
+                size="small"
+                danger
+                icon={<DisconnectOutlined />}
+                disabled={row.status === 'revoked'}
+                loading={busyAction === `${row.connectionId}:revoke`}
+              >
+                解除
+              </Button>
+            </Popconfirm>
+          </Space>
+        );
+      },
+    },
+  ], [busyAction, status?.canManage]);
+
+  const logColumns = [
+    {
+      title: '时间',
+      dataIndex: 'started_at',
+      width: 180,
+      render: (value: number) => formatTime(value),
+    },
+    {
+      title: '数据',
+      dataIndex: 'resource_type',
+      width: 110,
+      render: (value: string) => RESOURCE_LABELS[value] || value,
+    },
+    {
+      title: '触发',
+      dataIndex: 'action',
+      width: 90,
+      render: (value: string) => value === 'background' ? '后台' : '手动',
+    },
+    {
+      title: '结果',
+      dataIndex: 'status',
+      width: 90,
+      render: (value: string) => (
+        <Tag color={value === 'success' ? 'green' : value === 'running' ? 'blue' : 'red'}>
+          {value === 'success' ? '成功' : value === 'running' ? '进行中' : '失败'}
+        </Tag>
+      ),
+    },
+    { title: '读取', dataIndex: 'fetched', width: 80 },
+    { title: '写入', dataIndex: 'upserted', width: 80 },
+    {
+      title: '说明',
+      key: 'message',
+      render: (_: any, row: JstSyncLog) => row.error || row.message || '-',
+    },
+  ];
+
+  const configMissing = status && !status.ready;
 
   return (
     <div style={{ padding: 16, background: '#f0f2f5', minHeight: '100%' }}>
       <Card size="small" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <ApiOutlined style={{ fontSize: 20, color: '#1e4a7e' }} />
-          <Title level={4} style={{ margin: 0, color: '#1e4a7e' }}>聚水潭数据 — {mod.title}</Title>
-          <Tag color="blue">{mod.business}</Tag>
-          <Tag color={config?.env ? 'green' : 'default'}>{config?.env || '测试环境(沙箱)'}</Tag>
+          <ApiOutlined style={{ fontSize: 21, color: '#1e4a7e' }} />
+          <Title level={4} style={{ margin: 0, color: '#1e4a7e' }}>聚水潭授权与同步</Title>
+          <Tag color="blue">多租户独立授权</Tag>
+          <Tag color="green">第一阶段只读</Tag>
+          <Button
+            icon={<ReloadOutlined />}
+            loading={loading}
+            onClick={() => void loadAll()}
+            style={{ marginLeft: 'auto' }}
+          >
+            刷新
+          </Button>
         </div>
-        <Paragraph type="secondary" style={{ margin: '8px 0 0', fontSize: 12 }}>
-          通过后端代理调用聚水潭开放平台接口（自动签名），默认使用沙箱公共测试账号。请先获取 access_token 再调用业务接口。
+        <Paragraph type="secondary" style={{ margin: '8px 0 0' }}>
+          每个租户分别授权自己的聚水潭公司。同步数据只展示在“同步数据”页面，不会直接写入现有销售订单、库存或财务账目。
         </Paragraph>
       </Card>
 
-      <Row gutter={12}>
-        {/* 左：授权与配置 */}
-        <Col xs={24} lg={8}>
-          <Card size="small" title={<span><KeyOutlined style={{ marginRight: 6 }} />授权与配置</span>} style={{ marginBottom: 12 }}>
-            <Descriptions size="small" column={1} bordered style={{ marginBottom: 12 }}>
-              <Descriptions.Item label="环境">{config?.env || '测试环境(沙箱)'}</Descriptions.Item>
-              <Descriptions.Item label="网关">{config?.serverUrl || 'https://dev-api.jushuitan.com'}</Descriptions.Item>
-              <Descriptions.Item label="appKey"><Text copyable style={{ fontSize: 12 }}>{config?.appKey || '-'}</Text></Descriptions.Item>
-              <Descriptions.Item label="appSecret">{config?.appSecretMasked || '******'}</Descriptions.Item>
-            </Descriptions>
+      {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 12 }} />}
+      {configMissing && (
+        <Alert
+          type="warning"
+          showIcon
+          message="服务器尚未完成聚水潭环境配置"
+          description={`请在服务器环境变量配置 JST_APP_KEY、JST_APP_SECRET 和 32 字节的 JST_TOKEN_ENCRYPTION_KEY 后重启后端。`}
+          style={{ marginBottom: 12 }}
+        />
+      )}
+      {status && !status.canManage && (
+        <Alert
+          type="info"
+          showIcon
+          message="当前是子账号"
+          description="可以查看本租户已同步的数据；新增授权、立即同步、连接测试和解除连接仅租户主账号可操作。"
+          style={{ marginBottom: 12 }}
+        />
+      )}
 
-            <Space direction="vertical" style={{ width: '100%' }} size={8}>
-              <Button icon={<LinkOutlined />} onClick={handleGetAuthUrl} block>生成授权链接</Button>
-              {authUrl && (
-                <Input.TextArea value={authUrl} autoSize={{ minRows: 2, maxRows: 4 }} readOnly style={{ fontSize: 11 }} />
-              )}
-              {authUrl && <Button size="small" onClick={() => window.open(authUrl, '_blank')}>打开授权页（商家登录授权）</Button>}
-              <Input placeholder="授权回调返回的 code" value={authCode} onChange={e => setAuthCode(e.target.value)} />
-              <Button onClick={handleExchangeToken} block>用 code 换取 access_token</Button>
-              <Divider style={{ margin: '4px 0' }} />
-              <Text style={{ fontSize: 12 }}>access_token（可直接粘贴调试）：</Text>
-              <TextArea value={accessToken} onChange={e => { setAccessToken(e.target.value); localStorage.setItem('jst_access_token', e.target.value); }} autoSize={{ minRows: 2, maxRows: 4 }} placeholder="粘贴 access_token" style={{ fontSize: 12 }} />
-            </Space>
-          </Card>
-        </Col>
+      <Card size="small" title="授权信息" style={{ marginBottom: 12 }}>
+        <Descriptions size="small" column={{ xs: 1, md: 2 }} bordered>
+          <Descriptions.Item label="应用凭据">
+            {status?.appConfigured ? <Tag color="green">已配置</Tag> : <Tag color="red">未配置</Tag>}
+          </Descriptions.Item>
+          <Descriptions.Item label="令牌加密密钥">
+            {status?.encryptionConfigured ? <Tag color="green">已配置</Tag> : <Tag color="red">未配置</Tag>}
+          </Descriptions.Item>
+          <Descriptions.Item label="聚水潭回调地址" span={2}>
+            <Text copyable={{ text: status?.callbackUrl || '' }}>{status?.callbackUrl || '-'}</Text>
+          </Descriptions.Item>
+          <Descriptions.Item label="后台同步频率">
+            每 {status?.syncIntervalMinutes || 5} 分钟
+          </Descriptions.Item>
+          <Descriptions.Item label="订单/出库/售后首次回补">
+            最近 {status?.initialSyncDays || 7} 天
+          </Descriptions.Item>
+        </Descriptions>
+        <Space wrap style={{ marginTop: 12 }}>
+          <Button
+            type="primary"
+            icon={<LinkOutlined />}
+            loading={authorizing}
+            disabled={!status?.ready || !status?.canManage}
+            onClick={handleAuthorize}
+          >
+            新增/重新授权聚水潭
+          </Button>
+          {authLink && (
+            <Button onClick={() => window.open(authLink, '_blank', 'noopener,noreferrer')}>
+              打开聚水潭授权页
+            </Button>
+          )}
+          {awaitingAuthSince > 0 && (
+            <Text type="secondary">等待商家完成授权，完成后本页会自动刷新…</Text>
+          )}
+        </Space>
+        {authLink && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginTop: 10 }}
+            message="授权链接 15 分钟内有效"
+            description="如果新窗口没有自动打开，请点击上方“打开聚水潭授权页”。请使用聚水潭 ERP 主账号登录并确认授权。"
+          />
+        )}
+      </Card>
 
-        {/* 右：接口调试 */}
-        <Col xs={24} lg={16}>
-          <Card size="small" title={<span><SendOutlined style={{ marginRight: 6 }} />接口调试</span>}>
-            <Space direction="vertical" style={{ width: '100%' }} size={10}>
-              <div>
-                <Text style={{ fontSize: 12 }}>选择接口：</Text>
-                <Select
-                  style={{ width: '100%', marginTop: 4 }}
-                  value={actionKey}
-                  onChange={handleSelectAction}
-                  options={mod.actions.map(a => ({ value: a.key, label: `${a.label}（${a.path}）` }))}
-                />
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  {mod.actions.find(a => a.key === actionKey)?.desc || ''}
-                </Text>
-              </div>
-              <div>
-                <Text style={{ fontSize: 12 }}>接口路径 path：</Text>
-                <Input value={path} onChange={e => setPath(e.target.value)} style={{ marginTop: 4 }} />
-              </div>
-              <div>
-                <Text style={{ fontSize: 12 }}>业务参数 biz（JSON）：</Text>
-                <TextArea value={biz} onChange={e => setBiz(e.target.value)} autoSize={{ minRows: 5, maxRows: 12 }} style={{ marginTop: 4, fontFamily: 'monospace', fontSize: 12 }} />
-              </div>
-              <Button type="primary" icon={<SendOutlined />} loading={loading} onClick={handleSend}>发送请求</Button>
+      <Card
+        size="small"
+        title={`已授权公司（${connections.length}）`}
+        style={{ marginBottom: 12 }}
+      >
+        <Table
+          size="small"
+          rowKey="connectionId"
+          loading={loading}
+          columns={connectionColumns as any}
+          dataSource={connections}
+          pagination={false}
+          scroll={{ x: 1100 }}
+          locale={{ emptyText: '还没有聚水潭授权连接，请点击上方“新增/重新授权聚水潭”' }}
+        />
+      </Card>
 
-              {response && (
-                <div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-                    <Tag color={response.ok ? 'green' : 'red'}>{response.ok ? '请求完成' : '请求失败'}</Tag>
-                    <Text type="secondary" style={{ fontSize: 11 }}>耗时 {response.ms}ms</Text>
-                    <Button size="small" icon={<ReloadOutlined />} onClick={handleSend}>重试</Button>
-                  </div>
-                  {!response.ok && <Alert type="error" style={{ marginBottom: 6 }} message="后端代理调用失败，请检查后端服务是否启动" />}
-                  <pre style={{
-                    background: '#0f1e33', color: '#d6e4ff', borderRadius: 6, padding: 10,
-                    fontSize: 11, maxHeight: 380, overflow: 'auto', margin: 0, whiteSpace: 'pre-wrap',
-                  }}>{respText}</pre>
-                </div>
-              )}
-            </Space>
-          </Card>
-        </Col>
-      </Row>
-
-      {loading && <div style={{ position: 'fixed', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(255,255,255,0.4)', zIndex: 999 }}><Spin size="large" /></div>}
+      <Card size="small" title="最近同步日志（最多 100 条）">
+        <Table
+          size="small"
+          rowKey="log_id"
+          loading={loading}
+          columns={logColumns as any}
+          dataSource={logs}
+          pagination={{ pageSize: 20, showSizeChanger: false }}
+          scroll={{ x: 900 }}
+          locale={{ emptyText: '暂无同步记录' }}
+        />
+      </Card>
     </div>
   );
 };

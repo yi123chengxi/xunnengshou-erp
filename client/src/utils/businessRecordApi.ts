@@ -1053,9 +1053,14 @@ export async function hydrateBusinessRecordsForPath(path: string, force = false)
   if (!owner) return 0;
   const identity = { username: getSessionUsername(), owner };
   let changed = 0;
-  await Promise.all((Object.keys(LEGACY_PREFIX) as BusinessRecordKind[]).map(async (kind) => {
+  const cleanPath = String(path || '').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  const reconciliationPath = cleanPath === '/customer/reconciliation' || cleanPath === '/purchaser/suppliers/reconciliation';
+  const kinds = reconciliationPath
+    ? (['bills', 'purchases'] as BusinessRecordKind[])
+    : (Object.keys(LEGACY_PREFIX) as BusinessRecordKind[]);
+  await Promise.all(kinds.map(async (kind) => {
     const key = legacyBusinessRecordKey(kind, owner);
-    if (!isKeyInPathScope(key, path, identity)) return;
+    if (!reconciliationPath && !isKeyInPathScope(key, path, identity)) return;
     try {
       await hydrateBusinessRecord(key, force);
       changed++;

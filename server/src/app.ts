@@ -45,6 +45,7 @@ import moldRoutes from './routes/mold.routes';
 import newstyleRoutes from './routes/newstyle.routes';
 import cooperationRoutes from './routes/cooperation.routes';
 import customerDataRoutes from './routes/customerData.routes';
+import reconciliationRoutes from './routes/reconciliation.routes';
 import warehouseRoutes from './routes/warehouse.routes';
 import businessRecordRoutes from './routes/businessRecords.routes';
 import withdrawalRoutes from './routes/withdrawal.routes';
@@ -53,6 +54,8 @@ import { migrateLegacyMarketKey } from './services/market-listings';
 import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
 import { initChatWebSocket } from './ws/chat-ws';
+import { migrateAllLegacyReconciliationRecords } from './services/reconciliation-records';
+import { startJstBackgroundSync } from './services/jst-background-sync';
 
 dotenv.config();
 
@@ -104,11 +107,13 @@ app.use('/api/newstyle', rateLimit({ name: 'newstyle', windowMs: 60_000, max: 30
 app.use('/api/cooperation', rateLimit({ name: 'cooperation', windowMs: 60_000, max: 600, message: '合作请求过于频繁，请稍后再试' }));
 // 客户数据权威真表：快照读 + 授权写入，低频业务按常规额度
 app.use('/api/customer', rateLimit({ name: 'customer', windowMs: 60_000, max: 600, message: '客户数据请求过于频繁，请稍后再试' }));
+app.use('/api/reconciliation', rateLimit({ name: 'reconciliation', windowMs: 60_000, max: 900, message: '对账数据请求过于频繁，请稍后再试' }));
 app.use('/api/warehouse', rateLimit({ name: 'warehouse', windowMs: 60_000, max: 600, message: '仓库数据请求过于频繁，请稍后再试' }));
 app.use('/api/bizdata', rateLimit({ name: 'bizdata', windowMs: 60_000, max: 900, message: '商品、订单或账单数据请求过于频繁，请稍后再试' }));
 app.use('/api/records', rateLimit({ name: 'records', windowMs: 60_000, max: 1800, message: '记录同步请求过于频繁，请稍后再试' }));
 app.use('/api/withdrawals', rateLimit({ name: 'withdrawals', windowMs: 60_000, max: 300, message: '提现记录操作过于频繁，请稍后再试' }));
 app.use('/api/analytics', rateLimit({ name: 'analytics', windowMs: 60_000, max: 600, message: '统计请求过于频繁，请稍后再试' }));
+app.use('/api/jst', rateLimit({ name: 'jst', windowMs: 60_000, max: 300, message: '聚水潭对接请求过于频繁，请稍后再试' }));
 app.use('/api/user-preferences', rateLimit({ name: 'user-preferences', windowMs: 60_000, max: 300, message: '个人设置保存过于频繁，请稍后再试' }));
 
 app.use('/api/auth', authRoutes);
@@ -150,6 +155,7 @@ app.use('/api/molds', moldRoutes);
 app.use('/api/newstyle', newstyleRoutes);
 app.use('/api/cooperation', cooperationRoutes);
 app.use('/api/customer', customerDataRoutes);
+app.use('/api/reconciliation', reconciliationRoutes);
 app.use('/api/warehouse', warehouseRoutes);
 app.use('/api/bizdata', businessRecordRoutes);
 app.use('/api/records', genericRecordRoutes);
@@ -270,6 +276,12 @@ export function startServer(): http.Server {
     // 版本表（/api/sync/meta）缓存预热：dataset_store 整表扫描可能很慢，
     // 不预热会让部署后第一个登录/刷新的人等满一次慢查询
     setTimeout(() => warmMetaCache(), 2000);
+    // 对账旧整库数据迁入记录级真表（幂等；运行期首次访问仍会按来源版本补迁）
+    setTimeout(() => {
+      void migrateAllLegacyReconciliationRecords()
+        .then((n) => { if (n > 0) console.log(`[reconciliation] 已检查并迁移 ${n} 个旧对账数据源`); })
+        .catch((err: any) => console.warn('[reconciliation] 旧数据迁移失败:', err?.message || err));
+    }, 2600);
     // 供应商关系影子迁移：旧两张镜像表收敛到 buyer_tenant_id + supplier_tenant_id 唯一关系。
     setTimeout(() => {
       void (async () => {
@@ -323,6 +335,8 @@ export function startServer(): http.Server {
     void migrateLegacyMarketKey().catch(() => { /* ignore */ });
     // 运行期周期迁移：隶属关系运行期变化（在线串联/改绑）后无需等重启即可收敛
     startStrandedMigrationLoop();
+    // 聚水潭：按租户增量同步活跃连接；单连接异常不阻断其他租户。
+    startJstBackgroundSync();
     // 企业认证 30 天巡检日任务（当日已跑自动跳过）
     try { startEnterprisePatrol(); } catch { /* ignore */ }
     console.log('🖨️  打印 WebSocket 服务已就绪: ws://localhost:' + PORT + '/ws/print');

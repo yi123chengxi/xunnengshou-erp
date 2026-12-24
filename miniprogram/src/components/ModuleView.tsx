@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react'
 import { View, Text, ScrollView, Button, Image } from '@tarojs/components'
 import Taro from '@tarojs/taro'
-import { findModule, loadMenuPerms, invalidateMenuPerms, childAllowed } from '../config/menu'
+import { findModule, loadMenuPerms, invalidateMenuPerms, childAllowed, getMenuPermError } from '../config/menu'
+import { isGuestMode } from '../services/session'
 import scanCameraIcon from '../assets/scan-camera.png'
 import ApprovalsEmbed from './ApprovalsEmbed'
 import InventoryEmbed from './InventoryEmbed'
@@ -118,7 +119,7 @@ const ModuleView = ({
       if (perms) return <View className="empty">无该菜单权限（与网页版菜单权限一致）</View>
       return (
         <View className="empty" style={{ textAlign: 'center' }}>
-          <View>{permFailed ? '菜单权限加载失败' : '菜单权限加载中…'}</View>
+          <View>{permFailed ? `菜单加载失败：${getMenuPermError() || '请稍后重试'}` : '菜单权限加载中…'}</View>
           {permFailed && (
             <View
               style={{ display: 'inline-block', marginTop: 10, padding: '6px 24px', fontSize: 14, color: '#fff', background: '#1677ff', borderRadius: 8 }}
@@ -184,6 +185,21 @@ const ModuleView = ({
 
   return (
     <View style={{ paddingBottom: 340 }}>
+      {/* 游客浏览模式提示：与首页同一口径，避免未登录进入模块页时把空列表误认为加载失败 */}
+      {isGuestMode() && (
+        <View style={{ background: '#e6f4ff', padding: '12px 24px', display: 'flex', alignItems: 'center' }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ fontSize: 24, color: '#0958d9', display: 'block' }}>当前为浏览模式</Text>
+            <Text style={{ fontSize: 20, color: '#4096ff' }}>登录后展示公司真实数据</Text>
+          </View>
+          <View
+            style={{ marginLeft: 16, background: '#1677ff', color: '#fff', fontSize: 22, padding: '6px 18px', borderRadius: 4, flexShrink: 0 }}
+            onClick={() => Taro.navigateTo({ url: '/pages/login/index' })}
+          >
+            登录
+          </View>
+        </View>
+      )}
       {/* 页头标题：财务管理/仓库管理/订单管理/人事管理按用户要求缩小 50%；电商常用显示当前子菜单名称并缩小 30%；其余模块维持原字号 */}
       <View
         style={{
