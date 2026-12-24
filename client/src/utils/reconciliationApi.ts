@@ -22,6 +22,27 @@ export interface ReconciliationListResult {
   updatedAt: number;
 }
 
+export type ReconciliationWorkflowAction =
+  | 'confirm'
+  | 'confirmSupplier'
+  | 'entryBySupplier'
+  | 'entryByPurchaser'
+  | 'auto'
+  | 'mismatch';
+
+export interface ReconciliationWorkflowResult {
+  ok: true;
+  record: any;
+  workflowStatus: 'open' | 'mismatch' | 'completed' | 'withdrawn';
+  supplierRoot: string;
+  purchaserRoot: string;
+  supplierBillKey: string;
+  purchaserBillKey: string;
+  targets: string[];
+  updatedAt: number;
+  billVersions: { supplier: number; purchaser: number };
+}
+
 interface PendingOutboxItem {
   record?: any;
   expectedVersion?: number;
@@ -171,6 +192,46 @@ export async function saveReconciliationRecord(
     record: data?.record || { ...record, key },
     updatedAt: Number(data?.updatedAt) || 0,
   };
+}
+
+/** 服务器事务完成对账：更新对账记录及双方账单，客户端不得自行写对方账单。 */
+export async function completeReconciliationAction(
+  key: string,
+  action: ReconciliationWorkflowAction,
+  mismatchReason = '',
+): Promise<ReconciliationWorkflowResult> {
+  const cleanKey = String(key || '').trim();
+  if (!cleanKey) throw new Error('缺少对账记录编号');
+  return requestJson<ReconciliationWorkflowResult>(
+    `/reconciliation/records/${encodeURIComponent(cleanKey)}/complete`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action, mismatchReason }),
+    },
+    60000,
+  );
+}
+
+/** 服务器校验并撤回未完成对账；已完成记录会返回 409，不再允许本机假撤回。 */
+export async function withdrawReconciliationRecord(input: {
+  key?: string;
+  recordKey?: string;
+  orderNo?: string;
+  docNo?: string;
+  outboundNo?: string;
+}): Promise<ReconciliationWorkflowResult> {
+  return requestJson<ReconciliationWorkflowResult>(
+    '/reconciliation/withdraw',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        key: input.key || input.recordKey || '',
+        orderNo: input.orderNo || '',
+        docNo: input.docNo || input.outboundNo || '',
+      }),
+    },
+    60000,
+  );
 }
 
 function roleFromLocation(): ReconciliationRole {

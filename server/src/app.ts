@@ -55,6 +55,7 @@ import { startEnterprisePatrol } from './services/enterprisePatrol';
 import { initPrintWebSocket } from './ws/print-ws';
 import { initChatWebSocket } from './ws/chat-ws';
 import { migrateAllLegacyReconciliationRecords } from './services/reconciliation-records';
+import { backfillLegacyCompletedReconciliations } from './services/reconciliation-workflow';
 import { startJstBackgroundSync } from './services/jst-background-sync';
 
 dotenv.config();
@@ -279,7 +280,11 @@ export function startServer(): http.Server {
     // 对账旧整库数据迁入记录级真表（幂等；运行期首次访问仍会按来源版本补迁）
     setTimeout(() => {
       void migrateAllLegacyReconciliationRecords()
-        .then((n) => { if (n > 0) console.log(`[reconciliation] 已检查并迁移 ${n} 个旧对账数据源`); })
+        .then(async (n) => {
+          if (n > 0) console.log(`[reconciliation] 已检查并迁移 ${n} 个旧对账数据源`);
+          const fixed = await backfillLegacyCompletedReconciliations();
+          if (fixed > 0) console.log(`[reconciliation] 已修复 ${fixed} 条旧完成墓碑对应的双方账单状态`);
+        })
         .catch((err: any) => console.warn('[reconciliation] 旧数据迁移失败:', err?.message || err));
     }, 2600);
     // 供应商关系影子迁移：旧两张镜像表收敛到 buyer_tenant_id + supplier_tenant_id 唯一关系。

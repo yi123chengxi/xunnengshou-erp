@@ -18,6 +18,13 @@ import {
   saveReconciliationRecordForActor,
 } from '../services/reconciliation-records';
 import { ReconciliationRole } from '../database/reconciliation-store';
+import {
+  applyReconciliationWorkflowAction,
+  withdrawReconciliationWorkflow,
+  type ReconciliationWorkflowAction,
+  type ReconciliationWorkflowFailure,
+  type ReconciliationWorkflowResult,
+} from '../services/reconciliation-workflow';
 
 const router = Router();
 router.use(verifyJWT);
@@ -55,6 +62,33 @@ function notifyRecordChanged(recKey: string, targets: string[]) {
   try {
     notifyDatasetUpdated(targets, reconcileRecordTargetKey(recKey));
   } catch { /* 通知失败由下一次查询/聚焦兜底 */ }
+}
+
+const WORKFLOW_ACTIONS: ReconciliationWorkflowAction[] = [
+  'confirm', 'confirmSupplier', 'entryBySupplier', 'entryByPurchaser', 'auto', 'mismatch',
+];
+
+function notifyWorkflowChanged(result: ReconciliationWorkflowResult) {
+  notifyRecordChanged(String(result.record?.key || ''), result.targets);
+  try {
+    if (result.supplierRoot) {
+      notifyDatasetUpdated(
+        [result.supplierRoot],
+        `pageData_customer_bill-detail_${result.supplierRoot}`,
+      );
+    }
+    if (result.purchaserRoot) {
+      notifyDatasetUpdated([result.purchaserRoot], `purchaser_bills_${result.purchaserRoot}`);
+    }
+  } catch { /* 下一次同步/聚焦兜底 */ }
+}
+
+function sendWorkflowFailure(res: Response, result: ReconciliationWorkflowFailure): void {
+  res.status(result.status).json({
+    code: result.status,
+    message: result.message,
+    data: { current: result.current || null },
+  });
 }
 
 /** GET /api/reconciliation?role=supplier|purchaser&since=&limit=&offset= */
@@ -139,6 +173,59 @@ router.post('/records/batch', async (req: Request, res: Response) => {
   } catch (err: any) { failure(res, err); }
 });
 
+/**
+ * 对账完成统一动作：服务器事务更新对账记录、供应商账单和采购商采购账单。
+ * Web、小程序和后续客户端都必须走这里，不能再由浏览器直接写对方账单。
+ */
+router.post('/records/:key/complete', async (req: Request, res: Response) => {
+  try {
+    const { actor, actorRoot } = await actorContext(req);
+    const key = String(req.params.key || '').trim();
+    const action = String(req.body?.action || '') as ReconciliationWorkflowAction;
+    if (!key) {
+      res.status(400).json({ code: 400, message: '缺少对账记录编号' });
+      return;
+    }
+    if (!WORKFLOW_ACTIONS.includes(action)) {
+      res.status(400).json({ code: 400, message: '不支持的对账完成动作' });
+      return;
+    }
+    const result = await applyReconciliationWorkflowAction({
+      key,
+      actor,
+      actorRoot,
+      action,
+      mismatchReason: String(req.body?.mismatchReason || req.body?.reason || '').trim() || undefined,
+    });
+    if (!result.ok) {
+      sendWorkflowFailure(res, result);
+      return;
+    }
+    notifyWorkflowChanged(result);
+    res.json({ code: 200, data: result });
+  } catch (err: any) { failure(res, err); }
+});
+
+/** 撤回对账：按记录 key 或账单凭证定位，服务器验证未完成后才回滚双方账单。 */
+router.post(['/withdraw', '/records/:key/withdraw'], async (req: Request, res: Response) => {
+  try {
+    const { actor, actorRoot } = await actorContext(req);
+    const result = await withdrawReconciliationWorkflow({
+      key: String(req.params.key || req.body?.key || req.body?.recordKey || '').trim() || undefined,
+      orderNo: String(req.body?.orderNo || req.body?.orderId || '').trim() || undefined,
+      docNo: String(req.body?.docNo || req.body?.outboundNo || '').trim() || undefined,
+      actor,
+      actorRoot,
+    });
+    if (!result.ok) {
+      sendWorkflowFailure(res, result);
+      return;
+    }
+    notifyWorkflowChanged(result);
+    res.json({ code: 200, data: result });
+  } catch (err: any) { failure(res, err); }
+});
+
 /** PUT /api/reconciliation/records/:key — 保存/更新单条对账记录 */
 router.put('/records/:key', async (req: Request, res: Response) => {
   try {
@@ -165,33 +252,18 @@ router.put('/records/:key', async (req: Request, res: Response) => {
   } catch (err: any) { failure(res, err); }
 });
 
-/** DELETE /api/reconciliation/records/:key — 写墓碑，不物理删除 */
+/** DELETE /api/reconciliation/records/:key — 兼容旧语义，但实际走安全撤回事务。 */
 router.delete('/records/:key', async (req: Request, res: Response) => {
   try {
-    const { actorRoot } = await actorContext(req);
+    const { actor, actorRoot } = await actorContext(req);
     const key = String(req.params.key || '').trim();
-    const role = roleOf(req.query.role || req.body?.role);
-    const expectedVersion = req.body?.expectedVersion ?? req.query.expectedVersion;
-    const result = await saveReconciliationBatchForActor(
-      actorRoot,
-      role,
-      [],
-      [{ key, expectedVersion: Number(expectedVersion) || undefined }],
-    );
-    if (result.applied.length === 0 && result.conflicts.length === 0 && result.rejected.length === 0) {
-      res.json({ code: 200, data: { key, deleted: true } });
+    const result = await withdrawReconciliationWorkflow({ key, actor, actorRoot });
+    if (!result.ok) {
+      sendWorkflowFailure(res, result);
       return;
     }
-    if (result.conflicts.length > 0) {
-      res.status(409).json({ code: 409, message: result.conflicts[0].reason, data: { current: result.conflicts[0].current } });
-      return;
-    }
-    if (result.rejected.length > 0) {
-      res.status(403).json({ code: 403, message: result.rejected[0].reason });
-      return;
-    }
-    result.applied.forEach(item => notifyRecordChanged(item.key, item.targets));
-    res.json({ code: 200, data: { key, deleted: true, updatedAt: result.applied[0]?.updatedAt || 0 } });
+    notifyWorkflowChanged(result);
+    res.json({ code: 200, data: { key, deleted: true, updatedAt: result.updatedAt, workflow: result } });
   } catch (err: any) { failure(res, err); }
 });
 

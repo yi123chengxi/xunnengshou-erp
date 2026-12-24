@@ -39,8 +39,11 @@ import { mergeBomLayers, normalizeBom, productBomDatasetKeys } from '../services
 import {
   listReconciliationRecordsForRole,
   reconcileRecordTargetKey,
-  saveReconciliationBatchForActor,
 } from '../services/reconciliation-records';
+import {
+  applyReconciliationWorkflowAction,
+  isReconciliationHistoryRecord,
+} from '../services/reconciliation-workflow';
 
 dotenv.config();
 
@@ -2607,6 +2610,7 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const data = await listReconciliationRecordsForRole(owner, 'supplier');
+    data.list = data.list.filter((record: any) => !isReconciliationHistoryRecord(record));
     const list = data.list.map((r: any) => ({
       key: String(r.key || ''), docNo: String(r.docNo || ''),
       customerName: String(r.customerName || (String(r.initiator || '') === 'supplier' ? (r.counterparty || '') : '') || ''),
@@ -2956,6 +2960,7 @@ router.get('/purchaser-recon', verifyJWT, async (req: Request, res: Response) =>
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const data = await listReconciliationRecordsForRole(owner, 'purchaser');
+    data.list = data.list.filter((record: any) => !isReconciliationHistoryRecord(record));
     const list = data.list.map((r: any) => ({
       key: String(r.key || ''), docNo: String(r.docNo || ''),
       // 采购商视角的「对方」恒为供应商
@@ -2973,119 +2978,32 @@ router.get('/purchaser-recon', verifyJWT, async (req: Request, res: Response) =>
   }
 });
 
-/** POST /api/wx/recon/:key/confirm —— 小程序供方确认对账：与 Web completeRecon('confirmSupplier') 同口径——
- *  供方账单明细回写「对账完成」+ 采方账单回写「已对账」+ 双方对账库落完成墓碑（防复活、对方端经同步收敛） */
+/** POST /api/wx/recon/:key/confirm —— 小程序供方确认对账。
+ *  与 Web 共用服务器事务动作：一次更新供方账单、采方账单和已完成对账历史。 */
 router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const operator = await displayNameOf(user.username);
-    const recordData = await listReconciliationRecordsForRole(owner, 'supplier');
-    const hit = recordData.list.find((row: any) => String(row.key || '') === String(req.params.key || ''));
-    if (!hit) { res.status(404).json({ code: 404, message: '对账记录不存在或已完成' }); return; }
-    const r: any = { ...hit };
-    const supDiff = '金额一致，双方对账完成';
-    const purDiff = supDiff;
-    const logAction = '确认对账';
-    const nowIso = new Date().toISOString();
-    const todayStr = nowIso.slice(0, 10);
-    // billLog 为 JSON 字符串数组（与 Web appendBillLogEntry 同结构）
-    const appendLog = (existing: any, detail: string) => {
-      let logs: any[] = [];
-      try { const p = existing ? JSON.parse(existing) : []; if (Array.isArray(p)) logs = p; } catch { logs = []; }
-      logs.push({ time: new Date().toLocaleString('zh-CN'), action: logAction, operator, detail });
-      return JSON.stringify(logs);
-    };
-    // 1) 供方账单明细回写（凭证 orderNo 优先、单号唯一回退，与 Web 同判据）
-    const billKey = `pageData_customer_bill-detail_${owner}`;
-    const billRows = await readRows(billKey);
-    const cpOkRow = (x: any) => (!String(r.customerName || '').trim() || String(x.customerName || '').trim() === String(r.customerName || '').trim() || (!!r.customerUsername && x.customerUsername === r.customerUsername) || (!!r.customerNo && x.customerNo === r.customerNo));
-    let bIdx = -1;
-    if (r.orderNo) bIdx = billRows.findIndex((x: any) => x.id === r.orderNo && cpOkRow(x));
-    if (bIdx < 0 && r.orderNo) bIdx = billRows.findIndex((x: any) => x.id === r.orderNo);
-    if (bIdx < 0 && r.docNo) {
-      const hits = billRows.map((x: any, i: number) => ({ x, i })).filter(e => !!e.x.outboundNo && String(e.x.outboundNo).trim() === String(r.docNo || '').trim() && cpOkRow(e.x));
-      if (hits.length === 1) bIdx = hits[0].i;
-    }
-    if (bIdx >= 0) {
-      billRows[bIdx] = {
-        ...billRows[bIdx], reconResult: '对账完成', diffDesc: supDiff,
-        totalAmount: Number(r.ourAmount) || billRows[bIdx].totalAmount,
-        supplierReconPerson: operator || billRows[bIdx].supplierReconPerson || '',
-        billLog: appendLog(billRows[bIdx].billLog, supDiff),
-      };
-      await writeRows(billKey, billRows, owner);
-      notifyWebReload([billKey], owner);
-    }
-    // 2) 采方账单回写（matchedBillKey 优先、单号唯一回退）
-    const regUsers = await readRows('registeredUsers');
-    const byCo = (n: any) => {
-      const t = String(n || '').trim();
-      if (!t) return null;
-      // 只做唯一命中：同名两家公司时 find-first 会把对账结果写进别家的采购账单（资金口径串号）
-      const hits = regUsers.filter((u: any) => u && (String(u.companyName || '').trim() === t || String(u.companyShortName || '').trim() === t || String(u.companyNo || '').trim() === t));
-      if (hits.length === 1) return hits[0];
-      if (hits.length === 0) return null;
-      // 主/子账号是同一主体：沿 parentAccount 上溯后只剩一个主体时取该主账号，否则视为歧义不猜
-      const byUn = new Map<string, any>();
-      regUsers.forEach((u: any) => { if (u && u.username) byUn.set(String(u.username), u); });
-      const rootOf = (un: string) => {
-        let cur = un;
-        const seen = new Set<string>();
-        let g = 0;
-        while (g++ < 10 && !seen.has(cur)) {
-          const h = byUn.get(cur);
-          if (!h || !h.isSubAccount || !h.parentAccount) break;
-          const next = String(h.parentAccount);
-          if (!byUn.has(next)) break;
-          seen.add(cur);
-          cur = next;
-        }
-        return cur;
-      };
-      const roots = new Set<string>(hits.map((u: any) => rootOf(String(u.username))));
-      return roots.size === 1 ? (byUn.get(Array.from(roots)[0]) || null) : null;
-    };
-    const purOwner = String(r.customerUsername || '') || (byCo(r.customerName)?.username || '') || (r.customerNo ? (byCo(r.customerNo)?.username || '') : '');
-    if (purOwner) {
-      const pbKey = `purchaser_bills_${purOwner}`;
-      const bills = await readRows(pbKey);
-      const cpOk = (b: any) => (!String(r.supplierName || '').trim() || String(b.supplier || '').trim() === String(r.supplierName || '').trim() || (!!r.supplierUsername && b.supplierUsername === r.supplierUsername));
-      let pIdx = -1;
-      if (r.matchedBillKey) { const i = bills.findIndex((b: any) => b.key === r.matchedBillKey && cpOk(b)); if (i >= 0) pIdx = i; }
-      if (pIdx < 0 && r.docNo) {
-        const hits = bills.map((b: any, i: number) => ({ b, i })).filter(e => !!e.b.outboundNo && String(e.b.outboundNo).trim() === String(r.docNo || '').trim() && cpOk(e.b));
-        if (hits.length === 1) pIdx = hits[0].i;
-      }
-      if (pIdx >= 0) {
-        const cur = String(bills[pIdx].reconcileResult || '');
-        const update: any = { diffNote: purDiff, supplierReconciler: operator, billLog: appendLog(bills[pIdx].billLog, purDiff) };
-        if (!['按供方入账', '不相符'].includes(cur)) update.reconcileResult = '已对账';
-        bills[pIdx] = { ...bills[pIdx], ...update };
-        await writeRows(pbKey, bills, purOwner);
-        // 采购账单属对方租户，通知须发给 purOwner 而非当前操作者
-        notifyWebReload([pbKey], purOwner);
-      }
-    }
-    // 3) 完成墓碑写记录级真表（双方共用一条记录，对方端收到 reconciliation_record:* 后增量删除）
-    const tomb: any = {
-      ...r, delisted: true, delistedAt: nowIso, reconResult: 'matched',
-      theirEntryDate: !r.theirEntryDate || r.theirEntryDate === '-' ? todayStr : r.theirEntryDate,
-      ourEntryDate: !r.ourEntryDate || r.ourEntryDate === '-' ? todayStr : r.ourEntryDate,
-      confirmedBy: operator || r.confirmedBy, confirmedAt: nowIso.slice(0, 19).replace('T', ' '),
-      supResult: '对账完成', supDiff, supPerson: operator, purPerson: r.purPerson || '',
-    };
-    const tombSaved = await saveReconciliationBatchForActor(owner, 'supplier', [{
-      key: String(tomb.key || req.params.key || ''),
-      record: tomb,
-      expectedVersion: Number(r._rowVersion) || undefined,
-    }], []);
-    if (tombSaved.conflicts.length > 0) {
-      res.status(409).json({ code: 409, message: tombSaved.conflicts[0]?.reason || '对账记录已被其他设备修改' });
+    const result = await applyReconciliationWorkflowAction({
+      key: String(req.params.key || ''),
+      actor: user.username,
+      actorRoot: owner,
+      action: 'confirmSupplier',
+      operatorName: operator,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.status, message: result.message, data: { current: result.current || null } });
       return;
     }
-    try { notifyDatasetUpdated([owner, purOwner].filter(Boolean), reconcileRecordTargetKey(String(tomb.key || req.params.key || ''))); } catch { /* ignore */ }
-    res.json({ code: 200, data: { saved: true } });
+    try {
+      notifyDatasetUpdated(result.targets, reconcileRecordTargetKey(String(result.record?.key || req.params.key || '')));
+      notifyWebReload([`pageData_customer_bill-detail_${result.supplierRoot}`], result.supplierRoot);
+      notifyWebReload([`purchaser_bills_${result.purchaserRoot}`], result.purchaserRoot);
+    } catch { /* 下一次同步/聚焦兜底 */ }
+    res.json({ code: 200, data: { saved: true, record: result.record, workflowStatus: result.workflowStatus } });
+    return;
+
   } catch (err: any) {
     console.error('[wx] recon confirm error:', err.message);
     res.status(500).json({ code: 500, message: '服务器内部错误' });

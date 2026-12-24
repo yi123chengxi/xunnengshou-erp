@@ -174,11 +174,17 @@ import { productStoredShortName } from '../utils/productShortName';
 import { uniqueCompanyRootByName } from '../utils/cooperationCred';
 import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
+import { withdrawReconciliationRecord } from '../utils/reconciliationApi';
 import { normBillDay } from '../utils/billDate';
 import { resolveBarcodeOrderPrefix4, resolveOutboundOrderPrefix } from '../utils/orderPrefix';
 import { loadAllCustomersFromStorage } from './CustomerInfo';
 import { hydrateCustomer } from '../utils/customerApi';
-import { loadRoleRecords, loadRoleAll, upsertRecords } from '../utils/reconStore';
+import {
+  loadRoleRecords,
+  loadRoleAll,
+  upsertRecords,
+  isReconciliationHistoryStatus,
+} from '../utils/reconStore';
 import { resolveCustomerPrice, resolveCustomerRef } from '../utils/priceStrategy';
 import {
   autoOrderBillSyncKey, readAutoOrderBillSync, shouldAutoSyncOrderToPurchaseBill,
@@ -5771,7 +5777,7 @@ const ModuleChildPage: React.FC = () => {
       const targets = dataSource.filter(r => {
         // 与行内按钮同源：仅「待对账 + 订单状态达标」的行参与自动发起（已发起/已入账行一律跳过）
         if (!canInitRecon(r)) return false;
-        // 已有完成墓碑说明该单曾经完成对账；即便账单被旧缓存重建回待对账，也绝不能自动重新发起
+        // 已有服务器完成历史说明该单曾经完成对账；即便账单被旧缓存重建回待对账，也绝不能自动重新发起
         if (hasCompletionTombstoneForBill(r)) return false;
         // 首次按创建时间；撤回后按撤回时间重新等待，调整延时设置后自动按新时长重算。
         if (!isAutoReconDue(r, s.delayHours, now)) return false;
@@ -6051,99 +6057,92 @@ const ModuleChildPage: React.FC = () => {
 
   // 账单明细：撤回对账核心逻辑（删除对账管理中的对应记录并墓碑化、回滚采购商侧镜像、账单恢复待对账）
   // silent=true 时不弹单项提示，返回 { ok, reason } 供批量撤回汇总
-  const withdrawReconCore = useCallback((record: Record<string, any>, silent?: boolean): { ok: boolean; reason: string } => {
-    const run = (): { ok: boolean; reason: string } => {
-        const withdrawnAt = Date.now();
-        try {
-          const uname0 = localStorage.getItem('username') || '';
-          const owner0 = localStorage.getItem('isSubAccount') === 'true' ? (localStorage.getItem('parentAccount') || uname0) : uname0;
-          let list: any[] = loadRoleAll('supplier', owner0);
-          if (!Array.isArray(list)) list = [];
-          // 撤回校验：对方（采购商）已确认/完成的对账不可撤回，避免回滚对方已入账结果、造成状态不一致
-          const matchedAlive = list.filter((r: any) => r.source === 'bill' && r.orderNo === record.id && !r.delisted);
-          const doneByCp = matchedAlive.find((r: any) => String(r.reconResult || '') === 'matched' || !!r.confirmedAt || String(r.purResult || '').trim() !== '');
-          if (doneByCp) {
-            const reason = '采购商已完成/确认该对账，无法撤回；请刷新后按对账完成结果处理';
-            if (!silent) message.error(reason);
-            return { ok: false, reason };
-          }
-          const tombRecs: any[] = [];
-          const nextList = list.map((r: any) => {
-            if (r.source === 'bill' && r.orderNo === record.id && !r.delisted) {
-              const t = { ...r, delisted: true, delistedAt: new Date().toISOString(), withdrawn: true };
-              tombRecs.push(t);
-              return t;
-            }
-            return r;
-          });
-          upsertRecords(nextList);
-          // 闭环：采购商侧镜像状态回滚（采购账单在途对账结果还原、清辅助单据号、补日志）
-          tombRecs.forEach((m: any) => {
-            const cu = String(m.customerUsername || '');
-            if (!cu) return;
-            const bk = `purchaser_bills_${cu}`;
-            let bills: any[] = [];
-            try { bills = JSON.parse(localStorage.getItem(bk) || '[]'); } catch { return; }
-            if (!Array.isArray(bills)) return;
-            let ch = false;
-            const nextBills = bills.map((b: any) => {
-              const hit = (m.matchedBillKey && b.key === m.matchedBillKey) || (m.orderNo && b.key === m.orderNo) || (!!m.docNo && !!b.outboundNo && String(m.docNo).trim() === String(b.outboundNo).trim());
-              if (!hit) return b;
-              const inFlight = ['已发起对账', '一致', '不一致'].includes(String(b.reconcileResult || ''));
-              if (!inFlight && b.auxDocNo !== m.docNo) return b;
-              ch = true;
-              return { ...b, reconcileResult: inFlight ? '' : b.reconcileResult, diffNote: inFlight ? '' : b.diffNote, auxDocNo: b.auxDocNo === m.docNo ? '' : b.auxDocNo, billLog: appendBillLogEntry(b.billLog, '撤回对账', undefined, '供应商撤回对账，采购账单状态已还原') };
-            });
-            if (ch) { try { localStorage.setItem(bk, JSON.stringify(nextBills)); } catch { /* ignore */ } }
-          });
-        } catch { /* ignore */ }
-        // 记录撤回对账日志
-        let newBillLog = (record as any).billLog;
-        try {
-          newBillLog = appendBillLogEntry(
-            newBillLog,
-            '撤回对账',
-            getCurrentUserDisplayName(),
-            `撤回账单 ${record.outboundNo || record.id || ''} 的对账，对账状态恢复为待对账`,
-          );
-          const owner = getDataOwner();
-          const storageKey = `pageData_customer_bill-detail_${owner}`;
-          const saved = localStorage.getItem(storageKey);
-          if (saved) {
-            const data = JSON.parse(saved);
-            const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
-            if (idx >= 0) {
-              data[idx].billLog = newBillLog;
-              // 撤回必须把“待对账”恢复态一并落库：buildBillDetailRows 重载时按 prev.reconResult 回填，
-              // 若只改内存不落库，同步/多标签重建会从陈旧存储读回“对账完成”（表现为撤回后过一会自动完成、刷新才恢复）
-              data[idx].reconResult = '待对账';
-              data[idx].diffDesc = '';
-              data[idx].supplierReconciler = '';
-              data[idx].supplierReconPerson = '';
-              data[idx].purchaserReconPerson = '';
-              data[idx].confirmTime = '';
-              data[idx].lastReconWithdrawAt = withdrawnAt;
-              data[idx]._priceLock = null;
-              data[idx]._priceLockReleasedAt = withdrawnAt;
-              // 撤回后行不再处于终态，订单金额漂移标记随之失效
-              delete data[idx]._orderAmount;
-              delete data[idx]._orderDiff;
-              localStorage.setItem(storageKey, JSON.stringify(data));
-            }
-          }
-        } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, _priceLock: null, _priceLockReleasedAt: withdrawnAt, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
-        if (!silent) {
-          const s = loadAutoReconSettings(getDataOwner());
-          const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
-          const scheduleTail = willRestart
-            ? `；已按当前设置重新计时，${formatAutoReconDelay(s.delayHours)}后自动重新发起`
-            : '';
-          message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回${scheduleTail}`);
+  const withdrawReconCore = useCallback(async (
+    record: Record<string, any>,
+    silent?: boolean,
+  ): Promise<{ ok: boolean; reason: string }> => {
+    const owner = getDataOwner();
+    let aliveKey = '';
+    try {
+      aliveKey = loadRoleRecords('supplier', owner).find((r: any) => (
+        r.source === 'bill'
+        && ((!!record.id && r.orderNo === record.id)
+          || (!!record.outboundNo && String(r.docNo || '').trim() === String(record.outboundNo).trim()))
+      ))?.key || '';
+    } catch { /* 服务器仍会按单号和账号校验 */ }
+    try {
+      // 以服务器状态为唯一依据：已完成/按供方或采方入账的记录会返回 409，本机不得假装撤回成功。
+      await withdrawReconciliationRecord({
+        key: aliveKey,
+        orderNo: String(record.id || ''),
+        docNo: String(record.outboundNo || record.docNo || ''),
+      });
+    } catch (error: any) {
+      const reason = String(error?.message || '撤回对账失败，请刷新后重试');
+      if (!silent) message.error(reason);
+      return { ok: false, reason };
+    }
+
+    const withdrawnAt = Date.now();
+    let newBillLog = record.billLog;
+    try {
+      newBillLog = appendBillLogEntry(
+        newBillLog,
+        '撤回对账',
+        getCurrentUserDisplayName(),
+        `撤回账单 ${record.outboundNo || record.id || ''} 的对账，对账状态恢复为待对账`,
+      );
+      const storageKey = `pageData_customer_bill-detail_${owner}`;
+      const saved = localStorage.getItem(storageKey);
+      if (saved) {
+        const data = JSON.parse(saved);
+        const idx = data.findIndex((r: any) => r.id === record.id || r.key === record.key);
+        if (idx >= 0) {
+          data[idx] = {
+            ...data[idx],
+            billLog: newBillLog,
+            reconResult: '待对账',
+            diffDesc: '',
+            supplierReconciler: '',
+            supplierReconPerson: '',
+            purchaserReconPerson: '',
+            confirmTime: '',
+            lastReconWithdrawAt: withdrawnAt,
+            _priceLock: null,
+            _priceLockReleasedAt: withdrawnAt,
+          };
+          delete data[idx]._orderAmount;
+          delete data[idx]._orderDiff;
+          localStorage.setItem(storageKey, JSON.stringify(data));
         }
-        return { ok: true, reason: '' };
-    };
-    return run();
+      }
+      // 拉取服务器已回滚的账单，确保本机不是只靠乐观状态“看起来撤回了”。
+      await hydrateBusinessRecord(storageKey, true).catch(() => undefined);
+    } catch { /* 页面状态仍按服务器成功结果更新 */ }
+    setDataSource(prev => prev.map(r => (r.key === record.key ? {
+      ...r,
+      reconResult: '待对账',
+      diffDesc: '',
+      supplierReconciler: '',
+      supplierReconPerson: '',
+      purchaserReconPerson: '',
+      confirmTime: '',
+      lastReconWithdrawAt: withdrawnAt,
+      _priceLock: null,
+      _priceLockReleasedAt: withdrawnAt,
+      billLog: newBillLog,
+      _orderAmount: undefined,
+      _orderDiff: undefined,
+    } : r)));
+    if (!silent) {
+      const s = loadAutoReconSettings(owner);
+      const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
+      const scheduleTail = willRestart
+        ? `；已按当前设置重新计时，${formatAutoReconDelay(s.delayHours)}后自动重新发起`
+        : '';
+      message.success(`账单 ${record.outboundNo || record.id} 的对账已撤回${scheduleTail}`);
+    }
+    return { ok: true, reason: '' };
   }, [getDataOwner, setDataSource]);
 
   // 账单明细：行内撤回对账（先弹确认；自动发起开启时说明撤回后会按延时重新计时）
@@ -6153,7 +6152,7 @@ const ModuleChildPage: React.FC = () => {
       title: '撤回对账',
       content: (
         <div>
-          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
+          <div>{`确定撤回账单 ${record.outboundNo || record.id} 的对账吗？服务器会先校验对方是否已经完成；可撤回时记录归档为“已撤回”，双方账单恢复为“待对账”。`}</div>
           {autoSettings.enabled && (
             <div style={{ marginTop: 8, color: '#1677ff', fontWeight: 600 }}>
               {autoReconRestartText(record, autoSettings)}
@@ -6163,7 +6162,7 @@ const ModuleChildPage: React.FC = () => {
       ),
       okText: '确认撤回',
       cancelText: '取消',
-      onOk: () => { withdrawReconCore(record); },
+      onOk: async () => { await withdrawReconCore(record); },
     });
   }, [getDataOwner, withdrawReconCore]);
 
@@ -6241,7 +6240,7 @@ const ModuleChildPage: React.FC = () => {
       title: '批量撤回对账',
       content: (
         <div>
-          <div>{`确定撤回勾选的 ${targets.length} 条账单的对账吗？撤回后对账管理中的对应记录将被删除，账单恢复为“待对账”。`}</div>
+          <div>{`确定撤回勾选的 ${targets.length} 条账单的对账吗？服务器会先校验是否已被对方完成；可撤回的记录将归档为“已撤回”，双方账单恢复为“待对账”。`}</div>
           {autoSettings.enabled && (
             <div style={{ marginTop: 8, color: '#1677ff', fontWeight: 600 }}>
               当前已开启自动发起对账：撤回后，这些账单将从撤回时间重新按当前设置计时（{
@@ -6255,14 +6254,14 @@ const ModuleChildPage: React.FC = () => {
       cancelText: '取消',
       width: 460,
       centered: true,
-      onOk: () => {
+      onOk: async () => {
         const fails: { name: string; reason: string }[] = [];
         let okCount = 0;
-        targets.forEach(r => {
-          const res = withdrawReconCore(r, true);
+        for (const r of targets) {
+          const res = await withdrawReconCore(r, true);
           if (res.ok) okCount++;
           else fails.push({ name: `${r.id || ''}${r.customerName ? `（${r.customerName}）` : ''}`, reason: res.reason });
-        });
+        }
         if (okCount > 0) {
           const tail = autoSettings.enabled ? `；符合范围的账单将从撤回时间重新计时（${formatAutoReconDelay(autoSettings.delayHours)}）` : '';
           message.success(`已撤回 ${okCount} 条账单的对账，均恢复为“待对账”${tail}`);
@@ -11915,20 +11914,40 @@ const ModuleChildPage: React.FC = () => {
     // 校验之后，避免删除被拦时申报仍随下次上传消费、误删未删行）；未申报的缩水一律按意外擦除保护。
     // 申报同时覆盖 key 与 id：服务端按 key||id 匹配、本地防擦除保护按 id||key 匹配，只报一个
     // 会让另一侧认不出这行是「合法删除」而把它并回写入（账单删掉刷新即复活的根因）
+    // 账单若仍在途对账，删除前必须先让服务器撤回；已经完成的账单不可借删除绕过保护。
+    if (pageConfig?.title === '账单明细') {
+      const related = loadRoleAll('supplier', getDataOwner()).filter((item: any) => (
+        item?.source === 'bill'
+        && ((!!record.id && item.orderNo === record.id)
+          || (!!record.outboundNo && String(item.docNo || '').trim() === String(record.outboundNo).trim()))
+      ));
+      if (related.some((item: any) => (
+        isReconciliationHistoryStatus(item)
+        && (String(item._workflowStatus || '') === 'completed'
+          || (item.delisted === true && item.withdrawn !== true))
+      ))) {
+        message.error('该账单已完成对账并进入历史记录，不能直接删除');
+        return;
+      }
+      const activeRecon = related.some((item: any) => !isReconciliationHistoryStatus(item));
+      if (activeRecon) {
+        try {
+          await withdrawReconciliationRecord({
+            orderNo: String(record.id || ''),
+            docNo: String(record.outboundNo || record.docNo || ''),
+          });
+        } catch (error: any) {
+          message.error(error?.message || '该账单已完成对账，不能直接删除');
+          return;
+        }
+      }
+    }
     const delIds = Array.from(new Set([String(record.key || ''), String(record.id || '')].filter(Boolean)));
     if (delIds.length > 0 && isNeverShrinkKey(sharedDataKey)) declareShrink(sharedDataKey, delIds);
     if (dataSourceRef.current.filter(item => item.key !== record.key).length === 0) {
       allowEmptyDatasetPersistRef.current = true;
     }
     setDataSource(prev => prev.filter(item => item.key !== record.key));
-    // 账单明细：删除账单行同时墓碑化关联的存活对账记录（撤回语义），避免采购商平台残留孤儿在途对账
-    if (pageConfig?.title === '账单明细') {
-      try {
-        const list0 = loadRoleAll('supplier', getDataOwner());
-        const next0 = list0.map((x: any) => (!x.delisted && x.source === 'bill' && ((record.id && x.orderNo === record.id) || (record.outboundNo && String(x.docNo || '').trim() === String(record.outboundNo).trim()))) ? { ...x, delisted: true, delistedAt: new Date().toISOString(), withdrawn: true } : x);
-        upsertRecords(next0);
-      } catch { /* ignore */ }
-    }
     message.success('删除成功');
   }, [moduleKey, childKey, pageConfig, getDataOwner, sharedDataKey, isProductList, moveProductsToRecycleBin]);
 

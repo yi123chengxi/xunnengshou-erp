@@ -123,24 +123,16 @@ test('记录级保存支持版本冲突、租户隔离、增量读取和墓碑�
   const afterMigrateAgain = await listReconciliationRecordsForRole(SUPPLIER, 'supplier');
   assert.equal(afterMigrateAgain.list[0].diffDesc, '供方更新差异说明');
 
-  const tomb = await saveReconciliationBatchForActor(PURCHASER, 'purchaser', [{
+  const blockedTomb = await saveReconciliationBatchForActor(PURCHASER, 'purchaser', [{
     key: KEY,
     expectedVersion: savedVersion,
     record: { ...purchaser.list[0], delisted: true, delistedAt: new Date().toISOString(), reconResult: 'matched' },
   }], []);
-  assert.equal(tomb.applied.length, 1);
-  assert.equal(tomb.applied[0].record.delisted, true);
+  assert.equal(blockedTomb.applied.length, 0);
+  assert.equal(blockedTomb.rejected.length, 1);
+  assert.match(blockedTomb.rejected[0].reason, /服务器对账动作/);
 
-  const afterTomb = await listReconciliationRecordsForRole(SUPPLIER, 'supplier');
-  assert.equal(afterTomb.list.length, 0);
-  const changes = await listReconciliationRecordsForRole(SUPPLIER, 'supplier', { since: savedVersion });
-  assert.deepEqual(changes.deletes, [KEY]);
-  assert.equal(changes.list.length, 0);
-
-  const revive = await saveReconciliationRecordForActor(SUPPLIER, 'supplier', {
-    ...original,
-    delisted: false,
-  });
-  assert.equal(revive.ok, false);
-  if (!revive.ok) assert.equal(revive.status, 409);
+  const stillAlive = await listReconciliationRecordsForRole(SUPPLIER, 'supplier');
+  assert.equal(stillAlive.list.length, 1);
+  assert.equal(stillAlive.list[0].delisted, undefined);
 });

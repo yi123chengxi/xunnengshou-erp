@@ -13,8 +13,25 @@ CODE_BAK=""
 ROLLBACK_TMP=""
 ROLLBACK_ARMED=0
 DEPLOY_SUCCESS=0
+BACKUP_RETENTION_DAYS="${FACTORY_BACKUP_RETENTION_DAYS:-10}"
 cleanup_env_backup() {
   if [ -n "$ENV_BAK" ]; then rm -f "$ENV_BAK"; fi
+}
+
+cleanup_old_backups() {
+  local prune_script="$SRC/server/scripts/prune-factory-backups.js"
+  [ -n "${BACKUP_ROOT:-}" ] && [ -d "$BACKUP_ROOT" ] || return 0
+  if [ ! -f "$prune_script" ] || ! command -v node >/dev/null 2>&1; then
+    echo "WARN: 缺少备份清理脚本或 node，本次跳过历史备份清理" >&2
+    return 0
+  fi
+  if [ -n "${BACKUP_DIR:-}" ]; then
+    node "$prune_script" --root "$BACKUP_ROOT" --days "$BACKUP_RETENTION_DAYS" --protect "$BACKUP_DIR" --apply \
+      || echo "WARN: 历史备份清理失败（不影响本次部署）" >&2
+  else
+    node "$prune_script" --root "$BACKUP_ROOT" --days "$BACKUP_RETENTION_DAYS" --apply \
+      || echo "WARN: 历史备份清理失败（不影响本次部署）" >&2
+  fi
 }
 
 rollback_previous_release() {
@@ -264,6 +281,8 @@ fi
 echo "ENTRY_OK http://<ip>/api/ready -> 200, /api/health -> 200"
 DEPLOY_SUCCESS=1
 rm -rf "$APP/server/.node_modules.bak" || true
+# 只有部署成功且自检通过后才清理旧备份；10 天内的备份和最新一份全部保留。
+cleanup_old_backups
 # 域名入口由面板站点维护（不在本脚本投递范围），探测结果只作提醒不作卡点
 DOM_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve www.xns114.com:443:127.0.0.1 https://www.xns114.com/api/ready || echo 000)
 echo "PROBE https://www.xns114.com/api/ready -> $DOM_CODE"

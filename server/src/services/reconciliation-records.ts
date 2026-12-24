@@ -164,6 +164,21 @@ function parseJsonObject(raw: string): any | null {
   } catch { return null; }
 }
 
+function workflowStatusOfRecord(record: any): string {
+  const explicit = text(record?._workflowStatus, 32);
+  if (explicit === 'completed' || explicit === 'withdrawn') return explicit;
+  if (record?.delisted === true) return record?.withdrawn === true ? 'withdrawn' : 'completed';
+  return 'open';
+}
+
+function isLegacyClientWorkflowTombstone(record: any): boolean {
+  if (!record || record.delisted !== true || record.source !== 'bill') return false;
+  return record.withdrawn === true
+    || text(record.supResult) !== ''
+    || !!text(record.confirmedAt)
+    || text(record.reconResult, 32) === 'matched';
+}
+
 export function parseReconciliationDocumentRow(row: ReconciliationDocumentRow): any | null {
   const record = parseJsonObject(row.record_json);
   if (!record) return null;
@@ -440,6 +455,19 @@ function canonicalizeActorWrite(
   if (existing) {
     const isActor = actorRoot === existing.supplier_root || actorRoot === existing.customer_root;
     if (!isActor) return { ok: false, reason: '无权修改该对账记录' };
+    const previous = parseJsonObject(existing.record_json) || {};
+    const previousStatus = workflowStatusOfRecord(previous);
+    if (previousStatus !== 'open') {
+      return {
+        ok: false,
+        reason: previousStatus === 'withdrawn'
+          ? '该对账已经撤回，不能重新写活'
+          : '该对账已经完成，普通编辑不能覆盖；如需反悔请使用管理员撤销完成流程',
+      };
+    }
+  }
+  if (isLegacyClientWorkflowTombstone(rawRecord)) {
+    return { ok: false, reason: '旧版完成/撤回写法已停用，请刷新页面后使用服务器对账动作' };
   }
   const record = { ...rawRecord, key };
   const resolvedSupplier = lookup.resolve({
@@ -576,17 +604,8 @@ export async function saveReconciliationBatchForActor(
     if (!key) continue;
     const existing = existingMap.get(key);
     if (!existing) continue;
-    if (actorRoot !== existing.supplier_root && actorRoot !== existing.customer_root) {
-      rejected.push({ key, reason: '无权删除该对账记录' });
-      continue;
-    }
-    let record = parseJsonObject(existing.record_json) || { key };
-    record = { ...record, key, delisted: true, delistedAt: record.delistedAt || new Date().toISOString() };
-    const write = documentWriteFromRecord(record, {
-      supplierRoot: existing.supplier_root,
-      customerRoot: existing.customer_root,
-    }, existing, Number.isFinite(Number(item?.expectedVersion)) ? Number(item.expectedVersion) : existing.updated_at);
-    if (write) writes.push(write);
+    rejected.push({ key, reason: '对账记录不能通过批量删除改写，请使用“撤回对账”或管理员撤销完成流程' });
+    continue;
   }
 
   const result = await applyReconciliationWrites(writes);

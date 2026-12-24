@@ -12,7 +12,11 @@
 const BILL_TERMINAL = ['按供方入账', '已对账', '对账完成', '不相符'];
 const SUP_ROW_TERMINAL = ['对账完成', '按采方入账', '不相符'];
 
-import { loadAllReconRecordsUnion, upsertRecords } from './reconStore';
+import {
+  isReconciliationHistoryStatus,
+  loadAllReconRecordsUnion,
+  upsertRecords,
+} from './reconStore';
 import { appendBillLogEntry } from './billLog';
 import { normalizeBillPriceLock } from './reconState';
 
@@ -34,10 +38,16 @@ export const reconKeyTs = (key: unknown): number => {
 };
 
 export const isCompletionReconTombstone = (record: any): boolean =>
-  !!record && record.delisted === true && record.withdrawn !== true
-  && (String(record.supResult || '') !== ''
-    || String(record.reconResult || '') === 'matched'
-    || !!record.confirmedAt);
+  !!record && (
+    String(record._workflowStatus || '') === 'completed'
+    || (
+      record.delisted === true && record.withdrawn !== true
+      && (String(record._workflowStatus || '') !== 'withdrawn')
+      && (String(record.supResult || '') !== ''
+        || String(record.reconResult || '') === 'matched'
+        || !!record.confirmedAt)
+    )
+  );
 
 /** 该账单是否存在已经完成的旧对账周期；存在时自动发起对账不得重新发起。 */
 export const hasCompletionTombstoneForBill = (
@@ -79,7 +89,7 @@ export function healReconTerminalLinks(): boolean {
     // 全局键墓碑（双端必拉）：携带供应商侧回写断言，使供应商浏览器无需采购商账单键也能自愈明细行
     // 分平台独立库 + 旧全局键的并集（同 key 墓碑优先）
     const recsAll = loadAllReconRecordsUnion();
-    const tombs = recsAll.filter((r: any) => r && r.delisted && r.docNo);
+    const tombs = recsAll.filter((r: any) => r && isReconciliationHistoryStatus(r) && r.docNo);
     // 区分「完成墓碑」与「撤回墓碑」：完成墓碑携带回写断言（supResult）或确认时间；
     // 撤回墓碑（withdrawn=true 或无断言的 pending 墓碑）仅表示取消对账请求，
     // 绝不能把账单行回写为对账完成（否则「撤回后过一会自动完成」）
@@ -148,8 +158,10 @@ export function healReconTerminalLinks(): boolean {
       return cands.size === 1 ? Array.from(cands)[0] : null;
     };
     const completionTombOfRow = (row: any): any => tombs.find((t: any) => isCompletionTomb(t) && matchRow(t, row)) || null;
-    const withdrawTombOfRow = (row: any): any => tombs.find((t: any) => t.delisted && !isCompletionTomb(t) && matchRow(t, row)) || null;
-    const aliveRecs = recsAll.filter((r: any) => r && !r.delisted);
+    const withdrawTombOfRow = (row: any): any => tombs.find((t: any) => (
+      isReconciliationHistoryStatus(t) && !isCompletionTomb(t) && matchRow(t, row)
+    )) || null;
+    const aliveRecs = recsAll.filter((r: any) => r && !isReconciliationHistoryStatus(r));
     // 重新发起保护：该账单行存在比证据时间戳更新的存活对账记录 → 新对账周期进行中，
     // 旧周期的终态证据不得回写/墓碑新周期
     const hasNewerAlive = (row: any, evidenceTs: number): boolean => aliveRecs.some((r: any) =>
@@ -440,7 +452,7 @@ export function healReconTerminalLinks(): boolean {
     let chR = false;
     const changedRecs: any[] = [];
     recs.forEach((r: any) => {
-      if (!r || r.delisted || String(r.reconResult || 'pending') !== 'pending') return r;
+      if (!r || isReconciliationHistoryStatus(r) || String(r.reconResult || 'pending') !== 'pending') return r;
       const no = String(r.docNo || '').trim();
       // 同单据同双方已存在更新的完成墓碑 → 本次为旧端重复记录，直接补齐墓碑，避免「删除后刷新又出现」
       const dupTomb = tombByPair.get(pairOf(r));

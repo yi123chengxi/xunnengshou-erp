@@ -26,6 +26,7 @@ import {
 } from '../services/business-records';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { touchMetaCache } from './sync.routes';
+import { completedReconciliationProtectsBill } from '../services/reconciliation-workflow';
 
 const router = Router();
 router.use(verifyJWT);
@@ -153,15 +154,28 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
       // 新客户端撤回时显式传 _priceLock:null 才允许解锁重算。
       const rawKeys = rawUpserts.map((row: any) => recordKeyOf(kind, row)).filter(Boolean);
       const existingRows = await getBusinessRecordsByKeys(kind, targetOwner, rawKeys);
-      preparedUpserts = rawUpserts.map((row: any) => {
+      preparedUpserts = await Promise.all(rawUpserts.map(async (row: any) => {
         const key = recordKeyOf(kind, row);
         const existing = key ? existingRows.get(key) : undefined;
+        let incoming = row;
+        if (
+          existing && !existing.deleted
+          && incoming && typeof incoming === 'object'
+          && Object.prototype.hasOwnProperty.call(incoming, '_priceLock')
+          && incoming._priceLock === null
+          && await completedReconciliationProtectsBill(kind, targetOwner, incoming)
+        ) {
+          // 已完成对账由服务器事务形成最终状态；旧端新时间戳不能把终态账单解锁回“待对账”。
+          incoming = { ...incoming };
+          delete incoming._priceLock;
+          delete incoming._priceLockReleasedAt;
+        }
         return preserveExistingBillPriceLock(
           kind,
-          row,
+          incoming,
           existing && !existing.deleted ? existing.recordJson : undefined,
         );
-      });
+      }));
     }
     const normalized = normalizeBusinessRows(kind, preparedUpserts);
     const deletes: string[] = Array.isArray(req.body?.deletes)

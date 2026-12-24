@@ -139,7 +139,7 @@ if (STORE_DRIVER !== 'mysql') {
 let mysqlReady = false;
 let mysqlInflight: Promise<void> | null = null;
 
-async function ensureSchema(): Promise<void> {
+export async function ensureReconciliationSchema(): Promise<void> {
   if (STORE_DRIVER !== 'mysql' || mysqlReady) return;
   if (!mysqlInflight) {
     mysqlInflight = (async () => {
@@ -174,7 +174,7 @@ function mapRow(row: any): ReconciliationDocumentRow {
 }
 
 async function all(sql: string, params: any[] = []): Promise<any[]> {
-  await ensureSchema();
+  await ensureReconciliationSchema();
   if (STORE_DRIVER === 'mysql') {
     const [rows] = await pool.execute(sql, params);
     return rows as any[];
@@ -192,6 +192,18 @@ export async function getReconciliationDocument(recKey: string): Promise<Reconci
   if (!key) return undefined;
   const row = await one('SELECT * FROM reconciliation_documents WHERE rec_key = ? LIMIT 1', [key]);
   return row ? mapRow(row) : undefined;
+}
+
+/** 列出旧版本用 deleted=1 表示的完成墓碑，供启动修复任务恢复对账历史和双方账单终态。 */
+export async function listDeletedReconciliationDocuments(limit = 5000): Promise<ReconciliationDocumentRow[]> {
+  const safeLimit = Math.max(1, Math.min(20000, Math.floor(Number(limit) || 5000)));
+  const rows = await all(
+    `SELECT * FROM reconciliation_documents
+     WHERE deleted = 1
+     ORDER BY updated_at ASC, rec_key ASC
+     ${mysqlPageClause(safeLimit, 0)}`,
+  );
+  return rows.map(mapRow);
 }
 
 export async function getReconciliationDocumentsByKeys(keys: string[]): Promise<Map<string, ReconciliationDocumentRow>> {
@@ -334,7 +346,7 @@ export async function applyReconciliationWrites(
 
   const versionBase = Date.now();
   if (STORE_DRIVER === 'mysql') {
-    await ensureSchema();
+    await ensureReconciliationSchema();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -451,7 +463,7 @@ export async function setReconciliationMigrationVersion(sourceKey: string, sourc
   const value = Math.max(0, Math.floor(Number(sourceUpdatedAt) || 0));
   const migratedAt = Date.now();
   if (STORE_DRIVER === 'mysql') {
-    await ensureSchema();
+    await ensureReconciliationSchema();
     await pool.execute(
       `INSERT INTO reconciliation_migration_state (source_key, source_updated_at, migrated_at)
        VALUES (?, ?, ?)

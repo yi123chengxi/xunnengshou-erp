@@ -68,6 +68,24 @@ describe('reconHeal 完成记录恢复', () => {
     expect(row.purchaserReconPerson).toBe('易承翕1');
   });
 
+  it('服务器完成历史记录（不再使用删除墓碑）仍能恢复账单终态', () => {
+    const completedHistory = {
+      ...completionTomb,
+      delisted: false,
+      _workflowStatus: 'completed',
+      _completionAction: 'entryBySupplier',
+      supDiff: '按供方入账，采购商已确认',
+    };
+    localStorage.setItem(billKey, JSON.stringify([makeBill()]));
+    localStorage.setItem(reconKey, JSON.stringify([completedHistory]));
+
+    expect(healReconTerminalLinks()).toBe(true);
+    const row = JSON.parse(localStorage.getItem(billKey) || '[]')[0];
+    expect(row.reconResult).toBe('对账完成');
+    expect(row.diffDesc).toBe('按供方入账，采购商已确认');
+    expect(row._priceLock.totalAmount).toBe(7052.5);
+  });
+
   it('用户新发起的存活对账周期仍受保护', () => {
     const manualAlive = {
       key: 'recon-MC000004-1798083588581',

@@ -69,7 +69,14 @@ export const loadRoleAll = (role: 'supplier' | 'purchaser', username: string): a
 
 /** 读取某账号某平台库的存活记录（不含墓碑） */
 export const loadRoleRecords = (role: 'supplier' | 'purchaser', username: string): any[] =>
-  loadRoleAll(role, username).filter((r: any) => r && !r.delisted);
+  loadRoleAll(role, username).filter((r: any) => r && !isReconciliationHistoryStatus(r));
+
+/** 服务器工作流中的完成/撤回记录属于历史，不再算在途/存活任务。 */
+export const isReconciliationHistoryStatus = (record: any): boolean => {
+  if (!record) return false;
+  const status = String(record._workflowStatus || '').trim();
+  return record.delisted === true || status === 'completed' || status === 'withdrawn';
+};
 
 /** 去重键：单据编号 + 双方公司名（归一）。同号不同对手方不算重复，避免误并手动录入 */
 export const reconDupKey = (r: any): string => {

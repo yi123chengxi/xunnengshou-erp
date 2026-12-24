@@ -40,25 +40,30 @@ import type { ColumnsType } from 'antd/es/table';
 import { appendBillLogEntry } from '../utils/billLog';
 import { compressImageFile } from '../utils/imageCompress';
 import { resolveLatestCompanyName } from '../utils/nameSync';
-import { upsertRecords, cacheRoleReconciliationMirror, setRegistryCache } from '../utils/reconStore';
 import {
+  upsertRecords,
+  cacheRoleReconciliationMirror,
+  setRegistryCache,
+  isReconciliationHistoryStatus,
+} from '../utils/reconStore';
+import {
+  completeReconciliationAction,
   fetchReconciliationList,
   fetchReconciliationChanges,
   flushReconciliationOutbox,
   hasPendingReconciliationKey,
   updatePendingReconciliationVersion,
   type ReconciliationRole,
+  type ReconciliationWorkflowAction,
 } from '../utils/reconciliationApi';
 import { REMOTE_UPDATE_EVENT } from '../utils/chatSocket';
 import { productListKey, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { safeSetItem } from '../utils/storageQuota';
-import { buildSupplierReturnRow, buildPurchaserReturnBill } from '../utils/returnRegister';
 import { hydrateBusinessRecord } from '../utils/businessRecordApi';
 import { buildProductMasterIndex, resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
 import { analyzeReconDiff, formatReconDiffIssue } from '../utils/reconciliationDiff';
 import { loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
-import { normalizeBillPriceLock } from '../utils/reconState';
 
 const { Title, Text, Paragraph } = Typography;
 const { Option } = Select;
@@ -68,6 +73,16 @@ const PRIMARY = '#1e4a7e';
 
 /** 退货单判定（RT- 前缀单号） */
 const isReturnDoc = (r: any): boolean => String(r?.docNo || '').trim().startsWith('RT-');
+const reconciliationHistoryLabel = (r: any): string => {
+  const status = String(r?._workflowStatus || '').trim();
+  if (status === 'withdrawn') return '已撤回';
+  if (status !== 'completed') return '已完成';
+  const action = String(r?._completionAction || '').trim();
+  if (action === 'entryBySupplier') return '按供方入账';
+  if (action === 'entryByPurchaser') return '按采方入账';
+  if (action === 'auto') return '自动对账完成';
+  return '对账完成';
+};
 
 // 手动关联弹窗用：账单侧对账结果取值集合（采购账单 reconcileResult 与供应商账单明细 reconResult 的并集）
 const LINK_RECON_GREEN = ['一致', '已对账', '对账完成', '确认无误', '按供方入账', '按采方入账'];
@@ -116,22 +131,6 @@ const linkReconTagOf = (v: any) => {
   return <Tag>{s}</Tag>;
 };
 
-/** 由对账记录明细构造退货登记 payload（取本侧数量/单价，缺失回退对侧），供对账完成时补建本端负数退货单 */
-const returnPayloadFromRecord = (r: any, side: 'supplier' | 'purchaser'): any => {
-  const ds = Array.isArray(r?.details) ? r.details : [];
-  if (!ds.length) return null;
-  const items = ds.map((d: any) => {
-    const ownQ = side === 'supplier' ? (Number(d.ourQty) || 0) : (Number(d.theirQty) || 0);
-    const ownP = side === 'supplier' ? (Number(d.ourPrice) || 0) : (Number(d.theirPrice) || 0);
-    const opQ = side === 'supplier' ? (Number(d.theirQty) || 0) : (Number(d.ourQty) || 0);
-    const opP = side === 'supplier' ? (Number(d.theirPrice) || 0) : (Number(d.ourPrice) || 0);
-    return { productCode: d.itemNo || '', productName: d.itemName || '', color: '', spec: '', quantity: Math.abs(ownQ || opQ), unitPrice: Math.abs(ownP || opP) };
-  });
-  const totalQty = items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
-  const totalAmount = Math.round(items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100;
-  return { returnNo: String(r.docNo || '').trim(), items, totalQty, totalAmount, date: String(r.date || '').slice(0, 10), linkedOutboundNo: r.linkedOutboundNo || '', reason: r.returnReason || '' };
-};
-
 // ==================== 类型定义 ====================
 
 /** 对账类型 */
@@ -174,7 +173,7 @@ interface ReconRecord {
   supplierUsername?: string;  // 供应商账号（发起方）
   supplierName?: string;      // 供应商公司名称
   customerUsername?: string;  // 采购商账号
-  delisted?: boolean;         // 完成墓碑：对账完成后记录不再展示且不可被旧端并集合并复活
+  delisted?: boolean;         // 旧版墓碑字段；新流程用 _workflowStatus 保存完成/撤回历史
   delistedAt?: string;        // 墓碑时间
   styleCompare?: {
     styleCode: string;
@@ -189,6 +188,14 @@ interface ReconRecord {
   customerName?: string;      // 采购商公司名称
   customerNo?: string;        // 采购商公司编号（改名不影响的对账凭证）
   source?: 'bill' | 'entry';  // 来源：账单明细发起 / 手动录入
+  _workflowStatus?: 'open' | 'mismatch' | 'completed' | 'withdrawn';
+  _completionAction?: string;
+  _completedAt?: number;
+  _completedBy?: string;
+  _completedAtText?: string;
+  _withdrawnAt?: number;
+  _withdrawnBy?: string;
+  _withdrawnAtText?: string;
 }
 
 /** 对方反馈条目（全局共享，供应商/采购商完全同步） */
@@ -371,14 +378,6 @@ const ReconciliationManage: React.FC = () => {
     };
   }, [isPurchaser, getOwner]);
 
-  // 供应商对账人取值规则：优先记录上供方发起/对账人姓名；系统自动发起或存量缺失时回退供应商法人→主账号姓名
-  const resolveSupplierPerson = useCallback((r: any): string => {
-    if (r?.supplierReconPerson) return String(r.supplierReconPerson);
-    const u = registryUsers.find((x: any) => (r?.supplierUsername && x.username === r.supplierUsername) || (r?.supplierName && x.companyName === r.supplierName));
-    if (u) return u.legalPerson || u.contactPerson || '';
-    return '';
-  }, [registryUsers]);
-
   // 实时同步开关（按平台+账号存储）：关闭时本方为响应方的对账记录仅本地保留，
   // 待本方对账完成或提交账目不符反馈后再同步给对方
   const realTimeSyncKey = `recon_realtime_sync_${isPurchaser ? 'purchaser' : 'supplier'}_${getOwner()}`;
@@ -397,172 +396,6 @@ const ReconciliationManage: React.FC = () => {
   const [autoRecon, setAutoRecon] = useState<boolean>(() => {
     try { return localStorage.getItem(`recon_auto_${isPurchaser ? 'purchaser' : 'supplier'}_${getOwner()}`) === '1'; } catch { return false; }
   });
-
-  // 采购账单读写与定位（先按已关联 key，再按单据编号）
-  const loadBills = useCallback((): any[] => {
-    try { const l = JSON.parse(localStorage.getItem('purchaser_bills_' + getOwner()) || '[]'); return Array.isArray(l) ? l : []; } catch { return []; }
-  }, [getOwner]);
-  const saveBills = useCallback((list: any[]) => {
-    localStorage.setItem('purchaser_bills_' + getOwner(), JSON.stringify(list));
-  }, [getOwner]);
-  const findBillIndex = useCallback((bills: any[], r: ReconRecord) => {
-    const cpOk = (b: any) =>
-      (!String(r.supplierName || '').trim() || String(b.supplier || '').trim() === String(r.supplierName || '').trim() || (!!r.supplierUsername && b.supplierUsername === r.supplierUsername));
-    // 1) 凭证精确匹配（matchedBillKey）优先
-    if (r.matchedBillKey) { const i = bills.findIndex(b => b.key === r.matchedBillKey && cpOk(b)); if (i >= 0) return i; }
-    // 2) 单号回退：仅当该单号在候选中唯一时才回写；同号重复时放弃，避免误写另一张
-    if (r.docNo) {
-      const hits = bills.map((b, i) => ({ b, i })).filter(e => !!e.b.outboundNo && String(e.b.outboundNo).trim() === String(r.docNo || '').trim() && cpOk(e.b));
-      if (hits.length === 1) return hits[0].i;
-    }
-    return -1;
-  }, []);
-
-  /** 对账完成：回传供应商账单明细“对账完成” + 采购商账单“已对账” + 双方对账管理自动移除该笔对账 */
-  const completeRecon = useCallback((r: ReconRecord, action?: string, operatorName?: string) => {
-    releaseSync(r.key);
-    // 根据动作生成供应商侧/采购商侧差异说明
-    const supDiff = action === 'entryByPurchaser' ? '本方未入账，按采方入账'
-      : action === 'entryBySupplier' ? '按供方入账，采购商已确认'
-      : action === 'mismatch' ? '账单不相符'
-      : action === 'auto' ? '自动核对（金额与明细完全一致）'
-      : '金额一致，双方对账完成';
-    const purDiff = action === 'entryBySupplier' ? '按供方入账'
-      : action === 'entryByPurchaser' ? '供应商按采方入账'
-      : action === 'mismatch' ? '账单不相符'
-      : action === 'auto' ? '自动核对（金额与明细完全一致）'
-      : '金额一致，双方对账完成';
-    // 日志动作标签
-    const logAction = action === 'entryByPurchaser' ? '按采方入账'
-      : action === 'entryBySupplier' ? '按供方入账'
-      : action === 'mismatch' ? '账目不符'
-      : action === 'confirmSupplier' ? '确认对账'
-      : action === 'confirm' ? '确认对账'
-      : action === 'auto' ? '自动核对'
-      : '对账完成';
-    const logDetail = supDiff;
-    // 对账人：系统定时发起显示 '--'，否则显示操作人
-    const isAuto = r.source === 'bill' && !action;
-    const isReturn = isReturnDoc(r);
-    const reconcilerDisplay = isAuto ? '--' : (operatorName || '--');
-    const supReconPerson = (action === 'entryByPurchaser' || action === 'confirmSupplier' || action === 'auto') ? reconcilerDisplay : '';
-    const purReconPerson = (action === 'confirm' || action === 'entryBySupplier' || action === 'mismatch' || action === 'auto') ? reconcilerDisplay : '';
-    // 更新供应商账单明细
-    try {
-      // 凭证兜底：存量/改名记录缺账号时按公司名/编号反查注册账号，避免回写静默跳过形成死锁
-      const users0: any[] = (() => { try { return JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { return []; } })();
-      const byCo = (n: any): any => {
-        const t = String(n || '').trim();
-        return t ? users0.find((u: any) => u && (String(u.companyName || '').trim() === t || String(u.companyShortName || '').trim() === t || String(u.companyNo || '').trim() === t)) || null : null;
-      };
-      const supOwner = r.supplierUsername || byCo(r.supplierName)?.username || '';
-      if (supOwner) {
-        const key = `pageData_customer_bill-detail_${supOwner}`;
-        const rows: any[] = JSON.parse(localStorage.getItem(key) || '[]');
-        if (Array.isArray(rows)) {
-          const cpOkRow = (x: any) =>
-            (!String(r.customerName || '').trim() || String(x.customerName || '').trim() === String(r.customerName || '').trim() || (!!r.customerUsername && x.customerUsername === r.customerUsername) || (!!r.customerNo && x.customerNo === r.customerNo));
-          // 1) 凭证精确匹配（orderNo=供应商行 id）优先；2) 单号回退仅当唯一，同号重复时放弃
-          // 退货单：orderNo 即供应商行 id 本身（登记时同源），不再叠加对方校验——退货行对方字段为 counterpartyUsername
-          // 且名称快照易漂移，叠加校验会匹配不上导致回写落空、供应商行停留待对账
-          let idx = -1;
-          if (r.orderNo) idx = rows.findIndex(x => x.id === r.orderNo && (isReturn || cpOkRow(x)));
-          // 凭证级兜底：orderNo 即供应商行 id，名称/凭据漂移不得阻断终态回写（否则对方行停留在途态被自愈降级）
-          if (idx < 0 && r.orderNo) idx = rows.findIndex(x => x.id === r.orderNo);
-          if (idx < 0 && r.docNo) {
-            const hits = rows.map((x, i) => ({ x, i })).filter(e => !!e.x.outboundNo && String(e.x.outboundNo).trim() === String(r.docNo || '').trim() && (isReturn || cpOkRow(e.x)));
-            if (hits.length === 1) idx = hits[0].i;
-          }
-          if (idx >= 0) {
-            const supResult = action === 'entryByPurchaser' ? '按采方入账' : (action === 'mismatch' ? '不相符' : '对账完成');
-            const supRow = {
-              ...rows[idx],
-              reconResult: supResult,
-              diffDesc: supDiff,
-              // 闭环：账单总额对齐最终确认的对账金额（按采方=theirAmount，其余=ourAmount；不相符保留差异）
-              totalAmount: action === 'mismatch' ? rows[idx].totalAmount : (Number(action === 'entryByPurchaser' ? r.theirAmount : r.ourAmount) || rows[idx].totalAmount),
-              supplierReconPerson: supReconPerson || rows[idx].supplierReconPerson || '',
-              purchaserReconPerson: purReconPerson || rows[idx].purchaserReconPerson || '',
-              billLog: appendBillLogEntry(rows[idx].billLog, logAction, operatorName, logDetail),
-            };
-            rows[idx] = normalizeBillPriceLock(supRow, 'supplier');
-            localStorage.setItem(key, JSON.stringify(rows));
-          } else if (isReturn && action === 'entryBySupplier' && supOwner === getOwner() && !rows.some((x: any) => x.id === r.docNo || String(x.outboundNo || '').trim() === String(r.docNo || '').trim())) {
-            // 退货单：仅「按供方入账」完成且本端拥有该键时才补建负数退货行；
-            // 跨端缺单不在非归属端建陈旧副本（会污染同步合并），由归属端凭完成墓碑自愈回写
-            const payload = returnPayloadFromRecord(r, 'supplier');
-            if (payload) {
-              rows.unshift(buildSupplierReturnRow(payload, {
-                customerName: String(r.customerName || ''),
-                counterpartyUsername: String(r.customerUsername || ''),
-                now: new Date().toLocaleString('zh-CN'),
-                operator: operatorName || '系统',
-              }) as any);
-              localStorage.setItem(key, JSON.stringify(rows));
-            }
-          }
-        }
-      }
-    } catch { /* ignore */ }
-    // 更新采购商账单对账结果
-    try {
-      const users1: any[] = (() => { try { return JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { return []; } })();
-      const byCo1 = (n: any): any => {
-        const t = String(n || '').trim();
-        return t ? users1.find((u: any) => u && (String(u.companyName || '').trim() === t || String(u.companyShortName || '').trim() === t || String(u.companyNo || '').trim() === t)) || null : null;
-      };
-      const purOwner = r.customerUsername || byCo1(r.customerName)?.username || (r.customerNo ? byCo1(r.customerNo)?.username : '') || '';
-      if (purOwner) {
-        const key = `purchaser_bills_${purOwner}`;
-        const bills: any[] = JSON.parse(localStorage.getItem(key) || '[]');
-        if (Array.isArray(bills)) {
-          const idx = findBillIndex(bills, r);
-          if (idx >= 0) {
-            const cur = bills[idx].reconcileResult || '';
-            const update: any = { diffNote: purDiff };
-            if (!['按供方入账', '不相符'].includes(cur)) {
-              update.reconcileResult = '已对账';
-            }
-            if (purReconPerson) update.purchaserReconciler = purReconPerson;
-            if (supReconPerson) update.supplierReconciler = supReconPerson;
-            // 供应商对账人人名规则兜底：空或为公司名时替换为供方发起人/法人→主账号姓名
-            const supPerson = resolveSupplierPerson(r);
-            if (supPerson && (!bills[idx].supplierReconciler || bills[idx].supplierReconciler === r.supplierName)) update.supplierReconciler = supPerson;
-            update.billLog = appendBillLogEntry(bills[idx].billLog, logAction, operatorName, logDetail);
-            bills[idx] = normalizeBillPriceLock({ ...bills[idx], ...update }, 'purchaser');
-            localStorage.setItem(key, JSON.stringify(bills));
-          } else if (isReturn && action === 'entryBySupplier' && purOwner === getOwner() && !bills.some((b: any) => b.key === `bill-${r.docNo}` || String(b.outboundNo || '').trim() === String(r.docNo || '').trim())) {
-            // 退货单：仅「按供方入账」完成且本端拥有该键时才补建负数退货账单（发起对账/登记/确认对账/按采方入账/不相符均不建单）
-            const payload = returnPayloadFromRecord(r, 'purchaser');
-            if (payload) {
-              bills.unshift(buildPurchaserReturnBill(payload, { operator: operatorName || '', supplierName: String(r.supplierName || ''), now: new Date().toLocaleString('zh-CN'), supplierUsername: String(r.supplierUsername || '') }) as any);
-              localStorage.setItem(key, JSON.stringify(bills));
-            }
-          }
-        }
-      }
-    } catch { /* ignore */ }
-    setDataSource(prev => prev.filter(x => x.key !== r.key));
-    // 墓碑：完成记录以 delisted 形式留在共享存储（服务端合并保护墓碑），旧端 PUT 的存活版本会被强制降级，杜绝复活；
-    // 墓碑携带供应商侧回写断言（supResult/supDiff/双方对账人），使任一端（含供应商浏览器）自愈时能精确回写账单明细行
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const tomb = {
-      ...r,
-      delisted: true,
-      delistedAt: new Date().toISOString(),
-      reconResult: 'matched',
-      theirEntryDate: !r.theirEntryDate || r.theirEntryDate === '-' ? todayStr : r.theirEntryDate,
-      ourEntryDate: !r.ourEntryDate || r.ourEntryDate === '-' ? todayStr : r.ourEntryDate,
-      confirmedBy: operatorName || r.confirmedBy,
-      confirmedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
-      supResult: action === 'entryByPurchaser' ? '按采方入账' : (action === 'mismatch' ? '不相符' : '对账完成'),
-      supDiff,
-      supPerson: supReconPerson,
-      purPerson: purReconPerson,
-    } as ReconRecord;
-    // 记录级真表立即写墓碑；其它端收到 reconciliation_record:* 后按增量删除该行。
-    upsertRecords([tomb]);
-  }, [resolveSupplierPerson, findBillIndex, getOwner]);
 
   // ==================== 对方反馈 / 账单不符弹窗 / 明细显示字段 状态 ====================
   const mySide: 'supplier' | 'purchaser' = isPurchaser ? 'purchaser' : 'supplier';
@@ -599,17 +432,76 @@ const ReconciliationManage: React.FC = () => {
   const reconPendingSigRef = useRef<Map<string, string>>(new Map());
   const reconSinceRef = useRef(0);
   const reconHydratedRef = useRef(false);
+  const completingReconKeys = useRef<Set<string>>(new Set());
   const [reconHydrated, setReconHydrated] = useState(false);
   const [offlineCache, setOfflineCache] = useState(false);
   const offlineWarnAtRef = useRef(0);
 
-  // 自动对账：开关开启时对“完全一致”单据自动完成（completeRecon 会移除记录并回写账单，dataSource 收敛后 effect 自然终止）
+  /**
+   * 对账完成统一由服务器事务处理：服务器验证角色、更新对账记录和双方账单后再返回。
+   * 客户端不再直接写对方租户的 localStorage，也不能在服务器拒绝时假装成功。
+   */
+  const completeRecon = useCallback(async (
+    r: ReconRecord,
+    action: string = 'confirm',
+    _operatorName?: string,
+    mismatchReason = '',
+  ): Promise<boolean> => {
+    const cleanKey = String(r?.key || '').trim();
+    if (!cleanKey || completingReconKeys.current.has(cleanKey)) return false;
+    const workflowAction = action as ReconciliationWorkflowAction;
+    if (!['confirm', 'confirmSupplier', 'entryBySupplier', 'entryByPurchaser', 'auto', 'mismatch'].includes(workflowAction)) {
+      message.error('不支持的对账动作，请刷新页面后重试');
+      return false;
+    }
+    completingReconKeys.current.add(cleanKey);
+    try {
+      // 先把本端尚未上送的草稿修改落服，服务器动作才会基于最新金额/明细进行校验。
+      await flushReconciliationOutbox();
+      const result = await completeReconciliationAction(cleanKey, workflowAction, mismatchReason);
+      releaseSync(cleanKey);
+      const saved = { ...result.record, key: cleanKey, _rowVersion: result.updatedAt } as ReconRecord;
+      const next = dataSourceRef.current.some(item => item.key === cleanKey)
+        ? dataSourceRef.current.map(item => item.key === cleanKey ? saved : item)
+        : [saved, ...dataSourceRef.current];
+      reconBaselineRef.current.set(cleanKey, { sig: stableJson(saved), version: result.updatedAt });
+      reconPendingSigRef.current.delete(cleanKey);
+      reconSinceRef.current = Math.max(reconSinceRef.current, result.updatedAt);
+      dataSourceRef.current = next;
+      setDataSource(next);
+      const owner = getOwner();
+      writeReconCache(reconRole, owner, next, reconSinceRef.current);
+      cacheRoleReconciliationMirror(reconRole, owner, next);
+
+      // 服务端已经原子更新双方账单；这里只做各自账单镜像的强制回源刷新显示。
+      const hydrateTasks: Promise<any>[] = [];
+      if (result.supplierRoot) {
+        hydrateTasks.push(hydrateBusinessRecord(`pageData_customer_bill-detail_${result.supplierRoot}`, true));
+      }
+      if (result.purchaserRoot) {
+        hydrateTasks.push(hydrateBusinessRecord(`purchaser_bills_${result.purchaserRoot}`, true));
+      }
+      void Promise.allSettled(hydrateTasks);
+      return true;
+    } catch (error: any) {
+      message.error(error?.message || '对账动作提交失败，双方账单均未修改');
+      return false;
+    } finally {
+      completingReconKeys.current.delete(cleanKey);
+    }
+  }, [getOwner, reconRole, releaseSync]);
+
+  // 自动对账：只处理仍在途且金额/明细完全一致的单据；服务器完成后记录进入“已完成”历史。
   useEffect(() => {
     if (!autoRecon || !reconHydrated) return;
     // 退货单不参与自动核对自动完成：对方退货单为镜像/补建副本，自匹配恒成立，须由采购商人工确认或按供方入账
-    const targets = dataSource.filter(r => r.reconResult === 'matched' && !isReturnDoc(r));
+    const targets = dataSource.filter(r => (
+      !isReconciliationHistoryStatus(r)
+      && r.reconResult === 'matched'
+      && !isReturnDoc(r)
+    ));
     if (!targets.length) return;
-    targets.forEach(r => completeRecon(r, 'auto', '系统自动核对'));
+    targets.forEach(r => { void completeRecon(r, 'auto', '系统自动核对'); });
   }, [autoRecon, reconHydrated, dataSource, completeRecon]);
 
   const commitReconSnapshot = useCallback((records: any[], updatedAt: number) => {
@@ -868,6 +760,7 @@ const ReconciliationManage: React.FC = () => {
     const changed: ReconRecord[] = [];
     dataSource.forEach(record => {
       if (!record?.key) return;
+      if (isReconciliationHistoryStatus(record)) return;
       if (!realTimeSync && gated(record) && !releasedSyncKeys.current.has(record.key)) return;
       const sig = stableJson(record);
       const baseline = reconBaselineRef.current.get(record.key);
@@ -982,7 +875,19 @@ const ReconciliationManage: React.FC = () => {
     });
   }, [isPurchaser, dataSource, isMineAsPurchaser, registryUsers, supplierProductMasters]);
 
-  const roleData = useMemo(() => dataSource.filter(r => (isPurchaser ? isMineAsPurchaser(r) : isMineAsSupplier(r))), [dataSource, isPurchaser, isMineAsPurchaser, isMineAsSupplier]);
+  const myRoleRecords = useMemo(
+    () => dataSource.filter(r => (isPurchaser ? isMineAsPurchaser(r) : isMineAsSupplier(r))),
+    [dataSource, isPurchaser, isMineAsPurchaser, isMineAsSupplier],
+  );
+  // 在途任务与已完成历史分开：默认列表不再被历史记录占满，但完成/撤回记录仍可查询审计。
+  const roleData = useMemo(
+    () => myRoleRecords.filter(r => !isReconciliationHistoryStatus(r)),
+    [myRoleRecords],
+  );
+  const completedRoleData = useMemo(
+    () => myRoleRecords.filter(r => isReconciliationHistoryStatus(r)),
+    [myRoleRecords],
+  );
 
   // 反馈数据只在记录/反馈变更时解析一次，表格渲染不再逐行读取 localStorage。
   const feedbackInfoMap = useMemo(() => {
@@ -1047,7 +952,7 @@ const ReconciliationManage: React.FC = () => {
   // ==================== 筛选 ====================
   const filteredData = useMemo(() => {
     // 角色过滤后的数据为基准（与统计/标签计数同口径）
-    let data = roleData;
+    let data = activeTab === 'completed' ? completedRoleData : roleData;
     // 客户对账→采购商发起；供应商对账→供应商发起（双平台统一按 initiator 区分）
     if (activeTab === 'customer') data = data.filter(r => (r.initiator || 'supplier') === 'purchaser');
     if (activeTab === 'supplier') data = data.filter(r => (r.initiator || 'supplier') !== 'purchaser');
@@ -1064,7 +969,7 @@ const ReconciliationManage: React.FC = () => {
       const matchCp = !cpKw || cpNameOf(item).includes(cpKw);
       return matchSearch && matchType && matchResult && matchCp;
     });
-  }, [roleData, activeTab, searchText, typeFilter, resultFilter, cpFilter, cpNameOf, hasFeedbackInfo]);
+  }, [roleData, completedRoleData, activeTab, searchText, typeFilter, resultFilter, cpFilter, cpNameOf, hasFeedbackInfo]);
 
   // 采购商平台：按单据编号自动匹配采购账单，核对明细与总金额（款式编码汇总核对数量）
   useEffect(() => {
@@ -1096,6 +1001,7 @@ const ReconciliationManage: React.FC = () => {
     const updMap = new Map<string, ReconRecord>();
     dataSource.forEach(r => {
       // 归属判定与列表同口径（账号/公司编号/名称含改名链归一），改名或重复账号不影响自动核对
+      if (isReconciliationHistoryStatus(r)) return r;
       if (!isMineAsPurchaser(r) || r.source !== 'bill') return r;
       // 采购商发起的对账请求：供方数据未回填前不参与本方自动核对
       if (r.initiator === 'purchaser' && (Number(r.ourAmount) || 0) === 0) return r;
@@ -1271,7 +1177,7 @@ const ReconciliationManage: React.FC = () => {
     // 逐键更新映射：函数式应用，保留同提交内自动对账的删除结果
     const updMap = new Map<string, ReconRecord>();
     dataSource.forEach(r => {
-      if (r.source !== 'bill' || !isMineAsSupplier(r)) return r;
+      if (isReconciliationHistoryStatus(r) || r.source !== 'bill' || !isMineAsSupplier(r)) return r;
       // 对方校验：供应商账单明细的采购商须与本对账记录的采购商一致，避免同号跨采购商误匹配
       // （凭证优先：账号/公司编号一致即通过，名称按改名链归一后比较）
       const cpCustomer = String(r.customerName || '').trim();
@@ -1442,22 +1348,11 @@ const ReconciliationManage: React.FC = () => {
           </div>
         ),
       });
-      return;
+      return false;
     }
-    const finishEntryConfirm = () => {
-      const bills = loadBills();
-      const idx = findBillIndex(bills, r);
-      if (idx >= 0) {
-        bills[idx] = normalizeBillPriceLock({
-          ...bills[idx], reconcileResult: '已对账', diffNote: '', purchaserReconciler: operatorName,
-        }, 'purchaser');
-        saveBills(bills);
-      }
-      const now = new Date();
-      const nowStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-      setDataSource(prev => prev.map(x => (x.key === r.key ? { ...x, confirmedBy: operatorName, confirmedAt: nowStr } : x)));
-      completeRecon(r, 'confirm', operatorName);
-      message.success(`单据 ${r.docNo} 已完成对账，采购账单对账结果更新为"已对账"`);
+    const finishEntryConfirm = async () => {
+      const ok = await completeRecon(r, 'confirm', operatorName);
+      if (ok) message.success(`单据 ${r.docNo} 已完成对账，双方账单状态已同步更新`);
     };
     if (canConfirmDetailOnly) {
       const ourLabel = isPurchaser ? '供应商' : '本方';
@@ -1492,7 +1387,7 @@ const ReconciliationManage: React.FC = () => {
       cancelText: '取消',
       onOk: finishEntryConfirm,
     });
-  }, [resultLabel, loadBills, saveBills, findBillIndex, operatorName, completeRecon, handleView, isPurchaser]);
+  }, [resultLabel, operatorName, completeRecon, handleView, isPurchaser]);
 
   /** 采购商：账单不符 → 打开账目不符弹窗（原因选项+自定义+备注+图片） */
   const handleBillMismatch = useCallback((r: ReconRecord) => {
@@ -1504,40 +1399,20 @@ const ReconciliationManage: React.FC = () => {
   }, []);
 
   /** 账目不符弹窗提交：标记不相符 + 原因写入对方反馈（供应商同步可见） */
-  const handleMismatchSubmit = useCallback(() => {
+  const handleMismatchSubmit = useCallback(async () => {
     if (!mismatchRecord) return;
     if (mismatchReasons.length === 0 && !mismatchNote.trim()) { message.warning('请选择不符原因或填写备注说明'); return; }
     const r = mismatchRecord;
-    releaseSync(r.key);
-    const bills = loadBills();
-    const idx = findBillIndex(bills, r);
     const diffText = [mismatchReasons.join('、'), mismatchNote.trim()].filter(Boolean).join('：') || '账单不符';
-    if (idx >= 0) {
-      bills[idx] = { ...bills[idx], reconcileResult: '不相符', diffNote: diffText, purchaserReconciler: operatorName };
-      saveBills(bills);
-    }
-    // 同步供应商账单明细差异说明与对账人
-    try {
-      const supOwner = r.supplierUsername || '';
-      if (supOwner) {
-        const key = `pageData_customer_bill-detail_${supOwner}`;
-        const rows: any[] = JSON.parse(localStorage.getItem(key) || '[]');
-        if (Array.isArray(rows)) {
-          const sIdx = rows.findIndex(x => (!!r.orderNo && x.id === r.orderNo) || (!!x.outboundNo && String(x.outboundNo).trim() === String(r.docNo || '').trim()));
-          if (sIdx >= 0) {
-            rows[sIdx] = { ...rows[sIdx], reconResult: '不相符', diffDesc: diffText, purchaserReconPerson: operatorName };
-            localStorage.setItem(key, JSON.stringify(rows));
-          }
-        }
-      }
-    } catch { /* ignore */ }
+    const ok = await completeRecon(r, 'mismatch', operatorName, diffText);
+    if (!ok) return;
     const entries = loadFeedbackThread(feedbackThreadId(r));
     entries.push({ id: `fb-${Date.now()}`, side: 'purchaser', author: operatorName, reasons: mismatchReasons, note: mismatchNote.trim(), images: mismatchImage ? [mismatchImage] : [], time: new Date().toISOString() });
     saveFeedbackThread(feedbackThreadId(r), entries);
     setMismatchVisible(false);
     setFeedbackTick(t => t + 1);
     message.success(`单据 ${r.docNo} 已标记为"不相符"，不符原因已反馈给供应商`);
-  }, [mismatchRecord, mismatchReasons, mismatchNote, mismatchImage, loadBills, saveBills, findBillIndex, operatorName]);
+  }, [mismatchRecord, mismatchReasons, mismatchNote, mismatchImage, operatorName, completeRecon]);
 
   // ==================== 对方反馈 ====================
   const readImageFile = useCallback((file: File, setter: (v: string) => void) => {
@@ -1594,7 +1469,7 @@ const ReconciliationManage: React.FC = () => {
   }, [feedbackReasons, feedbackNote, feedbackImage, mySide, operatorName]);
 
   /** 采购商：按供方账单入账（不一致→用供方明细覆盖采购账单明细；本方未入账→自动新增采购账单） */
-  const handleEntryBySupplier = useCallback((r: ReconRecord) => {
+  const handleEntryBySupplier = useCallback(async (r: ReconRecord) => {
     const supItems = (r.details || [])
       .filter(d => (Number(d.ourQty) || 0) > 0 || (Number(d.ourPrice) || 0) > 0)
       .map(d => ({
@@ -1623,53 +1498,14 @@ const ReconciliationManage: React.FC = () => {
       } else {
         message.warning('供方账单中没有可入账的明细');
       }
-      return;
+      return false;
     }
-    const totalQty = supItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
-    const bills = loadBills();
-    const idx = findBillIndex(bills, r);
-    if (idx >= 0) {
-      const curSupRec = bills[idx].supplierReconciler || '';
-      bills[idx] = normalizeBillPriceLock({
-        ...bills[idx],
-        items: supItems,
-        totalQty,
-        totalAmount: r.ourAmount,
-        reconcileResult: '按供方入账',
-        diffNote: '按供方入账',
-        purchaserReconciler: operatorName,
-        supplierReconciler: (curSupRec && curSupRec !== r.supplierName) ? curSupRec : (resolveSupplierPerson(r) || curSupRec),
-        _priceLock: null,
-      }, 'purchaser');
-      saveBills(bills);
-      completeRecon(r, 'entryBySupplier', operatorName);
-      message.success(`已按供方账单入账：采购账单 ${bills[idx].outboundNo || r.docNo} 的商品明细与金额已更新`);
-    } else {
-      const newBill: any = {
-        key: `bill-recon-${Date.now()}`,
-        outboundNo: r.docNo,
-        prefix: '',
-        supplier: r.supplierName || r.counterparty,
-        date: new Date().toISOString().slice(0, 10),
-        items: supItems,
-        images: [],
-        purchaserImages: [],
-        recorder: operatorName,
-        totalQty,
-        totalAmount: r.ourAmount,
-        reconcileResult: '按供方入账',
-        diffNote: '',
-        supplierReconciler: resolveSupplierPerson(r),
-        purchaserReconciler: operatorName,
-        supplierImages: [],
-      };
-      bills.push(normalizeBillPriceLock(newBill, 'purchaser'));
-      saveBills(bills);
-      setDataSource(prev => prev.map(x => (x.key === r.key ? { ...x, matchedBillKey: newBill.key } : x)));
-      completeRecon(r, 'entryBySupplier', operatorName);
-      message.success(`已按供方账单入账：采购账单 ${r.docNo} 已新增`);
+    const ok = await completeRecon(r, 'entryBySupplier', operatorName);
+    if (ok) {
+      message.success(`已按供方账单入账：采购账单和供应商账单状态已由服务器同步更新`);
     }
-  }, [loadBills, saveBills, findBillIndex, operatorName, completeRecon, resolveSupplierPerson]);
+    return ok;
+  }, [operatorName, completeRecon]);
 
   /** 录入新单据 */
   const handleEntry = useCallback((type: ReconType) => {
@@ -1844,9 +1680,9 @@ const ReconciliationManage: React.FC = () => {
       });
       return;
     }
-    const finishSupplierConfirm = () => {
-      completeRecon(r, 'confirmSupplier', operatorName);
-      message.success(`单据 ${r.docNo} 已确认对账，供应商账单明细更新为"对账完成"`);
+    const finishSupplierConfirm = async () => {
+      const ok = await completeRecon(r, 'confirmSupplier', operatorName);
+      if (ok) message.success(`单据 ${r.docNo} 已确认对账，双方账单状态已同步完成`);
     };
     if (canConfirmDetailOnly) {
       const ourLabel = isPurchaser ? '供应商' : '本方';
@@ -1876,7 +1712,7 @@ const ReconciliationManage: React.FC = () => {
     }
     Modal.confirm({
       title: '确认对账',
-      content: `确认单据 ${r.docNo} 与采购商账单金额（¥${(Number(r.theirAmount) || 0).toLocaleString()}）一致无误？确认后供应商账单明细将标记“对账完成”，并移除本条对账记录。`,
+      content: `确认单据 ${r.docNo} 与采购商账单金额（¥${(Number(r.theirAmount) || 0).toLocaleString()}）一致无误？确认后双方账单将同步标记完成，本条记录归档到“已完成/历史”。`,
       okText: '确认对账',
       cancelText: '取消',
       centered: true,
@@ -1892,86 +1728,15 @@ const ReconciliationManage: React.FC = () => {
       okText: '确认入账',
       cancelText: '取消',
       centered: true,
-      onOk: () => {
-        const owner = getOwner();
-        const key = `pageData_customer_bill-detail_${owner}`;
-        const items = (r.details || []).filter(d => String(d.itemNo || '').trim()).map(d => ({
-          productCode: d.itemNo,
-          styleCode: d.styleCode || String(d.itemNo || '').split('-')[0],
-          quantity: Number(d.theirQty) || 0,
-          price: Number(d.theirPrice) || 0,
-        }));
-        const totalQty = items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
-        const now = new Date();
-        const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        // 先完成对账（移除记录），再回写供应商账单明细为“按采方入账”
-        completeRecon(r, 'entryByPurchaser', operatorName);
-        // 同步更新采购商账单对账结果为“对账完成”
-        try {
-          const purOwner = r.customerUsername || '';
-          if (purOwner) {
-            const purKey = `purchaser_bills_${purOwner}`;
-            const purBills: any[] = JSON.parse(localStorage.getItem(purKey) || '[]');
-            if (Array.isArray(purBills)) {
-              const purIdx = purBills.findIndex(b =>
-                (r.matchedBillKey && b.key === r.matchedBillKey) ||
-                (b.outboundNo && String(b.outboundNo).trim() === String(r.docNo || '').trim())
-              );
-              if (purIdx >= 0) {
-                purBills[purIdx] = normalizeBillPriceLock({
-                  ...purBills[purIdx], reconcileResult: '对账完成', diffNote: '供应商按采方入账', purchaserReconciler: operatorName,
-                }, 'purchaser');
-                localStorage.setItem(purKey, JSON.stringify(purBills));
-              }
-            }
-          }
-        } catch { /* ignore */ }
-        try {
-          let rows: any[] = JSON.parse(localStorage.getItem(key) || '[]');
-          if (!Array.isArray(rows)) rows = [];
-          const idx = rows.findIndex(x => (!!r.orderNo && x.id === r.orderNo) || (!!x.outboundNo && String(x.outboundNo).trim() === String(r.docNo || '').trim()));
-          if (idx >= 0) {
-            rows[idx] = normalizeBillPriceLock({
-              ...rows[idx], items, totalQty,
-              totalCount: totalQty,
-              productDetail: items.map((i: any) => `${i.productCode || ''}×${i.quantity}`).join('，'),
-              totalAmount: Number(r.theirAmount) || 0,
-              reconResult: '按采方入账', diffDesc: '本方未入账，按采方入账',
-              supplierReconPerson: operatorName,
-              purchaserReconPerson: operatorName,
-              _priceLock: null,
-            }, 'supplier');
-          } else {
-            rows.unshift(normalizeBillPriceLock({
-              id: `SD-${Math.floor(10000000 + Math.random() * 89999999)}`,
-              key: `SD-${Date.now()}`,
-              _manual: true,
-              outboundNo: r.docNo,
-              outboundDate: today,
-              date: today,
-              createdAt: today,
-              customerName: r.customerName || r.counterparty || '',
-              items,
-              totalCount: totalQty,
-              productDetail: items.map((i: any) => `${i.productCode || ''}×${i.quantity}`).join('，'),
-              totalAmount: Number(r.theirAmount) || 0,
-              paidAmount: 0,
-              receivableAmount: Number(r.theirAmount) || 0,
-              reconResult: '按采方入账',
-              diffDesc: '本方未入账，按采方入账',
-              supplierReconPerson: operatorName,
-              purchaserReconPerson: operatorName,
-              confirmTime: '',
-              _priceLock: null,
-            }, 'supplier'));
-          }
-          localStorage.setItem(key, JSON.stringify(rows));
-        } catch { /* ignore */ }
-        setDetailVisible(false);
-        message.success('已按采购商账单入账：供应商账单明细已更新/新增并标记“按采方入账”');
+      onOk: async () => {
+        const ok = await completeRecon(r, 'entryByPurchaser', operatorName);
+        if (ok) {
+          setDetailVisible(false);
+          message.success('已按采购商账单入账：双方账单已由服务器同步更新');
+        }
       },
     });
-  }, [getOwner, completeRecon]);
+  }, [operatorName, completeRecon]);
 
   /** 打开手动关联单据弹窗（采购商平台：选择采购账单；供应商平台：选择未完成对账的供应商账单） */
   const handleOpenLink = useCallback((record: ReconRecord) => {
@@ -1983,7 +1748,7 @@ const ReconciliationManage: React.FC = () => {
       // 本记录已关联/发起源单保留可选（重新关联场景）；已被其他存活记录关联的单排除
       const selfLink = String(record.matchedBillKey || '');
       const otherLinked = new Set<string>();
-      dataSource.forEach((x: any) => { if (!x || x.key === record.key || x.delisted) return; const t = String(x.matchedBillKey || ''); if (t) otherLinked.add(t); });
+      dataSource.forEach((x: any) => { if (!x || x.key === record.key || isReconciliationHistoryStatus(x)) return; const t = String(x.matchedBillKey || ''); if (t) otherLinked.add(t); });
       bills = bills.filter((b: any) => {
         const id = String(b.key || '');
         if (id && id === selfLink) return true;
@@ -2004,7 +1769,7 @@ const ReconciliationManage: React.FC = () => {
       // 手动关联候选限制：仅对账结果为空/待对账的供应商账单行可关联；本记录发起源行(orderNo)保留可选；被他单占用行排除
       const selfLink = String(record.orderNo || '');
       const otherLinked = new Set<string>();
-      dataSource.forEach((x: any) => { if (!x || x.key === record.key || x.delisted) return; const t = String(x.orderNo || ''); if (t) otherLinked.add(t); });
+      dataSource.forEach((x: any) => { if (!x || x.key === record.key || isReconciliationHistoryStatus(x)) return; const t = String(x.orderNo || ''); if (t) otherLinked.add(t); });
       bills = bills.filter((b: any) => {
         const id = String(b.id || '');
         if (id && id === selfLink) return true;
@@ -2213,6 +1978,13 @@ const ReconciliationManage: React.FC = () => {
     {
       title: '对账结果', dataIndex: 'reconResult', key: 'reconResult', width: 180,
       render: (v: ReconResult, r: ReconRecord) => {
+        if (isReconciliationHistoryStatus(r)) {
+          return (
+            <Tag color={String(r._workflowStatus) === 'withdrawn' ? 'default' : 'green'} icon={String(r._workflowStatus) === 'withdrawn' ? undefined : <CheckCircleOutlined />}>
+              {reconciliationHistoryLabel(r)}
+            </Tag>
+          );
+        }
         const isPurple = !isPurchaser && v === 'pending' && r.initiator === 'purchaser';
         return (
           <Tag color={isPurple ? 'purple' : reconResultColor[v]} icon={reconResultIcon[v]}>
@@ -2260,7 +2032,14 @@ const ReconciliationManage: React.FC = () => {
     { title: '对方入账', dataIndex: 'theirEntryDate', key: 'theirEntryDate', width: 100 },
     {
       title: '操作', key: 'action', width: 220, fixed: 'right',
-      render: (_, record) => (
+      render: (_, record) => isReconciliationHistoryStatus(record) ? (
+        <Space size={6}>
+          <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleView(record)}>
+            查看明细
+          </Button>
+          {record._completedAtText && <Text type="secondary" style={{ fontSize: 12 }}>{record._completedAtText}</Text>}
+        </Space>
+      ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, max-content)', columnGap: 8, rowGap: 4, justifyContent: 'start' }}>
           <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleView(record)}>
             查看明细
@@ -2564,6 +2343,7 @@ const ReconciliationManage: React.FC = () => {
             { key: 'supplier', label: <Space><ShopOutlined />供应商对账 ({roleData.filter(r => (r.initiator || 'supplier') !== 'purchaser').length})</Space> },
             { key: 'pending', label: <Space><ClockCircleOutlined />待入账 ({stats.pending})</Space> },
             { key: 'abnormal', label: <Space><WarningOutlined />异常单据 ({roleData.filter(r => hasFeedbackInfo(r)).length})</Space> },
+            { key: 'completed', label: <Space><CheckCircleOutlined />已完成/历史 ({completedRoleData.length})</Space> },
           ]}
         />
       </Card>
@@ -2671,6 +2451,7 @@ const ReconciliationManage: React.FC = () => {
           rowSelection={{
             selectedRowKeys,
             onChange: keys => setSelectedRowKeys(keys),
+            getCheckboxProps: record => ({ disabled: isReconciliationHistoryStatus(record) }),
           }}
           columns={columns}
           dataSource={filteredData}
@@ -2703,22 +2484,24 @@ const ReconciliationManage: React.FC = () => {
                   <Button icon={<MessageOutlined />} onClick={() => openFeedback(selectedRecord)}>对方反馈</Button>
                 </Badge>
                 {/* 采购商：对账结果存在不一致/未入账时，可按供方账单入账 */}
-                {isPurchaser && ['detail_diff', 'amount_diff', 'pending'].includes(selectedRecord.reconResult) && (
+                {!isReconciliationHistoryStatus(selectedRecord) && isPurchaser && ['detail_diff', 'amount_diff', 'pending'].includes(selectedRecord.reconResult) && (
                   <Button
                     type="primary"
                     icon={<DownloadOutlined />}
-                    onClick={() => { handleEntryBySupplier(selectedRecord); setDetailVisible(false); }}
+                    onClick={async () => {
+                      if (await handleEntryBySupplier(selectedRecord)) setDetailVisible(false);
+                    }}
                   >
                     按供方账单入账
                   </Button>
                 )}
                 {/* 供应商：采购商发起的对账→确认对账 / 按采购商账单入账 */}
-                {!isPurchaser && selectedRecord.initiator === 'purchaser' && (
+                {!isReconciliationHistoryStatus(selectedRecord) && !isPurchaser && selectedRecord.initiator === 'purchaser' && (
                   <Button icon={<SafetyCertificateOutlined />} style={{ color: '#52c41a' }} onClick={() => handleConfirmRecon(selectedRecord)}>
                     确认对账
                   </Button>
                 )}
-                {!isPurchaser && selectedRecord.initiator === 'purchaser' && ['detail_diff', 'amount_diff', 'pending'].includes(selectedRecord.reconResult) && (
+                {!isReconciliationHistoryStatus(selectedRecord) && !isPurchaser && selectedRecord.initiator === 'purchaser' && ['detail_diff', 'amount_diff', 'pending'].includes(selectedRecord.reconResult) && (
                   <Button type="primary" icon={<DownloadOutlined />} onClick={() => handleEntryByPurchaser(selectedRecord)}>
                     按采购商账单入账
                   </Button>
@@ -2840,6 +2623,13 @@ const ReconciliationManage: React.FC = () => {
                 )}
                 <Descriptions.Item label="对账结果" span={2}>
                   {(() => {
+                    if (isReconciliationHistoryStatus(selectedRecord)) {
+                      return (
+                        <Tag color={String(selectedRecord._workflowStatus) === 'withdrawn' ? 'default' : 'green'}>
+                          {reconciliationHistoryLabel(selectedRecord)}
+                        </Tag>
+                      );
+                    }
                     const isPurple = !isPurchaser && selectedRecord.reconResult === 'pending' && selectedRecord.initiator === 'purchaser';
                     return (
                       <Tag color={isPurple ? 'purple' : reconResultColor[selectedRecord.reconResult]} icon={reconResultIcon[selectedRecord.reconResult]}>

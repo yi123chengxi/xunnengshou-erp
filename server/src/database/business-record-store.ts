@@ -48,7 +48,7 @@ function tableOf(kind: BusinessRecordKind): string {
 let mysqlReady = false;
 let mysqlInflight: Promise<void> | null = null;
 
-async function ensureMySqlTables(): Promise<void> {
+export async function ensureBusinessRecordTables(): Promise<void> {
   if (STORE_DRIVER !== 'mysql' || mysqlReady) return;
   if (mysqlInflight) return mysqlInflight;
   mysqlInflight = (async () => {
@@ -102,7 +102,7 @@ export async function listBusinessRecords(
   const offset = Math.max(0, Math.floor(Number(options.offset) || 0));
   const active = options.includeDeleted ? '' : ' AND deleted = 0';
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     return q(
       `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
        FROM ${table}
@@ -132,7 +132,7 @@ export async function listBusinessRecordsChangedSince(
   const offset = Math.max(0, Math.floor(Number(options.offset) || 0));
   const version = Math.max(0, Math.floor(Number(since) || 0));
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     return q(
       `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
        FROM ${table}
@@ -154,7 +154,7 @@ export async function listBusinessRecordsChangedSince(
 export async function countBusinessRecords(kind: BusinessRecordKind, owner: string): Promise<number> {
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const rows = await q(`SELECT COUNT(*) AS n FROM ${table} WHERE owner = ? AND deleted = 0`, [owner]);
     return Number(rows[0]?.n) || 0;
   }
@@ -164,7 +164,7 @@ export async function countBusinessRecords(kind: BusinessRecordKind, owner: stri
 export async function latestBusinessRecordVersion(kind: BusinessRecordKind, owner: string): Promise<number> {
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const rows = await q(`SELECT MAX(updated_at) AS ts FROM ${table} WHERE owner = ?`, [owner]);
     return Number(rows[0]?.ts) || 0;
   }
@@ -177,7 +177,7 @@ export async function listBusinessRecordOrder(
 ): Promise<Array<{ rec_key: string; sort_order: number }>> {
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     return q(
       `SELECT rec_key, sort_order FROM ${table}
        WHERE owner = ? AND deleted = 0
@@ -199,7 +199,7 @@ export async function getBusinessRecord(
 ): Promise<BusinessRecordRow | undefined> {
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const rows = await q(
       `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
        FROM ${table} WHERE owner = ? AND rec_key = ? LIMIT 1`,
@@ -236,7 +236,7 @@ export async function findBusinessRecordStates(
     const sql = `SELECT rec_key, deleted, updated_at FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
     let rows: Array<{ rec_key: string; deleted: number; updated_at: number }>;
     if (STORE_DRIVER === 'mysql') {
-      await ensureMySqlTables();
+      await ensureBusinessRecordTables();
       rows = await q(sql, [owner, ...part]);
     } else {
       rows = sqliteStmt(sql).all(owner, ...part);
@@ -268,7 +268,7 @@ export async function getBusinessRecordsByKeys(
     const sql = `SELECT rec_key, record_json, deleted, updated_at FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
     let rows: Array<{ rec_key: string; record_json: string; deleted: number; updated_at: number }>;
     if (STORE_DRIVER === 'mysql') {
-      await ensureMySqlTables();
+      await ensureBusinessRecordTables();
       rows = await q(sql, [owner, ...part]);
     } else {
       rows = sqliteStmt(sql).all(owner, ...part);
@@ -293,7 +293,7 @@ export async function upsertBusinessRecordsBulk(
   if (!rows.length) return;
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -348,7 +348,7 @@ export async function deleteBusinessRecordsBulk(
   if (!mutations.length) return;
   const table = tableOf(kind);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -431,7 +431,7 @@ export async function setBusinessRecordOrder(
     if (changed.length === 0) return;
     if (values.size > current.length) {
       if (STORE_DRIVER === 'mysql') {
-        await ensureMySqlTables();
+        await ensureBusinessRecordTables();
         for (const row of changed) {
           await run(
             `UPDATE ${table} SET sort_order = ? WHERE owner = ? AND rec_key = ? AND deleted = 0`,
@@ -452,7 +452,7 @@ export async function setBusinessRecordOrder(
   }
   const sortVersion = Math.max(Date.now(), Number(version) || 0);
   if (STORE_DRIVER === 'mysql') {
-    await ensureMySqlTables();
+    await ensureBusinessRecordTables();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();

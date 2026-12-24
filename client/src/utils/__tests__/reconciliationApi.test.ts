@@ -1,7 +1,9 @@
 import {
+  completeReconciliationAction,
   enqueueReconciliationRecords,
   fetchReconciliationList,
   flushReconciliationOutbox,
+  withdrawReconciliationRecord,
 } from '../reconciliationApi';
 
 describe('对账记录级接口与 outbox', () => {
@@ -68,5 +70,63 @@ describe('对账记录级接口与 outbox', () => {
     expect(data.list).toHaveLength(1);
     expect(data.updatedAt).toBe(5);
     expect(String(fetchMock.mock.calls[0][0])).toContain('/reconciliation?role=purchaser');
+  });
+
+  it('完成对账走服务器事务动作，不再由客户端自行写对方账单', async () => {
+    const fetchMock: any = (global as any).fetch;
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 200,
+        data: {
+          ok: true,
+          record: { key: 'rec-1', _workflowStatus: 'completed', _completionAction: 'entryBySupplier' },
+          workflowStatus: 'completed',
+          supplierRoot: 'supplier-root',
+          purchaserRoot: 'purchaser-root',
+          supplierBillKey: 'sup-bill',
+          purchaserBillKey: 'pur-bill',
+          targets: ['supplier-root', 'purchaser-root'],
+          updatedAt: 1001,
+          billVersions: { supplier: 1000, purchaser: 1001 },
+        },
+      }),
+    });
+    const result = await completeReconciliationAction('rec-1', 'entryBySupplier');
+    expect(result.workflowStatus).toBe('completed');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/reconciliation/records/rec-1/complete');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({ action: 'entryBySupplier', mismatchReason: '' });
+  });
+
+  it('撤回对账把单据凭证交给服务器校验，不在本机判定能否撤回', async () => {
+    const fetchMock: any = (global as any).fetch;
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 200,
+        data: {
+          ok: true,
+          record: { key: 'rec-2', _workflowStatus: 'withdrawn' },
+          workflowStatus: 'withdrawn',
+          supplierRoot: 'supplier-root',
+          purchaserRoot: 'purchaser-root',
+          supplierBillKey: 'sup-bill',
+          purchaserBillKey: 'pur-bill',
+          targets: ['supplier-root', 'purchaser-root'],
+          updatedAt: 1002,
+          billVersions: { supplier: 1002, purchaser: 1002 },
+        },
+      }),
+    });
+    const result = await withdrawReconciliationRecord({ key: 'rec-2', orderNo: 'bill-row-1', docNo: 'OUT-001' });
+    expect(result.workflowStatus).toBe('withdrawn');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/reconciliation/withdraw');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({ key: 'rec-2', orderNo: 'bill-row-1', docNo: 'OUT-001' });
   });
 });
