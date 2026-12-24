@@ -36,7 +36,9 @@ describe('reconciliationDiff 对账差异分类', () => {
     expect(result.stylePriceEqual).toBe(false);
     expect(result.styleResults.map(s => s.priceEqual)).toEqual([false, false]);
     expect(result.canConfirmComplete).toBe(true);
-    expect(result.summary).toBe('金额一致，数量和货号一致，明细不一致');
+    expect(result.summary).toBe('明细不一致');
+    expect(result.summary).not.toContain('金额一致');
+    expect(result.summary).not.toContain('货号一致');
     expect(result.issues.map(i => i.kind)).toEqual(['price', 'price']);
     expect(formatReconDiffIssue(result.issues[0], { ourLabel: '供应商', theirLabel: '采购商' }))
       .toBe('货号 A：单价不一致（供应商 ¥100.00，采购商 ¥90.00）');
@@ -48,7 +50,7 @@ describe('reconciliationDiff 对账差异分类', () => {
     expect(result.itemNoEqual).toBe(false);
     expect(result.styleQtyEqual).toBe(false);
     expect(result.qtyEqual).toBe(false);
-    expect(result.summary).toBe('金额一致，货号不一致（款式编码汇总数量不一致）');
+    expect(result.summary).toBe('货号不一致（款式编码汇总数量不一致）');
     expect(result.canConfirmComplete).toBe(false);
   });
 
@@ -59,7 +61,7 @@ describe('reconciliationDiff 对账差异分类', () => {
     ];
     const result = analyzeReconDiff({ ourAmount: 1000, theirAmount: 1000, details });
     expect(result.itemNoEqual).toBe(false);
-    expect(result.summary).toContain('金额一致，货号不一致（款式编码汇总数量不一致）');
+    expect(result.summary).toContain('货号不一致（款式编码汇总数量不一致）');
     expect(result.canConfirmComplete).toBe(false);
   });
 
@@ -73,7 +75,7 @@ describe('reconciliationDiff 对账差异分类', () => {
 
   it('金额不一致但数量、货号、单价均一致时，不误说存在明细差异', () => {
     const result = analyzeReconDiff({ ourAmount: 1000, theirAmount: 990, details: [item()] });
-    expect(result.summary).toBe('金额不一致（差额 ¥10.00），数量、货号和单价均一致，需人工核查');
+    expect(result.summary).toBe('金额不一致（差额 ¥10.00），需人工核查明细');
   });
 
   it('同一款式下商品编码拆分不同但款式汇总数量一致：判为货号和数量一致', () => {
@@ -109,8 +111,9 @@ describe('reconciliationDiff 对账差异分类', () => {
       { styleCode: 'BN019', ourQty: 17, theirQty: 17, ourPrice: 40, theirPrice: 40, qtyEqual: true, priceEqual: true },
     ]);
     expect(result.qtyEqual).toBe(true);
-    expect(result.detailsEqual).toBe(true);
-    expect(result.summary).toBe('');
+    expect(result.detailsEqual).toBe(false);
+    expect(result.canConfirmComplete).toBe(true);
+    expect(result.summary).toBe('明细不一致');
     expect(result.issues).toEqual([]);
   });
 

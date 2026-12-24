@@ -249,6 +249,16 @@ const reconResultLabel: Record<ReconResult, string> = {
   detail_diff: '金额一致/明细不一致',
   amount_diff: '金额不一致',
 };
+const displayReconResultLabel = (
+  result: ReconResult,
+  analysis?: ReturnType<typeof analyzeReconDiff> | null,
+): string => {
+  if (result === 'detail_diff' && analysis?.amountEqual
+    && analysis.itemNoEqual && analysis.styleQtyEqual && analysis.styleCodeEqual) {
+    return '金额/货号一致';
+  }
+  return reconResultLabel[result];
+};
 const reconResultColor: Record<ReconResult, string> = {
   pending: 'default',
   matched: 'green',
@@ -1338,7 +1348,7 @@ const ReconciliationManage: React.FC = () => {
       let inst: ReturnType<typeof Modal.warning> | null = null;
       inst = Modal.warning({
         title: '无法确认入账',
-        content: `当前对账结果为“${resultLabel[r.reconResult]}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按供方账单入账”或标记“账单不符”。`,
+        content: `当前对账结果为“${displayReconResultLabel(r.reconResult, analysis)}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按供方账单入账”或标记“账单不符”。`,
         centered: true,
         width: 400,
         footer: (
@@ -1674,7 +1684,7 @@ const ReconciliationManage: React.FC = () => {
     if (r.reconResult !== 'matched' && !canConfirmDetailOnly) {
       Modal.warning({
         title: '无法确认对账',
-        content: `当前对账结果为“${r.reconResult === 'pending' ? pendingLabel(r) : reconResultLabel[r.reconResult]}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按采购商账单入账”或标记“账目不符”。`,
+        content: `当前对账结果为“${r.reconResult === 'pending' ? pendingLabel(r) : displayReconResultLabel(r.reconResult, analysis)}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按采购商账单入账”或标记“账目不符”。`,
         centered: true,
         width: 400,
       });
@@ -1870,7 +1880,9 @@ const ReconciliationManage: React.FC = () => {
       item.counterparty,
       item.ourAmount,
       item.theirAmount,
-      item.reconResult === 'pending' ? pendingLabel(item) : resultLabel[item.reconResult],
+      item.reconResult === 'pending'
+        ? pendingLabel(item)
+        : displayReconResultLabel(item.reconResult, diffAnalysisMap.get(item.key)),
       item.diffDesc,
       item.ourEntryDate,
       item.theirEntryDate,
@@ -1886,7 +1898,7 @@ const ReconciliationManage: React.FC = () => {
     link.click();
     URL.revokeObjectURL(url);
     message.success('导出成功');
-  }, [filteredData, lblOur, lblTheir, resultLabel]);
+  }, [filteredData, lblOur, lblTheir, pendingLabel, diffAnalysisMap, resultLabel]);
 
   /** 重置 */
   const handleReset = useCallback(() => {
@@ -1986,9 +1998,10 @@ const ReconciliationManage: React.FC = () => {
           );
         }
         const isPurple = !isPurchaser && v === 'pending' && r.initiator === 'purchaser';
+        const analysis = diffAnalysisMap.get(r.key);
         return (
           <Tag color={isPurple ? 'purple' : reconResultColor[v]} icon={reconResultIcon[v]}>
-            {v === 'pending' ? pendingLabel(r) : resultLabel[v]}
+            {v === 'pending' ? pendingLabel(r) : displayReconResultLabel(v, analysis)}
           </Tag>
         );
       },
@@ -2637,7 +2650,9 @@ const ReconciliationManage: React.FC = () => {
                     const isPurple = !isPurchaser && selectedRecord.reconResult === 'pending' && selectedRecord.initiator === 'purchaser';
                     return (
                       <Tag color={isPurple ? 'purple' : reconResultColor[selectedRecord.reconResult]} icon={reconResultIcon[selectedRecord.reconResult]}>
-                        {selectedRecord.reconResult === 'pending' ? pendingLabel(selectedRecord) : resultLabel[selectedRecord.reconResult]}
+                        {selectedRecord.reconResult === 'pending'
+                          ? pendingLabel(selectedRecord)
+                          : displayReconResultLabel(selectedRecord.reconResult, selectedDiffAnalysis)}
                       </Tag>
                     );
                   })()}
@@ -2774,7 +2789,7 @@ const ReconciliationManage: React.FC = () => {
                 <span>明细比对</span>
                 {selectedRecord.reconResult === 'detail_diff' && (
                   <Tag color={selectedDiffCanConfirm ? 'orange' : 'red'}>
-                    {selectedDiffAnalysis?.summary || '金额一致，明细不一致'}
+                    {selectedDiffAnalysis?.summary || '明细不一致'}
                   </Tag>
                 )}
               </Space>
@@ -2876,7 +2891,7 @@ const ReconciliationManage: React.FC = () => {
             {selectedRecord.reconResult === 'detail_diff' && selectedDiffAnalysis && (
               <Alert
                 type={selectedDiffCanConfirm ? 'warning' : 'error'}
-                message={selectedDiffAnalysis.summary || '金额一致，明细不一致'}
+                message={selectedDiffAnalysis.summary || '明细不一致'}
                 description={(
                   <div style={{ color: selectedDiffCanConfirm ? '#ad6800' : '#cf1322' }}>
                     <div>单据总金额一致，但明细存在以下差异：</div>

@@ -80,6 +80,8 @@ export const analyzeReconDiff = (input: {
   const amountEqual = moneyEqual(ourAmount, theirAmount);
   const amountDiff = round2(Math.abs(ourAmount - theirAmount));
   const issues: ReconDiffIssue[] = [];
+  let lineItemNoEqual = true;
+  let lineQtyEqualAll = true;
   let linePriceEqualAll = true;
   let styleCodeEqualAll = true;
   const priceIssueStyles = new Set<string>();
@@ -123,8 +125,15 @@ export const analyzeReconDiff = (input: {
     const ourHas = Math.abs(ourQty) > QTY_EPS || Math.abs(ourPrice) > MONEY_EPS;
     const theirHas = Math.abs(theirQty) > QTY_EPS || Math.abs(theirPrice) > MONEY_EPS;
     if (!ourHas && !theirHas) return;
-    // 单边商品行可能只是同款式下的商品编码/颜色规格拆分不同，以款式汇总结果为准。
-    if (ourHas !== theirHas) return;
+    // 单边商品行不再判为“货号不一致”，但仍是行级明细差异，需保留在明细校验内。
+    if (ourHas !== theirHas) {
+      lineItemNoEqual = false;
+      lineQtyEqualAll = false;
+      return;
+    }
+    if (!qtyEqual(ourQty, theirQty)) {
+      lineQtyEqualAll = false;
+    }
     if (!moneyEqual(ourPrice, theirPrice)) {
       linePriceEqualAll = false;
       if (ourStyle) priceIssueStyles.add(ourStyle);
@@ -146,9 +155,10 @@ export const analyzeReconDiff = (input: {
   });
 
   const priceEqualAll = linePriceEqualAll && stylePriceEqual;
-  const detailsEqual = itemNoEqual && styleQtyEqual && priceEqualAll && styleCodeEqualAll;
+  const detailsEqual = itemNoEqual && styleQtyEqual && lineItemNoEqual && lineQtyEqualAll
+    && priceEqualAll && styleCodeEqualAll;
   const canConfirmComplete = amountEqual && itemNoEqual && styleCodeEqualAll
-    && styleQtyEqual && !priceEqualAll && details.length > 0;
+    && styleQtyEqual && !detailsEqual && details.length > 0;
 
   let summary = '';
   if (!amountEqual) {
@@ -159,17 +169,17 @@ export const analyzeReconDiff = (input: {
     const base = `金额不一致（差额 ${moneyText(amountDiff)}）`;
     summary = parts.length > 0
       ? `${base}，${parts.join('、')}`
-      : (details.length > 0 ? `${base}，数量、货号和单价均一致，需人工核查` : `${base}，需人工核查`);
+      : (details.length > 0 ? `${base}，需人工核查明细` : `${base}，需人工核查`);
   } else if (detailsEqual) {
     summary = '';
-  } else if (canConfirmComplete) {
-    summary = '金额一致，数量和货号一致，明细不一致';
+  } else if (itemNoEqual && styleQtyEqual && styleCodeEqualAll) {
+    summary = '明细不一致';
   } else {
     const parts: string[] = [];
     if (!itemNoEqual) parts.push('货号不一致（款式编码汇总数量不一致）');
     if (!priceEqualAll) parts.push('单价不一致');
     if (!styleCodeEqualAll) parts.push('款式编码不一致');
-    summary = `金额一致，${parts.length > 0 ? parts.join('、') : '明细不一致'}`;
+    summary = parts.length > 0 ? parts.join('、') : '明细不一致';
   }
 
   return {
