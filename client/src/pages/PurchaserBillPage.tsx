@@ -1829,7 +1829,7 @@ const PurchaserBillPage: React.FC = () => {
         if (!hit) return row;
         ch = true;
         // 采购商撤回后，供应商侧自动发起对账从本次撤回时间重新计时，避免立即被自动重发。
-        const base: any = { ...row, lastReconWithdrawAt: withdrawnAt, _priceLock: null, auxDocNo: row.auxDocNo === m.docNo ? '' : row.auxDocNo };
+        const base: any = { ...row, lastReconWithdrawAt: withdrawnAt, _priceLock: null, _priceLockReleasedAt: withdrawnAt, auxDocNo: row.auxDocNo === m.docNo ? '' : row.auxDocNo };
         if (String(row.reconResult || '') === '已发起对账') { base.reconResult = '待对账'; base.diffDesc = ''; base.purchaserReconPerson = ''; base.supplierReconPerson = ''; }
         base.billLog = appendBillLogEntry(row.billLog, '撤回对账', undefined, '采购商撤回对账，供应商账单状态已还原');
         return base;
@@ -1841,7 +1841,8 @@ const PurchaserBillPage: React.FC = () => {
     // 避免陈旧终态值残留后被 reload/同步重建读回“对账完成”
     commitBills(all.map(b => b.key === r.key ? {
       ...b,
-          _priceLock: null,
+      _priceLock: null,
+      _priceLockReleasedAt: withdrawnAt,
       reconcileResult: '',
       purchaserReconciler: '',
       diffNote: '',
@@ -1919,10 +1920,12 @@ const PurchaserBillPage: React.FC = () => {
       ),
       okText: '确认撤回', cancelText: '取消',
       onOk: () => {
+        const releasedAt = Date.now();
         const all: any[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
         commitBills(all.map((b: any) => b.key === r.key ? {
           ...b,
           _priceLock: null,
+          _priceLockReleasedAt: releasedAt,
           reconcileResult: back,
           purchaserReconciler: back ? (b.purchaserReconciler || '') : '',
           confirmTime: '',

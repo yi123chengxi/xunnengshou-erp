@@ -28,6 +28,32 @@ const diffOfBill = (res: string): string =>
     : res === '不相符' ? '账单不相符'
       : '金额一致，双方对账完成';
 
+export const reconKeyTs = (key: unknown): number => {
+  const match = String(key || '').match(/(\d{12,})$/);
+  return match ? Number(match[1]) : 0;
+};
+
+export const isCompletionReconTombstone = (record: any): boolean =>
+  !!record && record.delisted === true && record.withdrawn !== true
+  && (String(record.supResult || '') !== ''
+    || String(record.reconResult || '') === 'matched'
+    || !!record.confirmedAt);
+
+/** 该账单是否存在已经完成的旧对账周期；存在时自动发起对账不得重新发起。 */
+export const hasCompletionTombstoneForBill = (
+  record: any,
+  records: any[] = loadAllReconRecordsUnion(),
+): boolean => {
+  if (!record) return false;
+  const id = String(record.id || '').trim();
+  const docNo = String(record.outboundNo || record.docNo || '').trim();
+  return (Array.isArray(records) ? records : []).some((t: any) => {
+    if (!isCompletionReconTombstone(t)) return false;
+    if (id && t.orderNo && String(t.orderNo).trim() === id) return true;
+    return !!docNo && !!t.docNo && String(t.docNo).trim() === docNo;
+  });
+};
+
 export function healReconTerminalLinks(): boolean {
   let wrote = false;
   try {
@@ -57,13 +83,9 @@ export function healReconTerminalLinks(): boolean {
     // 区分「完成墓碑」与「撤回墓碑」：完成墓碑携带回写断言（supResult）或确认时间；
     // 撤回墓碑（withdrawn=true 或无断言的 pending 墓碑）仅表示取消对账请求，
     // 绝不能把账单行回写为对账完成（否则「撤回后过一会自动完成」）
-    const isCompletionTomb = (t: any): boolean => !!t && t.delisted === true && t.withdrawn !== true &&
-      (String(t.supResult || '') !== '' || String(t.reconResult || '') === 'matched' || !!t.confirmedAt);
+    const isCompletionTomb = isCompletionReconTombstone;
     // key 内置时间戳（recon-<doc>-<ts> / bill-<ts>），用于区分「历史证据」与「重新发起的新周期」
-    const keyTs = (k: any): number => {
-      const m = String(k || '').match(/(\d{12,})$/);
-      return m ? Number(m[1]) : 0;
-    };
+    const keyTs = reconKeyTs;
     // 行创建时间保护：目标行/账单的创建时间（供应商明细行取 createdAt=订单支付/创建时间；
     // 采购账单取 key 内 bill-<ts> 时间戳）。当完成证据（墓碑/终态账单）的时间早于目标创建时间时，
     // 说明目标是证据之后新增、仅复用了同一出库单号的新单，绝不能把旧周期的对账完成结果回写到它身上
@@ -131,6 +153,7 @@ export function healReconTerminalLinks(): boolean {
     // 重新发起保护：该账单行存在比证据时间戳更新的存活对账记录 → 新对账周期进行中，
     // 旧周期的终态证据不得回写/墓碑新周期
     const hasNewerAlive = (row: any, evidenceTs: number): boolean => aliveRecs.some((r: any) =>
+      r?.autoInitiated !== true &&
       ((r.orderNo && row.id === r.orderNo) || (!!r.docNo && !!row.outboundNo && String(r.docNo).trim() === String(row.outboundNo).trim())) &&
       keyTs(r.key) > evidenceTs);
     const terminalBillOfRow = (row: any): any => {
@@ -251,6 +274,7 @@ export function healReconTerminalLinks(): boolean {
           ...row,
           reconResult: '待对账',
           _priceLock: null,
+          _priceLockReleasedAt: Date.now(),
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -303,6 +327,7 @@ export function healReconTerminalLinks(): boolean {
           ...row,
           reconResult: '待对账',
           _priceLock: null,
+          _priceLockReleasedAt: Date.now(),
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -329,6 +354,7 @@ export function healReconTerminalLinks(): boolean {
           ...row,
           reconResult: '待对账',
           _priceLock: null,
+          _priceLockReleasedAt: Date.now(),
           diffDesc: '',
           purchaserReconPerson: '',
           supplierReconPerson: '',
@@ -356,6 +382,7 @@ export function healReconTerminalLinks(): boolean {
           ...b,
           reconcileResult: '',
           _priceLock: null,
+          _priceLockReleasedAt: Date.now(),
           diffNote: '',
           auxDocNo: '',
           billLog: appendBillLogEntry(b.billLog, '撤回对账', undefined, '自愈修复：对账记录已不存在，恢复未对账'),

@@ -145,6 +145,45 @@ function isLockedBillRecord(kind: 'bills' | 'purchases', record: any): boolean {
   return BILL_PRICE_LOCKED[kind].includes(status);
 }
 
+function mergeBillLogs(existingLog: any, incomingLog: any): any {
+  if (existingLog === undefined || existingLog === null || existingLog === '') return incomingLog;
+  const parseLog = (raw: any): any[] | null => {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch { return null; }
+  };
+  const existingEntries = parseLog(existingLog);
+  const incomingEntries = parseLog(incomingLog);
+  if (!existingEntries) return incomingLog ?? existingLog;
+  if (!incomingEntries || incomingEntries.length === 0) return JSON.stringify(existingEntries);
+  const logKey = (entry: any): string => [
+    String(entry?.time || ''),
+    String(entry?.action || ''),
+    String(entry?.operator || ''),
+    String(entry?.detail || ''),
+  ].join('\u0001');
+  const seen = new Set(existingEntries.map(logKey));
+  const merged = [...existingEntries];
+  incomingEntries.forEach((entry: any) => {
+    const key = logKey(entry);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(entry);
+  });
+  return JSON.stringify(merged);
+}
+
+/** 只有新客户端明确撤回对账/撤回确认时携带的新解锁时间戳，才允许解除既有价格锁。 */
+function isExplicitBillLockRelease(incoming: any, existing: any): boolean {
+  if (!hasOwnField(incoming, '_priceLock') || incoming._priceLock !== null) return false;
+  const releasedAt = Number(incoming?._priceLockReleasedAt) || 0;
+  const existingReleasedAt = Number(existing?._priceLockReleasedAt) || 0;
+  return releasedAt > 0 && releasedAt > existingReleasedAt;
+}
+
 /** 服务端统一兜底：终态账单必须带不可变价格锁，并始终以锁内金额/明细为准。 */
 export function normalizeLockedBillRecord<T extends Record<string, any>>(
   kind: BusinessRecordKind,
@@ -183,17 +222,38 @@ export function preserveExistingBillPriceLock<T extends Record<string, any>>(
   let existing: any = null;
   try { existing = JSON.parse(existingJson); } catch { return incoming; }
   if (!existing || typeof existing !== 'object') return incoming;
-  if (hasOwnField(incoming, '_priceLock') && incoming._priceLock === null) return incoming;
   const existingLock = isValidServerBillLock(existing._priceLock)
     ? existing._priceLock
     : (isLockedBillRecord(kind, existing) ? createServerBillLock(existing) : null);
-  if (!existingLock) return incoming;
-  if (isValidServerBillLock(incoming._priceLock)) {
-    const a = JSON.stringify(incoming._priceLock);
-    const b = JSON.stringify(existingLock);
-    if (a !== b) return applyServerBillLock(incoming, existingLock);
+  if (existingLock && !isExplicitBillLockRelease(incoming, existing)) {
+    const statusField = kind === 'bills' ? 'reconResult' : 'reconcileResult';
+    const diffField = kind === 'bills' ? 'diffDesc' : 'diffNote';
+    const protectedRecord: any = {
+      ...incoming,
+      [statusField]: existing[statusField],
+      [diffField]: existing[diffField] ?? incoming[diffField],
+      supplierReconPerson: existing.supplierReconPerson ?? incoming.supplierReconPerson,
+      purchaserReconPerson: existing.purchaserReconPerson ?? incoming.purchaserReconPerson,
+      confirmTime: existing.confirmTime ?? incoming.confirmTime,
+      lastReconWithdrawAt: existing.lastReconWithdrawAt ?? incoming.lastReconWithdrawAt,
+      billLog: mergeBillLogs(existing.billLog, incoming.billLog),
+    };
+    if (existing._billEdited === true) protectedRecord._billEdited = true;
+    if (existing._priceLockReleasedAt) protectedRecord._priceLockReleasedAt = existing._priceLockReleasedAt;
+    else delete protectedRecord._priceLockReleasedAt;
+    return applyServerBillLock(protectedRecord, existingLock);
   }
-  return applyServerBillLock(incoming, existingLock);
+  // 尚未进入对账终态但人工编辑过的行：旧页面按订单重建出的未编辑整行不得覆盖编辑后的数量/单价/金额。
+  if (existing._billEdited === true && incoming._billEdited !== true) {
+    const protectedRecord: any = { ...incoming };
+    ['items', 'totalCount', 'totalAmount', 'totalQty', 'productDetail', 'customerCode', '_custEdited'].forEach((field) => {
+      if (hasOwnField(existing, field)) protectedRecord[field] = cloneJsonValue(existing[field]);
+    });
+    protectedRecord._billEdited = true;
+    protectedRecord.billLog = mergeBillLogs(existing.billLog, incoming.billLog);
+    return protectedRecord;
+  }
+  return incoming;
 }
 
 export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Array<{ key: string; record: any }> {

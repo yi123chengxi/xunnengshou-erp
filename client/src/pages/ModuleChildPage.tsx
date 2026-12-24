@@ -205,6 +205,7 @@ import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
   resolveBillAmountFields, deriveReconState, isOrderDerived, isBookedRow, createBillPriceLock, normalizeBillPriceLock,
 } from '../utils/reconState';
+import { hasCompletionTombstoneForBill } from '../utils/reconHeal';
 import {
   isAccountingMode, pushBankTransaction, voidBankTransactions, correctBankBalance, buildBalanceCorrectionTxn, auditBankBalances,
   writeAutoEntries, removeAutoEntries, loadSubjectOptions, subjectFilterOption,
@@ -3696,10 +3697,11 @@ const ModuleChildPage: React.FC = () => {
           quantity: Number(it?.quantity) || 0,
           price: Number(it?.price ?? it?.unitPrice) || 0,
         }));
-        const syncDiff = prev && !prev._billEdited
+        const syncDiff = prev && !prev._billEdited && !isBookedRow(prev)
           ? diffBillRecords(
             { items: syncItems(prev.items), totalCount: prev.totalCount, totalAmount: prev.totalAmount },
-            { items: syncItems(af.items), totalCount: af.totalCount, totalAmount: af.totalAmount },
+            // 必须比较补全款式编码后的明细；用未补全的 af.items 会把同一行反复判成“款式编码 → 空”
+            { items: syncItems(rowItems), totalCount: af.totalCount, totalAmount: af.totalAmount },
             SUPPLIER_BILL_FIELD_MAP,
           )
           : '';
@@ -3744,6 +3746,7 @@ const ModuleChildPage: React.FC = () => {
           ...(af._orderDiff !== undefined ? { _orderAmount: af._orderAmount, _orderDiff: af._orderDiff } : {}),
           // 终态价格锁快照：商品改价、订单改写或跨端同步都不能覆盖已确认/已对账账单。
           ...(af._priceLock ? { _priceLock: af._priceLock } : prev?._priceLock === null ? { _priceLock: null } : {}),
+          ...(prev?._priceLockReleasedAt ? { _priceLockReleasedAt: prev._priceLockReleasedAt } : {}),
           outboundDate: normBillDay(prev?.outboundDate || o.payTime || o.createTime),
           createdAt: prev?.createdAt || o.payTime || o.createTime || '',
           creator: prev?.creator || '系统',
@@ -3831,10 +3834,16 @@ const ModuleChildPage: React.FC = () => {
         const storageKey = `pageData_customer_bill-detail_${owner}`;
         let existing: Record<string, any>[] = [];
         try {
+          // 先向记录级服务端确认现有账单，确保已有编辑/价格锁/终态在重建前已进入本机新鲜副本。
+          try { await hydrateBusinessRecord(storageKey, true); } catch { /* 离线时继续用本机副本 */ }
           // 落盘副本新鲜读（LS 与 IDB 取较新者）：同步直读 LS 在缓存缺失时拿到空副本，
           // 救回无米下锅 → 空副本写回 LS+IDB 并上传 → 采购总额源表被擦
           const storedFresh = await readFreshDataset(storageKey);
-          existing = JSON.parse(storedFresh !== null && storedFresh !== undefined ? storedFresh : (localStorage.getItem(storageKey) || '[]'));
+          if (storedFresh === null || storedFresh === undefined) {
+            console.warn('[bill-detail] 无法读取现有账单，已跳过重建以避免覆盖服务器数据');
+            return;
+          }
+          existing = JSON.parse(storedFresh);
         } catch { existing = []; }
         if (!Array.isArray(existing)) existing = [];
         const next = rescueDroppedStoredRows(await buildBillDetailRowsFresh(existing), existing);
@@ -4073,7 +4082,7 @@ const ModuleChildPage: React.FC = () => {
 
   // 账单明细：发起对账核心逻辑（写入对账管理共享存储，采购商平台按单据编号自动匹配核对）
   // silent=true 时不弹单项提示（批量/自动场景），返回 { ok, reason } 供汇总
-  const initReconCore = useCallback((record: Record<string, any>, silent?: boolean): { ok: boolean; reason: string } => {
+  const initReconCore = useCallback((record: Record<string, any>, silent?: boolean, autoInitiated = false): { ok: boolean; reason: string } => {
     const owner = getDataOwner();
     // 已作废的账单不进入对账流程（行内「发起对账」按键同步隐藏，此处兜底批量与自动发起入口）
     if (record.voided) {
@@ -4238,6 +4247,7 @@ const ModuleChildPage: React.FC = () => {
       styleCompare,
       source: 'bill',
       ...(matchedBillKey ? { matchedBillKey } : {}),
+      ...(autoInitiated ? { autoInitiated: true } : {}),
     };
     // 供应商平台独立对账库查重 + 落库（同时写入采购商侧库，保证双端可见）
     const existingRecons = loadRoleRecords('supplier', String(rec.supplierUsername || owner));
@@ -5761,6 +5771,8 @@ const ModuleChildPage: React.FC = () => {
       const targets = dataSource.filter(r => {
         // 与行内按钮同源：仅「待对账 + 订单状态达标」的行参与自动发起（已发起/已入账行一律跳过）
         if (!canInitRecon(r)) return false;
+        // 已有完成墓碑说明该单曾经完成对账；即便账单被旧缓存重建回待对账，也绝不能自动重新发起
+        if (hasCompletionTombstoneForBill(r)) return false;
         // 首次按创建时间；撤回后按撤回时间重新等待，调整延时设置后自动按新时长重算。
         if (!isAutoReconDue(r, s.delayHours, now)) return false;
         if (s.scope === 'selected' && !s.customers.includes(r.customerName)) return false;
@@ -5768,7 +5780,7 @@ const ModuleChildPage: React.FC = () => {
       });
       if (targets.length === 0) return;
       let okCount = 0;
-      targets.forEach(t => { if (initReconCore(t, true).ok) okCount++; });
+      targets.forEach(t => { if (initReconCore(t, true, true).ok) okCount++; });
       if (okCount > 0) message.success(`自动发起对账：${okCount} 条账单已到延时时间，已自动发起对账`);
     };
     run();
@@ -6112,6 +6124,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].confirmTime = '';
               data[idx].lastReconWithdrawAt = withdrawnAt;
               data[idx]._priceLock = null;
+              data[idx]._priceLockReleasedAt = withdrawnAt;
               // 撤回后行不再处于终态，订单金额漂移标记随之失效
               delete data[idx]._orderAmount;
               delete data[idx]._orderDiff;
@@ -6119,7 +6132,7 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, _priceLock: null, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: '待对账', diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', lastReconWithdrawAt: withdrawnAt, _priceLock: null, _priceLockReleasedAt: withdrawnAt, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
         if (!silent) {
           const s = loadAutoReconSettings(getDataOwner());
           const willRestart = s.enabled && (s.scope === 'all' || s.customers.includes(String(record.customerName || '')));
@@ -6164,6 +6177,7 @@ const ModuleChildPage: React.FC = () => {
     const hasAlive = getBillAliveReconIds().has(String(record.id));
     const back = hasAlive ? '已发起对账' : '待对账';
     const withdrawnAt = back === '待对账' ? Date.now() : 0;
+    const releasedAt = Date.now();
     Modal.confirm({
       title: '撤回确认',
       content: (
@@ -6198,6 +6212,7 @@ const ModuleChildPage: React.FC = () => {
               data[idx].confirmTime = '';
               if (withdrawnAt) data[idx].lastReconWithdrawAt = withdrawnAt;
               data[idx]._priceLock = null;
+              data[idx]._priceLockReleasedAt = releasedAt;
               data[idx].billLog = newBillLog;
               // 回到非终态后金额不再锁定，订单漂移标记随之失效
               delete data[idx]._orderAmount;
@@ -6206,7 +6221,7 @@ const ModuleChildPage: React.FC = () => {
             }
           }
         } catch { /* ignore */ }
-        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', ...(withdrawnAt ? { lastReconWithdrawAt: withdrawnAt } : {}), _priceLock: null, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
+        setDataSource(prev => prev.map(r => (r.key === record.key ? { ...r, reconResult: back, diffDesc: '', supplierReconciler: '', supplierReconPerson: '', purchaserReconPerson: '', confirmTime: '', ...(withdrawnAt ? { lastReconWithdrawAt: withdrawnAt } : {}), _priceLock: null, _priceLockReleasedAt: releasedAt, billLog: newBillLog, _orderAmount: undefined, _orderDiff: undefined } : r)));
         message.success(`账单 ${record.outboundNo || record.id} 已撤回确认，恢复为“${back}”`);
       },
     });
@@ -6420,13 +6435,13 @@ const ModuleChildPage: React.FC = () => {
     const rebuildBillRows = () => {
       // 取 LS/IDB 较新者：陈旧 LS 缓存重建会丢仅存主存的新账单行
       void readFreshDataset(sharedDataKey).then(async (stored) => {
+        // 本地/主存均无账单副本时绝不能按订单从零重建并回写；等待记录级服务端水合
+        if (stored == null) return;
         let data: Record<string, any>[] = [];
-        if (stored) {
-          try {
-            const parsed = JSON.parse(stored);
-            if (Array.isArray(parsed)) data = parsed;
-          } catch { /* ignore */ }
-        }
+        try {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed)) data = parsed;
+        } catch { return; }
         // 重建源表（订单/出库单）新鲜读：LS 缓存缺失时同步直读会丢派生行致采购总额源表缩水
         const rebuilt = rescueDroppedStoredRows(await buildBillDetailRowsFresh(data), data);
         setDataSource(rebuilt);
@@ -6651,10 +6666,10 @@ const ModuleChildPage: React.FC = () => {
           pushRecordToPage(sharedDataKey, data);
         }
       }
-      // 客户管理-账单明细：基于订单管理数据自动生成账单行（保留已保存的对账字段）
-      if (moduleKey === 'customer' && childKey === 'bill-detail') {
-        data = buildBillDetailRows(data);
-      }
+      // 客户管理-账单明细：禁止在这里用可能为空/陈旧的 localStorage 先重建账单。
+      // 旧实现会在 IndexedDB/服务端新鲜副本加载前，用订单原始数据生成“未编辑、待对账”行，
+      // 随后自动持久化把服务器上的编辑标记、价格锁和对账终态整行覆盖。
+      // 账单重建统一延后到 readFreshDataset/服务端水合完成后执行。
       // 商品族：实际库存按库存变动日志自愈（纠正被跨端同步/内存回写清 0 的陈旧副本）
       if (isProductList) data = healActualStockFromLogs(data);
       // 财务审核：与订单管理对账——“已审核待财审”订单必须有对应的待处理审核单（历史缺单数据自动补建，兼容脏数据）
@@ -7180,6 +7195,35 @@ const ModuleChildPage: React.FC = () => {
     }).catch(() => { /* ignore */ });
     return () => { cancelled = true; };
   }, [syncVersion, sharedDataKey, isProductList, getImgKey, moduleKey, childKey, buildBillDetailRows, buildBillDetailRowsFresh]);
+
+  // 账单明细首次重建必须等待 IndexedDB/服务端新鲜副本，绝不能用空或陈旧 localStorage
+  // 先按订单生成未编辑账单（否则会覆盖已编辑内容、价格锁和对账终态）。
+  React.useEffect(() => {
+    if (moduleKey !== 'customer' || childKey !== 'bill-detail') return;
+    let cancelled = false;
+    const rebuildFromFresh = async () => {
+      try {
+        // 进入账单页先把服务端最新记录行水合到本机，再按订单补齐派生字段；
+        // 这样旧缓存不会先重建出一张未编辑/待对账账单并回传覆盖。
+        try { await hydrateBusinessRecord(sharedDataKey, true); } catch { /* 离线时使用本机主存 */ }
+        const stored = await readFreshDataset(sharedDataKey);
+        if (cancelled || stored == null) return;
+        let rows: Record<string, any>[];
+        try {
+          const parsed = JSON.parse(stored);
+          rows = Array.isArray(parsed) ? parsed : [];
+        } catch { return; }
+        rows = dropRemovedRows(sharedDataKey, rows);
+        const rebuilt = rescueDroppedStoredRows(await buildBillDetailRowsFresh(rows), rows);
+        if (cancelled) return;
+        setDataSource(rebuilt);
+        loadedIdsRef.current = rowIdSnapshot(rebuilt);
+        try { lastKnownTsRef.current = Number(localStorage.getItem(`${sharedDataKey}_ts`) || 0) || 0; } catch { /* ignore */ }
+      } catch { /* 保持当前显示 */ }
+    };
+    void rebuildFromFresh();
+    return () => { cancelled = true; };
+  }, [moduleKey, childKey, sharedDataKey, buildBillDetailRowsFresh, rescueDroppedStoredRows]);
 
   // 数据变更时自动持久化（全部页面统一：safeSetItem + _ts + IndexedDB 兜底）
   const dataSourceRef = React.useRef(dataSource);
