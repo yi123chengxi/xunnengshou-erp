@@ -555,6 +555,69 @@ export async function saveReconciliationRecordForActor(
   };
 }
 
+const initiateLocks = new Map<string, Promise<void>>();
+
+/**
+ * 同一供应商账号、同一账单行的“查重 + 新建”串行化。
+ * 仅靠先查后插在并发请求下存在竞态，两个标签页可能各自创建一条在途对账。
+ */
+async function withInitiateLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+  const previous = initiateLocks.get(lockKey) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  initiateLocks.set(lockKey, tail);
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (initiateLocks.get(lockKey) === tail) initiateLocks.delete(lockKey);
+  }
+}
+
+/** 发起对账：同一账单行幂等；只有服务器确认新建成功才返回 created=true。 */
+export async function initiateReconciliationForActor(
+  actorRoot: string,
+  rawRecord: any,
+): Promise<
+  | { ok: true; created: boolean; key: string; record: any; updatedAt: number; targets: string[] }
+  | { ok: false; status: number; message: string; current?: any }
+> {
+  const orderNo = text(rawRecord?.orderNo, 191);
+  if (!orderNo) return { ok: false, status: 400, message: '对账记录缺少账单行编号 orderNo' };
+  const lockKey = `${actorRoot}\u0001${orderNo}`;
+  return withInitiateLock(lockKey, async () => {
+    const current = await listReconciliationRecordsForRole(actorRoot, 'supplier', { limit: 20000 });
+    const existing = current.list.find((row: any) => (
+      row
+      && workflowStatusOfRecord(row) === 'open'
+      && String(row.source || '') === 'bill'
+      && String(row.orderNo || '').trim() === orderNo
+    ));
+    if (existing) {
+      return {
+        ok: true,
+        created: false,
+        key: String(existing.key || ''),
+        record: existing,
+        updatedAt: Number(existing._rowVersion) || 0,
+        targets: [actorRoot],
+      };
+    }
+    const saved = await saveReconciliationRecordForActor(actorRoot, 'supplier', rawRecord);
+    if (!saved.ok) return saved;
+    return {
+      ok: true,
+      created: true,
+      key: saved.record.key,
+      record: saved.record,
+      updatedAt: saved.updatedAt,
+      targets: saved.targets,
+    };
+  });
+}
+
 export async function saveReconciliationBatchForActor(
   actorRoot: string,
   role: ReconciliationRole,

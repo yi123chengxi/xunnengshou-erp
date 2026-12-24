@@ -113,7 +113,7 @@ import { escapeHtml } from '../utils/printSafe';
 import { nextDailyVoucherNo } from '../utils/dailyVoucherNo';
 import { getSessionOwner, getSessionUsername, mergeStrandedTenantDataset } from '../utils/dataOwner';
 import { safeSearchText } from '../utils/safeText';
-import { isAutoReconDue, formatAutoReconDelay } from '../utils/autoReconSchedule';
+import { isAutoReconDue, formatAutoReconDelay, hasAliveReconForBill } from '../utils/autoReconSchedule';
 import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest, readProductListSync } from '../utils/dataStore';
 import { enrichBomRowFromProduct, findProductForBomRow, moveOrderedItem } from '../utils/bomProductEnrichment';
 import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
@@ -4130,35 +4130,35 @@ const ModuleChildPage: React.FC = () => {
     record: Record<string, any>,
     silent?: boolean,
     autoInitiated = false,
-  ): Promise<{ ok: boolean; reason: string }> => {
+  ): Promise<{ ok: boolean; created: boolean; reason: string }> => {
     const pendingKey = billReconPendingKey(record);
     if (pendingKey && pendingBillReconRef.current[pendingKey]) {
-      return { ok: false, reason: '该账单正在处理对账，请稍候' };
+      return { ok: false, created: false, reason: '该账单正在处理对账，请稍候' };
     }
     const owner = getDataOwner();
     // 已作废的账单不进入对账流程（行内「发起对账」按键同步隐藏，此处兜底批量与自动发起入口）
     if (record.voided) {
       const reason = '账单已作废，无法发起对账';
       if (!silent) message.warning(reason);
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     }
     // 客户名称为空时不能发起对账
     if (!record.customerName || !String(record.customerName).trim()) {
       const reason = '客户名称为空，无法发起对账';
       if (!silent) message.warning(reason);
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     }
     // 账单来源于订单时，仅已发货/已完成状态允许发起对账（与按钮渲染同源判据，防两端各写一套）
     if (!orderStatusOkForRecon(record)) {
       const reason = `订单状态为“${record.orderStatus || '未知'}”，仅“已发货/已完成”状态可发起对账`;
       if (!silent) message.warning(reason);
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     }
     // 已在途/已入账的行不可重复发起（行内按钮已隐藏，此处兜底批量与自动发起入口）
     if (!canInitRecon(record)) {
       const reason = `账单当前对账状态为“${reconStateOf(record)}”，无需重复发起对账`;
       if (!silent) message.warning(reason);
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     }
     // 客户类型校验：仅“已合作采购商”可发起对账。
     // 凭证优先 + 改名兼容：名称快照可能因改名滞后，先按名称/账号/公司编号直配客户行；
@@ -4241,7 +4241,7 @@ const ModuleChildPage: React.FC = () => {
           okText: '知道了',
         });
       }
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     }
     // 凭证落定：账号 > 客户行镜像 > 记录快照；编号同理（公司编号/采购商编号）
     const customerUsername = cust?.purchaserUsername || cpUser?.username || recUser || '';
@@ -4340,11 +4340,11 @@ const ModuleChildPage: React.FC = () => {
           ? `已发起对账，单据编号 ${rec.docNo} 已发送至采购商对账管理`
           : `该账单已有在途对账，已恢复为“已发起对账”`);
       }
-      return { ok: true, reason: '' };
+      return { ok: true, created: !!initiated.created, reason: '' };
     } catch (error: any) {
       const reason = String(error?.message || '发起对账失败，请检查网络后重试');
       if (!silent) message.error(reason);
-      return { ok: false, reason };
+      return { ok: false, created: false, reason };
     } finally {
       // 成功时下面的 dataSource 已变成“已发起对账”；失败时数据未改，会恢复“待对账”。
       markBillReconPending(record, null);
@@ -5836,9 +5836,13 @@ const ModuleChildPage: React.FC = () => {
       const s = loadAutoReconSettings(getDataOwner());
       if (!s.enabled) return;
       const now = Date.now();
+      const owner = getDataOwner();
+      const aliveRecords = loadRoleRecords('supplier', owner);
       const targets = dataSource.filter(r => {
         // 与行内按钮同源：仅「待对账 + 订单状态达标」的行参与自动发起（已发起/已入账行一律跳过）
         if (!canInitRecon(r)) return false;
+        // 账单行可能因旧端覆盖短暂退回“待对账”；对账库已有存活记录时绝不能再次自动发起。
+        if (hasAliveReconForBill(r, aliveRecords)) return false;
         // 已有服务器完成历史说明该单曾经完成对账；即便账单被旧缓存重建回待对账，也绝不能自动重新发起
         if (hasCompletionTombstoneForBill(r)) return false;
         // 首次按创建时间；撤回后按撤回时间重新等待，调整延时设置后自动按新时长重算。
@@ -5848,8 +5852,9 @@ const ModuleChildPage: React.FC = () => {
       });
       if (targets.length === 0) return;
       const results = await Promise.all(targets.map(t => initReconCore(t, true, true)));
-      const okCount = results.filter(res => res.ok).length;
-      if (okCount > 0) message.success(`自动发起对账：${okCount} 条账单已到延时时间，已自动发起对账`);
+      // 服务器幂等返回已有在途记录时只恢复本地状态，不再当成“新发起成功”反复弹提示。
+      const createdCount = results.filter(res => res.ok && res.created).length;
+      if (createdCount > 0) message.success(`自动发起对账：${createdCount} 条账单已到延时时间，已自动发起对账`);
       } finally {
         running = false;
       }

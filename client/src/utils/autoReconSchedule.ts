@@ -35,3 +35,25 @@ export const formatAutoReconDelay = (delayHours: number): string => {
   if (hours < 1) return `${Math.round(hours * 60)} 分钟`;
   return `${hours} 小时`;
 };
+
+/**
+ * 账单是否已有存活的对账记录。
+ * 自动发起必须同时看账单行和对账库：账单行可能因旧端覆盖/派生重建短暂退回“待对账”，
+ * 此时对账库里的存活记录才是已经发起的真值，不能再重复请求服务器。
+ */
+export const hasAliveReconForBill = (bill: any, aliveRecords: any[]): boolean => {
+  if (!bill || !Array.isArray(aliveRecords) || aliveRecords.length === 0) return false;
+  const orderNo = String(bill.id || bill.orderNo || '').trim();
+  const docNo = String(bill.outboundNo || bill.docNo || '').trim();
+  return aliveRecords.some(record => {
+    if (!record || record.source !== 'bill') return false;
+    const workflowStatus = String(record._workflowStatus || '').trim();
+    if (record.delisted === true || record.withdrawn === true
+      || workflowStatus === 'withdrawn' || workflowStatus === 'completed') return false;
+    const recordOrderNo = String(record.orderNo || '').trim();
+    if (orderNo) return recordOrderNo === orderNo;
+    // 仅兼容没有 orderNo 的旧记录；正常记录必须按账单行 id 精确匹配，避免同单号误伤。
+    if (recordOrderNo) return false;
+    return !!docNo && String(record.docNo || '').trim() === docNo;
+  });
+};

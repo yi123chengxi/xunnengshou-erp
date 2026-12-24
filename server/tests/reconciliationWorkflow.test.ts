@@ -12,6 +12,7 @@ import {
   ensureReconciliationSchema,
 } from '../src/database/reconciliation-store';
 import {
+  initiateReconciliationForActor,
   listReconciliationRecordsForRole,
   saveReconciliationRecordForActor,
 } from '../src/services/reconciliation-records';
@@ -337,4 +338,25 @@ test('旧完成墓碑启动回填：恢复供应商账单终态并转为可审�
   assert.equal(supplierBill.reconResult, '对账完成');
   assert.equal(supplierBill.diffDesc, '按供方入账，采购商已确认');
   assert.equal(supplierBill._priceLock.totalAmount, 160);
+});
+
+test('同一账单行并发发起对账时只创建一条在途记录', async () => {
+  await seedUsers();
+  await ensureReconciliationSchema();
+  const docNo = 'RACE-0001';
+  const record = reconRecord('wf-recon-initiate-race', docNo);
+  const results = await Promise.all(Array.from({ length: 5 }, (_, index) => (
+    initiateReconciliationForActor(SUPPLIER, {
+      ...record,
+      key: `recon-race-${index}`,
+    })
+  )));
+
+  const succeeded = results.filter(result => result.ok);
+  assert.equal(succeeded.length, 5);
+  assert.equal(succeeded.filter(result => result.created).length, 1);
+  assert.equal(new Set(succeeded.map(result => result.key)).size, 1);
+
+  const list = await listReconciliationRecordsForRole(SUPPLIER, 'supplier');
+  assert.equal(list.list.filter((row: any) => row.orderNo === record.orderNo).length, 1);
 });

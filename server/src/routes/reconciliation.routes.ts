@@ -11,6 +11,7 @@ import { resolveCompanyRoot } from '../services/storageUsage';
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import {
   getReconciliationRecordForActor,
+  initiateReconciliationForActor,
   listReconciliationRecordsForRole,
   migrateLegacyReconciliationForRoot,
   reconcileRecordTargetKey,
@@ -20,7 +21,6 @@ import {
 import { ReconciliationRole } from '../database/reconciliation-store';
 import {
   applyReconciliationWorkflowAction,
-  isReconciliationHistoryRecord,
   withdrawReconciliationWorkflow,
   type ReconciliationWorkflowAction,
   type ReconciliationWorkflowFailure,
@@ -165,47 +165,23 @@ router.post('/records/initiate', async (req: Request, res: Response) => {
       res.status(400).json({ code: 400, message: '缺少对账记录内容' });
       return;
     }
-    const orderNo = String(record.orderNo || '').trim();
-    if (!orderNo) {
-      res.status(400).json({ code: 400, message: '对账记录缺少账单行编号 orderNo' });
-      return;
-    }
-    const current = await listReconciliationRecordsForRole(actorRoot, 'supplier', { limit: 20000 });
-    const existing = current.list.find((row: any) => (
-      row
-      && !isReconciliationHistoryRecord(row)
-      && String(row.source || '') === 'bill'
-      && String(row.orderNo || '').trim() === orderNo
-    ));
-    if (existing) {
-      res.json({
-        code: 200,
-        data: {
-          created: false,
-          key: String(existing.key || ''),
-          record: existing,
-          updatedAt: Number(existing._rowVersion) || 0,
-        },
+    const initiated = await initiateReconciliationForActor(actorRoot, record);
+    if (!initiated.ok) {
+      res.status(initiated.status).json({
+        code: initiated.status,
+        message: initiated.message,
+        data: { current: initiated.current || null },
       });
       return;
     }
-    const saved = await saveReconciliationRecordForActor(actorRoot, 'supplier', record);
-    if (!saved.ok) {
-      res.status(saved.status).json({
-        code: saved.status,
-        message: saved.message,
-        data: { current: saved.current || null },
-      });
-      return;
-    }
-    notifyRecordChanged(saved.record.key, saved.targets);
+    if (initiated.created) notifyRecordChanged(initiated.key, initiated.targets);
     res.json({
       code: 200,
       data: {
-        created: true,
-        key: saved.record.key,
-        record: saved.record,
-        updatedAt: saved.updatedAt,
+        created: initiated.created,
+        key: initiated.key,
+        record: initiated.record,
+        updatedAt: initiated.updatedAt,
       },
     });
   } catch (err: any) { failure(res, err); }

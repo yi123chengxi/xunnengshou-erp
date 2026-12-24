@@ -1,6 +1,7 @@
 import {
   autoReconCountdownStart,
   formatAutoReconDelay,
+  hasAliveReconForBill,
   isAutoReconDue,
 } from '../autoReconSchedule';
 
@@ -36,5 +37,32 @@ describe('autoReconSchedule', () => {
     expect(formatAutoReconDelay(0)).toBe('下一次检查时');
     expect(formatAutoReconDelay(0.5)).toBe('30 分钟');
     expect(formatAutoReconDelay(1)).toBe('1 小时');
+  });
+
+  it('账单行短暂退回待对账但已有存活记录时，不允许自动重复发起', () => {
+    const bill = { id: 'SD-99594497', outboundNo: '69-6511995' };
+    const alive = [{ source: 'bill', orderNo: 'SD-99594497', docNo: '69-6511995' }];
+    expect(hasAliveReconForBill(bill, alive)).toBe(true);
+    expect(hasAliveReconForBill(bill, [])).toBe(false);
+    expect(hasAliveReconForBill(bill, [{ source: 'bill', orderNo: 'SD-OTHER', docNo: '69-6511995' }])).toBe(false);
+  });
+
+  it('已撤回或已完成的历史记录不算存活对账，不阻断撤回后的重新计时', () => {
+    const bill = {
+      id: 'SD-99594497',
+      outboundNo: '69-6511995',
+      createdAt: '2026-12-24 16:06:34',
+      lastReconWithdrawAt: '2026-12-24 17:10:00',
+    };
+    const withdrawn = {
+      source: 'bill',
+      orderNo: 'SD-99594497',
+      docNo: '69-6511995',
+      _workflowStatus: 'withdrawn',
+    };
+    const completed = { ...withdrawn, _workflowStatus: 'completed' };
+    expect(hasAliveReconForBill(bill, [withdrawn])).toBe(false);
+    expect(hasAliveReconForBill(bill, [completed])).toBe(false);
+    expect(autoReconCountdownStart(bill)).toBe(new Date('2026-12-24T17:10:00').getTime());
   });
 });
