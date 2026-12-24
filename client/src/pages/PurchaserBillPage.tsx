@@ -42,6 +42,11 @@ import { fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { resolveProductItemMeta } from '../utils/productItemEnrichment';
 import { productStoredShortName } from '../utils/productShortName';
 import { buildReconStyleCompare } from '../utils/reconciliationStyle';
+import {
+  aliveReconOfBill as aliveReconOf,
+  matchPurchaserInitiatedRecon as matchPurchaserRecon,
+  matchSupplierInitiatedRecon as matchSupplierRecon,
+} from '../utils/reconciliationBillMatch';
 
 const { Text } = Typography;
 const PRIMARY = '#1890ff';
@@ -54,27 +59,6 @@ const hasData = (it: BillItem) => hasBillItemData(it);
 // 确认档不并入 RECON_DONE——那是会计入账与列表筛选的口径（已核对但双方尚未走到终态）
 const RECON_DONE = RECON_PUR_DONE;
 const RECON_CONFIRMED = RECON_PUR_CONFIRMED;
-// 对账记录列表中是否存在供应商发起的记录（凭证优先；单号回退仅当同号唯一，防同号重复误判）
-const matchSupplierRecon = (list: any[], b: { key: string; outboundNo: string }) => {
-  const base = (x: any) => (x.initiator || (x.source === 'bill' ? 'supplier' : '')) === 'supplier' &&
-    // 对方主体校验：同号跨供应商不误匹配（凭证优先，名称精确兜底）
-    (!x.supplierName || !(b as any).supplier || String(x.supplierName).trim() === String((b as any).supplier).trim() || (!!x.supplierUsername && x.supplierUsername === (b as any).supplierUsername));
-  if (list.some((x: any) => base(x) && ((!!x.orderNo && x.orderNo === b.key) || (!!x.matchedBillKey && x.matchedBillKey === b.key)))) return true;
-  const byDoc = list.filter((x: any) => base(x) && !!b.outboundNo && String(x.docNo || '').trim() === String(b.outboundNo).trim());
-  return byDoc.length === 1;
-};
-// 对账记录列表中是否存在采购商发起的记录（凭证优先；单号回退仅当同号唯一）
-const matchPurchaserRecon = (list: any[], b: { key: string; outboundNo: string }) => {
-  const base = (x: any) => x.source === 'bill' && x.initiator === 'purchaser' &&
-    (!x.supplierName || !(b as any).supplier || String(x.supplierName).trim() === String((b as any).supplier).trim() || (!!x.supplierUsername && x.supplierUsername === (b as any).supplierUsername));
-  if (list.some((x: any) => base(x) && ((!!x.orderNo && x.orderNo === b.key) || (!!x.matchedBillKey && x.matchedBillKey === b.key)))) return true;
-  const byDoc = list.filter((x: any) => base(x) && !!b.outboundNo && String(x.docNo || '').trim() === String(b.outboundNo).trim());
-  return byDoc.length === 1;
-};
-/** 该账单当前存活的对账记录（不分发起方）：两个匹配助手各自带主体校验与同号消歧，取并集即全部 */
-const aliveReconOf = (list: any[], b: { key: string; outboundNo: string; supplier?: string }) =>
-  (Array.isArray(list) ? list : []).filter((x: any) => x && !x.delisted && (matchSupplierRecon([x], b) || matchPurchaserRecon([x], b)));
-
 /** 账单创建时间（毫秒）：createdAt 优先（兼容 'YYYY/M/D HH:mm:ss' 与 ISO），缺失时回退 key 内时间戳、账单日期；用于列表按最新创建排前 */
 const billCreatedMs = (b: any): number => {
   const raw = String(b?.createdAt || '');
@@ -1511,7 +1495,7 @@ const PurchaserBillPage: React.FC = () => {
       message.warning(`账单已为“${r.reconcileResult || '对账锁定'}”状态，无法修改`);
       return;
     }
-    if (r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r)) {
+    if (r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r, bills)) {
       message.warning('账单已发起对账，请先撤回对账后再修改');
       return;
     }
@@ -1557,7 +1541,7 @@ const PurchaserBillPage: React.FC = () => {
       message.warning(`账单已为“${oldRec.reconcileResult || '对账锁定'}”状态，无法修改`);
       return;
     }
-    if (oldRec && (oldRec.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, oldRec))) {
+    if (oldRec && (oldRec.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, oldRec, all))) {
       message.warning('账单已发起对账，请先撤回对账后再修改');
       return;
     }
@@ -1722,7 +1706,7 @@ const PurchaserBillPage: React.FC = () => {
       // 供应商为空时不能发起对账
       if (!b.supplier || !String(b.supplier).trim()) { skipped += 1; return; }
       // 已对账完成 / 供应商已发起对账 / 本方已确认无误 的账单不再发起（确认档需先撤回确认）
-      if (RECON_DONE.includes(String(b.reconcileResult || '')) || canPurRevertConfirm(b) || matchSupplierRecon(reconList, b)) { skipped += 1; return; }
+      if (RECON_DONE.includes(String(b.reconcileResult || '')) || canPurRevertConfirm(b) || matchSupplierRecon(reconList, b, bills)) { skipped += 1; return; }
       // 按凭证（本方账单 key）去重：同号重复的两张账单各自持有唯一 key，允许分别发起；
       // 不再按 docNo 去重，否则第二张同号单会被误判“已发起”而无法发起
       if (reconList.some((r: any) => r.source === 'bill' && r.initiator === 'purchaser' && (r.orderNo === b.key || (!!r.matchedBillKey && r.matchedBillKey === b.key)))) { skipped += 1; return; }
@@ -1799,7 +1783,7 @@ const PurchaserBillPage: React.FC = () => {
     let list: any[] = [];
     try { list = loadRoleAll('purchaser', owner0); } catch { list = []; }
     // 撤回校验：对方（供应商）已确认/完成的对账不可撤回，避免回滚对方已入账结果、造成状态不一致
-    const matchedAlive = list.filter((x: any) => x.source === 'bill' && x.initiator === 'purchaser' && !x.delisted && matchPurchaserRecon([x], r));
+    const matchedAlive = list.filter((x: any) => x.source === 'bill' && x.initiator === 'purchaser' && !x.delisted && matchPurchaserRecon([x], r, bills));
     const doneByCp = matchedAlive.find((x: any) => String(x.reconResult || '') === 'matched' || String(x.supResult || '').trim() !== '' || !!x.confirmedAt);
     if (doneByCp) {
       message.error('供应商已完成/确认该对账，无法撤回；请刷新后按对账完成结果处理');
@@ -1807,7 +1791,7 @@ const PurchaserBillPage: React.FC = () => {
     }
     const tombRecs: any[] = [];
     const remain = list.map((x: any) => {
-      if (x.source === 'bill' && x.initiator === 'purchaser' && !x.delisted && matchPurchaserRecon([x], r)) {
+      if (x.source === 'bill' && x.initiator === 'purchaser' && !x.delisted && matchPurchaserRecon([x], r, bills)) {
         const t = { ...x, delisted: true, delistedAt: new Date().toISOString(), withdrawn: true };
         tombRecs.push(t);
         return t;
@@ -1888,7 +1872,7 @@ const PurchaserBillPage: React.FC = () => {
         } : b));
         try {
           const recs = loadRoleAll('purchaser', owner);
-          const ids = new Set(aliveReconOf(recs, r).map((x: any) => String(x.key)));
+          const ids = new Set(aliveReconOf(recs, r, all).map((x: any) => String(x.key)));
           if (ids.size) upsertRecords(recs.map((x: any) => (x && ids.has(String(x.key)))
             ? { ...x, purResult: RECON_CONFIRMED, purConfirmedBy: displayName, purConfirmedAt: now } : x));
         } catch { /* 对账记录不可用时行状态已落库，不阻断确认 */ }
@@ -1907,7 +1891,7 @@ const PurchaserBillPage: React.FC = () => {
     const owner = getDataOwner();
     let recs: any[] = [];
     try { recs = loadRoleAll('purchaser', owner); } catch { recs = []; }
-    const hasAlive = aliveReconOf(recs, r).length > 0;
+    const hasAlive = aliveReconOf(recs, r, bills).length > 0;
     const back = hasAlive ? '已发起对账' : '';
     Modal.confirm({
       title: '撤回确认',
@@ -1935,7 +1919,7 @@ const PurchaserBillPage: React.FC = () => {
         // 同步抹掉确认断言，否则供应商侧仍会被 purResult 拦住撤回
         try {
           const list = loadRoleAll('purchaser', owner);
-          const ids = new Set(aliveReconOf(list, r).map((x: any) => String(x.key)));
+          const ids = new Set(aliveReconOf(list, r, all).map((x: any) => String(x.key)));
           if (ids.size) upsertRecords(list.map((x: any) => {
             if (!x || !ids.has(String(x.key))) return x;
             const c = { ...x }; delete c.purResult; delete c.purConfirmedBy; delete c.purConfirmedAt; return c;
@@ -2026,7 +2010,7 @@ const PurchaserBillPage: React.FC = () => {
     qty: { title: '数量', dataIndex: 'totalQty', key: 'qty', width: 80, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>{n}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>{n}</Text>; } },
     amount: { title: '采购金额', dataIndex: 'totalAmount', key: 'amount', width: 100, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; } },
     supplier: { title: '供应商', dataIndex: 'supplier', key: 'supplier', width: 140, align: 'center' as const, render: (t: string, r: any) => supplierNameByCode.get(String(r?.supplierCode || '').trim().toUpperCase()) || t || '-' },
-    reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' || val === RECON_CONFIRMED ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
+    reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r, bills) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' || val === RECON_CONFIRMED ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
     diffNote: { title: '差异说明', dataIndex: 'diffNote', key: 'diffNote', width: 120, align: 'center' as const, ellipsis: true, render: (t: string) => t || '-' },
     supplierReconciler: { title: '供应商对账人', dataIndex: 'supplierReconciler', key: 'supplierReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
     purchaserReconciler: { title: '采购商对账人', dataIndex: 'purchaserReconciler', key: 'purchaserReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
@@ -2047,11 +2031,11 @@ const PurchaserBillPage: React.FC = () => {
     // 已对账/对账完成/按供方入账的账单锁定：隐藏编辑与作废，仅可查看
     const locked = RECON_DONE.includes(r.reconcileResult);
     // 采购商已发起对账（状态标记或存在采购商发起记录）
-    const initiated = r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r);
+    const initiated = r.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, r, bills);
     // 本端已确认无误：需先撤回确认才能编辑/作废/再次发起
     const confirmed = canPurRevertConfirm(r);
     // 对账完成/供应商已发起/本方已发起/已确认：移除"发起对账"按键
-    const hideInitiate = locked || confirmed || initiated || matchSupplierRecon(reconRecords, r);
+    const hideInitiate = locked || confirmed || initiated || matchSupplierRecon(reconRecords, r, bills);
     // 作废：已确认的行需先撤回确认；已作废的行始终保留「取消作废」入口，避免自锁
     const canVoid = !locked && !confirmed && ((r as any).voided || !initiated);
     // 布局与供应商平台「账单明细」一致：常驻「查看 + 确认」，其余按状态出现收进「更多」
@@ -2590,11 +2574,7 @@ const PurchaserBillPage: React.FC = () => {
             })()}
             {/* 对账明细对比：当账单已关联对账记录时显示本方/对方商品数量、单价、金额对比 */}
             {(() => {
-              const recon = reconRecords.find((r: any) =>
-                (r.matchedBillKey && r.matchedBillKey === detailBill.key) ||
-                (r.orderNo && r.orderNo === detailBill.key) ||
-                (detailBill.outboundNo && String(r.docNo || '').trim() === String(detailBill.outboundNo).trim())
-              );
+              const recon = aliveReconOf(reconRecords, detailBill, bills)[0];
               if (!recon || !Array.isArray(recon.details) || recon.details.length === 0) return null;
               return (
                 <div style={{ marginTop: 16 }}>

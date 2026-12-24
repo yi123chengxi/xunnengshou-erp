@@ -1026,10 +1026,11 @@ const ReconciliationManage: React.FC = () => {
         || (byMatchedKey && sameCp(byMatchedKey) ? byMatchedKey : undefined);
       const docKey = String(r.docNo || '').trim();
       const docHits = docKey ? (billsByDoc.get(docKey) || []).filter(sameCp) : [];
-      const auxHits = docKey ? (billsByAux.get(docKey) || []).filter(sameCp) : [];
+      const duplicateOutbound = docHits.length > 1;
+      const auxHits = docKey && !duplicateOutbound ? (billsByAux.get(docKey) || []).filter(sameCp) : [];
       const bill = byCredential
-        || (docHits.length === 1 ? docHits[0] : undefined)
-        || (auxHits.length === 1 ? auxHits[0] : undefined);
+        || (!duplicateOutbound && docHits.length === 1 ? docHits[0] : undefined)
+        || (!duplicateOutbound && auxHits.length === 1 ? auxHits[0] : undefined);
       const supplierOwner = String(r.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(r);
       const supplierMaster = supplierOwner ? supplierProductMasters[supplierOwner] : undefined;
       if (!bill) {
@@ -1201,10 +1202,11 @@ const ReconciliationManage: React.FC = () => {
       const byId = byIdRaw && sameCp(byIdRaw) ? byIdRaw : undefined;
       const docKey = String(r.docNo || '').trim();
       const docHits = docKey ? (rowsByOutbound.get(docKey) || []).filter(sameCp) : [];
-      const auxHits = docKey ? (rowsByAux.get(docKey) || []).filter(sameCp) : [];
+      const duplicateOutbound = docHits.length > 1;
+      const auxHits = docKey && !duplicateOutbound ? (rowsByAux.get(docKey) || []).filter(sameCp) : [];
       const row = byId
-        || (docHits.length === 1 ? docHits[0] : undefined)
-        || (auxHits.length === 1 ? auxHits[0] : undefined);
+        || (!duplicateOutbound && docHits.length === 1 ? docHits[0] : undefined)
+        || (!duplicateOutbound && auxHits.length === 1 ? auxHits[0] : undefined);
       if (!row) return r;
       const rowItems: any[] = (Array.isArray(row.items) ? row.items : []).map((it: any) => {
         const meta = resolveProductItemMeta({
