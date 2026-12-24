@@ -1,0 +1,3 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+35 3 * * * root /usr/local/sbin/factory-safe-cleanup.sh >> /var/log/factory-safe-cleanup.log 2>&1
