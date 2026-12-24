@@ -20,7 +20,18 @@ export type ReconDiffIssue =
   | { kind: 'qty'; itemNo: string; ourQty: number; theirQty: number }
   | { kind: 'price'; itemNo: string; ourPrice: number; theirPrice: number }
   | { kind: 'styleCode'; itemNo: string; ourStyle: string; theirStyle: string }
-  | { kind: 'styleQty'; styleCode: string; ourQty: number; theirQty: number };
+  | { kind: 'styleQty'; styleCode: string; ourQty: number; theirQty: number }
+  | { kind: 'stylePrice'; styleCode: string; ourPrice: number; theirPrice: number };
+
+export interface ReconStyleDiffResult {
+  styleCode: string;
+  ourQty: number;
+  theirQty: number;
+  ourPrice: number;
+  theirPrice: number;
+  qtyEqual: boolean;
+  priceEqual: boolean;
+}
 
 export interface ReconDiffAnalysis {
   amountEqual: boolean;
@@ -30,6 +41,8 @@ export interface ReconDiffAnalysis {
   priceEqual: boolean;
   styleCodeEqual: boolean;
   styleQtyEqual: boolean;
+  stylePriceEqual: boolean;
+  styleResults: ReconStyleDiffResult[];
   detailsEqual: boolean;
   /** 金额、数量、货号一致，仅行级明细（典型为单价）不一致时可人工确认完整对账 */
   canConfirmComplete: boolean;
@@ -53,7 +66,13 @@ export const analyzeReconDiff = (input: {
   ourAmount: number;
   theirAmount: number;
   details?: ReconDiffItemLike[];
-  styleCompare?: Array<{ styleCode?: string; ourQty?: number; theirQty?: number }>;
+  styleCompare?: Array<{
+    styleCode?: string;
+    ourQty?: number;
+    theirQty?: number;
+    ourPrice?: number;
+    theirPrice?: number;
+  }>;
 }): ReconDiffAnalysis => {
   const details = Array.isArray(input.details) ? input.details : [];
   const ourAmount = Number(input.ourAmount) || 0;
@@ -61,10 +80,37 @@ export const analyzeReconDiff = (input: {
   const amountEqual = moneyEqual(ourAmount, theirAmount);
   const amountDiff = round2(Math.abs(ourAmount - theirAmount));
   const issues: ReconDiffIssue[] = [];
-  let itemNoEqual = true;
-  let qtyEqualAll = true;
-  let priceEqualAll = true;
+  let linePriceEqualAll = true;
   let styleCodeEqualAll = true;
+  const priceIssueStyles = new Set<string>();
+
+  const styleRows = Array.isArray(input.styleCompare) && input.styleCompare.length > 0
+    ? input.styleCompare
+    : buildReconStyleCompare(
+      details.map(d => ({ styleCode: d.styleCode || '', qty: Number(d.ourQty) || 0, price: Number(d.ourPrice) || 0 })),
+      details.map(d => ({ styleCode: d.styleCode || '', qty: Number(d.theirQty) || 0, price: Number(d.theirPrice) || 0 })),
+    );
+  const styleResults: ReconStyleDiffResult[] = styleRows.map(s => {
+    const styleCode = String(s.styleCode || '未知款式');
+    const ourQty = Number(s.ourQty) || 0;
+    const theirQty = Number(s.theirQty) || 0;
+    const hasPrice = s.ourPrice !== undefined || s.theirPrice !== undefined;
+    const ourPrice = Number(s.ourPrice) || 0;
+    const theirPrice = Number(s.theirPrice) || 0;
+    return {
+      styleCode,
+      ourQty,
+      theirQty,
+      ourPrice,
+      theirPrice,
+      qtyEqual: qtyEqual(ourQty, theirQty),
+      priceEqual: !hasPrice || moneyEqual(ourPrice, theirPrice),
+    };
+  });
+  const styleQtyEqual = styleResults.every(s => s.qtyEqual);
+  const stylePriceEqual = styleResults.every(s => s.priceEqual);
+  // 业务口径：货号是否一致按款式编码汇总数量判断，不再按每条商品编码逐一判断。
+  const itemNoEqual = styleQtyEqual;
 
   details.forEach((d, index) => {
     const itemNo = String(d?.itemNo || '').trim() || `第${index + 1}行`;
@@ -77,18 +123,11 @@ export const analyzeReconDiff = (input: {
     const ourHas = Math.abs(ourQty) > QTY_EPS || Math.abs(ourPrice) > MONEY_EPS;
     const theirHas = Math.abs(theirQty) > QTY_EPS || Math.abs(theirPrice) > MONEY_EPS;
     if (!ourHas && !theirHas) return;
-    if (ourHas !== theirHas) {
-      itemNoEqual = false;
-      qtyEqualAll = false;
-      issues.push({ kind: 'itemNo', itemNo, ourQty, theirQty, ourPrice, theirPrice });
-      return;
-    }
-    if (!qtyEqual(ourQty, theirQty)) {
-      qtyEqualAll = false;
-      issues.push({ kind: 'qty', itemNo, ourQty, theirQty });
-    }
+    // 单边商品行可能只是同款式下的商品编码/颜色规格拆分不同，以款式汇总结果为准。
+    if (ourHas !== theirHas) return;
     if (!moneyEqual(ourPrice, theirPrice)) {
-      priceEqualAll = false;
+      linePriceEqualAll = false;
+      if (ourStyle) priceIssueStyles.add(ourStyle);
       issues.push({ kind: 'price', itemNo, ourPrice, theirPrice });
     }
     if (ourStyle && theirStyle && ourStyle !== theirStyle) {
@@ -97,35 +136,26 @@ export const analyzeReconDiff = (input: {
     }
   });
 
-  const styleRows = Array.isArray(input.styleCompare) && input.styleCompare.length > 0
-    ? input.styleCompare
-    : buildReconStyleCompare(
-      details.map(d => ({ styleCode: d.styleCode || '', qty: Number(d.ourQty) || 0, price: Number(d.ourPrice) || 0 })),
-      details.map(d => ({ styleCode: d.styleCode || '', qty: Number(d.theirQty) || 0, price: Number(d.theirPrice) || 0 })),
-    );
-  const styleQtyEqual = styleRows.every(s => qtyEqual(Number(s.ourQty) || 0, Number(s.theirQty) || 0));
-  if (!styleQtyEqual && qtyEqualAll && styleCodeEqualAll) {
-    styleRows.forEach(s => {
-      const oq = Number(s.ourQty) || 0;
-      const tq = Number(s.theirQty) || 0;
-      if (!qtyEqual(oq, tq)) {
-        issues.push({ kind: 'styleQty', styleCode: String(s.styleCode || '未知款式'), ourQty: oq, theirQty: tq });
-      }
-    });
-  }
+  styleResults.forEach(s => {
+    if (!s.qtyEqual) {
+      issues.push({ kind: 'styleQty', styleCode: s.styleCode, ourQty: s.ourQty, theirQty: s.theirQty });
+    }
+    if (!s.priceEqual && !priceIssueStyles.has(s.styleCode)) {
+      issues.push({ kind: 'stylePrice', styleCode: s.styleCode, ourPrice: s.ourPrice, theirPrice: s.theirPrice });
+    }
+  });
 
-  const detailsEqual = itemNoEqual && qtyEqualAll && priceEqualAll && styleCodeEqualAll && styleQtyEqual;
-  const canConfirmComplete = amountEqual && itemNoEqual && qtyEqualAll && styleCodeEqualAll
+  const priceEqualAll = linePriceEqualAll && stylePriceEqual;
+  const detailsEqual = itemNoEqual && styleQtyEqual && priceEqualAll && styleCodeEqualAll;
+  const canConfirmComplete = amountEqual && itemNoEqual && styleCodeEqualAll
     && styleQtyEqual && !priceEqualAll && details.length > 0;
 
   let summary = '';
   if (!amountEqual) {
     const parts: string[] = [];
-    if (!itemNoEqual) parts.push('货号不一致（存在仅一方有的明细）');
-    if (!qtyEqualAll && itemNoEqual) parts.push('数量不一致');
+    if (!itemNoEqual) parts.push('货号不一致（款式编码汇总数量不一致）');
     if (!priceEqualAll) parts.push('单价不一致');
     if (!styleCodeEqualAll) parts.push('款式编码不一致');
-    if (!styleQtyEqual && qtyEqualAll && styleCodeEqualAll) parts.push('款式汇总数量不一致');
     const base = `金额不一致（差额 ${moneyText(amountDiff)}）`;
     summary = parts.length > 0
       ? `${base}，${parts.join('、')}`
@@ -134,20 +164,11 @@ export const analyzeReconDiff = (input: {
     summary = '';
   } else if (canConfirmComplete) {
     summary = '金额一致，数量和货号一致，明细不一致';
-  } else if (!itemNoEqual) {
-    const parts: string[] = ['货号不一致（存在仅一方有的明细）'];
-    if (!priceEqualAll) parts.push('单价不一致');
-    if (!styleQtyEqual) parts.push('款式汇总数量不一致');
-    summary = `金额一致，${parts.join('、')}`;
-  } else if (!qtyEqualAll) {
-    const tail = !priceEqualAll ? '数量和单价不一致' : '数量不一致';
-    summary = `金额一致，货号一致，${tail}`;
-  } else if (!priceEqualAll && styleCodeEqualAll) {
-    summary = '金额一致，数量和货号一致，明细单价不一致';
   } else {
     const parts: string[] = [];
+    if (!itemNoEqual) parts.push('货号不一致（款式编码汇总数量不一致）');
+    if (!priceEqualAll) parts.push('单价不一致');
     if (!styleCodeEqualAll) parts.push('款式编码不一致');
-    if (!styleQtyEqual && qtyEqualAll && styleCodeEqualAll) parts.push('款式汇总数量不一致');
     summary = `金额一致，${parts.length > 0 ? parts.join('、') : '明细不一致'}`;
   }
 
@@ -155,10 +176,12 @@ export const analyzeReconDiff = (input: {
     amountEqual,
     amountDiff,
     itemNoEqual,
-    qtyEqual: qtyEqualAll,
+    qtyEqual: styleQtyEqual,
     priceEqual: priceEqualAll,
     styleCodeEqual: styleCodeEqualAll,
     styleQtyEqual,
+    stylePriceEqual,
+    styleResults,
     detailsEqual,
     canConfirmComplete,
     issues,
@@ -187,6 +210,8 @@ export const formatReconDiffIssue = (
       return `货号 ${issue.itemNo}：款式编码不一致（${our} ${issue.ourStyle || '空'}，${their} ${issue.theirStyle || '空'}）`;
     case 'styleQty':
       return `款式 ${issue.styleCode}：汇总数量不一致（${our} ${qtyText(issue.ourQty)}，${their} ${qtyText(issue.theirQty)}）`;
+    case 'stylePrice':
+      return `款式 ${issue.styleCode}：汇总单价不一致（${our} ${moneyText(issue.ourPrice)}，${their} ${moneyText(issue.theirPrice)}）`;
     default:
       return '';
   }

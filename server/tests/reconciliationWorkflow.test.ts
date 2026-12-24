@@ -186,6 +186,66 @@ test('采购商按供方入账：服务器事务同时更新双方账单并归�
   assert.equal(repeat.ok, true);
 });
 
+test('按供方入账自动补建采购账单时记录完整创建时间和创建人', async () => {
+  await seedUsers();
+  await ensureBusinessRecordTables();
+  const key = 'wf-recon-auto-purchaser-bill';
+  const docNo = 'AUTO-PUR-0001';
+  await seedBills(key, docNo);
+  sqliteDb.prepare('DELETE FROM purchase_bill_records WHERE owner = ? AND rec_key = ?')
+    .run(PURCHASER, `pur-${docNo}`);
+  await createActiveRecord(key, docNo, { theirAmount: 160, reconResult: 'matched' });
+
+  const nowMs = Date.UTC(2026, 11, 24, 8, 6, 57);
+  const result = await applyReconciliationWorkflowAction({
+    key,
+    actor: PURCHASER,
+    actorRoot: PURCHASER,
+    action: 'entryBySupplier',
+    nowMs,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+
+  const purchaserBill = await parseBusiness('purchases', PURCHASER, result.purchaserBillKey);
+  assert.equal(purchaserBill.createdAt, '2026-12-24 16:06:57');
+  assert.equal(purchaserBill.creator, '采方经办人');
+  assert.equal(purchaserBill.recorder, '采方经办人');
+});
+
+test('按采方入账自动补建供应商账单时记录完整创建时间和创建人', async () => {
+  await seedUsers();
+  await ensureBusinessRecordTables();
+  const key = 'wf-recon-auto-supplier-bill';
+  const docNo = 'AUTO-SUP-0001';
+  await seedBills(key, docNo);
+  sqliteDb.prepare('DELETE FROM bill_records WHERE owner = ? AND rec_key = ?')
+    .run(SUPPLIER, `sup-${docNo}`);
+  await createActiveRecord(key, docNo, {
+    theirAmount: 160,
+    reconResult: 'matched',
+    details: [
+      { itemNo: 'BN019-4', styleCode: 'BN019', itemName: '蓝色皮料', ourQty: 4, theirQty: 4, ourPrice: 40, theirPrice: 40, ourSubTotal: 160, theirSubTotal: 160, match: true },
+    ],
+  });
+
+  const nowMs = Date.UTC(2026, 11, 24, 8, 6, 57);
+  const result = await applyReconciliationWorkflowAction({
+    key,
+    actor: SUPPLIER,
+    actorRoot: SUPPLIER,
+    action: 'entryByPurchaser',
+    nowMs,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+
+  const supplierBill = await parseBusiness('bills', SUPPLIER, result.supplierBillKey);
+  assert.equal(supplierBill.createdAt, '2026-12-24 16:06:57');
+  assert.equal(supplierBill.creator, '供方经办人');
+  assert.equal(supplierBill.recorder, '供方经办人');
+});
+
 test('在途对账允许双方撤回：服务器原子还原双方账单和辅助单号', async () => {
   await seedUsers();
   const key = 'wf-recon-withdraw';

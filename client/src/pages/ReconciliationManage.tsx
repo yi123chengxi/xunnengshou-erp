@@ -1366,7 +1366,7 @@ const ReconciliationManage: React.FC = () => {
             <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
             <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
               {analysis.issues.map((issue, index) => (
-                <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
                   {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
                 </li>
               ))}
@@ -1696,7 +1696,7 @@ const ReconciliationManage: React.FC = () => {
             <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
             <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
               {analysis.issues.map((issue, index) => (
-                <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
                   {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
                 </li>
               ))}
@@ -2137,6 +2137,10 @@ const ReconciliationManage: React.FC = () => {
       styleCompare: selectedStyleCompare,
     })
     : null, [selectedRecord, selectedDetails, selectedStyleCompare]);
+  const selectedStyleResultMap = useMemo(
+    () => new Map((selectedDiffAnalysis?.styleResults || []).map(row => [row.styleCode, row])),
+    [selectedDiffAnalysis],
+  );
   const detailColumns: ColumnsType<ReconDetailItem> = [
     { title: '货号', dataIndex: 'itemNo', key: 'itemNo', width: 120, align: 'center', render: (_v: string, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.styleCode || String(d.itemNo || '').split('-')[0]}</Text> },
     { title: '商品编码', dataIndex: 'productCode', key: 'productCode', width: 120, align: 'center', render: (_v: unknown, d: ReconDetailItem) => <Text style={{ fontFamily: 'monospace' }}>{d.itemNo}</Text> },
@@ -2694,6 +2698,75 @@ const ReconciliationManage: React.FC = () => {
               </Card>
             )}
 
+            {/* 款式编码汇总核对：双方按款式汇总数量与单价比对 */}
+            {selectedStyleCompare.length > 0 && (
+              <Card size="small" style={{ marginBottom: 16 }} title={
+                <Space>
+                  <DiffOutlined />
+                  <span>款式编码汇总核对</span>
+                  {selectedRecord.reconResult !== 'pending' && selectedDiffAnalysis ? (
+                    !selectedDiffAnalysis.styleQtyEqual
+                      ? <Tag color="red">款式数量不相等</Tag>
+                      : !selectedDiffAnalysis.stylePriceEqual
+                        ? <Tag color={selectedDiffCanConfirm ? 'orange' : 'red'}>款式单价不一致</Tag>
+                        : <Tag color="green">数量及单价一致</Tag>
+                  ) : null}
+                </Space>
+              }>
+                <Table
+                  size="small"
+                  pagination={false}
+                  rowKey="styleCode"
+                  dataSource={selectedStyleCompare}
+                  columns={[
+                    { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode' },
+                    {
+                      title: '供应商数量', dataIndex: 'ourQty', key: 'ourQty', align: 'right' as const,
+                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v}</Text>,
+                    },
+                    {
+                      title: '供应商单价', dataIndex: 'ourPrice', key: 'ourPrice', align: 'right' as const,
+                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{Number(v || 0).toFixed(2)}</Text>,
+                    },
+                    {
+                      title: isPurchaser ? '本方数量' : '采购商数量', dataIndex: 'theirQty', key: 'theirQty', align: 'right' as const,
+                      render: (v: number, s: any) => (
+                        <Text style={{
+                          fontFamily: 'monospace',
+                          color: selectedRecord.reconResult === 'pending' ? undefined : selectedStyleResultMap.get(s.styleCode)?.qtyEqual === false ? '#ff4d4f' : '#52c41a',
+                          fontWeight: selectedStyleResultMap.get(s.styleCode)?.qtyEqual === false ? 'bold' : undefined,
+                        }}>
+                          {selectedRecord.reconResult === 'pending' ? '-' : v}
+                        </Text>
+                      ),
+                    },
+                    {
+                      title: isPurchaser ? '本方单价' : '采购商单价', dataIndex: 'theirPrice', key: 'theirPrice', align: 'right' as const,
+                      render: (v: number, s: any) => (
+                        <Text style={{
+                          fontFamily: 'monospace',
+                          color: selectedRecord.reconResult === 'pending' ? undefined : selectedStyleResultMap.get(s.styleCode)?.priceEqual === false ? '#ff4d4f' : '#52c41a',
+                          fontWeight: selectedStyleResultMap.get(s.styleCode)?.priceEqual === false ? 'bold' : undefined,
+                        }}>
+                          ¥{Number(v || 0).toFixed(2)}
+                        </Text>
+                      ),
+                    },
+                    {
+                      title: '核对结果', key: 'res', align: 'center' as const,
+                      render: (_: any, s: any) => {
+                        if (selectedRecord.reconResult === 'pending') return <Tag>待入账</Tag>;
+                        const result = selectedStyleResultMap.get(s.styleCode);
+                        if (result?.qtyEqual === false) return <Tag color="red" icon={<CloseCircleOutlined />}>数量不一致</Tag>;
+                        if (result?.priceEqual === false) return <Tag color="red" icon={<CloseCircleOutlined />}>单价不一致</Tag>;
+                        return <Tag color="green" icon={<CheckCircleOutlined />}>一致</Tag>;
+                      },
+                    },
+                  ]}
+                />
+              </Card>
+            )}
+
             {/* 明细比对表 */}
             <Card size="small" title={
               <Space>
@@ -2799,75 +2872,6 @@ const ReconciliationManage: React.FC = () => {
               />
             </Card>
 
-            {/* 款式编码汇总核对：双方按款式汇总数量与单价比对 */}
-            {selectedStyleCompare.length > 0 && (
-              <Card size="small" style={{ marginTop: 16 }} title={
-                <Space>
-                  <DiffOutlined />
-                  <span>款式编码汇总核对</span>
-                  {selectedStyleCompare.some(s => s.ourQty !== s.theirQty)
-                    ? <Tag color="red">款式数量不相等</Tag>
-                    : selectedStyleCompare.some(s => s.ourPrice !== s.theirPrice)
-                      ? <Tag color={selectedDiffCanConfirm ? 'orange' : 'red'}>款式单价不一致</Tag>
-                      : selectedRecord.reconResult !== 'pending' ? <Tag color="green">数量及单价一致</Tag> : null}
-                </Space>
-              }>
-                <Table
-                  size="small"
-                  pagination={false}
-                  rowKey="styleCode"
-                  dataSource={selectedStyleCompare}
-                  columns={[
-                    { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode' },
-                    {
-                      title: '供应商数量', dataIndex: 'ourQty', key: 'ourQty', align: 'right' as const,
-                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v}</Text>,
-                    },
-                    {
-                      title: '供应商单价', dataIndex: 'ourPrice', key: 'ourPrice', align: 'right' as const,
-                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{Number(v || 0).toFixed(2)}</Text>,
-                    },
-                    {
-                      title: isPurchaser ? '本方数量' : '采购商数量', dataIndex: 'theirQty', key: 'theirQty', align: 'right' as const,
-                      render: (v: number, s: any) => (
-                        <Text style={{
-                          fontFamily: 'monospace',
-                          color: selectedRecord.reconResult === 'pending' ? undefined : v === s.ourQty ? '#52c41a' : '#ff4d4f',
-                          fontWeight: v === s.ourQty ? undefined : 'bold',
-                        }}>
-                          {selectedRecord.reconResult === 'pending' ? '-' : v}
-                        </Text>
-                      ),
-                    },
-                    {
-                      title: isPurchaser ? '本方单价' : '采购商单价', dataIndex: 'theirPrice', key: 'theirPrice', align: 'right' as const,
-                      render: (v: number, s: any) => (
-                        <Text style={{
-                          fontFamily: 'monospace',
-                          color: selectedRecord.reconResult === 'pending' ? undefined : v === s.ourPrice ? '#52c41a' : '#ff4d4f',
-                          fontWeight: v === s.ourPrice ? undefined : 'bold',
-                        }}>
-                          ¥{Number(v || 0).toFixed(2)}
-                        </Text>
-                      ),
-                    },
-                    {
-                      title: '核对结果', key: 'res', align: 'center' as const,
-                      render: (_: any, s: any) => (
-                        selectedRecord.reconResult === 'pending'
-                          ? <Tag>待入账</Tag>
-                          : s.ourQty !== s.theirQty
-                            ? <Tag color="red" icon={<CloseCircleOutlined />}>数量不一致</Tag>
-                            : s.ourPrice !== s.theirPrice
-                              ? <Tag color="red" icon={<CloseCircleOutlined />}>单价不一致</Tag>
-                              : <Tag color="green" icon={<CheckCircleOutlined />}>一致</Tag>
-                      ),
-                    },
-                  ]}
-                />
-              </Card>
-            )}
-
             {/* 差异项高亮提示 */}
             {selectedRecord.reconResult === 'detail_diff' && selectedDiffAnalysis && (
               <Alert
@@ -2879,7 +2883,7 @@ const ReconciliationManage: React.FC = () => {
                     {selectedDiffAnalysis.issues.length > 0 && (
                       <ul style={{ paddingLeft: 18, margin: '6px 0 0', color: '#cf1322' }}>
                         {selectedDiffAnalysis.issues.map((issue, index) => (
-                          <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                          <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
                             {formatReconDiffIssue(issue, { ourLabel: lblOur, theirLabel: lblTheir })}
                           </li>
                         ))}
@@ -2905,7 +2909,7 @@ const ReconciliationManage: React.FC = () => {
                     {selectedDiffAnalysis.issues.length > 0 && (
                       <ul style={{ paddingLeft: 18, margin: '6px 0 0', color: '#cf1322' }}>
                         {selectedDiffAnalysis.issues.map((issue, index) => (
-                          <li key={`${issue.kind}-${issue.kind === 'styleQty' ? issue.styleCode : issue.itemNo}-${index}`}>
+                          <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
                             {formatReconDiffIssue(issue, { ourLabel: lblOur, theirLabel: lblTheir })}
                           </li>
                         ))}
