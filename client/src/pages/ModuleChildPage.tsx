@@ -1211,7 +1211,7 @@ const ModuleChildPage: React.FC = () => {
   const [appliedStatusFilter, setAppliedStatusFilter] = useState<string>('');
   // 账单明细：“未完成对账”统计卡联动筛选开关
   const [billUnreconOnly, setBillUnreconOnly] = useState(false);
-  // 账单明细：余额支付的采购商推送单发货后，是否自动写入采购商采购账单。
+  // 账单明细：余额支付订单发货后，是否自动写入对应采购商的采购账单。
   const autoOrderBillSyncStorageKey = autoOrderBillSyncKey(getDataOwner());
   const [autoOrderBillSyncEnabled, setAutoOrderBillSyncEnabled] = useState<boolean>(
     () => readAutoOrderBillSync(getDataOwner()),
@@ -3894,6 +3894,158 @@ const ModuleChildPage: React.FC = () => {
       } catch { /* ignore */ }
     })();
   }, [buildBillDetailRowsFresh, rescueDroppedStoredRows]);
+
+  /**
+   * 余额支付订单发货后写入对应采购商的采购账单。
+   * 采购商推送单与供应商手工单同一口径：只要能解析到真实采购商账号即可；
+   * rec_key 固定为 pb-ord-订单号，insertOnly 保证发货/补同步重复调用不会多出账单。
+   */
+  const syncBalanceOrderToPurchaserBill = useCallback(async (
+    order: Record<string, any>,
+    purchaserUsernameRaw: any,
+    actualOutboundNo: string,
+    ownerRaw?: string,
+    productMasterOverride?: Map<string, any>,
+  ): Promise<boolean> => {
+    const orderId = String(order?.id || '').trim();
+    const purchaserUsername = String(purchaserUsernameRaw || '').trim();
+    const owner = String(ownerRaw || getDataOwner()).trim();
+    if (!orderId || !purchaserUsername) return false;
+    const balancePay = String(order?.payMethod || '').trim() === '余额支付'
+      || String(order?.orderTags || '').includes('余额支付')
+      || String(order?.orderTag || '').includes('余额支付');
+    if (!shouldAutoSyncOrderToPurchaseBill(
+      readAutoOrderBillSync(owner),
+      balancePay ? '余额支付' : order?.payMethod,
+      true,
+    )) return false;
+
+    const productMaster = productMasterOverride || buildProductMasterIndex(readProductListSync(owner));
+    let rawItems: any[] = [];
+    try { rawItems = JSON.parse(order.orderItems || '[]'); } catch { rawItems = []; }
+    if (!Array.isArray(rawItems)) rawItems = [];
+    const billDetail = rawItems.map((it: any) => {
+      const unitPrice = Number(it.price ?? it.unitPrice) || 0;
+      const quantity = Number(it.quantity) || 0;
+      const meta = resolveProductItemMeta(it, productMaster);
+      return {
+        key: `bd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        productCode: meta.productCode || it.productCode || it.code || '',
+        styleCode: meta.styleCode,
+        shortName: meta.productName,
+        productName: meta.productName,
+        productType: meta.productType,
+        color: meta.color,
+        spec: meta.spec,
+        quantity,
+        unitPrice,
+        amount: Math.round(quantity * unitPrice * 100) / 100,
+      };
+    });
+    const itemsTotal = billDetail.reduce((sum: number, it: any) => sum + (Number(it.amount) || 0), 0);
+    const storedOrderTotal = Number(order.totalAmount);
+    const storedProductTotal = Number(order.productAmount);
+    const totalAmount = storedOrderTotal > 0
+      ? storedOrderTotal
+      : (storedProductTotal > 0 ? storedProductTotal : itemsTotal);
+
+    let users: any[] = [];
+    try { users = JSON.parse(localStorage.getItem('registeredUsers') || '[]'); } catch { users = []; }
+    const seller = users.find((x: any) => x?.username === owner);
+    const purchaser = users.find((x: any) => x?.username === purchaserUsername);
+    const now = new Date().toLocaleString('zh-CN');
+    const isPushed = String(order.orderSource || '') === '采购商推送';
+    const billNo = `${isPushed ? 'MC-PUSH' : 'MC-BAL'}-${dayjs().format('YYYYMMDD')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+    const newBill = {
+      key: `pb-ord-${orderId}`,
+      no: billNo,
+      outboundNo: actualOutboundNo || billNo,
+      date: now,
+      supplierName: seller?.companyName || owner,
+      supplier: seller?.companyName || owner,
+      supplierUsername: owner,
+      purchaserName: purchaser?.companyName || purchaserUsername,
+      totalAmount,
+      totalQty: billDetail.reduce((sum: number, it: any) => sum + (Number(it.quantity) || 0), 0),
+      status: '待对账',
+      reconcileResult: '',
+      items: billDetail,
+      orderSource: String(order.orderSource || '手工新增'),
+      orderId,
+      billSource: '订单发货',
+      diffNote: '余额支付订单发货入账',
+      createTime: now,
+      creator: getCurrentUserDisplayName(),
+      billLog: appendBillLogEntry(
+        undefined,
+        '系统生成采购账单',
+        '系统',
+        `余额支付订单 ${orderId} 发货后自动生成采购账单${actualOutboundNo ? `，出库单 ${actualOutboundNo}` : ''}`,
+        now,
+      ),
+    };
+    return upsertBusinessRecords('purchases', purchaserUsername, [newBill], { insertOnly: true });
+  }, [getDataOwner]);
+
+  /**
+   * 历史漏单补同步：打开订单管理或账单明细时，扫描已发货/已完成的余额支付订单。
+   * 仅处理能解析到真实采购商账号的订单；pb-ord-订单号 在服务端幂等，重复执行不会多账单。
+   */
+  const autoPurchaseBillBackfillSigRef = useRef('');
+  useEffect(() => {
+    const title = String(pageConfig?.title || '');
+    if (title !== '订单管理' && title !== '账单明细') return;
+    let cancelled = false;
+    void (async () => {
+      const owner = getDataOwner();
+      let ordersRaw = await readFreshDataset(`pageData_sales_order-manage_${owner}`).catch(() => null);
+      if (!ordersRaw) {
+        try { ordersRaw = localStorage.getItem(`pageData_sales_order-manage_${owner}`); } catch { ordersRaw = null; }
+      }
+      let orders: any[] = [];
+      try { const parsed = JSON.parse(ordersRaw || '[]'); orders = Array.isArray(parsed) ? parsed : []; } catch { orders = []; }
+      if (orders.length === 0) return;
+
+      let outboundRaw = await readFreshDataset(`sales_outbound_${owner}`).catch(() => null);
+      if (!outboundRaw) {
+        try { outboundRaw = localStorage.getItem(`sales_outbound_${owner}`); } catch { outboundRaw = null; }
+      }
+      let outbounds: any[] = [];
+      try { const parsed = JSON.parse(outboundRaw || '[]'); outbounds = Array.isArray(parsed) ? parsed : []; } catch { outbounds = []; }
+      const outboundByOrder = new Map<string, string>();
+      outbounds.forEach((row: any) => {
+        const id = String(row?.orderId || '').trim();
+        const docNo = String(row?.docNo || '').trim();
+        if (id && docNo) outboundByOrder.set(id, docNo);
+      });
+
+      const productMaster = buildProductMasterIndex(readProductListSync(owner));
+      const targets: { order: any; purchaserUsername: string; outboundNo: string }[] = [];
+      orders.forEach((order: any) => {
+        const id = String(order?.id || '').trim();
+        if (!id) return;
+        const balancePay = String(order?.payMethod || '').trim() === '余额支付'
+          || String(order?.orderTags || '').includes('余额支付')
+          || String(order?.orderTag || '').includes('余额支付');
+        if (!balancePay) return;
+        const shipped = order?.orderStatus === '已发货' || order?.orderStatus === '已完成' || outboundByOrder.has(id);
+        if (!shipped) return;
+        const identity = resolveOrderCustomerIdentity(order);
+        const purchaserUsername = String(identity?.customerUsername || '').trim();
+        if (!purchaserUsername) return;
+        targets.push({ order, purchaserUsername, outboundNo: outboundByOrder.get(id) || '' });
+      });
+      if (targets.length === 0 || cancelled) return;
+      const sig = `${owner}|${targets.map(t => `${t.order.id}:${t.purchaserUsername}:${Number(t.order.totalAmount || t.order.productAmount) || 0}`).sort().join(',')}`;
+      if (autoPurchaseBillBackfillSigRef.current === sig) return;
+      autoPurchaseBillBackfillSigRef.current = sig;
+      const results = await Promise.all(targets.map(t => (
+        syncBalanceOrderToPurchaserBill(t.order, t.purchaserUsername, t.outboundNo, owner, productMaster)
+      )));
+      if (!cancelled && results.some(ok => !ok)) autoPurchaseBillBackfillSigRef.current = '';
+    })();
+    return () => { cancelled = true; };
+  }, [pageConfig?.title, dataSource, getDataOwner, resolveOrderCustomerIdentity, syncBalanceOrderToPurchaserBill]);
 
   // ============ 退货登记（账单明细）：负数退货行 + 镜像同步采购商平台 + 库存出入库联动 ============
   const [returnRegVisible, setReturnRegVisible] = useState(false);
@@ -9997,17 +10149,15 @@ const ModuleChildPage: React.FC = () => {
         refreshBillDetailStorage(owner);
         // 通知已挂载的账单明细实例立即重建（同窗口keep-alive页签无需切签即可见新账单）
         try { window.dispatchEvent(new CustomEvent('order-data-updated', { detail: { owner, key: `pageData_sales_order-manage_${owner}` } })); } catch { /* ignore */ }
-        // 采购商推送订单发货联动：更新推送订单状态 + 自动写入采购账单
+        // 发货后采购账单入账：采购商推送单更新推送状态；手工单按订单客户凭证解析采购商账号。
         records.forEach(rec => {
           const orderId = rec.orderId || rec.id;
           const order = omList.find((o: any) => o.id === orderId) || rec;
-          if (order.orderSource === '采购商推送') {
-            // 查找本批发货生成的出库单号（打单拣货 docNo）
-            const shippedDoc = shippedDocs.find(d => d.id === orderId);
-            const actualOutboundNo = shippedDoc?.docNo || '';
+          const isPushedOrder = String(order.orderSource || '') === '采购商推送';
+          let purchaserUsername = '';
+          if (isPushedOrder) {
             // 解析推送信息：优先 pushRef（{orderKey}@{purchaserUsername}）；历史订单无 pushRef 时按订单号回查推送记录
             let orderKey = '';
-            let purchaserUsername = '';
             if (order.pushRef) { [orderKey, purchaserUsername] = order.pushRef.split('@'); }
             if (!purchaserUsername) {
               try {
@@ -10033,70 +10183,13 @@ const ModuleChildPage: React.FC = () => {
               saveDataset('purchaser_pushed_orders', JSON.stringify(updated));
               safeSetItem('purchaser_pushed_orders_ts', String(Date.now()));
             } catch { /* ignore */ }
-            // 采购账单自动入账：只有开关开启、订单来自采购商推送且支付方式为余额支付时才写入。
-            if (!shouldAutoSyncOrderToPurchaseBill(
-              readAutoOrderBillSync(owner),
-              order.orderSource,
-              order.payMethod,
-            )) return;
-            // 自动写入采购商账单（幂等：同一订单已有账单时不再重复写入）
-            // 防擦除不变量：采购商私有键在本供应商浏览器通常不存在，禁止 read-local→push→saveDataset（基为空会整键擦除对方全部账单）。
-            // 采购账单已迁 /api/bizdata/purchases 记录级真表：只上报本单一行，不再先把对方整桶读回本机再整键回推；
-            // rec_key 按订单号固定，重复点击/网络重试均在服务端命中已有行并跳过。
-            try {
-              let rawItems: any[] = [];
-              try { rawItems = JSON.parse(order.orderItems || '[]'); } catch { /* ignore */ }
-              const billNo = `MC-PUSH-${dayjs().format('YYYYMMDD')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
-              const billDetail = rawItems.map((it: any) => {
-                const unitPrice = Number(it.price ?? it.unitPrice ?? 0);
-                const quantity = Number(it.quantity) || 0;
-                const meta = resolveProductItemMeta(it, productMaster);
-                return {
-                  key: `bd-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`,
-                  productCode: meta.productCode || it.productCode || '',
-                  styleCode: meta.styleCode,
-                  shortName: meta.productName,
-                  productName: meta.productName,
-                  productType: meta.productType,
-                  color: meta.color,
-                  spec: meta.spec,
-                  quantity,
-                  unitPrice,
-                  amount: Math.round(quantity * unitPrice * 100) / 100,
-                };
-              });
-              const newBill = {
-                key: `pb-ord-${order.id || orderKey}`,
-                no: billNo,
-                outboundNo: actualOutboundNo || billNo,
-                date: now,
-                supplierName: order.purchaserUsername ? (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === owner); return u?.companyName || owner; } catch { return owner; } })() : '',
-                supplier: (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === owner); return u?.companyName || owner; } catch { return owner; } })(),
-                // 跨租户写入凭证：服务端只接受 supplierUsername 指向本租户的行，缺它会被逐行门禁拒收
-                supplierUsername: owner,
-                purchaserName: (() => { try { const u = JSON.parse(localStorage.getItem('registeredUsers') || '[]').find((x: any) => x.username === purchaserUsername); return u?.companyName || purchaserUsername; } catch { return purchaserUsername; } })(),
-                totalAmount: Number(order.totalAmount) || 0,
-                totalQty: billDetail.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0),
-                status: '待对账',
-                reconcileResult: '',
-                items: billDetail,
-                orderSource: '采购商推送',
-                orderId: order.id,
-                billSource: '订单发货',
-                diffNote: '订单推送',
-                createTime: now,
-                creator: getCurrentUserDisplayName(),
-                billLog: appendBillLogEntry(
-                  undefined,
-                  '系统生成采购账单',
-                  '系统',
-                  `采购商推送订单 ${order.id || ''} 发货后自动生成采购账单${actualOutboundNo ? `，出库单 ${actualOutboundNo}` : ''}`,
-                  now,
-                ),
-              };
-              void upsertBusinessRecords('purchases', purchaserUsername, [newBill], { insertOnly: true });
-            } catch { /* ignore */ }
+          } else {
+            // 手工建单没有 pushRef：用订单已落库的客户账号/公司编号/唯一客户档案解析采购商。
+            purchaserUsername = String(resolveOrderCustomerIdentity(order)?.customerUsername || '').trim();
+            if (!purchaserUsername) return;
           }
+          const actualOutboundNo = shippedDocs.find(d => d.id === orderId)?.docNo || '';
+          void syncBalanceOrderToPurchaserBill(order, purchaserUsername, actualOutboundNo, owner, productMaster);
         });
         setSelectedRowKeys([]);
         message.success(force
@@ -10134,7 +10227,7 @@ const ModuleChildPage: React.FC = () => {
       return;
     }
     confirmShip(false, '');
-  }, [selectedRowKeys, filteredData, getDataOwner, getCurrentUserDisplayName, pushRecordToPage, genOutboundNo, appendOrderLog, refreshBillDetailStorage, readOrderFromStorage, shortageLinesOf, pickStockMap, openShortageSplit]);
+  }, [selectedRowKeys, filteredData, getDataOwner, getCurrentUserDisplayName, pushRecordToPage, genOutboundNo, appendOrderLog, refreshBillDetailStorage, readOrderFromStorage, shortageLinesOf, pickStockMap, openShortageSplit, resolveOrderCustomerIdentity, syncBalanceOrderToPurchaserBill]);
 
   // 打单拣货派生视图迁移：历史拣货单按 orderId 合并回订单字段（备份旧键后退役）；无关联订单的遗留单转 legacy 键只读展示
   useEffect(() => {
@@ -11856,9 +11949,25 @@ const ModuleChildPage: React.FC = () => {
         // 排在 deferOrderLog 之后入队，读到的是含日志的最终副本，一次上传收敛。
         setTimeout(() => {
           try {
-            const commitKey = `pageData_sales_order-manage_${getDataOwner()}`;
+            const ow = getDataOwner();
+            const commitKey = `pageData_sales_order-manage_${ow}`;
             const finalJson = localStorage.getItem(commitKey);
             if (!finalJson) return;
+            try {
+              const finalOrders = JSON.parse(finalJson);
+              const finalOrder = Array.isArray(finalOrders)
+                ? finalOrders.find((o: any) => String(o?.id || '') === String(selectedRecord?.id || ''))
+                : null;
+              const shipped = finalOrder && (finalOrder.orderStatus === '已发货' || finalOrder.orderStatus === '已完成');
+              const purchaserUsername = shipped ? String(resolveOrderCustomerIdentity(finalOrder)?.customerUsername || '').trim() : '';
+              if (shipped && purchaserUsername) {
+                let outbounds: any[] = [];
+                try { outbounds = JSON.parse(localStorage.getItem(`sales_outbound_${ow}`) || '[]'); } catch { outbounds = []; }
+                const docNo = (Array.isArray(outbounds) ? outbounds : [])
+                  .find((s: any) => String(s?.orderId || '') === String(finalOrder.id))?.docNo || '';
+                void syncBalanceOrderToPurchaserBill(finalOrder, purchaserUsername, String(docNo || ''), ow);
+              }
+            } catch { /* ignore */ }
             void flushDatasetUploadAsync(commitKey, finalJson).then(ok => {
               if (!ok) message.warning(`订单 ${selectedRecord.id} 服务器未确认保存，已进入补传队列，请检查网络`, 6);
             });
@@ -11886,7 +11995,7 @@ const ModuleChildPage: React.FC = () => {
         if (pageConfig?.title === '订单管理') syncOrderReserved(getDataOwner());
       }
     }).catch(() => {}).finally(() => { orderEditSavingRef.current = false; });
-  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos, bankAccountList, queryCustomerCredit]);
+  }, [editForm, selectedRecord, supplierOptions, activeTab, getDataOwner, pageConfig, orderEditItems, sellerImages, findUniqueFieldConflict, editMode, getCurrentUserDisplayName, appendOrderLog, compressImage, payConfirmedPending, pendingExchangeLogs, poEditImages, genOutboundNo, readOutboundDocNos, bankAccountList, queryCustomerCredit, resolveOrderCustomerIdentity, syncBalanceOrderToPurchaserBill]);
 
   // 打开款式详情弹窗
   const handleOpenStyleDetail = useCallback((record: Record<string, any>) => {
@@ -15986,7 +16095,7 @@ const handleBatchAttrsConfirm = () => {
             <Button icon={<DownloadOutlined />}>导出明细</Button>
           </Dropdown>
           <Button icon={<SettingOutlined />} onClick={() => setBillExportFieldVisible(true)}>导出字段</Button>
-          <Tooltip title="开启后，仅采购商推送且支付方式为“余额支付”的订单，在供应商发货后自动新增到采购商采购账单；关闭后不自动新增">
+          <Tooltip title="开启后，支付方式为“余额支付”的订单在发货后，只要能匹配到对应采购商账号，就自动新增到该采购商的采购账单；采购商推送单和手工建单均适用，关闭后不自动新增">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
               <Switch
                 size="small"
@@ -17986,7 +18095,7 @@ const handleBatchAttrsConfirm = () => {
       {pageConfig?.title === '账单明细' && (
         <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
           <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
-          <div>1、账单来源：<Tag color="blue" style={{ marginRight: 4 }}>订单</Tag>基于订单自动生成的账单行，仅「已发货」状态的订单生成账单并允许「确认无误」「发起对账」；<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页手工添加的账单；「自动同步订单入账」开启时，只有支付方式为余额支付的采购商推送订单会在发货后自动写入采购商平台「采购账单」（编号前缀 MC-PUSH-，来源记为「订单发货」）；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>退货登记生成的负数退货账单（单号 RT- 前缀），与正常账单走相同对账流程。</div>
+          <div>1、账单来源：<Tag color="blue" style={{ marginRight: 4 }}>订单</Tag>基于订单自动生成的账单行，仅「已发货」状态的订单生成账单并允许「确认无误」「发起对账」；<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页手工添加的账单；「自动同步订单入账」开启时，支付方式为余额支付的订单发货后，只要能匹配到对应采购商账号，就会自动写入采购商平台「采购账单」（采购商推送单编号前缀 MC-PUSH-，手工单前缀 MC-BAL-，来源均记为「订单发货」）；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>退货登记生成的负数退货账单（单号 RT- 前缀），与正常账单走相同对账流程。</div>
           <div>2、账单对账：行内点击「发起对账」将账单发送至采购商平台对账管理，按单据编号自动匹配核对；发起后对账结果显示「已发起对账」标签，完成前可撤回；对账结果状态：待对账、确认无误、已发起对账、对账完成、按采方入账、不相符。订单来源账单在未对账前可直接修改数量和单价，保存后重建不再覆盖；进入对账终态后锁定。操作列「更多 → 操作日志」可查看新增、修改前后值、对账、撤回、作废及系统操作全过程。</div>
           <div>3、会计联动：会计账薄开启时，对账结果变更为 对账完成/确认无误/按采方入账 等终态后系统自动生成对应会计分录，变更回其他状态时自动删除。</div>
         </div>
