@@ -89,6 +89,47 @@ export function normalizeOrderRecord<T extends Record<string, any>>(record: T): 
   return { ...record, auditStatus: '' };
 }
 
+const ORDER_STATUS_RANK: Record<string, number> = {
+  '': 0,
+  '待付款': 0,
+  '部分付款': 1,
+  '已付款': 2,
+  '待发货': 2,
+  '已发货': 3,
+  '已完成': 4,
+};
+
+/**
+ * 订单并发写入保护：
+ * - 旧浏览器发来的低阶段状态不能覆盖服务器已经推进的订单；
+ * - 已发货/已完成订单不能被发货前快照整行覆盖；
+ * - orderLog 是追加事实，只做并集，任何快照都不能清空已有日志。
+ */
+export function mergeProtectedOrderRecord<T extends Record<string, any>>(
+  existing: T | null | undefined,
+  incoming: T,
+): T {
+  if (!existing || !incoming) return incoming;
+  const mergedLog = mergeBillLogs(existing.orderLog, incoming.orderLog);
+  const existingStatus = String(existing.orderStatus || '').trim();
+  const incomingStatus = String(incoming.orderStatus || '').trim();
+  const existingRank = ORDER_STATUS_RANK[existingStatus] ?? -1;
+  const incomingRank = ORDER_STATUS_RANK[incomingStatus] ?? -1;
+
+  // 服务器已经处于更高履约阶段（尤其已发货/已完成）时，旧快照整行作废，
+  // 只接受其中可能新增的日志事件。
+  if (existingRank >= 0 && incomingRank >= 0 && existingRank > incomingRank) {
+    return normalizeOrderRecord({ ...existing, orderLog: mergedLog });
+  }
+  if (isTerminalOrderStatus(existingStatus)) {
+    // 同为终态时以服务器现状为准；只有“已发货 -> 已完成”这种正向推进才接收 incoming。
+    if (!(existingStatus === '已发货' && incomingStatus === '已完成')) {
+      return normalizeOrderRecord({ ...existing, orderLog: mergedLog });
+    }
+  }
+  return normalizeOrderRecord({ ...existing, ...incoming, orderLog: mergedLog });
+}
+
 const BILL_PRICE_LOCKED: Record<'bills' | 'purchases', string[]> = {
   bills: ['对账完成', '确认无误', '按采方入账'],
   purchases: ['对账完成', '已对账', '按供方入账', '确认无误'],

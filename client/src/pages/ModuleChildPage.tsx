@@ -10130,14 +10130,37 @@ const ModuleChildPage: React.FC = () => {
           });
         });
         try { localStorage.setItem(soKey, JSON.stringify([...newOutbounds, ...soList])); } catch { /* ignore */ }
-        // 订单管理：发货即完成交易（状态直达「已完成」）并清除审核状态，派生视图下拣货列表自动移除
-        pushRecordToPage(omKey, omList.map((o: any) => ids.has(o.id) ? { ...o, orderStatus: '已完成', auditStatus: '', shipTime: now, completeTime: now, shipImages: voucherImages, shipExpressName: expressName, shipExpressNo: expressNo } : o));
-        setDataSource(prev => prev.map(r => ids.has(r.id) ? { ...r, orderStatus: '已完成', auditStatus: '', shipTime: now, completeTime: now, shipImages: voucherImages, shipExpressName: expressName, shipExpressNo: expressNo } : r));
-        // 写入订单操作日志：发货痕迹（含出库单号）+ 交易完成
-        shippedDocs.forEach(d => {
-          appendOrderLog(d.id, '订单发货', `打单拣货发货${force ? '（强制·缺货放行）' : ''}：生成出库单 ${d.docNo}，订单状态变更为已完成${expressName || expressNo ? `；快递 ${expressName || '—'} 单号 ${expressNo || '—'}` : ''}`);
-          appendOrderLog(d.id, '交易完成', '供应商已发货，订单交易自动完成');
+        // 订单管理：状态、出库信息、发货日志一次性组成完整订单快照后统一落盘/上传。
+        // 不再先写“已完成但无日志”的状态，避免中途被旧快照或异步请求穿插覆盖。
+        const shippedDocById = new Map(shippedDocs.map(d => [String(d.id), d.docNo]));
+        const shippedOrders = omList.map((o: any) => {
+          if (!ids.has(o.id)) return o;
+          let logs: any[] = [];
+          try { const parsed = JSON.parse(o.orderLog || '[]'); logs = Array.isArray(parsed) ? parsed : []; } catch { logs = []; }
+          const d = shippedDocs.find(item => String(item.id) === String(o.id));
+          const shipDetail = `打单拣货发货${force ? '（强制·缺货放行）' : ''}：生成出库单 ${d?.docNo || shippedDocById.get(String(o.id)) || ''}，订单状态变更为已完成${expressName || expressNo ? `；快递 ${expressName || '—'} 单号 ${expressNo || '—'}` : ''}`;
+          const addLog = (action: string, detail: string) => {
+            if (!logs.some((log: any) => log?.action === action && log?.detail === detail)) {
+              logs.push({ time: now, action, operator, detail });
+            }
+          };
+          addLog('订单发货', shipDetail);
+          addLog('交易完成', '供应商已发货，订单交易自动完成');
+          return {
+            ...o,
+            orderStatus: '已完成',
+            auditStatus: '',
+            shipTime: now,
+            completeTime: now,
+            shipImages: voucherImages,
+            shipExpressName: expressName,
+            shipExpressNo: expressNo,
+            orderLog: JSON.stringify(logs),
+          };
         });
+        const shippedOrderById = new Map(shippedOrders.map((o: any) => [String(o.id), o]));
+        pushRecordToPage(omKey, shippedOrders);
+        setDataSource(prev => prev.map(r => ids.has(r.id) ? (shippedOrderById.get(String(r.id)) || r) : r));
         // 分段付款订单：发货后结转 借预收账款/贷主营业务收入（会计账薄模式，sourceKey 幂等）
         shippedDocs.forEach(d => {
           const o = omList.find((x: any) => x.id === d.id);

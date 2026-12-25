@@ -17,6 +17,7 @@ import {
   businessRecordChanges,
   ensureBusinessRecordsMigrated,
   normalizeBusinessRows,
+  mergeProtectedOrderRecord,
   preserveExistingBillPriceLock,
   recordKeyOf,
   recordReferencesRoot,
@@ -149,6 +150,20 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
 
     const rawUpserts = Array.isArray(req.body?.upserts) ? req.body.upserts.slice(0, 2000) : [];
     let preparedUpserts = rawUpserts;
+    if (kind === 'orders' && rawUpserts.length > 0) {
+      // 订单状态和日志不能被旧浏览器整行快照回退。先与服务器现有行做保护性合并，
+      // 再进入统一规范化与落库。
+      const rawKeys = rawUpserts.map((row: any) => recordKeyOf(kind, row)).filter(Boolean);
+      const existingRows = await getBusinessRecordsByKeys(kind, targetOwner, rawKeys);
+      preparedUpserts = rawUpserts.map((row: any) => {
+        const key = recordKeyOf(kind, row);
+        const existing = key ? existingRows.get(key) : undefined;
+        if (!existing || existing.deleted) return row;
+        let previous: any = null;
+        try { previous = JSON.parse(existing.recordJson); } catch { previous = null; }
+        return previous ? mergeProtectedOrderRecord(previous, row) : row;
+      });
+    }
     if ((kind === 'bills' || kind === 'purchases') && rawUpserts.length > 0) {
       // 终态账单价格锁由服务端最后兜底：旧客户端未携带快照时沿用数据库已有锁；
       // 新客户端撤回时显式传 _priceLock:null 才允许解锁重算。
