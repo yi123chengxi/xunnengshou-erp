@@ -140,6 +140,7 @@ import {
   hydrateBusinessRecord, isBusinessRecordKey, upsertBusinessRecords,
 } from '../utils/businessRecordApi';
 import { addProductsToRecycleBin, productIdentity } from '../utils/productRecycleBin';
+import { applyOrderImageUrls, hasEmbeddedOrderImages, uploadEmbeddedOrderImages } from '../utils/orderImageMigration';
 import { runProductMutation, waitForProductMutations } from '../utils/productMutationGate';
 import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
@@ -291,6 +292,29 @@ export const uploadProductImageToCloud = async (key: string, dataUrl: string, re
     bindImageUrl(getDataOwner(), key, asset.url);
     return asset.url;
   } catch { return ''; }
+};
+
+/**
+ * 订单/发货凭证图片入库前先传图片空间：订单记录只保存 URL，避免 Base64 把
+ * 订单快照撑到十几 MB（会阻塞订单页首屏、挤满浏览器本地存储）。
+ * 上传失败时保留原 Base64，保证离线/异常时发货与订单保存不中断。
+ */
+const persistOrderImagesToCloud = async (
+  rawImages: string[],
+  orderIds: string[],
+  field: 'shipImages' | 'sellerImages',
+): Promise<string[]> => {
+  const images = rawImages.filter(Boolean);
+  const ids = Array.from(new Set(orderIds.map(id => String(id || '').trim()).filter(Boolean)));
+  if (images.length === 0 || ids.length === 0) return images;
+  if (!images.some(v => String(v).startsWith('data:image'))) return images;
+  try {
+    const synthetic = ids.map(id => ({ id, [field]: images }));
+    const res = await uploadEmbeddedOrderImages(synthetic);
+    return images.map(v => res.urlByRaw[v] || v);
+  } catch {
+    return images;
+  }
 };
 
 // 物料清单窗口图片单元格：按物料key从 IndexedDB 懒加载图片
@@ -7465,6 +7489,60 @@ const ModuleChildPage: React.FC = () => {
   // 数据变更时自动持久化（全部页面统一：safeSetItem + _ts + IndexedDB 兜底）
   const dataSourceRef = React.useRef(dataSource);
   dataSourceRef.current = dataSource;
+  const orderImageMigrationStartedRef = React.useRef(false);
+  // 订单页一次性把历史内嵌 Base64 凭证搬到图片空间：订单/出库单只留 URL，
+  // 避免十几 MB 的图片数据拖慢列表、占满浏览器本地存储。上传失败保留原图，下次重试。
+  React.useEffect(() => {
+    if (moduleKey !== 'sales' || childKey !== 'order-manage') return;
+    if (orderImageMigrationStartedRef.current) return;
+    const currentOrders = dataSourceRef.current.length > 0 ? dataSourceRef.current : dataSource;
+    if (!hasEmbeddedOrderImages(currentOrders, [])) return;
+    orderImageMigrationStartedRef.current = true;
+    void (async () => {
+      try {
+        const owner = getDataOwner();
+        const omKey = `pageData_sales_order-manage_${owner}`;
+        const soKey = `sales_outbound_${owner}`;
+        let outbounds: any[] = [];
+        try {
+          const raw = await readFreshDataset(soKey);
+          const parsed = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(parsed)) outbounds = parsed;
+        } catch { /* 无出库单缓存时仅迁移订单内图片 */ }
+        const upload = await uploadEmbeddedOrderImages(currentOrders, outbounds);
+        if (Object.keys(upload.urlByRaw).length === 0) return;
+
+        // 上传期间用户可能新增/编辑过订单：在最新副本上只替换图片字段，避免旧快照覆盖新改动
+        let latestOrders: any[] = currentOrders;
+        try {
+          const raw = await readFreshDataset(omKey);
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (Array.isArray(parsed) && parsed.length > 0) latestOrders = parsed;
+        } catch { /* 回退当前内存副本 */ }
+        const nextOrders = applyOrderImageUrls(latestOrders, [], upload.urlByRaw);
+        if (nextOrders.changed) {
+          const json = JSON.stringify(nextOrders.orders);
+          pushRecordToPage(omKey, nextOrders.orders);
+          setDataSource(nextOrders.orders);
+          await flushDatasetUploadAsync(omKey, json).catch(() => false);
+        }
+
+        let latestOutbounds = outbounds;
+        try {
+          const raw = await readFreshDataset(soKey);
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (Array.isArray(parsed)) latestOutbounds = parsed;
+        } catch { /* 回退已读取副本 */ }
+        const nextOutbounds = applyOrderImageUrls([], latestOutbounds, upload.urlByRaw);
+        if (nextOutbounds.changed) {
+          const json = JSON.stringify(nextOutbounds.outbounds);
+          safeSetItem(soKey, json);
+          saveDataset(soKey, json);
+          await flushDatasetUploadAsync(soKey, json).catch(() => false);
+        }
+      } catch { /* 迁移失败保持原图，不阻断订单页 */ }
+    })();
+  }, [moduleKey, childKey, dataSource, getDataOwner]);
   React.useEffect(() => {
 
     if (dataSource.length === 0) {
@@ -10078,6 +10156,12 @@ const ModuleChildPage: React.FC = () => {
         const ids = new Set(records.map(r => r.orderId || r.id));
         const operator = getCurrentUserDisplayName();
         const now = new Date().toLocaleString('zh-CN');
+        // 发货凭证先传图片空间，订单快照与销售出库单只存 URL（避免整份订单表被 Base64 撑大）
+        const storedVoucherImages = await persistOrderImagesToCloud(
+          voucherImages,
+          Array.from(ids).map(id => String(id)),
+          'shipImages',
+        );
         const newOutbounds: any[] = [];
         const shippedDocs: { id: string; docNo: string }[] = [];
         records.forEach(rec => {
@@ -10139,7 +10223,7 @@ const ModuleChildPage: React.FC = () => {
             receiverAddress: order.receiverAddress || rec.receiverDetail || '',
             productDetail: rec.productDetail || order.productDetail || '',
             totalQty: items.reduce((s: number, i: any) => s + (Number(i.quantity) || 0), 0),
-            items, operator, createTime: now, status: '已发货', remark: '', images: voucherImages,
+            items, operator, createTime: now, status: '已发货', remark: '', images: storedVoucherImages,
             shipExpressName: expressName, shipExpressNo: expressNo,
           });
         });
@@ -10166,7 +10250,7 @@ const ModuleChildPage: React.FC = () => {
             auditStatus: '',
             shipTime: now,
             completeTime: now,
-            shipImages: voucherImages,
+            shipImages: storedVoucherImages,
             shipExpressName: expressName,
             shipExpressNo: expressNo,
             orderLog: JSON.stringify(logs),
@@ -11536,7 +11620,11 @@ const ModuleChildPage: React.FC = () => {
         newRecord.customerNo = customerIdentity.customerNo || '';
         const validItems = orderEditItems.filter(it => (it.productCode || '').trim());
         newRecord.orderItems = JSON.stringify(validItems);
-        newRecord.sellerImages = sellerImages.filter(s => !!s);
+        newRecord.sellerImages = await persistOrderImagesToCloud(
+          sellerImages.filter(Boolean),
+          [String(newRecord.id || '')],
+          'sellerImages',
+        );
         newRecord.productDetail = validItems.map(it => `${it.productCode} ×${it.quantity}`).join('、');
         if (!newRecord.productAmount) newRecord.productAmount = validItems.reduce((s, it) => s + (it.price * it.quantity), 0);
         if (!newRecord.palletCount) newRecord.palletCount = validItems.reduce((s, it) => s + it.quantity, 0);
@@ -11665,6 +11753,13 @@ const ModuleChildPage: React.FC = () => {
       const editedCustomerIdentity = pageConfig?.title === '订单管理'
         ? resolveOrderCustomerIdentity({ ...selectedRecord, ...values })
         : null;
+      const editedSellerImages = pageConfig?.title === '订单管理'
+        ? await persistOrderImagesToCloud(
+          sellerImages.filter(Boolean),
+          [String(selectedRecord?.id || selectedRecord?.key || '')],
+          'sellerImages',
+        )
+        : sellerImages.filter(Boolean);
       setDataSource(prev =>
         prev.map(item => {
           if (item.key !== selectedRecord?.key) return item;
@@ -11712,7 +11807,7 @@ const ModuleChildPage: React.FC = () => {
           }
           // 订单管理：保存备注图片
           if (pageConfig?.title === '订单管理') {
-            updated.sellerImages = sellerImages.filter(s => !!s);
+            updated.sellerImages = editedSellerImages;
           }
           // 生产订单：保存编辑时的生产图片
           if (pageConfig?.title === '生产订单') {
@@ -18709,7 +18804,7 @@ const handleBatchAttrsConfirm = () => {
                                     onMouseEnter={() => setSellerImageHighlight(idx)}
                                     onMouseLeave={() => setSellerImageHighlight(null)}>
                                     <div
-                                      onClick={() => { if (sellerImages[idx]) { setSellerImagePreview(sellerImages[idx]); } else if (!orderReadonly) { handleSellerImageClick(); } }}
+                                      onClick={() => { if (sellerImages[idx]) { setSellerImagePreview(absoluteImageUrl(sellerImages[idx])); } else if (!orderReadonly) { handleSellerImageClick(); } }}
                                       onPaste={(e) => { if (!orderReadonly) handleSellerImagePaste(e); }}
                                       tabIndex={orderReadonly ? -1 : 0}
                                       style={{
@@ -18720,7 +18815,7 @@ const handleBatchAttrsConfirm = () => {
                                       }}
                                     >
                                       {sellerImages[idx] ? (
-                                        <img src={sellerImages[idx]} alt={`备注图片${idx + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                        <img src={absoluteImageUrl(sellerImages[idx])} alt={`备注图片${idx + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                                       ) : (
                                         <div style={{ textAlign: 'center', color: '#999', fontSize: 11 }}>
                                           <PlusOutlined style={{ fontSize: 18, display: 'block', marginBottom: 2 }} />
@@ -18735,7 +18830,7 @@ const handleBatchAttrsConfirm = () => {
                                         display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4,
                                       }}>
                                         <Button size="small" type="text" icon={<EyeOutlined />}
-                                          onClick={(e) => { e.stopPropagation(); setSellerImagePreview(sellerImages[idx]); }}
+                                          onClick={(e) => { e.stopPropagation(); setSellerImagePreview(absoluteImageUrl(sellerImages[idx])); }}
                                           style={{ color: '#fff', padding: 2 }}
                                         />
                                         <Button size="small" type="text" icon={<DeleteOutlined />}
@@ -18755,7 +18850,7 @@ const handleBatchAttrsConfirm = () => {
                               <span style={{ fontSize: 12, color: 'rgba(0,0,0,0.85)' }}>发货凭证图片</span>
                               <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                                 {((((selectedRecord as any)?.shipImages) || []) as string[]).filter(Boolean).map((u, i) => (
-                                  <img key={i} src={u} alt={`发货凭证${i + 1}`} style={{ width: 80, height: 80, objectFit: 'cover', border: '1px solid #d9d9d9', cursor: 'pointer' }} onClick={() => setSellerImagePreview(u)} />
+                                  <img key={i} src={absoluteImageUrl(u)} alt={`发货凭证${i + 1}`} style={{ width: 80, height: 80, objectFit: 'cover', border: '1px solid #d9d9d9', cursor: 'pointer' }} onClick={() => setSellerImagePreview(absoluteImageUrl(u))} />
                                 ))}
                                 {((((selectedRecord as any)?.shipImages) || []) as string[]).filter(Boolean).length === 0 && (
                                   <span style={{ fontSize: 12, color: '#999' }}>暂无（仅发货时上传）</span>
@@ -26126,16 +26221,23 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
         />
       )}
 
-      {/* 备注图片预览弹窗 */}
-      <Modal
-        open={!!sellerImagePreview}
-        onCancel={() => setSellerImagePreview(null)}
-        footer={null}
-        width={600}
-        centered
-      >
-        <img src={sellerImagePreview || ''} alt="备注图片预览" style={{ width: '100%', maxHeight: 500, objectFit: 'contain' }} />
-      </Modal>
+      {/* 订单图片预览：走 AntD Image 的全屏 Portal，自带缩放/旋转/还原工具条，
+          层级高于订单详情弹窗，避免被详情弹窗遮住。 */}
+      {sellerImagePreview && (
+        <Image
+          src={sellerImagePreview}
+          alt="图片预览"
+          style={{ display: 'none' }}
+          preview={{
+            visible: true,
+            src: sellerImagePreview,
+            zIndex: 3000,
+            onVisibleChange: (visible) => {
+              if (!visible) setSellerImagePreview(null);
+            },
+          }}
+        />
+      )}
 
       {/* 产品选择弹窗 */}
       <Modal

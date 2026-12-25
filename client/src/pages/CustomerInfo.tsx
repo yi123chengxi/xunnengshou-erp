@@ -793,6 +793,12 @@ export const showCustomerDetail = (record: CustomerRecord) => {
 
 const CustomerInfo: React.FC = () => {
   const [customers, setCustomers] = useState<CustomerRecord[]>(loadCustomersFromStorage);
+  // 客户档案已迁服务端真表：水合完成/远端更新后必须把镜像重新载入 React 状态，
+  // 否则首次挂载读到空本地缓存后，页面会把服务端全部直接客户误判成「待核档案」占位行。
+  const reloadCustomersFromMirror = useCallback(() => {
+    const next = loadCustomersFromStorage();
+    setCustomers(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+  }, []);
   const [boundPurchasers, setBoundPurchasers] = useState<BoundPurchaser[]>(loadBoundPurchasersFromStorage);
   // 归档登记册 state（「已归档客户」页签数据源；首载迁移存量删除墓碑）
   const [archives, setArchives] = useState<CustomerArchiveEntry[]>(() => {
@@ -973,9 +979,13 @@ const CustomerInfo: React.FC = () => {
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refresh();
     };
+    const onCustomerHydrated = () => {
+      reloadCustomersFromMirror();
+      refresh();
+    };
     window.addEventListener('storage', onStorage);
     window.addEventListener('sync-data-updated', refresh);
-    window.addEventListener('customer-hydrated', refresh);
+    window.addEventListener('customer-hydrated', onCustomerHydrated);
     window.addEventListener('customer-receipts-updated', refresh);
     window.addEventListener('order-data-updated', refresh);
     document.addEventListener('visibilitychange', onVisibility);
@@ -983,12 +993,12 @@ const CustomerInfo: React.FC = () => {
       window.clearInterval(timer);
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('sync-data-updated', refresh);
-      window.removeEventListener('customer-hydrated', refresh);
+      window.removeEventListener('customer-hydrated', onCustomerHydrated);
       window.removeEventListener('customer-receipts-updated', refresh);
       window.removeEventListener('order-data-updated', refresh);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [reloadCustomerServerStats]);
+  }, [reloadCustomerServerStats, reloadCustomersFromMirror]);
 
   const watchCredit = Form.useWatch('credit', addForm);
   const watchTotalPurchase = Form.useWatch('totalPurchase', addForm);
@@ -1120,16 +1130,22 @@ const CustomerInfo: React.FC = () => {
   // 页面挂载时从服务端权威真表水合（额度调整已迁 /api/customer/*，本地为只读镜像）
   useEffect(() => {
     hydrateCustomer().then((ok) => {
-      if (ok) setCreditAdjustments(loadCreditAdjustments());
+      if (ok) {
+        reloadCustomersFromMirror();
+        setCreditAdjustments(loadCreditAdjustments());
+      }
     });
     // 定时自检：每 30 秒水合权威快照并重载额度调整（customerApi 另有 45s 全局收敛）
     const selfCheckInterval = setInterval(() => {
       hydrateCustomer().then((ok) => {
-        if (ok) setCreditAdjustments(loadCreditAdjustments());
+        if (ok) {
+          reloadCustomersFromMirror();
+          setCreditAdjustments(loadCreditAdjustments());
+        }
       });
     }, 30000);
     return () => clearInterval(selfCheckInterval);
-  }, []);
+  }, [reloadCustomersFromMirror]);
 
   // 数据刷新触发器：递增时强制 useMemo 重新计算（包括采购总额等从 localStorage 读取的字段）
   const [dataRefreshKey, setDataRefreshKey] = useState(0);
@@ -1163,9 +1179,14 @@ const CustomerInfo: React.FC = () => {
   // 跨标签页监听：当其他标签页写入当前供应商的 boundPurchasers 时自动刷新
   useEffect(() => {
     const storageKey = getStorageKey();
+    const customersKey = getCustomersStorageKey();
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === storageKey && e.newValue) {
         syncBoundPurchasers();
+      }
+      // 其他标签页更新了客户档案镜像（水合/新增/编辑/归档恢复）：同步重载 React 列表状态
+      if (e.key === customersKey && e.newValue) {
+        reloadCustomersFromMirror();
       }
       // 账单明细或订单数据变更时，触发重新计算
       if (e.key?.includes('bill-detail') || e.key?.includes('order-manage')) {
@@ -1196,7 +1217,10 @@ const CustomerInfo: React.FC = () => {
         setDataRefreshKey(k => k + 1);
         // 页面重新可见时水合权威快照并重载额度调整
         hydrateCustomer().then((ok) => {
-          if (ok) setCreditAdjustments(loadCreditAdjustments());
+          if (ok) {
+            reloadCustomersFromMirror();
+            setCreditAdjustments(loadCreditAdjustments());
+          }
         });
       }
     };
@@ -1209,7 +1233,7 @@ const CustomerInfo: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('bound-purchasers-changed', handleBoundChange);
     };
-  }, [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives]);
+  }, [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives, reloadCustomersFromMirror]);
 
   // 监听自定义事件：当在绑定管理页面确认解绑后，自动刷新客户列表
   useEffect(() => {
@@ -1220,6 +1244,8 @@ const CustomerInfo: React.FC = () => {
     // 监听服务器同步和订单数据变更，触发采购总额重新计算
     const handleSyncOrUpdate = () => {
       setDataRefreshKey(k => k + 1);
+      // 客户档案水合/远端更新会派发 sync-data-updated；列表 state 必须以镜像为准同步刷新
+      reloadCustomersFromMirror();
       // 同步落地可能带来他端归档/恢复：重载归档册与绑定镜像
       reloadArchives();
       syncBoundPurchasers();
@@ -1237,14 +1263,17 @@ const CustomerInfo: React.FC = () => {
       window.removeEventListener('supplier-unbind-success', handleUnbindSuccess);
       window.removeEventListener('sync-data-updated', handleSyncOrUpdate);
     };
-  }, [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives]);
+  }, [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives, reloadCustomersFromMirror]);
 
   useEffect(
     () => subscribeRemoteDataset(
       ['customers_', 'customer_archive_', 'credit_adjustments_', 'customer_pay_summary_'],
       () => {
         void hydrateCustomer().then((ok) => {
-          if (ok) setCreditAdjustments(loadCreditAdjustments());
+          if (ok) {
+            reloadCustomersFromMirror();
+            setCreditAdjustments(loadCreditAdjustments());
+          }
           setDataRefreshKey(k => k + 1);
           reloadArchives();
           syncBoundPurchasers();
@@ -1253,7 +1282,7 @@ const CustomerInfo: React.FC = () => {
         });
       },
     ),
-    [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives],
+    [syncBoundPurchasers, reloadCustomerReceipts, getAllCustNames, reloadArchives, reloadCustomersFromMirror],
   );
   useEffect(
     () => subscribeRemoteDataset(
