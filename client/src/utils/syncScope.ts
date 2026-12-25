@@ -313,6 +313,16 @@ export function clearEmbeddedSyncPath(expectedPath?: string): void {
   if (!expectedPath || embeddedSyncPath === normalizePath(expectedPath)) embeddedSyncPath = '';
 }
 
+/**
+ * 同步层实际使用的作用域路径：已登记内嵌子页时取子页，否则取归一化后的路由。
+ *
+ * 作用域契约（勿在不补测的情况下改动）：
+ * 1. 未登记内嵌路径时本函数等价于 normalizePath(rawPath)，与改用 routeRef.current 之前的旧口径逐字相同；
+ * 2. 登记内嵌路径时，允许的同步键集合恰好等于“直接在地址栏访问该子页”时的集合，
+ *    即外壳路由只会被子页自身的作用域替换，不会把外壳与子页两个集合并起来放宽；
+ * 3. 本函数只决定本机接受哪些广播/拉取，不构成任何授权：user_perm_overrides_* 一类
+ *    带归属含义的键仍由 identity（username/owner）与路由双重限定，跳租户读取的裁决权在服务端 syncGuard。
+ */
 export function effectiveSyncPath(rawPath: string): string {
   return embeddedSyncPath || normalizePath(rawPath);
 }

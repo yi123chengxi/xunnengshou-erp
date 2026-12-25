@@ -183,6 +183,9 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const intervalRef = React.useRef<any>(null);
   const routeRef = React.useRef(location.pathname);
   routeRef.current = location.pathname;
+  // 同步作用域路径：外壳页面（如店铺管理）内部切子页时地址栏不变，由子页登记真实路径。
+  // 未登记时等价于 routeRef.current 本身，登记后集合等于直接访问该子页的集合（不合并放宽），
+  // 具体契约见 syncScope.effectiveSyncPath 注释；这里只是本机接受哪些数据的过滤器，不是授权判定。
   const currentSyncPath = () => effectiveSyncPath(routeRef.current);
 
   const gatedPull = React.useCallback(() => {
@@ -309,6 +312,8 @@ const SyncGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (!key) return;
       // 服务端现在会对所有成功落库的业务数据集广播；这里仍按当前路由范围过滤，
       // 只刷新用户正打开页面会消费的数据，其他页面等进入时再强制回源。
+      // 范围取 currentSyncPath()（含内嵌子页登记）而非原始路由，使外壳页内切到子页时不会把
+      // 子页不消费的大表当成本页数据重拉；跨租户能否读到该键始终由服务端 syncGuard 裁决。
       if (!isKeyInPathScope(key, currentSyncPath(), {
         username: getSessionUsername(),
         owner: getSessionOwner(),

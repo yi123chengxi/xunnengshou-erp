@@ -27,6 +27,7 @@ import { compressImageFile } from '../utils/imageCompress';
 import { absoluteImageUrl } from '../utils/imageSpace';
 import { copyText } from '../utils/clipboard';
 import { bankAccountKey, loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
+import { getSessionUsername } from '../utils/dataOwner';
 import {
   isBusinessLicenseDataImage,
   migrateBusinessLicenseImages,
@@ -138,7 +139,12 @@ const FillHeightTableHost: React.FC<{
 const BusinessLicensePage: React.FC = () => {
   const [activeTab, setActiveTab] = useState('license');
   const owner = useDataOwner();
-  const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
+  // 主账号判定走会话身份解析（/auth/me 服务端确认值 → JWT owner 声明 → ownerRoot_* 持久化 → registeredUsers 链），
+  // 不再直读 localStorage.isSubAccount 这个可被任意改写的角色标志；未登录或归属尚未解析一律按子账号处理（fail-closed）。
+  // 边界说明：银行账号完整号码仍随同步键下发到本机，这里的掩码只是显示层约束，
+  // 跨账号读取权限由服务端 syncGuard 的键分级鉴权裁决，客户端判定不作为授权依据。
+  const sessionUsername = getSessionUsername();
+  const isAdmin = !!sessionUsername && !!owner && owner === sessionUsername;
   const storageKey = `business_license_${owner}`;
   const financeBankAccountKey = bankAccountKey(owner);
   const reloadSeq = useRef(0);
@@ -1278,6 +1284,8 @@ const BusinessLicensePage: React.FC = () => {
               <a
                 onClick={e => {
                   e.stopPropagation();
+                  // 双保险：即便渲染态被改写，非主账号也不能把完整账号写进揭示集合
+                  if (!isAdmin) return;
                   setRevealedBankAccountKeys(prev => ({ ...prev, [r.key]: !prev[r.key] }));
                 }}
                 title={shown ? '点击隐藏完整账号' : '点击显示完整账号'}
