@@ -3808,10 +3808,14 @@ const ModuleChildPage: React.FC = () => {
   // → 重建缩水 → 采购总额源表被擦 → 快照归 0 跳动；写路径重建一律走本函数
   const buildBillDetailRowsFresh = useCallback(async (existing: Record<string, any>[]) => {
     const owner = getDataOwner();
+    const orderKey = `pageData_sales_order-manage_${owner}`;
     let orders: Record<string, any>[] = [];
     const outboundOrderIds = new Set<string>();
     try {
-      const oRaw = await readFreshDataset(`pageData_sales_order-manage_${owner}`);
+      // 订单已迁记录级真表；账单明细必须先从服务器水合订单镜像，再派生账单。
+      // 仅读旧整表缓存会拿到迁移前的少量历史订单，导致余额支付订单永远不生成账单行。
+      try { await hydrateBusinessRecord(orderKey, true); } catch { /* 离线时回退本机镜像 */ }
+      const oRaw = await readFreshDataset(orderKey);
       if (oRaw) { const p = JSON.parse(oRaw); if (Array.isArray(p)) orders = p; }
     } catch { /* ignore */ }
     try {
@@ -3998,6 +4002,7 @@ const ModuleChildPage: React.FC = () => {
     let cancelled = false;
     void (async () => {
       const owner = getDataOwner();
+      try { await hydrateBusinessRecord(`pageData_sales_order-manage_${owner}`, true); } catch { /* 离线时用本机镜像 */ }
       let ordersRaw = await readFreshDataset(`pageData_sales_order-manage_${owner}`).catch(() => null);
       if (!ordersRaw) {
         try { ordersRaw = localStorage.getItem(`pageData_sales_order-manage_${owner}`); } catch { ordersRaw = null; }
@@ -10049,7 +10054,7 @@ const ModuleChildPage: React.FC = () => {
         okText: force ? '确认强制发货' : '确定',
         okButtonProps: force ? { danger: true } : undefined,
         cancelText: '取消',
-        onOk: () => {
+        onOk: async () => {
         const voucherImages = shipVoucherRef.current || [];
         const expressName = String(shipExpressRef.current.name || '').trim();
         const expressNo = String(shipExpressRef.current.no || '').trim();
@@ -10057,7 +10062,16 @@ const ModuleChildPage: React.FC = () => {
         const omKey = `pageData_sales_order-manage_${owner}`;
         const soKey = `sales_outbound_${owner}`;
         let omList: any[] = []; let soList: any[] = [];
-        try { omList = JSON.parse(localStorage.getItem(omKey) || '[]'); } catch { /* ignore */ }
+        // 发货会一次性回写整份订单快照；必须先水合订单记录级真表。
+        // 仅读旧本地镜像会把未进入镜像的新订单漏掉，导致订单状态/账单来源停留在旧副本。
+        try {
+          const snapshot = await hydrateBusinessRecord(omKey, true);
+          if (Array.isArray(snapshot.list) && snapshot.list.length > 0) omList = snapshot.list;
+        } catch { /* 离线时回退本机镜像 */ }
+        if (omList.length === 0) {
+          try { omList = JSON.parse(localStorage.getItem(omKey) || '[]'); } catch { /* ignore */ }
+        }
+        if (!Array.isArray(omList)) omList = [];
         try { soList = JSON.parse(localStorage.getItem(soKey) || '[]'); } catch { /* ignore */ }
         const productList: any[] = readProductListSync(owner);
         const productMaster = buildProductMasterIndex(productList);

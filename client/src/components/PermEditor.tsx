@@ -7,8 +7,10 @@
  * value: Record<pointKey, 'allow'|'deny'|'inherit'>
  */
 import React, { useMemo, useState } from 'react';
-import { Radio, Input, Space, Button, Tag, Typography, Empty, Checkbox } from 'antd';
-import { SearchOutlined, AppstoreOutlined } from '@ant-design/icons';
+import { Radio, Input, Space, Button, Tag, Typography, Empty, Checkbox, Dropdown } from 'antd';
+import {
+  SearchOutlined, AppstoreOutlined, SettingOutlined, DownOutlined, RightOutlined,
+} from '@ant-design/icons';
 import {
   PermScope, PermTri, menuGroupsOf, menuKeysOf, menuLabelOf,
   FN_ACTION_LABEL, FIELD_POINTS, FN_POINTS,
@@ -41,26 +43,79 @@ interface Props {
   inheritedValue?: Record<string, PermTri>;
 }
 
-const TriRadio: React.FC<{ value?: PermTri; onChange: (v: PermTri) => void }> = ({ value, onChange }) => (
-  <Radio.Group
-    size="small"
-    value={value || 'inherit'}
-    onChange={e => onChange(e.target.value as PermTri)}
-    optionType="button"
-    buttonStyle="solid"
-    options={[
-      { label: '允许', value: 'allow' },
-      { label: '继承', value: 'inherit' },
-      { label: '禁止', value: 'deny' },
-    ]}
-  />
-);
+const STATE_META: Record<PermTri, { label: string; color: string; border: string; bg: string }> = {
+  allow: { label: '允许', color: '#52c41a', border: '#b7eb8f', bg: '#f6ffed' },
+  deny: { label: '禁止', color: '#ff4d4f', border: '#ffccc7', bg: '#fff2f0' },
+  inherit: { label: '默认', color: '#8c8c8c', border: '#d9d9d9', bg: '#fafafa' },
+};
+
+const StateBadge: React.FC<{ value?: PermTri }> = ({ value }) => {
+  const state = STATE_META[value || 'inherit'];
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: state.color, fontSize: 12, whiteSpace: 'nowrap' }}>
+      <span style={{
+        width: value === 'inherit' || !value ? 8 : 9,
+        height: value === 'inherit' || !value ? 8 : 9,
+        borderRadius: '50%',
+        border: `2px solid ${state.color}`,
+        background: value === 'inherit' || !value ? '#fff' : state.color,
+        display: 'inline-block',
+      }} />
+      {state.label}
+    </span>
+  );
+};
+
+/** 聚水潭式紧凑权限控件：平时显示“允许/禁止/默认”，点击当前项后在原位展开选择。 */
+const TriStatePicker: React.FC<{ value?: PermTri; onChange: (v: PermTri) => void }> = ({ value, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const current = value || 'inherit';
+  const meta = STATE_META[current];
+  if (open) {
+    return (
+      <span onClick={e => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center' }}>
+        <Radio.Group
+          size="small"
+          value={current}
+          optionType="button"
+          buttonStyle="solid"
+          onChange={e => {
+            onChange(e.target.value as PermTri);
+            setOpen(false);
+          }}
+          options={[
+            { label: '允许', value: 'allow' },
+            { label: '禁止', value: 'deny' },
+            { label: '默认', value: 'inherit' },
+          ]}
+        />
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={e => { e.stopPropagation(); setOpen(true); }}
+      title="点击设置允许、禁止或继承默认权限"
+      style={{
+        display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 7px',
+        borderRadius: 12, border: `1px solid ${meta.border}`, background: meta.bg,
+        color: meta.color, fontSize: 12, lineHeight: '20px', cursor: 'pointer', whiteSpace: 'nowrap',
+      }}
+    >
+      <StateBadge value={current} />
+    </button>
+  );
+};
 
 const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPageChecksChange, menuCheckTri, rolePresetKeys, inheritedValue }) => {
   const [search, setSearch] = useState('');
-  const allMenuKeys = useMemo(() => scopes.flatMap(s => menuKeysOf(s)), [scopes]);
-  const [selMenu, setSelMenu] = useState<string>(allMenuKeys[0] || '');
-  const activeMenu = allMenuKeys.includes(selMenu) ? selMenu : (allMenuKeys[0] || '');
+  const [activeScope, setActiveScope] = useState<PermScope>(scopes[0] || 'supplier');
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const currentScope = scopes.includes(activeScope) ? activeScope : (scopes[0] || 'supplier');
+  const scopeMenuKeys = useMemo(() => menuKeysOf(currentScope), [currentScope]);
+  const [selMenu, setSelMenu] = useState<string>(scopeMenuKeys[0] || '');
+  const activeMenu = scopeMenuKeys.includes(selMenu) ? selMenu : (scopeMenuKeys[0] || '');
 
   // 菜单级复选框：供应商菜单点走 legacy 白名单（pageChecks，勾选=追加授权）；
   // 采购商/加工厂菜单点默认放行，复选框映射三态覆写（取消勾选=写入 deny 隐藏，勾选=恢复继承）
@@ -154,154 +209,244 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
   // 当前菜单的字段点（按 group=页面 分组）
   const fieldGroups = useMemo(() => {
     const pts = FIELD_POINTS.filter(p => p.key.startsWith(`field:${activeMenu}:`));
-    const filtered = pts.filter(p => !kw || p.label.toLowerCase().includes(kw));
-    const map = new Map<string, typeof filtered>();
-    filtered.forEach(p => {
+    const map = new Map<string, typeof pts>();
+    pts.forEach(p => {
       const arr = map.get(p.group) || [];
       arr.push(p);
       map.set(p.group, arr);
     });
     return Array.from(map.entries());
-  }, [activeMenu, kw]);
+  }, [activeMenu]);
 
   const fnRows = useMemo(() => FN_POINTS
     .filter(p => p.key.startsWith(`fn:${activeMenu}:`))
     .map(p => ({ action: p.key.slice(`fn:${activeMenu}:`.length), key: p.key, label: p.label })), [activeMenu]);
   const hasFnPoints = fnRows.length > 0;
+  const menuGroups = menuGroupsOf(currentScope);
+  const allGroupIds = menuGroups.map(g => `${currentScope}:${g.key}`);
+  const toggleGroupCollapsed = (groupId: string) => {
+    setCollapsedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId); else next.add(groupId);
+      return next;
+    });
+  };
+  const batchMenuItems = (keys: string[]) => ({
+    items: [
+      { key: 'allow', label: '全部允许' },
+      { key: 'deny', label: '全部禁止' },
+      { key: 'inherit', label: '全部默认/继承' },
+    ],
+    onClick: ({ key }: { key: string }) => batch(keys, key as PermTri),
+  });
 
   return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-        <Input allowClear prefix={<SearchOutlined />} placeholder="搜索字段/按键名称" style={{ width: 220 }} value={search} onChange={e => setSearch(e.target.value)} />
-        <Text type="secondary" style={{ fontSize: 12 }}>已显式设置 {totalSet} 项（继承=沿用 用户&gt;分组&gt;角色&gt;默认 解析链；红色禁止 / 绿色允许）</Text>
+    <div style={{ fontSize: 13 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+        <Space size={8}>
+          <Text strong>菜单权限</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>权限优先级：用户 &gt; 用户组 &gt; 角色</Text>
+        </Space>
+        <Text type="secondary" style={{ fontSize: 12 }}>已显式设置 {totalSet} 项</Text>
       </div>
-      <div style={{ display: 'flex', gap: 12, border: '1px solid #f0f0f0', borderRadius: 8, overflow: 'hidden' }}>
-        {/* 左侧菜单列表 */}
-        <div style={{ width: 210, flexShrink: 0, borderRight: '1px solid #f0f0f0', background: '#fafcfd', maxHeight: 460, overflowY: 'auto' }}>
-          {scopes.flatMap(scope => menuGroupsOf(scope).map(g => {
-            const items = g.items.filter(i => !kw || i.label.toLowerCase().includes(kw) || i.key.toLowerCase().includes(kw));
-            if (kw && items.length === 0) return null;
-            const groupChecks = showPageChecks;
-            const groupKeys = g.items.map(i => i.key);
-            const checkedCount = groupChecks ? groupKeys.filter(k => isPageChecked(scope, k)).length : 0;
+      <div style={{
+        padding: '8px 10px', background: '#e6f4ff', border: '1px solid #91caff',
+        borderRadius: 6, color: '#0958d9', fontSize: 12, marginBottom: 10,
+      }}>
+        默认表示继承用户组和角色的菜单权限（红色代表禁止、绿色代表允许）
+      </div>
+      {scopes.length > 1 && (
+        <div style={{ display: 'flex', gap: 4, borderBottom: '1px solid #f0f0f0', marginBottom: 10 }}>
+          {scopes.map(scope => {
+            const active = scope === currentScope;
             return (
-              <div key={`${scope}:${g.key}`}>
-                <div style={{ padding: '6px 12px', background: '#f0f5ff', color: PRIMARY_BLUE, fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {groupChecks && (
-                    <span onClick={e => e.stopPropagation()}>
-                      <Checkbox
-                        checked={checkedCount === groupKeys.length && groupKeys.length > 0}
-                        indeterminate={checkedCount > 0 && checkedCount < groupKeys.length}
-                        onChange={e => toggleGroupPagesByScope(scope, groupKeys, e.target.checked)}
-                      />
-                    </span>
-                  )}
-                  <span>{SCOPE_LABEL[scope]} · {g.label}</span>
-                </div>
-                {items.map(i => {
-                  const cnt = setCountOf(i.key);
-                  const active = i.key === activeMenu;
-                  const rowCheck = groupChecks;
-                  return (
-                    <div key={i.key} onClick={() => setSelMenu(i.key)}
-                      style={{
-                        padding: '6px 12px 6px 20px', cursor: 'pointer', fontSize: 13,
-                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                        background: active ? '#e6f4ff' : 'transparent',
-                        borderRight: active ? `3px solid ${PRIMARY_BLUE}` : '3px solid transparent',
-                        color: active ? PRIMARY_BLUE : undefined, fontWeight: active ? 600 : 400,
-                      }}>
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                        {rowCheck && (
-                          <span onClick={e => e.stopPropagation()} title={menuCheckTri
-                            ? '勾选=组内成员拥有该页面权限（允许）；取消勾选=隐藏该页面（禁止）'
-                            : scope === 'supplier'
-                              ? (rolePresetKeys
-                                ? '按实际生效值回显（角色预设 ∪ 独立权限）；取消勾选＝对该账号隐藏此菜单（由角色预设带来的菜单会写入禁止覆写）'
-                                : '勾选=该账号拥有此菜单（角色预设基础上追加）')
-                              : '取消勾选=对该账号隐藏此菜单（写入禁止覆写）；勾选=恢复可见（沿继承链）'}>
-                            <Checkbox checked={isPageChecked(scope, i.key)} onChange={e => togglePageByScope(scope, i.key, e.target.checked)} />
-                          </span>
-                        )}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{i.label}</span>
-                      </span>
-                      {cnt > 0 && <Tag color="orange" style={{ marginRight: 0, fontSize: 11 }}>{cnt}</Tag>}
-                    </div>
-                  );
-                })}
-              </div>
+              <button
+                key={scope}
+                type="button"
+                onClick={() => {
+                  setActiveScope(scope);
+                  setSelMenu(menuKeysOf(scope)[0] || '');
+                }}
+                style={{
+                  border: 'none', background: 'transparent', padding: '6px 14px', cursor: 'pointer',
+                  color: active ? PRIMARY_BLUE : '#666', fontWeight: active ? 700 : 400,
+                  borderBottom: active ? `2px solid ${PRIMARY_BLUE}` : '2px solid transparent',
+                }}
+              >
+                {SCOPE_LABEL[scope]}
+              </button>
             );
-          }))}
+          })}
         </div>
-        {/* 右侧明细 */}
-        <div style={{ flex: 1, minWidth: 0, maxHeight: 460, overflowY: 'auto', padding: '4px 8px 12px 4px' }}>
+      )}
+      <div style={{ display: 'flex', gap: 12, border: '1px solid #f0f0f0', borderRadius: 8, overflow: 'hidden', background: '#fff' }}>
+        {/* 左侧：平台菜单树 */}
+        <div style={{ width: 270, flexShrink: 0, borderRight: '1px solid #f0f0f0', background: '#fafcfd', maxHeight: 500, display: 'flex', flexDirection: 'column' }}>
+          <div style={{ padding: '8px 8px 6px', borderBottom: '1px solid #f0f0f0', display: 'flex', gap: 6, alignItems: 'center' }}>
+            <Input
+              allowClear
+              size="small"
+              prefix={<SearchOutlined />}
+              placeholder="搜索菜单"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+            />
+            <Button
+              size="small"
+              type="text"
+              title="全部展开"
+              icon={<DownOutlined />}
+              onClick={() => setCollapsedGroups(new Set())}
+            />
+            <Button
+              size="small"
+              type="text"
+              title="全部收起"
+              icon={<RightOutlined />}
+              onClick={() => setCollapsedGroups(new Set(allGroupIds))}
+            />
+          </div>
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            {menuGroups.map(g => {
+              const items = g.items.filter(i => !kw || i.label.toLowerCase().includes(kw) || i.key.toLowerCase().includes(kw));
+              if (kw && items.length === 0) return null;
+              const groupId = `${currentScope}:${g.key}`;
+              const collapsed = collapsedGroups.has(groupId);
+              const groupKeys = g.items.map(i => i.key);
+              const checkedCount = showPageChecks ? groupKeys.filter(k => isPageChecked(currentScope, k)).length : 0;
+              return (
+                <div key={groupId}>
+                  <div style={{
+                    padding: '7px 10px', background: '#f0f5ff', color: '#1d39c4', fontSize: 12,
+                    fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer',
+                  }} onClick={() => toggleGroupCollapsed(groupId)}>
+                    {collapsed ? <RightOutlined style={{ fontSize: 10 }} /> : <DownOutlined style={{ fontSize: 10 }} />}
+                    {showPageChecks && (
+                      <span onClick={e => e.stopPropagation()}>
+                        <Checkbox
+                          checked={checkedCount === groupKeys.length && groupKeys.length > 0}
+                          indeterminate={checkedCount > 0 && checkedCount < groupKeys.length}
+                          onChange={e => toggleGroupPagesByScope(currentScope, groupKeys, e.target.checked)}
+                        />
+                      </span>
+                    )}
+                    <span style={{ flex: 1 }}>{g.label}</span>
+                    {showPageChecks && <Text type="secondary" style={{ fontSize: 11 }}>{checkedCount}/{groupKeys.length}</Text>}
+                  </div>
+                  {!collapsed && items.map(i => {
+                    const cnt = setCountOf(i.key);
+                    const active = i.key === activeMenu;
+                    return (
+                      <div
+                        key={i.key}
+                        onClick={() => setSelMenu(i.key)}
+                        style={{
+                          padding: '7px 10px 7px 28px', cursor: 'pointer', fontSize: 13,
+                          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
+                          background: active ? '#e6f4ff' : 'transparent',
+                          borderLeft: active ? `3px solid ${PRIMARY_BLUE}` : '3px solid transparent',
+                          color: active ? PRIMARY_BLUE : undefined, fontWeight: active ? 600 : 400,
+                        }}
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                          {showPageChecks && (
+                            <span onClick={e => e.stopPropagation()}>
+                              <Checkbox checked={isPageChecked(currentScope, i.key)} onChange={e => togglePageByScope(currentScope, i.key, e.target.checked)} />
+                            </span>
+                          )}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{i.label}</span>
+                        </span>
+                        <Space size={4}>
+                          {cnt > 0 && <Tag color="orange" style={{ marginRight: 0, fontSize: 11 }}>{cnt}</Tag>}
+                          <StateBadge value={effectiveTri(i.key)} />
+                        </Space>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 右侧：当前页面功能与字段权限 */}
+        <div style={{ flex: 1, minWidth: 0, maxHeight: 500, overflowY: 'auto', padding: '8px 10px 12px' }}>
           {!activeMenu ? <Empty description="无菜单点" /> : (
             <div>
-              {/* 菜单进入权限 */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '8px 12px', background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 6, marginBottom: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                 <Space size={8}>
-                  <AppstoreOutlined style={{ color: '#389e0d' }} />
-                  <Text strong style={{ fontSize: 13 }}>菜单进入权限：{menuLabelOf(scopeOf(activeMenu, scopes), activeMenu)}</Text>
-                  <Text type="secondary" style={{ fontSize: 11 }}>禁止后该菜单隐藏且路由拦截</Text>
+                  <AppstoreOutlined style={{ color: PRIMARY_BLUE }} />
+                  <Text strong>{menuLabelOf(currentScope, activeMenu)}功能权限</Text>
                 </Space>
-                <TriRadio value={effectiveTri(activeMenu)} onChange={v => set(activeMenu, v)} />
+                <Dropdown trigger={['click']} menu={batchMenuItems([activeMenu, ...fnRows.map(r => r.key)])}>
+                  <Button size="small" type="text" icon={<SettingOutlined />} title="批量设置当前页面功能权限" />
+                </Dropdown>
               </div>
-              {/* 按键权限 */}
-              <div style={{ marginBottom: 12 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text strong style={{ fontSize: 13 }}>按键权限（工具栏/行操作）</Text>
-                  <Space size={4}>
-                    <Button size="small" type="link" onClick={() => batch(fnRows.map(r => r.key), 'allow')}>全允许</Button>
-                    <Button size="small" type="link" onClick={() => batch(fnRows.map(r => r.key), 'inherit')}>全继承</Button>
-                    <Button size="small" type="link" danger onClick={() => batch(fnRows.map(r => r.key), 'deny')}>全禁止</Button>
-                  </Space>
+              <div style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                padding: '7px 10px', border: '1px solid #f0f0f0', borderRadius: 6, marginBottom: 6,
+                background: '#fcfcfc',
+              }}>
+                <Text strong>进入页面</Text>
+                <TriStatePicker value={effectiveTri(activeMenu)} onChange={v => set(activeMenu, v)} />
+              </div>
+              {hasFnPoints ? fnRows.map(r => (
+                <div
+                  key={r.key}
+                  style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                    minHeight: 32, padding: '4px 10px', borderBottom: '1px solid #f5f5f5',
+                  }}
+                >
+                  <Text style={{ fontSize: 13 }}>{FN_ACTION_LABEL[r.action as keyof typeof FN_ACTION_LABEL] || r.label}</Text>
+                  <TriStatePicker value={effectiveTri(r.key)} onChange={v => set(r.key, v)} />
                 </div>
-                {hasFnPoints ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '6px 16px' }}>
-                    {fnRows.map(r => (
-                      <div key={r.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <Text style={{ fontSize: 13 }}>{FN_ACTION_LABEL[r.action as keyof typeof FN_ACTION_LABEL] || r.label}</Text>
-                        <TriRadio value={effectiveTri(r.key)} onChange={v => set(r.key, v)} />
+              )) : <Text type="secondary" style={{ fontSize: 12 }}>该菜单暂无功能权限点</Text>}
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 14, marginBottom: 6 }}>
+                <Space size={8}>
+                  <Text strong>字段权限</Text>
+                  <Text type="secondary" style={{ fontSize: 11 }}>查看=列/表单可见；编辑=表单可修改</Text>
+                </Space>
+                <Dropdown
+                  trigger={['click']}
+                  menu={batchMenuItems(fieldGroups.flatMap(([, pts]) => pts.flatMap(p => [p.key])))}
+                >
+                  <Button size="small" type="text" icon={<SettingOutlined />} title="批量设置当前页面字段权限" />
+                </Dropdown>
+              </div>
+              {fieldGroups.length === 0 ? (
+                <Text type="secondary" style={{ fontSize: 12 }}>该菜单暂无字段权限点</Text>
+              ) : fieldGroups.map(([group, pts]) => (
+                <div key={group} style={{ marginBottom: 10 }}>
+                  <div style={{ fontSize: 12, color: '#666', marginBottom: 4, fontWeight: 600 }}>{group}（{pts.length / 2} 字段）</div>
+                  {pts.filter(p => p.key.endsWith(':view')).map(p => {
+                    const dataIndex = p.key.slice(`field:${activeMenu}:`.length, -':view'.length);
+                    const editKey = `field:${activeMenu}:${dataIndex}:edit`;
+                    return (
+                      <div
+                        key={p.key}
+                        style={{
+                          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                          flexWrap: 'wrap', minHeight: 34, padding: '4px 10px', borderBottom: '1px solid #f5f5f5',
+                        }}
+                      >
+                        <Text style={{ fontSize: 13 }} ellipsis={{ tooltip: dataIndex }}>{p.label.replace('·查看', '')}</Text>
+                        <Space size={8}>
+                          <Space size={4}>
+                            <Text type="secondary" style={{ fontSize: 11 }}>查看</Text>
+                            <TriStatePicker value={effectiveTri(p.key)} onChange={v => set(p.key, v)} />
+                          </Space>
+                          <Space size={4}>
+                            <Text type="secondary" style={{ fontSize: 11 }}>编辑</Text>
+                            <TriStatePicker value={effectiveTri(editKey)} onChange={v => set(editKey, v)} />
+                          </Space>
+                        </Space>
                       </div>
-                    ))}
-                  </div>
-                ) : <Text type="secondary" style={{ fontSize: 12 }}>该菜单暂无按键权限点</Text>}
-              </div>
-              {/* 字段权限（查看/编辑） */}
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text strong style={{ fontSize: 13 }}>字段权限（查看=列/表单可见；编辑=表单可修改）</Text>
-                  <Space size={4}>
-                    <Button size="small" type="link" onClick={() => batch(fieldGroups.flatMap(([, pts]) => pts.flatMap(p => [p.key])), 'allow')}>全允许</Button>
-                    <Button size="small" type="link" onClick={() => batch(fieldGroups.flatMap(([, pts]) => pts.flatMap(p => [p.key])), 'inherit')}>全继承</Button>
-                    <Button size="small" type="link" danger onClick={() => batch(fieldGroups.flatMap(([, pts]) => pts.flatMap(p => [p.key])), 'deny')}>全禁止</Button>
-                  </Space>
+                    );
+                  })}
                 </div>
-                {fieldGroups.length === 0 ? (
-                  <Text type="secondary" style={{ fontSize: 12 }}>该菜单暂无字段权限点（页面变更后重跑 client/scripts/gen-perm-points.js 重新扫描生成）</Text>
-                ) : fieldGroups.map(([group, pts]) => (
-                  <div key={group} style={{ marginBottom: 10 }}>
-                    <div style={{ fontSize: 12, color: '#666', marginBottom: 4, fontWeight: 600 }}>{group}（{pts.length / 2} 字段）</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: '6px 20px' }}>
-                      {pts.filter(p => p.key.endsWith(':view')).map(p => {
-                        const dataIndex = p.key.slice(`field:${activeMenu}:`.length, -':view'.length);
-                        const editKey = `field:${activeMenu}:${dataIndex}:edit`;
-                        return (
-                          <div key={p.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                            <Text style={{ fontSize: 13 }} ellipsis={{ tooltip: dataIndex }}>{p.label.replace('·查看', '')}</Text>
-                            <Space size={4}>
-                              <Text type="secondary" style={{ fontSize: 11 }}>查看</Text>
-                              <TriRadio value={effectiveTri(p.key)} onChange={v => set(p.key, v)} />
-                              <Text type="secondary" style={{ fontSize: 11 }}>编辑</Text>
-                              <TriRadio value={effectiveTri(editKey)} onChange={v => set(editKey, v)} />
-                            </Space>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
+              ))}
             </div>
           )}
         </div>
@@ -311,7 +456,5 @@ const PermEditor: React.FC<Props> = ({ scopes, value, onChange, pageChecks, onPa
 };
 
 const PRIMARY_BLUE = '#1e4a7e';
-const scopeOf = (menuKey: string, scopes: PermScope[]): PermScope =>
-  scopes.find(s => menuKeysOf(s).includes(menuKey)) || 'supplier';
 
 export default PermEditor;
