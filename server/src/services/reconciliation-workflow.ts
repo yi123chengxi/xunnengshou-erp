@@ -554,12 +554,13 @@ function buildPurchaserBill(params: {
   role: 'supplier' | 'purchaser';
   actorName: string;
   nowMs: number;
-  createIfMissing: boolean;
   version: number;
 }): { record: any; sortOrder: number } | null {
-  const { existing, key, record, row, copy, action, role, actorName, nowMs, createIfMissing, version } = params;
+  const { existing, key, record, row, copy, action, role, actorName, nowMs, version } = params;
   let current = existing && !existing.deleted ? parseJson(existing.record_json) : null;
-  if (!current && !createIfMissing && action !== 'withdraw') return null;
+  // 采购账单只能由采购商在采购账单页面手动新增；对账、入账、撤回和系统回填
+  // 都只能更新已经存在的账单，任何路径都不能补建。
+  if (!current) return null;
 
   if (action === 'withdraw') {
     if (!current) return null;
@@ -956,7 +957,6 @@ function buildTransactionResult(
     : completionCopy(reconciliationRecord, action, role, context.actorName);
 
   const createSupplier = action === 'entryByPurchaser' || action === 'withdraw';
-  const createPurchaser = action === 'entryBySupplier' || action === 'withdraw';
   const supplierBuilt = buildSupplierBill({
     existing: supplierExisting,
     key: targets.supplierBillKey,
@@ -980,11 +980,19 @@ function buildTransactionResult(
     role,
     actorName: context.actorName,
     nowMs: context.nowMs,
-    createIfMissing: createPurchaser,
     version: input.purchaserVersion,
   });
 
-  if (action !== 'withdraw' && action !== 'mismatch' && action !== 'entryBySupplier' && action !== 'entryByPurchaser') {
+  if (action === 'entryBySupplier' && !purchaserBuilt) {
+    return {
+      result: errorWithStatus(
+        '未找到对应的采购账单，请采购商先在采购账单页面手动新增后再按供方入账',
+        409,
+        currentRecord,
+      ),
+    };
+  }
+  if (action !== 'withdraw' && action !== 'mismatch' && action !== 'entryByPurchaser') {
     if (!supplierBuilt) {
       return { result: errorWithStatus('未找到对应的供应商账单明细，无法完成联动', 409, currentRecord) };
     }

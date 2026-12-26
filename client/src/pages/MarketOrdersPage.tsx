@@ -832,19 +832,14 @@ const MarketOrdersPage: React.FC = () => {
   };
 
   // 存量迁移 + 供应商发货实时同步：监听 sync-data-updated（60s 轮询拉取后派发），
-  // 供应商端一旦发货，采购商端无需刷新页面即可同步状态并补建采购账单
+  // 供应商端发货后只同步采购商订单状态和日志，不自动生成采购账单。
+  // 采购商采购账单只能由采购商在「采购账单」页面手动新增。
   const syncSupplierShipStatus = useCallback(() => {
     try {
       const pushed: any[] = loadJson(PUSHED_KEY, []);
       const done = pushed.filter(o => o.status === '已推送' && o.purchaserUsername === username);
       if (!done.length) return;
-      // 联动补偿：供应商端已发货时，同步采购商推送订单为已发货并补建采购账单（幂等：按 orderId 去重）
-      // 键后缀必须用主账号：采购账单已迁记录级真表，服务端按主账号归一存储，
-      // 子账号后缀会开第二个本地镜像桶（两份部分列表互为基线会让重排与 diff 失真）。
-      const billsKey = `purchaser_bills_${dataOwner}`;
-      let myBills: any[] = [];
-      try { myBills = JSON.parse(localStorage.getItem(billsKey) || '[]'); if (!Array.isArray(myBills)) myBills = []; } catch { myBills = []; }
-      let pushedChanged = false; let billsChanged = false;
+      let pushedChanged = false;
       done.forEach(po => {
         const owner = getSupplierOwner(po.supplierUsername);
         if (!owner) return;
@@ -909,37 +904,6 @@ const MarketOrdersPage: React.FC = () => {
           poLogs.push({ time: so.completeTime || so.shipTime || new Date().toLocaleString('zh-CN'), action: '交易完成', operator: po.supplierCompany || '供应商', detail: '供应商已发货，订单交易自动完成' });
           po.orderLog = JSON.stringify(poLogs);
         }
-        if (!myBills.some((b: any) => b.orderId === po.id)) {
-          const rawItems = Array.isArray(po.items) ? po.items : [];
-          const billNo = `MC-PUSH-${dayjs().format('YYYYMMDD')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
-          myBills.unshift({
-            // 供应商端发货时也会往本桶推同一单；两侧用同一个 rec_key 才能让服务端判重，
-            // 否则一个订单会在采购账单里出现两行。
-            key: `pb-ord-${po.id}`,
-            no: billNo,
-            outboundNo: billNo,
-            date: (so.shipTime || '').slice(0, 10) || dayjs().format('YYYY-MM-DD'),
-            supplier: po.supplierCompany || '',
-            supplierName: po.supplierCompany || '',
-            purchaserName: po.purchaserCompany || '',
-            totalAmount: Number(po.totalAmount) || 0,
-            totalQty: rawItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0),
-            status: '待对账',
-            reconcileResult: '',
-            diffNote: '订单推送',
-            items: rawItems.map((it: any) => ({
-              key: `bd-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`,
-              productCode: it.productCode || '', styleCode: it.styleCode || '', color: it.color || '', spec: it.spec || '',
-              quantity: Number(it.quantity) || 0, unitPrice: Number(it.unitPrice) || 0,
-              amount: (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0),
-            })),
-            orderSource: '采购商推送',
-            orderId: po.id,
-            billSource: '订单发货',
-            createTime: so.shipTime || '',
-          });
-          billsChanged = true;
-        }
       });
       // 供应商取消订单联动：供应商端订单被取消时，采购商端推送订单自动恢复为“待推送”
       done.forEach(po => {
@@ -959,7 +923,6 @@ const MarketOrdersPage: React.FC = () => {
         }
       });
       if (pushedChanged) safeSetItem(PUSHED_KEY, JSON.stringify(pushed));
-      if (billsChanged) safeSetItem(billsKey, JSON.stringify(myBills));
       const byOwner: Record<string, any[]> = {};
       done.forEach(o => {
         const owner = getSupplierOwner(o.supplierUsername);
@@ -1021,7 +984,7 @@ const MarketOrdersPage: React.FC = () => {
           if (changed) safeSetItem(omKey, JSON.stringify(updated));
         } catch { /* ignore */ }
       });
-      if (pushedChanged || billsChanged) reload();
+      if (pushedChanged) reload();
     } catch { /* ignore */ }
   }, [username, reload]);
 

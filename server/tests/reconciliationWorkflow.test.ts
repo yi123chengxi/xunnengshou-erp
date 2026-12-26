@@ -187,7 +187,7 @@ test('采购商按供方入账：服务器事务同时更新双方账单并归�
   assert.equal(repeat.ok, true);
 });
 
-test('按供方入账自动补建采购账单时记录完整创建时间和创建人', async () => {
+test('按供方入账不会补建缺失的采购账单', async () => {
   await seedUsers();
   await ensureBusinessRecordTables();
   const key = 'wf-recon-auto-purchaser-bill';
@@ -205,13 +205,15 @@ test('按供方入账自动补建采购账单时记录完整创建时间和创�
     action: 'entryBySupplier',
     nowMs,
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-
-  const purchaserBill = await parseBusiness('purchases', PURCHASER, result.purchaserBillKey);
-  assert.equal(purchaserBill.createdAt, '2026-12-24 16:06:57');
-  assert.equal(purchaserBill.creator, '采方经办人');
-  assert.equal(purchaserBill.recorder, '采方经办人');
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.status, 409);
+    assert.match(result.message, /采购商先在采购账单页面手动新增/);
+  }
+  const missing = await getBusinessRecord('purchases', PURCHASER, `pur-${docNo}`);
+  assert.equal(missing, undefined);
+  const supplierBill = await parseBusiness('bills', SUPPLIER, `sup-${docNo}`);
+  assert.equal(supplierBill.reconResult, '已发起对账');
 });
 
 test('按采方入账自动补建供应商账单时记录完整创建时间和创建人', async () => {

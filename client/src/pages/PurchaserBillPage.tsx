@@ -230,18 +230,39 @@ const PurchaserBillPage: React.FC = () => {
   const supplierStorageKey = 'purchaser_suppliers_' + getDataOwner();
   useEffect(() => {
     let alive = true;
+    let loadSeq = 0;
+    let scheduleTimer: number | null = null;
     const load = () => {
+      const seq = ++loadSeq;
       void fetchAnalyticsSummary<{ totals: typeof serverPurchaseTotals }>('purchaser-bills')
-        .then(data => { if (alive && data.totals) setServerPurchaseTotals(data.totals); })
+        .then(data => {
+          if (!alive || seq !== loadSeq || !data.totals) return;
+          const next = data.totals;
+          // 数值没变时保留旧 state 引用，避免全局轮询触发整张采购账单表无意义重绘。
+          setServerPurchaseTotals(prev => (
+            prev.totalAmount === next.totalAmount
+            && prev.totalQty === next.totalQty
+            && prev.count === next.count
+            && prev.voidedCount === next.voidedCount
+          ) ? prev : next);
+        })
         .catch(() => { /* 保留上一份服务端结果 */ });
     };
+    const scheduleLoad = () => {
+      if (scheduleTimer !== null) window.clearTimeout(scheduleTimer);
+      scheduleTimer = window.setTimeout(() => {
+        scheduleTimer = null;
+        load();
+      }, 250);
+    };
     load();
-    window.addEventListener('sync-data-updated', load);
-    const onVisibility = () => { if (document.visibilityState === 'visible') load(); };
+    window.addEventListener('sync-data-updated', scheduleLoad);
+    const onVisibility = () => { if (document.visibilityState === 'visible') scheduleLoad(); };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
-      window.removeEventListener('sync-data-updated', load);
+      if (scheduleTimer !== null) window.clearTimeout(scheduleTimer);
+      window.removeEventListener('sync-data-updated', scheduleLoad);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
@@ -1133,11 +1154,22 @@ const PurchaserBillPage: React.FC = () => {
   useEffect(() => { reload(); }, [reload]);
   // 开放页签实时收敛：同步完成（含自愈回写）或其他标签页写入本账单键时重载，避免显示陈旧对账结果
   useEffect(() => {
-    const onUpd = () => reload();
-    const onStorage = (e: StorageEvent) => { if (e.key === storageKey) reload(); };
-    window.addEventListener('sync-data-updated', onUpd);
+    let reloadTimer: number | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = null;
+        reload();
+      }, 120);
+    };
+    const onStorage = (e: StorageEvent) => { if (e.key === storageKey) scheduleReload(); };
+    window.addEventListener('sync-data-updated', scheduleReload);
     window.addEventListener('storage', onStorage);
-    return () => { window.removeEventListener('sync-data-updated', onUpd); window.removeEventListener('storage', onStorage); };
+    return () => {
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+      window.removeEventListener('sync-data-updated', scheduleReload);
+      window.removeEventListener('storage', onStorage);
+    };
   }, [reload, storageKey]);
 
   // ==== 会计账薄联动：对账结果变更为终态时自动生成会计分录（借：原材料/自定义科目，贷：应付账款）====
@@ -2173,7 +2205,7 @@ const PurchaserBillPage: React.FC = () => {
       {/* 页面底部：账单来源与账单对账等功能说明 */}
       <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
         <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
-        <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」手工录入的账单；<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>供应商在供应商平台发货时自动写入的账单（出库单号前缀 MC-PUSH-），与供应商发货订单联动生成。</div>
+        <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」由采购商手工录入的账单；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>采购商退货登记生成的负数账单。<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>仅用于标识历史版本自动生成的旧账单；新版已关闭供应商发货自动写入，采购商的采购账单只能由采购商自己新增。</div>
         <div>2、账单对账：操作列默认只显示「查看」和「确认」，其余操作（发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废）按状态收进「更多」。勾选账单后点击「发起对账 / 批量发起对账」，账单发送至供应商平台对账管理，按出库单号自动匹配核对；发起后对账结果显示蓝色「已发起对账」标签，对账完成前可「撤回对账」；已对账完成/按供方入账、已确认无误或供应商已发起对账的账单不可重复发起。</div>
         <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、确认无误、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；「确认无误」是采购商单方核对（同时锁定该对账单，供应商侧不能再单方撤回），需先「撤回确认」才能编辑或再次发起，本身不生成会计分录；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。未对账时可编辑数量和单价，进入对账终态后锁定；操作列「更多 → 操作日志」可查看创建、修改前后值、对账、撤回、作废及系统操作全过程。</div>
         <div>4、退货登记：点击「退货登记」生成负数退货账单（账单来源=<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>，单号 RT- 前缀），自动镜像同步至供应商平台账单明细；库存联动：本侧退货出库、供应商侧退货仓入库；退货账单与正常账单走相同对账流程，对账完成后会计分录按负数冲抵。</div>
