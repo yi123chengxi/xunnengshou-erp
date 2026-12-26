@@ -380,6 +380,7 @@ try {
 // dataset_store
 export const stmtPing: Statement = db.prepare('SELECT 1 AS ok');
 export const stmtGetDataset: Statement = db.prepare('SELECT dataset_key, dataset_json, updated_at FROM dataset_store WHERE dataset_key = ?');
+export const stmtGetDatasetMeta: Statement = db.prepare('SELECT dataset_key, updated_at FROM dataset_store WHERE dataset_key = ?');
 export const stmtGetAllMeta: Statement = db.prepare('SELECT dataset_key, updated_at FROM dataset_store');
 export const stmtUpsertDataset: Statement = db.prepare(`
   INSERT INTO dataset_store (dataset_key, dataset_json, owner, updated_at)

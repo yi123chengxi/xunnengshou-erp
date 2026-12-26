@@ -35,7 +35,7 @@ import AsOfDebtModal from '../components/AsOfDebtModal';
 import EnterpriseCertModal, { CertBadge, fetchCertStatus, fetchCertBatch } from '../components/EnterpriseCertModal';
 import FieldConfigModal from '../components/FieldConfigModal';
 import type { CertInfo } from '../components/EnterpriseCertModal';
-import { flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { flushDatasetUploadAsync, pullDatasetsForKeys, reloadAfterPull } from '../utils/serverSync';
 import { readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadCustomerArchives, appendCustomerArchive, archiveMatchesParty, archiveActiveForParty, pruneArchivedBound, unarchiveParty, migrateTombsToArchive, customerArchiveKey } from '../utils/customerArchive';
@@ -789,6 +789,66 @@ export const showCustomerDetail = (record: CustomerRecord) => {
     ),
     width: 600,
   });
+};
+
+const CUSTOMER_FIELD_DEFS = [
+  { key: 'id', label: '客户编码' },
+  { key: 'name', label: '客户名称' },
+  { key: 'remark', label: '备注' },
+  { key: 'purchaserNo', label: '采购商编号' },
+  { key: 'type', label: '客户类型' },
+  { key: 'level', label: '客户等级' },
+  { key: 'contact', label: '联系人' },
+  { key: 'phone', label: '联系电话' },
+  { key: 'region', label: '所在地区' },
+  { key: 'customerAddress', label: '客户地址' },
+  { key: 'detailAddress', label: '详细地址' },
+  { key: 'credit', label: '信用额度(元)' },
+  { key: 'totalPurchase', label: '采购总额(元)' },
+  { key: 'receivedPayment', label: '已收货款(元)' },
+  { key: 'receivableDebt', label: '应收欠款(元)' },
+  { key: 'remainingCredit', label: '剩余额度(元)' },
+  { key: 'orderOccupied', label: '订单占用(元)' },
+  { key: 'salesman', label: '业务员' },
+  { key: 'status', label: '状态' },
+  { key: 'date', label: '创建日期' },
+];
+const CUSTOMER_FIELD_KEYS = CUSTOMER_FIELD_DEFS.map(field => field.key);
+const customerFieldStorageKeys = (owner: string) => ({
+  order: `customerFieldOrder_${owner}`,
+  visibility: `customerFieldVisibility_${owner}`,
+});
+const normalizeCustomerFieldConfig = (
+  rawOrder?: string | null,
+  rawVisibility?: string | null,
+): { order: string[]; visibility: Record<string, boolean> } => {
+  let savedOrder: any = null;
+  let savedVisibility: any = null;
+  try { savedOrder = rawOrder ? JSON.parse(rawOrder) : null; } catch { savedOrder = null; }
+  try { savedVisibility = rawVisibility ? JSON.parse(rawVisibility) : null; } catch { savedVisibility = null; }
+  const known = new Set(CUSTOMER_FIELD_KEYS);
+  const order = Array.isArray(savedOrder)
+    ? savedOrder.map(String).filter((key: string) => known.has(key))
+    : [...CUSTOMER_FIELD_KEYS];
+  CUSTOMER_FIELD_KEYS.forEach((key) => { if (!order.includes(key)) order.push(key); });
+  const visibility: Record<string, boolean> = {};
+  CUSTOMER_FIELD_KEYS.forEach((key) => { visibility[key] = true; });
+  if (savedVisibility && typeof savedVisibility === 'object' && !Array.isArray(savedVisibility)) {
+    CUSTOMER_FIELD_KEYS.forEach((key) => {
+      if (typeof savedVisibility[key] === 'boolean') visibility[key] = savedVisibility[key];
+    });
+  }
+  return { order, visibility };
+};
+const readCustomerFieldConfig = (owner: string) => {
+  const keys = customerFieldStorageKeys(owner);
+  let orderRaw: string | null = null;
+  let visibilityRaw: string | null = null;
+  try {
+    orderRaw = localStorage.getItem(keys.order);
+    visibilityRaw = localStorage.getItem(keys.visibility);
+  } catch { /* ignore */ }
+  return normalizeCustomerFieldConfig(orderRaw, visibilityRaw);
 };
 
 const CustomerInfo: React.FC = () => {
@@ -2715,55 +2775,72 @@ const CustomerInfo: React.FC = () => {
   // 表格列定义
   // 显示字段控制
   const [fieldConfigVisible, setFieldConfigVisible] = useState(false);
-  const ALL_FIELDS = [
-    { key: 'id', label: '客户编码' },
-    { key: 'name', label: '客户名称' },
-    { key: 'remark', label: '备注' },
-    { key: 'purchaserNo', label: '采购商编号' },
-    { key: 'type', label: '客户类型' },
-    { key: 'level', label: '客户等级' },
-    { key: 'contact', label: '联系人' },
-    { key: 'phone', label: '联系电话' },
-    { key: 'region', label: '所在地区' },
-    { key: 'customerAddress', label: '客户地址' },
-    { key: 'detailAddress', label: '详细地址' },
-    { key: 'credit', label: '信用额度(元)' },
-    { key: 'totalPurchase', label: '采购总额(元)' },
-    { key: 'receivedPayment', label: '已收货款(元)' },
-    { key: 'receivableDebt', label: '应收欠款(元)' },
-    { key: 'remainingCredit', label: '剩余额度(元)' },
-    { key: 'orderOccupied', label: '订单占用(元)' },
-    { key: 'salesman', label: '业务员' },
-    { key: 'status', label: '状态' },
-    { key: 'date', label: '创建日期' },
-  ];
-  const [fieldOrder, setFieldOrder] = useState<string[]>(() => {
-    let base: string[] | null = null;
+  const ALL_FIELDS = CUSTOMER_FIELD_DEFS;
+  const initialFieldConfigRef = useRef<{ owner: string; order: string[]; visibility: Record<string, boolean> } | null>(null);
+  if (!initialFieldConfigRef.current || initialFieldConfigRef.current.owner !== getDataOwner()) {
+    const initial = readCustomerFieldConfig(getDataOwner());
+    initialFieldConfigRef.current = { owner: getDataOwner(), ...initial };
+  }
+  const [fieldOrder, setFieldOrder] = useState<string[]>(initialFieldConfigRef.current.order);
+  const [fieldVisibility, setFieldVisibility] = useState<Record<string, boolean>>(initialFieldConfigRef.current.visibility);
+
+  const applyFieldConfigFromLocal = useCallback(() => {
+    const owner = getDataOwner();
+    const next = readCustomerFieldConfig(owner);
+    setFieldOrder(prev => (JSON.stringify(prev) === JSON.stringify(next.order) ? prev : next.order));
+    setFieldVisibility(prev => (JSON.stringify(prev) === JSON.stringify(next.visibility) ? prev : next.visibility));
+  }, []);
+
+  // 字段显隐/顺序与服务器保持一致：进入页面先拉服务器配置，其他电脑修改后在窗口聚焦、同步轮询或跨标签 storage 事件时即时刷新。
+  useEffect(() => {
+    const owner = getDataOwner();
+    const keys = customerFieldStorageKeys(owner);
+    const keyList = [keys.order, keys.visibility];
+    let alive = true;
+    const pullAndApply = () => {
+      void pullDatasetsForKeys(keyList).then(() => { if (alive) applyFieldConfigFromLocal(); }).catch(() => {});
+    };
+    applyFieldConfigFromLocal();
+    pullAndApply();
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || keyList.includes(event.key)) applyFieldConfigFromLocal();
+    };
+    const onSyncUpdated = () => applyFieldConfigFromLocal();
+    const onFocus = () => pullAndApply();
+    const onVisibility = () => { if (document.visibilityState === 'visible') pullAndApply(); };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('sync-data-updated', onSyncUpdated);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive = false;
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('sync-data-updated', onSyncUpdated);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [applyFieldConfigFromLocal]);
+
+  const saveFieldConfig = useCallback(async (
+    order: string[] = fieldOrder,
+    vis: Record<string, boolean> = fieldVisibility,
+  ): Promise<boolean> => {
+    const owner = getDataOwner();
+    const keys = customerFieldStorageKeys(owner);
+    const orderJson = JSON.stringify(order);
+    const visibilityJson = JSON.stringify(vis);
+    safeSetItem(keys.order, orderJson);
+    safeSetItem(keys.visibility, visibilityJson);
     try {
-      const saved = localStorage.getItem(`customerFieldOrder_${getDataOwner()}`);
-      if (saved) {
-        const arr = JSON.parse(saved);
-        if (Array.isArray(arr) && arr.length > 0) base = arr;
-      }
-    } catch { /* ignore */ }
-    const order = base || ALL_FIELDS.map(f => f.key);
-    // 旧保存配置缺少新增字段：追加到末尾并默认显示
-    ALL_FIELDS.forEach(f => { if (!order.includes(f.key)) order.push(f.key); });
-    return order;
-  });
-  const [fieldVisibility, setFieldVisibility] = useState<Record<string, boolean>>(() => {
-    const def: Record<string, boolean> = {};
-    ALL_FIELDS.forEach(f => { def[f.key] = true; });
-    try {
-      const saved = localStorage.getItem(`customerFieldVisibility_${getDataOwner()}`);
-      if (saved) return { ...def, ...JSON.parse(saved) };
-    } catch { /* ignore */ }
-    return def;
-  });
-  const saveFieldConfig = (order: string[] = fieldOrder, vis: Record<string, boolean> = fieldVisibility) => {
-    localStorage.setItem(`customerFieldOrder_${getDataOwner()}`, JSON.stringify(order));
-    localStorage.setItem(`customerFieldVisibility_${getDataOwner()}`, JSON.stringify(vis));
-  };
+      saveDataset(keys.order, orderJson);
+      saveDataset(keys.visibility, visibilityJson);
+    } catch { /* 上传链路仍可送达 */ }
+    const [orderOk, visibilityOk] = await Promise.all([
+      flushDatasetUploadAsync(keys.order, orderJson).catch(() => false),
+      flushDatasetUploadAsync(keys.visibility, visibilityJson).catch(() => false),
+    ]);
+    return orderOk && visibilityOk;
+  }, [fieldOrder, fieldVisibility]);
 
   const columns: ColumnsType<CustomerRecord> = [
     { title: '客户编码', dataIndex: 'id', key: 'id', width: 120 },
@@ -3622,7 +3699,7 @@ const CustomerInfo: React.FC = () => {
                 {
                   title: '图片', dataIndex: 'screenshot', key: 'screenshot', width: 92, align: 'center',
                   render: (v: string) => (v
-                    ? <Image src={v} width={52} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '点击放大' }} />
+                    ? <Image src={absoluteImageUrl(v)} width={52} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '点击放大' }} />
                     : <Text type="secondary" style={{ fontSize: 12 }}>无</Text>),
                 },
                 {
@@ -3842,7 +3919,7 @@ const CustomerInfo: React.FC = () => {
                   { title: '日期', dataIndex: 'date', key: 'date', width: 160 },
                   { title: '收款金额(元)', dataIndex: 'amount', key: 'amount', width: 120, align: 'right', render: (v: number) => <Text strong style={{ color: '#52c41a' }}>¥{(Number(v) || 0).toFixed(2)}</Text> },
                   { title: '收款账户', dataIndex: 'account', key: 'account', width: 150 },
-                  { title: '付款凭证', dataIndex: 'voucher', key: 'voucher', width: 90, render: (v: string) => v ? <Image src={v} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : '-' },
+                  { title: '付款凭证', dataIndex: 'voucher', key: 'voucher', width: 90, render: (v: string) => v ? <Image src={absoluteImageUrl(v)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '查看' }} /> : '-' },
                   { title: '来源', dataIndex: 'source', key: 'source' },
                   {
                     title: '操作', key: 'actions', width: 110, align: 'center' as const,
@@ -4047,7 +4124,15 @@ const CustomerInfo: React.FC = () => {
         order={fieldOrder}
         visibility={fieldVisibility}
         onCancel={() => setFieldConfigVisible(false)}
-        onSave={(o, v) => { setFieldOrder(o); setFieldVisibility(v); saveFieldConfig(o, v); setFieldConfigVisible(false); message.success('已保存'); }}
+        onSave={(o, v) => {
+          setFieldOrder(o);
+          setFieldVisibility(v);
+          setFieldConfigVisible(false);
+          void saveFieldConfig(o, v).then((ok) => {
+            if (ok) message.success('显示字段与排序已保存并同步到服务器');
+            else message.warning('已保存到本机，服务器同步暂未确认，将自动重试');
+          });
+        }}
       />
     </div>
   );

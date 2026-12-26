@@ -30,6 +30,7 @@ export const JST_RESOURCES: JstResource[] = [
   'order',
   'outbound',
   'refund',
+  'distributor',
 ];
 
 export interface JstSyncResourceResult {
@@ -69,6 +70,13 @@ interface ResourceConfig {
   useTimeWindow: boolean;
   fullSnapshotOnFirstSync: boolean;
   maxPages: number;
+  /** 少数接口不使用通用 page_index，例如分销商接口要求 page_num。 */
+  pageNumberParam?: 'page_index' | 'page_num';
+  /** 少数接口的更新时间字段不是 modified_begin / modified_end。 */
+  timeBeginParam?: string;
+  timeEndParam?: string;
+  /** 个别接口要求结束时间严格早于接口服务器当前时间，预留少量秒级时钟偏差。 */
+  timeWindowEndLagMs?: number;
 }
 
 const RESOURCE_CONFIG: Record<JstResource, ResourceConfig> = {
@@ -79,6 +87,16 @@ const RESOURCE_CONFIG: Record<JstResource, ResourceConfig> = {
   order: { pageSize: 100, useTimeWindow: true, fullSnapshotOnFirstSync: false, maxPages: 1000 },
   outbound: { pageSize: 100, useTimeWindow: true, fullSnapshotOnFirstSync: false, maxPages: 1000 },
   refund: { pageSize: 100, useTimeWindow: true, fullSnapshotOnFirstSync: false, maxPages: 1000 },
+  distributor: {
+    pageSize: 100,
+    useTimeWindow: true,
+    fullSnapshotOnFirstSync: true,
+    maxPages: 1000,
+    pageNumberParam: 'page_num',
+    timeBeginParam: 'updated_start',
+    timeEndParam: 'updated_end',
+    timeWindowEndLagMs: 2_000,
+  },
 };
 
 const activeSyncs = new Map<string, Promise<JstSyncResult>>();
@@ -127,7 +145,7 @@ export function stripJstSensitiveFields(value: any): any {
       || normalized.includes('buyer')
       || [
         'address', 'addressdetail', 'fulladdress',
-        'mobile', 'phone', 'telephone', 'tel',
+        'mobile', 'phone', 'telephone', 'tel', 'contactphone', 'contactmobile',
         'email', 'zip', 'zipcode', 'postcode',
         'idcard', 'idnumber', 'encrypteddata', 'decryptdata',
       ].includes(normalized);
@@ -153,7 +171,8 @@ function amountCents(row: any, keys: string[]): number | undefined {
   for (const key of keys) {
     if (row?.[key] === undefined || row?.[key] === null || row?.[key] === '') continue;
     const n = Number(row[key]);
-    if (Number.isFinite(n)) return Math.round(n);
+    // 聚水潭业务接口金额字段按“元”返回（可带小数），落库统一换算为“分”保存。
+    if (Number.isFinite(n)) return Math.round(n * 100);
   }
   return undefined;
 }
@@ -192,6 +211,8 @@ function recordKeyFor(resource: JstResource, row: any): string {
       return firstText(row, ['as_id', 'refund_id', 'id'], 191)
         || [oId, firstText(row, ['type'], 32)].filter(Boolean).join(':')
         || stableFallbackKey(row);
+    case 'distributor':
+      return firstText(row, ['channel_co_id', 'drp_co_id', 'drp_shop_id', 'id'], 191) || stableFallbackKey(row);
     default:
       return stableFallbackKey(row);
   }
@@ -233,6 +254,8 @@ export function mapJstRecord(resource: JstResource, original: any): JstRecordInp
         docNo: firstText(original, ['sku_id', 'i_id', 'shop_sku_id'], 191),
         status: firstText(original, ['enabled', 'status'], 64),
         title: firstText(original, ['name', 'short_name', 'shop_name', 'properties_value'], 500),
+        amountCents: amountCents(original, ['shop_price', 'sale_price_min', 'sale_price_max']),
+        currency: firstText(original, ['currency', 'currency_code'], 16),
         occurredAt: firstText(original, ['created', 'created_at'], 32),
         modifiedAt: commonModified,
         raw,
@@ -291,10 +314,21 @@ export function mapJstRecord(resource: JstResource, original: any): JstRecordInp
           firstText(original, ['as_id', 'refund_id'], 130),
           firstText(original, ['so_id', 'o_id'], 130),
         ].filter(Boolean).join(' '),
-        amountCents: amountCents(original, ['refund_fee', 'refund_amount', 'amount']),
+        amountCents: amountCents(original, ['refund', 'refund_fee', 'refund_amount', 'seller_real_refund', 'payment', 'amount']),
         currency: firstText(original, ['currency', 'currency_code'], 16),
         occurredAt: firstText(original, ['created', 'created_at', 'refund_created'], 32),
         modifiedAt: commonModified,
+        raw,
+      };
+    case 'distributor':
+      return {
+        recordKey,
+        shopId,
+        docNo: firstText(original, ['channel_co_id', 'drp_co_id', 'drp_shop_id', 'id'], 191),
+        status: firstText(original, ['status', 'enabled'], 64),
+        title: firstText(original, ['co_name', 'shop_name', 'name', 'drp_co_name', 'channel_name', 'company_name', 'bill_name'], 500),
+        occurredAt: firstText(original, ['apply_time', 'confirm_time', 'created', 'created_at'], 32),
+        modifiedAt: firstText(original, ['updated', 'modified', 'modified_at', 'updated_at', 'update_time'], 32),
         raw,
       };
     default:
@@ -365,9 +399,10 @@ async function syncOneResource(args: {
     let pageIndex = 0;
     while (pageIndex < maxPages) {
       pageIndex += 1;
+      const pageNumberParam = cfg.pageNumberParam || 'page_index';
       const response = await apiCall(
         resource,
-        { ...baseBiz, page_index: pageIndex, page_size: cfg.pageSize },
+        { ...baseBiz, [pageNumberParam]: pageIndex, page_size: cfg.pageSize },
         accessToken,
         rateKey,
       );
@@ -412,14 +447,14 @@ async function syncOneResource(args: {
       const initialDays = positiveInt(process.env.JST_INITIAL_SYNC_DAYS, 7, 1, 7);
       const runWindows = async () => {
         const windows = syncTimeWindows({
-          nowMs,
+          nowMs: nowMs - Math.max(0, cfg.timeWindowEndLagMs || 0),
           cursorEnd: cursor?.cursorEnd || '',
           initialDays,
         });
         for (const window of windows) {
           await runPages({
-            modified_begin: chineseTime(window.begin),
-            modified_end: chineseTime(window.end),
+            [cfg.timeBeginParam || 'modified_begin']: chineseTime(window.begin),
+            [cfg.timeEndParam || 'modified_end']: chineseTime(window.end),
           });
         }
       };

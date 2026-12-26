@@ -30,6 +30,7 @@ import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
 import { reloadAfterPull, flushDatasetUploadAsync } from '../utils/serverSync';
 import { compressImageFile } from '../utils/imageCompress';
+import { absoluteImageUrl, attachImageToRecord } from '../utils/imageSpace';
 import { loadSupplierFinishedProducts, loadSupplierProducts, resolveSupplierOwnerOfEntry } from '../utils/supplierProducts';
 import { loadRoleRecords, loadRoleAll, upsertRecords, loadAllReconRecordsUnion } from '../utils/reconStore';
 import {
@@ -1045,6 +1046,98 @@ const PurchaserBillPage: React.FC = () => {
     return true;
   }, []);
 
+  /** 采购账单图片统一入图片空间；已是图片地址则直接复用。 */
+  const uploadBillImageToSpace = useCallback(async (
+    raw: string,
+    recordKey: string,
+    recordName: string,
+    field = 'purchaserImages',
+  ): Promise<string> => {
+    const value = String(raw || '').trim();
+    if (!value || !/^data:image\//i.test(value)) return value;
+    const attached = await attachImageToRecord(value, {
+      name: `采购账单图片-${recordName}`,
+      tags: ['采购账单图片'],
+      module: 'purchaser',
+      moduleLabel: '采购商平台',
+      childKey: 'bill',
+      childLabel: '采购账单',
+      recordKey,
+      recordName,
+      field,
+      folder: '采购账单',
+      public: false,
+    });
+    return attached.url;
+  }, []);
+
+  // 历史采购账单 Base64 图片自动迁移到图片空间（含 images/purchaserImages/supplierImages）。
+  const billImageMigrationRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const isDataImage = (v: any): v is string => typeof v === 'string' && /^data:image\//i.test(v.trim());
+    const pending = bills.filter((bill: any) => {
+      const key = String(bill?.key || '');
+      if (!key || billImageMigrationRef.current.has(key)) return false;
+      return isDataImage(bill?.images?.[0])
+        || (Array.isArray(bill?.images) && bill.images.some(isDataImage))
+        || (Array.isArray(bill?.purchaserImages) && bill.purchaserImages.some(isDataImage))
+        || (Array.isArray(bill?.supplierImages) && bill.supplierImages.some(isDataImage));
+    });
+    if (pending.length === 0) return;
+    pending.forEach((bill: any) => billImageMigrationRef.current.add(String(bill.key)));
+    (async () => {
+      const patch = new Map<string, BillRecord>();
+      let migrated = 0;
+      let failed = 0;
+      for (const bill of pending as any[]) {
+        const key = String(bill.key || '');
+        const recordName = String(bill.outboundNo || key);
+        const uploaded = new Map<string, string>();
+        const convertList = async (values: any, fieldName: string): Promise<string[]> => {
+          if (!Array.isArray(values) || values.length === 0) return [];
+          const out: string[] = [];
+          for (let i = 0; i < values.length; i += 1) {
+            const raw = values[i];
+            if (!isDataImage(raw)) { out.push(String(raw || '')); continue; }
+            const rawText = raw.trim();
+            if (uploaded.has(rawText)) { out.push(uploaded.get(rawText)!); continue; }
+            const url = await uploadBillImageToSpace(rawText, key, recordName, `${fieldName}[${i}]`);
+            uploaded.set(rawText, url);
+            migrated += 1;
+            out.push(url);
+          }
+          return out;
+        };
+        try {
+          const images = await convertList(bill.images, 'images');
+          const purchaserImages = await convertList(bill.purchaserImages, 'purchaserImages');
+          const supplierImages = await convertList(bill.supplierImages, 'supplierImages');
+          const changed = JSON.stringify(images) !== JSON.stringify(bill.images || [])
+            || JSON.stringify(purchaserImages) !== JSON.stringify(bill.purchaserImages || [])
+            || JSON.stringify(supplierImages) !== JSON.stringify(bill.supplierImages || []);
+          if (changed) {
+            patch.set(key, {
+              ...bill,
+              ...(Array.isArray(bill.images) || images.length ? { images } : {}),
+              ...(Array.isArray(bill.purchaserImages) || purchaserImages.length ? { purchaserImages } : {}),
+              ...(Array.isArray(bill.supplierImages) || supplierImages.length ? { supplierImages } : {}),
+            });
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      if (patch.size === 0) {
+        if (failed > 0) message.warning(`有 ${failed} 张历史采购账单图片上传图片空间失败，下次打开页面会重试`);
+        return;
+      }
+      const next = bills.map((bill: any) => patch.get(String(bill.key)) || bill);
+      commitBills(next);
+      applyBillsIfChanged(next);
+      message.success(`已将 ${migrated} 张历史采购账单图片迁移到图片空间${failed ? `（${failed} 张失败）` : ''}`);
+    })();
+  }, [bills, commitBills, applyBillsIfChanged, uploadBillImageToSpace]);
+
   /** 本地镜像缺失时从 IndexedDB 主存补读一次。
    * localStorage 只是「尽力缓存」，存储配额清理会把采购账单这种大键整键删掉（主存与服务端不受影响），
    * 而本页取数是同步读镜像的，不补读就会直接显示「暂无采购账单」。 */
@@ -1257,7 +1350,7 @@ const PurchaserBillPage: React.FC = () => {
   };
 
   // 保存单据
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!outboundNo.trim()) { message.warning('请填写出库单号'); return; }
     if (!String(supplier || '').trim()) { message.warning('请选择供应商'); return; }
     const noTrim = outboundNo.trim();
@@ -1289,9 +1382,17 @@ const PurchaserBillPage: React.FC = () => {
       message.warning(`商品编码 ${noTypeRow.productCode} 不在商品列表中，请先选择产品种类（成品/半成品/原材料）`);
       return;
     }
-    const persistNewBill = () => {
+    const persistNewBill = async () => {
+    const newBillKey = `bill-${Date.now()}`;
+    let storedBillImage = '';
+    try {
+      storedBillImage = await uploadBillImageToSpace(billImage, newBillKey, `采购账单 ${noTrim}`);
+    } catch (err: any) {
+      message.error(`采购账单图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+      return;
+    }
     const rec: BillRecord = {
-      key: `bill-${Date.now()}`,
+      key: newBillKey,
       outboundNo: noTrim,
       prefix,
       supplier,
@@ -1300,7 +1401,7 @@ const PurchaserBillPage: React.FC = () => {
       supplierCode: supCodeVal,
       date: billDate ? billDate.format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD'),
       items: validItems,
-      images: billImage ? [billImage] : [],
+      images: storedBillImage ? [storedBillImage] : [],
       recorder: getRecorderName(),
       creator: getRecorderName() || getCurrentUserDisplayName(),
       totalQty,
@@ -1310,7 +1411,7 @@ const PurchaserBillPage: React.FC = () => {
       supplierReconciler: '',
       purchaserReconciler: '',
       supplierImages: [],
-      purchaserImages: billImage ? [billImage] : [],
+      purchaserImages: storedBillImage ? [storedBillImage] : [],
       billSource: '手工新增',
       createdAt: new Date().toLocaleString('zh-CN'),
       billLog: appendBillLogEntry(
@@ -1399,11 +1500,11 @@ const PurchaserBillPage: React.FC = () => {
         okText: '继续保存',
         cancelText: '取消',
         centered: true,
-        onOk: persistNewBill,
+        onOk: () => persistNewBill(),
       });
       return;
     }
-    persistNewBill();
+    await persistNewBill();
   };
 
   // ============ 退货登记：负数退货账单 + 镜像同步供应商平台 + 库存出入库联动 ============
@@ -1565,7 +1666,7 @@ const PurchaserBillPage: React.FC = () => {
   };
   const eTotalQty = useMemo(() => eItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0), [eItems]);
   const eTotalAmount = useMemo(() => Math.round(eItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100, [eItems]);
-  const handleEditSave = () => {
+  const handleEditSave = async () => {
     if (!eOutboundNo.trim()) { message.warning('请填写出库单号'); return; }
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
     const oldRec = all.find(b => b.key === editKey);
@@ -1575,6 +1676,13 @@ const PurchaserBillPage: React.FC = () => {
     }
     if (oldRec && (oldRec.reconcileResult === '已发起对账' || matchPurchaserRecon(reconRecords, oldRec, all))) {
       message.warning('账单已发起对账，请先撤回对账后再修改');
+      return;
+    }
+    let storedEditImage = '';
+    try {
+      storedEditImage = await uploadBillImageToSpace(editImage, editKey, `采购账单 ${eOutboundNo.trim()}`);
+    } catch (err: any) {
+      message.error(`采购账单图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
       return;
     }
     const validItems = mergeDuplicateItems(eItems.filter(hasData).map(withUnitFromMaster).map(it => {
@@ -1588,9 +1696,9 @@ const PurchaserBillPage: React.FC = () => {
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
       date: eDate ? eDate.format('YYYY-MM-DD') : oldRec?.date,
       items: validItems, totalQty: savedTotalQty, totalAmount: savedTotalAmount,
-      purchaserImages: editImage ? [editImage] : [],
+      purchaserImages: storedEditImage ? [storedEditImage] : [],
     };
-    const diffDetail = oldRec ? diffBillRecords(oldRec, newFields, PURCHASER_BILL_FIELD_MAP, ['key', 'images']) : '';
+    const diffDetail = oldRec ? diffBillRecords(oldRec, newFields, PURCHASER_BILL_FIELD_MAP, ['key', 'images', 'purchaserImages', 'supplierImages']) : '';
     // 换供应商时重解析凭据：残留旧 supplierUsername 会被名称自愈（repairCounterpartyNames）
     // 按凭据把供应商名改写回旧账号公司名，表现为“编辑供应商刷新后回退”
     const supChanged = String(oldRec?.supplier || '').trim() !== String(eSupplier || '').trim();
@@ -1637,7 +1745,7 @@ const PurchaserBillPage: React.FC = () => {
       _billEdited: true,
       // 对账相关字段保留原值，不在编辑弹窗中修改
       // reconcileResult / diffNote / supplierReconciler / purchaserReconciler 保持原值
-      images: editImage ? [editImage] : [], purchaserImages: editImage ? [editImage] : [],
+      images: storedEditImage ? [storedEditImage] : [], purchaserImages: storedEditImage ? [storedEditImage] : [],
       ...(diffDetail ? { billLog: appendBillLogEntry((b as any).billLog, '编辑账单', getCurrentUserDisplayName(), diffDetail) } : {}),
     } : b);
     commitBills(updated); // 落盘+主存+立即上传并等服务端确认（账单明细记录级通道同口径）
@@ -2046,8 +2154,8 @@ const PurchaserBillPage: React.FC = () => {
     diffNote: { title: '差异说明', dataIndex: 'diffNote', key: 'diffNote', width: 120, align: 'center' as const, ellipsis: true, render: (t: string) => t || '-' },
     supplierReconciler: { title: '供应商对账人', dataIndex: 'supplierReconciler', key: 'supplierReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
     purchaserReconciler: { title: '采购商对账人', dataIndex: 'purchaserReconciler', key: 'purchaserReconciler', width: 110, align: 'center' as const, render: (t: string) => t || '-' },
-    supplierImages: { title: '供应商图片', dataIndex: 'supplierImages', key: 'supplierImages', width: 90, align: 'center' as const, render: (imgs: string[]) => imgs?.length ? <Image.PreviewGroup items={imgs}><Image src={imgs[0]} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /></Image.PreviewGroup> : '-' },
-    purchaserImages: { title: '采购商图片', dataIndex: 'purchaserImages', key: 'purchaserImages', width: 90, align: 'center' as const, render: (imgs: string[]) => imgs?.length ? <Image.PreviewGroup items={imgs}><Image src={imgs[0]} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /></Image.PreviewGroup> : '-' },
+    supplierImages: { title: '供应商图片', dataIndex: 'supplierImages', key: 'supplierImages', width: 90, align: 'center' as const, render: (imgs: string[]) => { const urls = (imgs || []).map(absoluteImageUrl); return urls.length ? <Image.PreviewGroup items={urls}><Image src={urls[0]} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /></Image.PreviewGroup> : '-'; } },
+    purchaserImages: { title: '采购商图片', dataIndex: 'purchaserImages', key: 'purchaserImages', width: 90, align: 'center' as const, render: (imgs: string[]) => { const urls = (imgs || []).map(absoluteImageUrl); return urls.length ? <Image.PreviewGroup items={urls}><Image src={urls[0]} width={36} height={36} style={{ objectFit: 'cover', borderRadius: 4 }} /></Image.PreviewGroup> : '-'; } },
     billSource: {
       title: '账单来源', dataIndex: 'billSource', key: 'billSource', width: 100, align: 'center' as const,
       render: (t: string, r: BillRecord) => {
@@ -2358,7 +2466,7 @@ const PurchaserBillPage: React.FC = () => {
             tabIndex={0}
             style={{ width: 84, height: 84, minWidth: 84, border: '2px dashed #d9d9d9', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', background: '#fafafa' }}>
             {billImage ? (
-              <img src={billImage} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+              <img src={absoluteImageUrl(billImage)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
             ) : (
               <div style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
                 <PlusOutlined style={{ fontSize: 18, display: 'block', marginBottom: 2 }} />点击/粘贴
@@ -2422,7 +2530,7 @@ const PurchaserBillPage: React.FC = () => {
           {currentImage && (
             <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}>
               <div style={{ position: 'relative', width: 72, height: 72 }}>
-                <img src={currentImage} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 6, border: '1px solid #eee', display: 'block' }} />
+                <img src={absoluteImageUrl(currentImage)} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 6, border: '1px solid #eee', display: 'block' }} />
                 <Button size="small" type="text" danger icon={<DeleteOutlined />}
                   style={{ position: 'absolute', top: -10, right: -10, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.25)', width: 22, height: 22, padding: 0 }}
                   onClick={() => setCurrentImage('')} />
@@ -2524,7 +2632,7 @@ const PurchaserBillPage: React.FC = () => {
         {/* 图片上传 - 移到货品明细下方 */}
         <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'flex-end' }}>
           <Button icon={<PictureOutlined />} onClick={() => openImageModal('edit')}>图片上传{editImage ? '（1）' : ''}</Button>
-          {editImage && <img src={editImage} alt="" style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }} />}
+          {editImage && <img src={absoluteImageUrl(editImage)} alt="" style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 4, border: '1px solid #eee' }} />}
         </div>
         <Row gutter={16} style={{ marginTop: 16, borderTop: '1px solid #f0f0f0', paddingTop: 12 }}>
           <Col span={8}><Text type="secondary">录入员：</Text><Text strong>{(bills.find(b => b.key === editKey)?.recorder) || getRecorderName()}</Text></Col>
@@ -2631,8 +2739,8 @@ const PurchaserBillPage: React.FC = () => {
               <Col span={24}>
                 <Text type="secondary">采购商图片（仅自己可见）：</Text>
                 {detailBill.purchaserImages?.length ? (
-                  <Image.PreviewGroup items={detailBill.purchaserImages}>
-                    {detailBill.purchaserImages.map((s, i) => <Image key={i} src={s} width={48} height={48} style={{ objectFit: 'cover', borderRadius: 4, marginRight: 4 }} />)}
+                  <Image.PreviewGroup items={detailBill.purchaserImages.map(absoluteImageUrl)}>
+                    {detailBill.purchaserImages.map((s, i) => <Image key={i} src={absoluteImageUrl(s)} width={48} height={48} style={{ objectFit: 'cover', borderRadius: 4, marginRight: 4 }} />)}
                   </Image.PreviewGroup>
                 ) : '-'}
               </Col>

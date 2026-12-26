@@ -2,6 +2,8 @@ import request from './request';
 
 export type AnalyticsScope =
   | 'supplier-pay'
+  | 'supplier-pay-list'
+  | 'supplier-pay-detail'
   | 'customer-credit'
   | 'accounting-report'
   | 'shop-operations'

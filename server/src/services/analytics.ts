@@ -3,10 +3,20 @@ import {
   listCustomerArchives,
   listCustomerCreditAdj,
   listCustomerProfiles,
+  latestCustomerCreditVersion,
 } from '../database/customer-store';
-import { listBoundPurchasers, listSupplierDirectory } from '../database/cooperation-store';
+import {
+  latestBoundPurchaserVersion,
+  latestSupplierDirectoryVersion,
+  listBoundPurchasers,
+  listSupplierDirectory,
+} from '../database/cooperation-store';
+import { latestBusinessRecordVersion } from '../database/business-record-store';
+import { latestGenericRecordVersion } from '../database/generic-record-store';
 import { readBusinessRecordsForLegacyKey } from './business-records';
 import { isGenericRecordKey, readGenericRecordsAsLegacy } from './generic-sync';
+import { migrateLegacyCustomerReceiptVouchers } from './customer-receipt-images';
+import { migrateLegacySupplierPaymentScreenshots } from './supplier-payment-images';
 
 // 这里的键只是记录级真表的别名（readLegacyRows 按前缀反查 kind 后读权威记录表），
 // 必须与 business-records 的 LEGACY_PREFIX 逐字一致；订单一度写成 sales-order-manage_，
@@ -403,6 +413,16 @@ export async function customerCreditSummary(owner: string) {
     listCustomerCreditAdj(owner).then(recordsOf),
     loadAnalyticsSources(owner, ['customerBills', 'receipts', 'orders'], { fresh: true }),
   ]);
+  // 历史收款凭证仍内嵌 Base64 时先迁入图片空间，再重新读一次收款台账，保证明细接口只返回图片地址。
+  if ((sources.receipts || []).some((receipt: any) =>
+    /^data:image\//i.test(String(receipt?.voucher || '').trim())
+    || /^data:image\//i.test(String(receipt?.screenshot || '').trim()))) {
+    const migrated = await migrateLegacyCustomerReceiptVouchers(owner).catch(() => ({ migrated: 0 }));
+    if (migrated.migrated > 0) {
+      const refreshed = await loadAnalyticsSources(owner, ['receipts'], { fresh: true }).catch(() => null);
+      if (Array.isArray(refreshed?.receipts)) sources.receipts = refreshed.receipts;
+    }
+  }
 
   type Party = {
     identity: string;
@@ -605,7 +625,7 @@ export async function customerCreditSummary(owner: string) {
       date: textOf(receipt?.date || receipt?.createdAt),
       amount: money(receipt?.amount),
       account: textOf(receipt?.account) || '-',
-      voucher: textOf(receipt?.voucher),
+      voucher: textOf(receipt?.voucher || receipt?.screenshot),
       source: '手工登记',
     });
   });
@@ -705,7 +725,7 @@ function normSupplierName(value: any): string {
     .trim();
 }
 
-export async function supplierPaySummary(owner: string) {
+async function buildSupplierPaySummary(owner: string) {
   const index = await buildServerPartyIndex();
   const [directoryRows, sources] = await Promise.all([
     listSupplierDirectory(owner).then(recordsOf),
@@ -1100,6 +1120,153 @@ export async function supplierPaySummary(owner: string) {
       remainingCredit: money(acc.remainingCredit + row.remainingCredit),
     }), { purchaseAmount: 0, paidAmount: 0, dueAmount: 0, orderOccupied: 0, remainingCredit: 0 }),
   };
+}
+
+type SupplierPayFullRow = Awaited<ReturnType<typeof buildSupplierPaySummary>>['summary'][number];
+type SupplierPayListRow = Omit<SupplierPayFullRow, 'paymentRecords' | 'occupyingOrders'>;
+type SupplierPayLightSummary = {
+  generatedAt: string;
+  summary: SupplierPayListRow[];
+  totals: Awaited<ReturnType<typeof buildSupplierPaySummary>>['totals'];
+};
+
+const SUPPLIER_PAY_LIST_CACHE_TTL_MS = 60_000;
+const SUPPLIER_PAY_LIST_CACHE_MAX_OWNERS = 200;
+const supplierPayListCache = new Map<string, { version: string; expiresAt: number; value: SupplierPayLightSummary }>();
+const supplierPayListInflight = new Map<string, { version: string; promise: Promise<SupplierPayLightSummary> }>();
+
+/**
+ * 供应商列表统计的版本指纹：覆盖采购账单、付款台账、推送订单、供应商目录、
+ * 授信绑定/额度调整以及账号名称来源。任一来源变化都会立即让缓存失效；
+ * 版本未变时复用最近一次汇总结果，避免每次轮询都全量重读流水。
+ */
+async function supplierPayVersion(owner: string): Promise<string> {
+  const paymentKey = `supplier_payments_${owner}`;
+  const [
+    billVersion,
+    paymentRecordVersion,
+    paymentMirror,
+    pushedOrders,
+    directoryVersion,
+    boundVersion,
+    customerVersion,
+    registeredUsers,
+    companyRenames,
+  ] = await Promise.all([
+    latestBusinessRecordVersion('purchases', owner).catch(() => 0),
+    latestGenericRecordVersion(paymentKey, owner).catch(() => 0),
+    store.getDatasetMeta(paymentKey).catch(() => undefined),
+    store.getDatasetMeta('purchaser_pushed_orders').catch(() => undefined),
+    latestSupplierDirectoryVersion(owner).catch(() => '0:0'),
+    latestBoundPurchaserVersion().catch(() => '0:0'),
+    latestCustomerCreditVersion().catch(() => ''),
+    store.getDatasetMeta('registeredUsers').catch(() => undefined),
+    store.getDatasetMeta('company_renames').catch(() => undefined),
+  ]);
+  return [
+    `b:${Number(billVersion) || 0}`,
+    `pg:${Number(paymentRecordVersion) || 0}`,
+    `pd:${Number(paymentMirror?.updated_at) || 0}`,
+    `po:${Number(pushedOrders?.updated_at) || 0}`,
+    `dir:${directoryVersion}`,
+    `bound:${boundVersion}`,
+    `credit:${customerVersion}`,
+    `ru:${Number(registeredUsers?.updated_at) || 0}`,
+    `rn:${Number(companyRenames?.updated_at) || 0}`,
+  ].join('|');
+}
+
+function stripSupplierPayDetails(row: SupplierPayFullRow): SupplierPayListRow {
+  const { paymentRecords: _paymentRecords, occupyingOrders: _occupyingOrders, ...lightRow } = row;
+  return lightRow;
+}
+
+function pruneSupplierPayCache(now: number): void {
+  supplierPayListCache.forEach((entry, key) => {
+    if (entry.expiresAt <= now) supplierPayListCache.delete(key);
+  });
+  while (supplierPayListCache.size > SUPPLIER_PAY_LIST_CACHE_MAX_OWNERS) {
+    const oldest = supplierPayListCache.keys().next().value;
+    if (!oldest) break;
+    supplierPayListCache.delete(oldest);
+  }
+}
+
+/**
+ * 轻量列表统计：只返回每家供应商的金额/额度标量，不携带付款截图和占用订单明细。
+ * 缓存严格绑定数据版本；付款、账单、目录或授信任何变化后都会自动重算。
+ */
+export async function supplierPaySummaryLight(owner: string): Promise<SupplierPayLightSummary> {
+  const version = await supplierPayVersion(owner);
+  const now = Date.now();
+  const cached = supplierPayListCache.get(owner);
+  if (cached && cached.version === version && cached.expiresAt > now) return cached.value;
+  const running = supplierPayListInflight.get(owner);
+  if (running && running.version === version) return running.promise;
+
+  let promise: Promise<SupplierPayLightSummary>;
+  promise = (async () => {
+    const full = await buildSupplierPaySummary(owner);
+    const value: SupplierPayLightSummary = {
+      generatedAt: full.generatedAt,
+      summary: full.summary.map(stripSupplierPayDetails),
+      totals: full.totals,
+    };
+    // 若版本在计算期间变化，不写入缓存，下一轮按新指纹重算。
+    const afterVersion = await supplierPayVersion(owner).catch(() => version);
+    if (afterVersion === version) {
+      const expiresAt = Date.now() + SUPPLIER_PAY_LIST_CACHE_TTL_MS;
+      supplierPayListCache.set(owner, { version, expiresAt, value });
+      pruneSupplierPayCache(Date.now());
+    }
+    // 列表本身不需要截图；仅当仍有历史 Base64 截图时后台搬到图片空间，后续明细接口直接返回 URL。
+    if (hasEmbeddedPaymentScreenshot(full)) {
+      void migrateLegacySupplierPaymentScreenshots(owner).then(result => {
+        if (result.migrated > 0) supplierPayListCache.delete(owner);
+      }).catch(() => undefined);
+    }
+    return value;
+  })().finally(() => {
+    if (supplierPayListInflight.get(owner)?.promise === promise) supplierPayListInflight.delete(owner);
+  });
+  supplierPayListInflight.set(owner, { version, promise });
+  return promise;
+}
+
+/** 供应商付款/占用明细按需加载：只返回被点击的那一家供应商，且先完成历史截图图片空间化。 */
+export async function supplierPayDetail(owner: string, identity: string) {
+  const wanted = textOf(identity);
+  if (!wanted) return { generatedAt: new Date().toISOString(), supplier: null };
+  await migrateLegacySupplierPaymentScreenshots(owner).catch(() => undefined);
+  const full = await buildSupplierPaySummary(owner);
+  const row = full.summary.find(item => item.identity === wanted);
+  if (!row) return { generatedAt: full.generatedAt, supplier: null };
+  return {
+    generatedAt: full.generatedAt,
+    supplier: {
+      identity: row.identity,
+      supplierId: row.supplierId,
+      supplierName: row.supplierName,
+      paymentRecords: row.paymentRecords,
+      occupyingOrders: row.occupyingOrders,
+    },
+  };
+}
+
+/** 兼容旧调用（Web 兼容接口、小程序、看板/账簿复算）：仍返回完整明细。 */
+export async function supplierPaySummary(owner: string) {
+  const result = await buildSupplierPaySummary(owner);
+  if (hasEmbeddedPaymentScreenshot(result)) {
+    void migrateLegacySupplierPaymentScreenshots(owner).then(migrated => {
+      if (migrated.migrated > 0) supplierPayListCache.delete(owner);
+    }).catch(() => undefined);
+  }
+  return result;
+}
+
+function hasEmbeddedPaymentScreenshot(result: { summary: any[] }): boolean {
+  return (result.summary || []).some(row => (Array.isArray(row?.paymentRecords) ? row.paymentRecords : [])
+    .some((payment: any) => /^data:image\//i.test(String(payment?.screenshot || '').trim())));
 }
 
 const previousMonthOf = (month: string): string => {

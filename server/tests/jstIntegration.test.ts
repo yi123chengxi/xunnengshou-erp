@@ -4,6 +4,8 @@ import crypto from 'crypto';
 
 import {
   buildJstAuthorizeUrl,
+  extractJstRows,
+  jstApiPath,
   JstApiError,
   signJstParams,
   verifyJstSignedParams,
@@ -17,6 +19,7 @@ import {
   createJstOAuthState,
   getJstConnectionForTenant,
   getJstCursor,
+  getJstRecordTitleMap,
   jstConnectionStats,
   listJstRecords,
   newJstConnectionId,
@@ -29,10 +32,12 @@ import {
   createJstAuthorizationUrl,
 } from '../src/services/jst-integration';
 import {
+  JST_RESOURCES,
   mapJstRecord,
   stripJstSensitiveFields,
   syncJstConnection,
 } from '../src/services/jst-sync';
+import { applyJstDistributorNamesToOrderRows } from '../src/services/jst-distributor-map';
 
 const TEST_SECRET = 'e9c5ca33fecb404b8e6cdbd0ef4a6d25';
 const TEST_KEY = '5b53060f23d84ddf9703056e84fa5a2d';
@@ -379,7 +384,8 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
   assert.equal(serialized.includes('嵌套地址'), false);
   const order1 = all.rows.find(row => row.docNo === 'O1');
   assert.equal(order1?.raw?.items?.[0]?.name, '鞋子');
-  assert.equal(order1?.amountCents, 12345);
+  // 聚水潭接口金额单位为元，落库 amount_cents 统一换算为分。
+  assert.equal(order1?.amountCents, 1234500);
 
   const byOnlineNo = await listJstRecords({ tenantOwner: owner, resource: 'order', search: 'S2' });
   assert.equal(byOnlineNo.total, 1);
@@ -461,6 +467,112 @@ test('商品首次同步优先全量；接口强制时间窗时自动回退', as
   assert.equal(inventoryBiz.length, 2);
   assert.equal(inventoryBiz[0].modified_begin, undefined);
   assert.ok(inventoryBiz[1].modified_begin);
+});
+
+test('分销商接口使用 page_num 分页、channel_vos 响应并按 channel_co_id 回填订单分销商名称', async () => {
+  configureJst();
+  const owner = `drpowner${crypto.randomBytes(3).toString('hex')}`;
+  const connectionId = newJstConnectionId();
+  const fixedNow = Date.UTC(2026, 0, 10, 0, 0, 0);
+  await saveJstConnection({
+    connectionId,
+    tenantOwner: owner,
+    coId: 'co-drp',
+    companyName: '分销商测试公司',
+    appKey: TEST_KEY,
+    accessTokenEnc: encryptJstSecret('drp-access-token'),
+    refreshTokenEnc: encryptJstSecret('drp-refresh-token'),
+    tokenExpiresAt: fixedNow + 24 * 3600_000,
+    scope: 'all',
+    authorizedBy: owner,
+  });
+  const connection = (await getJstConnectionForTenant(owner, connectionId))!;
+  assert.ok(JST_RESOURCES.includes('distributor'));
+  assert.equal(jstApiPath('distributor'), '/open/api/drp/inneropen/partner/supplier/querymychannel');
+
+  const calls: Array<{ resource: string; biz: any }> = [];
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    channel_co_id: String(1000 + index),
+    co_name: `分销商${index}`,
+    status: 2,
+    updated: '2026-01-10 07:59:00',
+    ...(index === 0 ? { contact_phone: '13800138000' } : {}),
+  }));
+  const syncResult = await syncJstConnection(owner, connection, {
+    resources: ['distributor'],
+    now: () => fixedNow,
+    apiCall: async (resource: any, biz: any) => {
+      calls.push({ resource, biz });
+      if (biz.page_num === 1) {
+        return { code: 0, data: { total: 101, channel_vos: firstPage } };
+      }
+      return {
+        code: 0,
+        data: {
+          total: 101,
+          channel_vos: [{ channel_co_id: '2000', co_name: '仅第二页分销商', status: 2 }],
+        },
+      };
+    },
+  });
+  assert.equal(syncResult.status, 'success');
+  assert.equal(syncResult.fetched, 101);
+  assert.equal(syncResult.upserted, 101);
+  assert.equal(syncResult.resources[0].pages, 2);
+  assert.deepEqual(calls.map(call => call.biz.page_num), [1, 2]);
+  assert.equal(calls.every(call => call.resource === 'distributor' && call.biz.page_index === undefined), true);
+
+  const records = await listJstRecords({ tenantOwner: owner, connectionId, resource: 'distributor', limit: 500 });
+  assert.equal(records.total, 101);
+  const first = records.rows.find(row => row.key === '1000');
+  assert.equal(first?.title, '分销商0');
+  assert.equal(JSON.stringify(first?.raw).includes('13800138000'), false);
+  assert.equal(extractJstRows({
+    code: 0,
+    data: { channel_vos: [{ channel_co_id: '3000', co_name: '数组提取验证' }] },
+  }, 'distributor')[0]?.co_name, '数组提取验证');
+
+  const names = await getJstRecordTitleMap({
+    tenantOwner: owner,
+    connectionId,
+    resource: 'distributor',
+    keys: ['1000', '2000', 'missing'],
+  });
+  assert.equal(names.get('1000'), '分销商0');
+  assert.equal(names.get('2000'), '仅第二页分销商');
+  assert.equal(names.has('missing'), false);
+
+  const sourceRows = [
+    { connectionId, raw: { drp_co_id_from: 1000, drp_from: '旧名称', drp_co_id_to: '9999', drp_to: '原供销商' } },
+    { connectionId, raw: { drp_co_id_from: '2000', drp_co_id_to: null } },
+    { connectionId, raw: { drp_co_id_from: 'missing', drp_from: '订单自带名称' } },
+  ];
+  const namesByConnection = new Map([[connectionId, names]]);
+  const enriched = applyJstDistributorNamesToOrderRows(sourceRows, namesByConnection);
+  assert.equal(enriched[0].raw.drp_from, '分销商0');
+  assert.equal(enriched[0].raw.drp_to, '原供销商');
+  assert.equal(enriched[0].raw.drp_co_id_to, '9999');
+  assert.equal(enriched[1].raw.drp_from, '仅第二页分销商');
+  assert.equal(enriched[2].raw.drp_from, '订单自带名称');
+  assert.equal(sourceRows[0].raw.drp_from, '旧名称');
+
+  // 首次全量落游标后，后续同步改用分销商接口的 updated_start / updated_end 时间窗。
+  calls.length = 0;
+  const secondNow = fixedNow + 10 * 60_000;
+  await syncJstConnection(owner, connection, {
+    resources: ['distributor'],
+    now: () => secondNow,
+    apiCall: async (resource: any, biz: any) => {
+      calls.push({ resource, biz });
+      return { code: 0, data: { total: 0, channel_vos: [] } };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].biz.page_num, 1);
+  assert.equal(calls[0].biz.updated_start, '2026-01-10 07:55:00');
+  // 分销商接口要求 updated_end 严格早于接口服务器当前时间，预留 2 秒防同秒边界拒绝。
+  assert.equal(calls[0].biz.updated_end, '2026-01-10 08:09:58');
+  assert.equal(calls[0].biz.modified_begin, undefined);
 });
 
 test('单个资源无权限不会阻断其他资源，Token 超时会标记连接过期', async () => {

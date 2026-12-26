@@ -52,7 +52,21 @@ const RESOURCE_LABELS: Record<string, string> = {
   order: '电商订单',
   outbound: '销售出库',
   refund: '退款售后',
+  distributor: '分销商',
 };
+const CONNECTION_PAGE_SIZE_KEY = 'jstConnectionsPageSize';
+const LOG_PAGE_SIZE_KEY = 'jstSyncLogsPageSize';
+const CONNECTION_PAGE_SIZE_OPTIONS = ['5', '10', '20', '50'];
+const LOG_PAGE_SIZE_OPTIONS = ['10', '20', '50', '100'];
+
+function readPageSize(key: string, options: string[], fallback: number): number {
+  try {
+    const value = Number(localStorage.getItem(key));
+    return options.includes(String(value)) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function formatTime(value?: number): string {
   if (!value) return '-';
@@ -117,6 +131,8 @@ const JstPage: React.FC = () => {
   const [awaitingAuthSince, setAwaitingAuthSince] = useState(0);
   const [authWaitClientStart, setAuthWaitClientStart] = useState(0);
   const [busyAction, setBusyAction] = useState('');
+  const [connectionPageSize, setConnectionPageSize] = useState(() => readPageSize(CONNECTION_PAGE_SIZE_KEY, CONNECTION_PAGE_SIZE_OPTIONS, 10));
+  const [logPageSize, setLogPageSize] = useState(() => readPageSize(LOG_PAGE_SIZE_KEY, LOG_PAGE_SIZE_OPTIONS, 20));
 
   const loadAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -418,7 +434,7 @@ const JstPage: React.FC = () => {
   const configMissing = status && !status.ready;
 
   return (
-    <div style={{ padding: 16, background: '#f0f2f5', minHeight: '100%' }}>
+    <div style={{ padding: 8, background: '#f0f2f5', height: '100%', overflowY: 'auto' }}>
       <Card size="small" style={{ marginBottom: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <ApiOutlined style={{ fontSize: 21, color: '#1e4a7e' }} />
@@ -518,8 +534,17 @@ const JstPage: React.FC = () => {
           loading={loading}
           columns={connectionColumns as any}
           dataSource={connections}
-          pagination={false}
-          scroll={{ x: 1100 }}
+          pagination={{
+            pageSize: connectionPageSize,
+            showSizeChanger: true,
+            pageSizeOptions: CONNECTION_PAGE_SIZE_OPTIONS,
+            showTotal: count => `共 ${count} 条`,
+            onChange: (_, size) => {
+              setConnectionPageSize(size);
+              try { localStorage.setItem(CONNECTION_PAGE_SIZE_KEY, String(size)); } catch { /* ignore */ }
+            },
+          }}
+          scroll={{ x: 1100, y: connections.length > 0 ? Math.min(200, Math.max(80, connections.length * 40)) : 80 }}
           locale={{ emptyText: '还没有聚水潭授权连接，请点击上方“新增/重新授权聚水潭”' }}
         />
       </Card>
@@ -531,8 +556,18 @@ const JstPage: React.FC = () => {
           loading={loading}
           columns={logColumns as any}
           dataSource={logs}
-          pagination={{ pageSize: 20, showSizeChanger: false }}
-          scroll={{ x: 900 }}
+          pagination={{
+            pageSize: logPageSize,
+            showSizeChanger: true,
+            showQuickJumper: true,
+            pageSizeOptions: LOG_PAGE_SIZE_OPTIONS,
+            showTotal: count => `共 ${count} 条`,
+            onChange: (_, size) => {
+              setLogPageSize(size);
+              try { localStorage.setItem(LOG_PAGE_SIZE_KEY, String(size)); } catch { /* ignore */ }
+            },
+          }}
+          scroll={{ x: 900, y: 300 }}
           locale={{ emptyText: '暂无同步记录' }}
         />
       </Card>

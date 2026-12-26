@@ -113,6 +113,21 @@ export async function listSupplierDirectoryOwners(): Promise<string[]> {
     .filter(Boolean);
 }
 
+/** 供应商目录版本指纹：用于供应商统计缓存失效，写入/删除任一条都会改变结果。 */
+export async function latestSupplierDirectoryVersion(owner: string): Promise<string> {
+  if (STORE_DRIVER === 'mysql') {
+    const rows = await q(
+      'SELECT COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM supplier_directory WHERE owner = ?',
+      [owner],
+    );
+    return `${Number(rows[0]?.ts) || 0}:${Number(rows[0]?.n) || 0}`;
+  }
+  const row = sqliteDb.prepare(
+    'SELECT COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM supplier_directory WHERE owner = ?',
+  ).get(owner) as any;
+  return `${Number(row?.ts) || 0}:${Number(row?.n) || 0}`;
+}
+
 export async function upsertSupplierDirectoryRow(owner: string, recKey: string, recordJson: string, updatedAt: number): Promise<void> {
   if (STORE_DRIVER === 'mysql') {
     await run(
@@ -157,6 +172,18 @@ export async function listBoundPurchaserOwners(): Promise<string[]> {
   return (sqliteDb.prepare('SELECT DISTINCT owner FROM bound_purchasers').all() as any[])
     .map(row => String(row.owner || ''))
     .filter(Boolean);
+}
+
+/** 供应商-采购商绑定关系全局版本指纹（授信额度计算输入之一）。 */
+export async function latestBoundPurchaserVersion(): Promise<string> {
+  if (STORE_DRIVER === 'mysql') {
+    const rows = await q('SELECT COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM bound_purchasers');
+    return `${Number(rows[0]?.ts) || 0}:${Number(rows[0]?.n) || 0}`;
+  }
+  const row = sqliteDb.prepare(
+    'SELECT COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM bound_purchasers',
+  ).get() as any;
+  return `${Number(row?.ts) || 0}:${Number(row?.n) || 0}`;
 }
 
 export async function upsertBoundPurchaserRow(owner: string, recKey: string, recordJson: string, updatedAt: number): Promise<void> {

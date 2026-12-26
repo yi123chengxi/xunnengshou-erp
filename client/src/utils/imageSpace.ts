@@ -412,7 +412,7 @@ export async function listImageFolders(): Promise<Array<{ folder: string; count:
 
 export const IMAGE_FOLDER_PRESETS = [
   '商品列表', '品牌管理', '提现记录', '收付申请', '报销', '店铺管理',
-  '日常记账', '市场发布', '新品研发', '仓库统计', '基础数据', '未分类',
+  '日常记账', '账单明细', '采购账单', '市场发布', '新品研发', '仓库统计', '基础数据', '未分类',
 ];
 
 function toRefPayload(ref: ImageRefInput): any {

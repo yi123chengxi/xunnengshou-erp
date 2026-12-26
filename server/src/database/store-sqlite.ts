@@ -43,6 +43,9 @@ export const sqliteDriver: StoreDriver = {
   async getDataset(key) {
     return s.stmtGetDataset.get(key) as any;
   },
+  async getDatasetMeta(key) {
+    return s.stmtGetDatasetMeta.get(key) as any;
+  },
   async getAllMeta() {
     return s.stmtGetAllMeta.all() as any;
   },

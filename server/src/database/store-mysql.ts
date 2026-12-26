@@ -178,6 +178,10 @@ export const mysqlDriver: StoreDriver = {
     const rows = await q('SELECT dataset_key, dataset_json, updated_at, owner FROM dataset_store WHERE dataset_key = ?', [key]);
     return rows[0];
   },
+  async getDatasetMeta(key) {
+    const rows = await q('SELECT dataset_key, updated_at FROM dataset_store WHERE dataset_key = ?', [key]);
+    return rows[0];
+  },
   async getAllMeta() {
     return q('SELECT dataset_key, updated_at FROM dataset_store');
   },

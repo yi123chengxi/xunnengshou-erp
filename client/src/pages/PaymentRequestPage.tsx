@@ -15,7 +15,9 @@ import { flushDatasetUploadAsync } from '../utils/serverSync';
 import { recordSupplierPayment, incrementCustomerReceived } from '../utils/paySummary';
 import { resolveCompanyCred } from '../utils/nameSync';
 import { pushPaidToSupplier } from '../utils/supplierReceiptInbox';
-import { recompressDataUrl, compressImageFile } from '../utils/imageCompress';
+import { compressImageFile } from '../utils/imageCompress';
+import { uploadPaymentScreenshot } from '../utils/paymentImage';
+import { absoluteImageUrl } from '../utils/imageSpace';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { accountRootOf } from '../utils/dataOwner';
 import { sumPayRecords, installmentStatusOf } from '../utils/receiptWrite';
@@ -82,6 +84,7 @@ interface PaymentRequestRec {
   paidAt?: string;
   payAccount?: string;
   payScreenshot?: string;
+  receiptVoucher?: string;
   linkedBookKey?: string;
   recordType?: 'payment' | 'receipt';
   payerName?: string;
@@ -187,6 +190,7 @@ const PaymentRequestPage: React.FC = () => {
   const [receiptFormDebit, setReceiptFormDebit] = useState('银行存款');
   const [receiptFormCredit, setReceiptFormCredit] = useState('其他应收款');
   const [confirmReceiptBankKey, setConfirmReceiptBankKey] = useState('');
+  const [confirmReceiptVoucher, setConfirmReceiptVoucher] = useState('');
   const [customerOptions, setCustomerOptions] = useState<{ id: string; name: string }[]>([]);
   const [confirmReceiptTarget, setConfirmReceiptTarget] = useState<PaymentRequestRec | null>(null);
   const [receiptRejectTarget, setReceiptRejectTarget] = useState<PaymentRequestRec | null>(null);
@@ -216,6 +220,16 @@ const PaymentRequestPage: React.FC = () => {
     try {
       setPayShot(await compressImageFile(res.blob));
       message.success('已从剪切板粘贴图片');
+    } catch {
+      message.error('图片处理失败，请重新截图后再试');
+    }
+  }, []);
+  const handleConfirmReceiptVoucherPaste = useCallback(async () => {
+    const res = await readClipboardImage();
+    if (!res.ok) { message.warning(clipboardImageFailureText(res.reason)); return; }
+    try {
+      setConfirmReceiptVoucher(await compressImageFile(res.blob));
+      message.success('已从剪切板粘贴收款凭证');
     } catch {
       message.error('图片处理失败，请重新截图后再试');
     }
@@ -376,6 +390,7 @@ const PaymentRequestPage: React.FC = () => {
     if ((rec as any).recordType === 'receipt' && rec.status === 'pending_confirm') {
       setActiveTab('receipt');
       setConfirmReceiptBankKey('');
+      setConfirmReceiptVoucher('');
       setConfirmReceiptTarget(rec);
     } else if (rec.status === 'pending_review') {
       setActiveTab('review');
@@ -566,6 +581,26 @@ const PaymentRequestPage: React.FC = () => {
         }
       } catch { /* 读不到旧凭证时交由服务端守卫兜底 */ }
     }
+    // 付款截图先落到图片空间，后续台账/申请/记账/供应商收件箱统一只保存图片地址。
+    let paidShotUrl = '';
+    if (payShot) {
+      try {
+        const uploaded = await uploadPaymentScreenshot({
+          screenshot: payShot,
+          recordKey: payTarget.key,
+          recordName: `${payTarget.supplierName || payTarget.recvAccountName || payTarget.requestNo || '付款申请'}付款截图`,
+          module: 'finance',
+          moduleLabel: '收付申请',
+          childKey: 'payment-requests',
+          folder: '收付申请',
+          tags: ['付款截图', '付款申请'],
+        });
+        paidShotUrl = uploaded.url;
+      } catch (err: any) {
+        message.error(`付款截图上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      }
+    }
     // 1. 银行出账：供应商来源走付货款原子写入（含已付货款台账+快照）；普通申请写出账流水
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const res = await recordSupplierPayment({
@@ -575,7 +610,7 @@ const PaymentRequestPage: React.FC = () => {
         supplierNo: (payTarget as any).supplierNo || '',
         // 必须带 key：同户名多账户时只传户名会被 paySummary 按 find-first 命中另一个账户
         bankAccount: bank.name, bankAccountKey: String(bank.key || ''),
-        screenshot: payShot, operator: payerName,
+        screenshot: paidShotUrl, operator: payerName,
         // 撤销支付时据此精确回退申请、银行流水、日常记账、会计分录和供应商待登记提醒
         paymentRequestKey: payTarget.key,
         paymentRequestNo: payTarget.requestNo,
@@ -641,7 +676,7 @@ const PaymentRequestPage: React.FC = () => {
             recvAccount: '',
             recvBank: '',
             payBank: bank.bankName || '',
-            image: payShot || '',
+            image: paidShotUrl,
             isPersonalAdvance: false,
             isReturn: false,
             advanceRecvAccount: '',
@@ -657,17 +692,13 @@ const PaymentRequestPage: React.FC = () => {
     const paidAtText = new Date().toLocaleString('zh-CN');
     save(records.map(r => r.key === payTarget.key ? {
       ...r, status: 'paid' as const, payer: payerName, paidAt: paidAtText,
-      payAccount: bank.name, payScreenshot: payShot || undefined, linkedBookKey: bookKey, updatedAt: new Date().toISOString(),
+      payAccount: bank.name, payScreenshot: paidShotUrl || undefined, linkedBookKey: bookKey, updatedAt: new Date().toISOString(),
     } : r));
     // 3.1 供应商货款：支付成功即投递到供应商「客户基础信息-客户列表-新增收款」待登记收件箱
     //     （跨租户键，行内含付款时间/金额/支付截图，供应商可快速填充金额或删除）
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
-      const shotRaw = payShot;
       const pushTarget = payTarget;
       void (async () => {
-        let shot = shotRaw;
-        // 截图先压到最长边 1400px：收件箱行内嵌 base64，避免整键体积膨胀到无法同步
-        try { if (shot) shot = await recompressDataUrl(shot, 1400, 0.78, 300000); } catch { /* 压缩失败用原图兜底 */ }
         await pushPaidToSupplier({
           purchaserOwner: owner,
           supplierName: pushTarget.supplierName || '',
@@ -677,7 +708,7 @@ const PaymentRequestPage: React.FC = () => {
           amount: pushTarget.amount,
           paidAt: paidAtText,
           payAccount: bank.name,
-          screenshot: shot,
+          screenshot: paidShotUrl,
         });
       })().catch(() => { /* 待登记投递失败不影响本方付款/记账结果 */ });
     }
@@ -711,7 +742,7 @@ const PaymentRequestPage: React.FC = () => {
           const updatedReq: BrandRefundReq = {
             ...reqs[reqIdx],
             status: '已退回',
-            refundShot: payShot || '',
+            refundShot: paidShotUrl,
             refundAt: todayStr,
             payBankName: bank.name || '',
             agentRecv: reqs[reqIdx].agentBank || '',
@@ -725,7 +756,7 @@ const PaymentRequestPage: React.FC = () => {
               ...brandApps[appIdx],
               depositState: '已退回',
               depositPaymentKey: payTarget.key,
-              refundShot: payShot || '',
+              refundShot: paidShotUrl,
               refundAt: todayStr,
               refundPayBankName: bank.name || '',
             };
@@ -750,7 +781,7 @@ const PaymentRequestPage: React.FC = () => {
             ...app,
             depositState: '已退回',
             depositPaymentKey: payTarget.key,
-            refundShot: payShot || '',
+            refundShot: paidShotUrl,
             refundAt: todayStr,
             refundPayBankName: bank.name || '',
           };
@@ -773,7 +804,7 @@ const PaymentRequestPage: React.FC = () => {
                 amount: String(app.deposit || ''),
                 requestedAt: todayStr,
                 status: '已退回',
-                refundShot: payShot || '',
+                refundShot: paidShotUrl,
                 refundAt: todayStr,
                 payBankName: bank.name || '',
                 agentRecv: app.refundAgentRecv || payTarget.recvAccountName || '',
@@ -824,7 +855,7 @@ const PaymentRequestPage: React.FC = () => {
             ...rec,
             paidAmount: Math.min(paid, Number(rec.amount) || 0),
             paidDate: dayjs().format('YYYY-MM-DD'),
-            payImage: payShot || rec.payImage || '',
+            payImage: paidShotUrl || rec.payImage || '',
           };
           safeSetItem(opKey, JSON.stringify(opList));
         } else if (!isAccountingMode(owner)) {
@@ -967,6 +998,27 @@ const PaymentRequestPage: React.FC = () => {
       } catch { /* 读不到旧凭证时交由服务端守卫兜底 */ }
     }
 
+    // 收款凭证先落图片空间，收款台账只保存图片地址（失败则不确认到账，避免回退写 Base64）。
+    let receiptVoucherUrl = '';
+    if (confirmReceiptVoucher) {
+      try {
+        const uploaded = await uploadPaymentScreenshot({
+          screenshot: confirmReceiptVoucher,
+          recordKey: r.key,
+          recordName: `${customerName}收款凭证`,
+          module: 'finance',
+          moduleLabel: '收付申请',
+          childKey: 'customer-receipts',
+          folder: '收付申请',
+          tags: ['收款凭证'],
+        });
+        receiptVoucherUrl = uploaded.url;
+      } catch (err: any) {
+        message.error(`收款凭证上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      }
+    }
+
     // 品牌授权登记联动（授权品牌页）：区分我方收收取流程（分销商店铺+我方收）与公司内部店铺代付收回流程
     let authRec: any = null;
     if (r.brandAuthKey) {
@@ -1012,7 +1064,7 @@ const PaymentRequestPage: React.FC = () => {
         customerNo: crCred?.companyNo || '',
         amount: r.amount,
         account: bankAcc?.name || '',
-        voucher: '',
+        voucher: receiptVoucherUrl,
         date: nowTime,
         source: '收/付申请确认',
         paymentRequestKey: r.key,
@@ -1314,10 +1366,12 @@ const PaymentRequestPage: React.FC = () => {
     }
     save(records.map(rec => rec.key === r.key ? {
       ...rec, status: 'confirmed' as const, confirmedAt: nowStr, confirmedBy, updatedAt: nowStr,
+      receiptVoucher: receiptVoucherUrl || undefined,
       receiptLedgerKey, bankTxnSourceKey, autoEntrySourceKey, linkedBookKey: bookKey,
     } : rec));
     setConfirmReceiptTarget(null);
     setConfirmReceiptBankKey('');
+    setConfirmReceiptVoucher('');
     const modeLabel = isAccountingMode(owner) ? '会计分录' : '日常记账';
     message.success(`已确认收款 ¥${Number(r.amount).toFixed(2)}，已写入银行明细、客户已收货款及${modeLabel}`);
   };
@@ -1393,7 +1447,7 @@ const PaymentRequestPage: React.FC = () => {
       render: (_v, r) => r.status === 'pending_confirm' ? (
         <Space size={2}>
           <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }}
-            onClick={() => { setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); }}>确认到账</Button>
+            onClick={() => { setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); setConfirmReceiptVoucher(''); }}>确认到账</Button>
           <Button type="link" size="small" danger icon={<CloseOutlined />}
             onClick={() => { setReceiptRejectTarget(r); setReceiptRejectReason(''); }}>驳回</Button>
         </Space>
@@ -1448,7 +1502,7 @@ const PaymentRequestPage: React.FC = () => {
             <Button type="link" size="small" icon={<RollbackOutlined />} onClick={() => handleRestoreRevokedPayment(r)}>恢复待支付</Button>
           )}
           {r.payScreenshot ? (
-            <Image src={r.payScreenshot} width={28} height={28} style={{ objectFit: 'cover', borderRadius: 4 }} />
+            <Image src={absoluteImageUrl(r.payScreenshot)} width={28} height={28} style={{ objectFit: 'cover', borderRadius: 4 }} preview={{ mask: '查看' }} />
           ) : null}
           {r.status === 'rejected' && r.rejectReason ? <Text type="danger" style={{ fontSize: 11 }}>{r.rejectReason}</Text> : null}
         </Space>
@@ -1937,7 +1991,7 @@ const PaymentRequestPage: React.FC = () => {
       <Modal
         title={<span style={{ color: '#52c41a' }}><CheckCircleOutlined style={{ marginRight: 8 }} />确认收款到账</span>}
         open={!!confirmReceiptTarget}
-        onCancel={() => { setConfirmReceiptTarget(null); setConfirmReceiptBankKey(''); }}
+        onCancel={() => { setConfirmReceiptTarget(null); setConfirmReceiptBankKey(''); setConfirmReceiptVoucher(''); }}
         onOk={() => confirmReceiptTarget && handleConfirmReceipt(confirmReceiptTarget)}
         okText="确认已到账"
         cancelText="取消"
@@ -1959,6 +2013,34 @@ const PaymentRequestPage: React.FC = () => {
                 showSearch filterOption={filterBankAccountOption}
                 onChange={v => setConfirmReceiptBankKey(v)}
                 options={paymentBankOptions} />
+            </div>
+            <div style={{ marginTop: 12, outline: 'none' }} tabIndex={0}
+              onPaste={e => pasteImageTo(e, setConfirmReceiptVoucher)}>
+              <div style={{ marginBottom: 4, fontSize: 12, color: '#5a6d85', display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span>付款凭证（可选，保存到图片空间）</span>
+                <Button size="small" icon={<SnippetsOutlined />} onClick={handleConfirmReceiptVoucherPaste}>粘贴剪切板</Button>
+              </div>
+              {confirmReceiptVoucher ? (
+                <div style={{ position: 'relative', display: 'inline-block' }}>
+                  <Image src={confirmReceiptVoucher} width={90} height={90} style={{ objectFit: 'cover', borderRadius: 6 }} />
+                  <Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={() => setConfirmReceiptVoucher('')}
+                    style={{ position: 'absolute', top: -6, right: -6, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.15)' }} />
+                </div>
+              ) : (
+                <div style={{ width: 90, height: 90, border: '2px dashed #d9d9d9', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#999' }}
+                  onClick={() => {
+                    const input = document.createElement('input');
+                    input.type = 'file'; input.accept = 'image/*';
+                    input.onchange = (ev: any) => {
+                      const file = ev.target?.files?.[0];
+                      if (!file) return;
+                      void compressImageFile(file).then(setConfirmReceiptVoucher).catch(() => message.error('图片处理失败'));
+                    };
+                    input.click();
+                  }}>
+                  <div style={{ textAlign: 'center', fontSize: 12, lineHeight: 1.5 }}>点击上传<br />或在此粘贴</div>
+                </div>
+              )}
             </div>
             <div style={{ marginTop: 12, padding: '8px 12px', background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 6, fontSize: 12, color: '#389e0d', lineHeight: 1.8 }}>
               确认后系统将自动执行以下操作：<br />

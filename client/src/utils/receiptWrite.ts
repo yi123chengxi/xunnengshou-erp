@@ -12,6 +12,7 @@ import { resolveCustomerCode, uniqueSupplierCodeByName } from './entityCode';
 import {
   incrementCustomerReceived, recordSupplierPayment, refreshSupplierPaid, supplierPaymentsKey, toCents,
 } from './paySummary';
+import { uploadPaymentScreenshot } from './paymentImage';
 
 export interface PayRecord {
   key: string;
@@ -151,6 +152,24 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
   if (!record?.key || amt <= 0) return { ok: false, msg: '分期金额无效' };
   const tag = `${side}-${record.key}`;
   if (isPosted(owner, tag)) return { ok: true };
+  let screenshotUrl = String(record.screenshot || '').trim();
+  if (/^data:image\//i.test(screenshotUrl)) {
+    try {
+      const uploaded = await uploadPaymentScreenshot({
+        screenshot: screenshotUrl,
+        recordKey: `installment-${side}-${orderId}-${record.key}`,
+        recordName: `${counterparty || orderId}分期付款截图`,
+        module: 'finance',
+        moduleLabel: '收付申请',
+        childKey: 'order-installments',
+        folder: '收付申请',
+        tags: ['付款截图', '订单分期'],
+      });
+      screenshotUrl = uploaded.url;
+    } catch (err: any) {
+      return { ok: false, msg: `付款截图上传图片空间失败：${String(err?.message || '请检查网络后重试')}` };
+    }
+  }
 
   // 1) 银行明细 + 业务台账
   if (side === 'supplier') {
@@ -186,7 +205,7 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
         operator: record.operator || '',
         source: 'order-installment',
         orderId,
-        screenshot: record.screenshot || '',
+        screenshot: screenshotUrl,
         createdAt: new Date().toISOString(),
       });
       writeJson(rk, list);
@@ -196,7 +215,7 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
     }
   } else {
     const res = record.account
-      ? await recordSupplierPayment({ owner, supplierName: counterparty, amountYuan: amt, bankAccount: record.account, bankAccountKey: record.accountKey, screenshot: record.screenshot || '', operator: record.operator || '' })
+      ? await recordSupplierPayment({ owner, supplierName: counterparty, amountYuan: amt, bankAccount: record.account, bankAccountKey: record.accountKey, screenshot: screenshotUrl, operator: record.operator || '' })
       : { ok: false as const };
     if (!res.ok) {
       // 付款账户缺失（对方代登记场景）：仅写付款台账 + 单对象重算快照，不写银行明细
@@ -213,7 +232,7 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
           bankAccount: record.account || '',
           bankName: '',
           bankAccountNo: '',
-          screenshot: record.screenshot || '',
+          screenshot: screenshotUrl,
           payDate: record.time || '',
           operator: record.operator || '',
           orderId,
@@ -243,12 +262,12 @@ export const postInstallmentEffects = async (opts: PostInstallmentOpts): Promise
   } else if (side === 'supplier') {
     writeDailyRecord(owner, {
       key: `bk-inst-recv-${record.key}`, bookType: '收入', category: '主营业务收入-销售收入',
-      amount: amt, counterparty, remark: `订单收款 ${orderId}`, person: record.operator || '', image: record.screenshot,
+      amount: amt, counterparty, remark: `订单收款 ${orderId}`, person: record.operator || '', image: screenshotUrl,
     });
   } else {
     writeDailyRecord(owner, {
       key: `bk-inst-pay-${record.key}`, bookType: '支出', category: '销售费用-采购支出',
-      amount: amt, counterparty, remark: `订单付款 ${orderId}`, person: record.operator || '', image: record.screenshot,
+      amount: amt, counterparty, remark: `订单付款 ${orderId}`, person: record.operator || '', image: screenshotUrl,
     });
   }
 

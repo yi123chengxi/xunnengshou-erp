@@ -3,6 +3,7 @@ import { verifyJWT } from './auth.routes';
 import { currentSyncUser, type SyncUser } from '../middleware/syncGuard';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import {
+  getJstRecordTitleMap,
   getJstConnectionForTenant,
   jstConnectionStats,
   listJstConnections,
@@ -20,6 +21,7 @@ import {
 import { isJstAppConfigured, jstPublicConfig } from '../services/jushuitan-client';
 import { isJstTokenEncryptionConfigured } from '../services/jst-token-crypto';
 import { JST_RESOURCES, syncJstConnection } from '../services/jst-sync';
+import { applyJstDistributorNamesToOrderRows } from '../services/jst-distributor-map';
 
 const router = Router();
 
@@ -31,6 +33,7 @@ const RESOURCE_LABELS: Record<JstResource, string> = {
   order: '电商订单',
   outbound: '销售出库',
   refund: '退款售后',
+  distributor: '分销商',
 };
 
 function noStore(res: Response): void {
@@ -254,6 +257,34 @@ router.get('/records', async (req: Request, res: Response) => {
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
+    // 订单接口的 drp_from 在部分订单中可能为空；按分销商编号从已同步的分销商资料回填名称。
+    // 回填只作用于本次接口响应，不修改原始订单记录（金额、商品、状态等均保持不变）。
+    if (resource === 'order' && data.rows.length > 0) {
+      try {
+        const idsByConnection = new Map<string, Set<string>>();
+        for (const row of data.rows) {
+          const connectionId = String(row.connectionId || '').trim();
+          const distributorId = String(row.raw?.drp_co_id_from ?? '').trim();
+          if (!connectionId || !distributorId) continue;
+          if (!idsByConnection.has(connectionId)) idsByConnection.set(connectionId, new Set());
+          idsByConnection.get(connectionId)!.add(distributorId);
+        }
+        const namesByConnection = new Map<string, Map<string, string>>();
+        await Promise.all(Array.from(idsByConnection.entries()).map(async ([connectionId, idSet]) => {
+          const titleMap = await getJstRecordTitleMap({
+            tenantOwner: owner,
+            connectionId,
+            resource: 'distributor',
+            keys: Array.from(idSet),
+          });
+          namesByConnection.set(connectionId, titleMap);
+        }));
+        data.rows = applyJstDistributorNamesToOrderRows(data.rows, namesByConnection);
+      } catch (err: any) {
+        // 名称解析失败不能阻断订单列表读取；保留订单接口原有字段。
+        console.warn('[jst] 订单分销商名称回填失败:', String(err?.message || err).slice(0, 300));
+      }
+    }
     res.json({ code: 200, data });
   } catch (err) {
     fail(res, err);

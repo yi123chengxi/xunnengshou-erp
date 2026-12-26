@@ -11,6 +11,7 @@ import { getSessionOwner } from '../utils/dataOwner';
 import { resolveBarcodeOrderPrefix4 } from '../utils/orderPrefix';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveFullImage } from '../utils/imageStore';
+import { attachImageToRecord, bindImageUrls, registerImageRef } from '../utils/imageSpace';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
 import MoldPickerModal from './MoldPickerModal';
 
@@ -84,6 +85,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
   const [uploadVisible, setUploadVisible] = useState(false);
   const [uploadTarget, setUploadTarget] = useState(0);
   const [camVisible, setCamVisible] = useState(false);
+  const [saving, setSaving] = useState(false);
   const camVideoRef = useRef<HTMLVideoElement | null>(null);
   const camStreamRef = useRef<MediaStream | null>(null);
 
@@ -220,6 +222,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
 
   // 确认新增（本机主存 + 立即上传服务端，上传没赶上则由后台队列补传）
   const handleConfirm = useCallback(async () => {
+    if (saving) return;
     if (batchPreviewItems.length === 0) { message.warning('请先生成预览'); return; }
     if (!batchProductStatus) { message.error('请选择商品状态'); return; }
     if (isRaw && !batchSupplier.trim()) { message.error('原材料必须选择供应商'); return; }
@@ -227,6 +230,7 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
     if (isRaw && !batchUnit.trim()) { message.error('原材料必须填写单位'); return; }
     if (isRaw && (!batchCostPrice || batchCostPrice <= 0)) { message.error('原材料必须填写成本价'); return; }
     const owner = getDataOwner();
+    setSaving(true);
     try {
       const existing: any[] = await loadProductListLatest(owner);
       const existingBarcodes = new Set(existing.map((p: any) => p.barcode).filter(Boolean));
@@ -261,10 +265,64 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
         createdAt: new Date().toISOString().slice(0, 10),
         updatedAt: new Date().toISOString().slice(0, 10),
       }));
-      const merged = [...newRecords, ...existing];
-      // 颜色图片持久化（localStorage 缩略图 + IndexedDB 兜底）
+
+      // 颜色图必须先上传图片空间，再把图片地址写入商品记录；同一张颜色图被多个规格共用时只上传一次并登记多个引用。
+      // 上传失败的图片保留 dataURL 写本机缓存兜底，不阻断商品保存。
+      const imageGroups = new Map<string, any[]>();
       newRecords.forEach((rec: any) => {
-        if (rec.image) {
+        if (typeof rec.image === 'string' && rec.image.startsWith('data:image')) {
+          const list = imageGroups.get(rec.image);
+          if (list) list.push(rec);
+          else imageGroups.set(rec.image, [rec]);
+        }
+      });
+      const cloudBindings: Record<string, string> = {};
+      let failedColorUploads = 0;
+      for (const [rawImage, targets] of Array.from(imageGroups.entries())) {
+        const primary = targets[0];
+        const recordName = primary.productCode || primary.styleCode || primary.key;
+        try {
+          const asset = await attachImageToRecord(rawImage, {
+            module: 'basic-data',
+            moduleLabel: '基础数据',
+            childKey: 'product-list',
+            childLabel: '全部商品',
+            recordKey: primary.key,
+            recordName,
+            field: 'image',
+            folder: '商品列表',
+            tags: ['产品图'],
+            name: `${recordName}-颜色图`,
+          });
+          targets.forEach((rec: any) => {
+            rec.image = asset.url;
+            rec.imageUrl = asset.url;
+            rec.imageId = asset.imageId;
+            cloudBindings[rec.key] = asset.url;
+          });
+          for (let i = 1; i < targets.length; i++) {
+            await registerImageRef(asset.imageId, {
+              module: 'basic-data',
+              moduleLabel: '基础数据',
+              childKey: 'product-list',
+              childLabel: '全部商品',
+              recordKey: targets[i].key,
+              recordName: targets[i].productCode || targets[i].key,
+              field: 'image',
+            });
+          }
+        } catch {
+          failedColorUploads += targets.length;
+        }
+      }
+      if (Object.keys(cloudBindings).length > 0) {
+        try { bindImageUrls(owner, cloudBindings); } catch { /* 绑定表失败不阻断保存 */ }
+      }
+      const merged = [...newRecords, ...existing];
+      // 仅上传失败仍为 dataURL 的图片写本机 localStorage/IndexedDB 兜底；
+      // 成功上传的图片由商品记录 URL + 图片空间绑定表负责，换电脑/清缓存后仍可显示。
+      newRecords.forEach((rec: any) => {
+        if (typeof rec.image === 'string' && rec.image.startsWith('data:')) {
           const imgKey = `prodImg_${owner}_${rec.key}`;
           try { saveFullImage(imgKey, rec.image); } catch { /* ignore */ }
           try { saveFullImage(`thumb_${imgKey}`, rec.image); } catch { /* ignore */ }
@@ -281,12 +339,16 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
       if (onCreated) onCreated(newRecords);
       onClose();
       message.success(`成功新增 ${newRecords.length} 条产品`);
+      if (failedColorUploads > 0) {
+        message.warning(`有 ${failedColorUploads} 条颜色图片上传图片空间失败，已暂存本机，请检查网络后重新上传`);
+      }
       commitPromise.then(commit => {
         if (commit.uploaded) message.success('已同步服务器');
         else message.warning('服务器暂时未确认，已存本机并将自动补传');
       }).catch(() => message.error('上传服务器失败，已存本机并将自动补传'));
     } catch { message.error('保存失败'); }
-  }, [batchPreviewItems, isRaw, needLevel, batchSupplier, batchLevel, batchProductStatus, defaultLevel, productType, onCreated, onClose]);
+    finally { setSaving(false); }
+  }, [saving, batchPreviewItems, isRaw, needLevel, batchSupplier, batchLevel, batchProductStatus, defaultLevel, productType, onCreated, onClose]);
 
   // 摄像头拍照
   const closeCam = useCallback(() => {
@@ -356,8 +418,8 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
         zIndex={zIndex}
         destroyOnClose
         footer={[
-          <Button key="cancel" onClick={handleClose}>取消</Button>,
-          <Button key="submit" type="primary" onClick={handleConfirm}>确认新增 {batchPreviewItems.length} 条</Button>,
+          <Button key="cancel" disabled={saving} onClick={handleClose}>取消</Button>,
+          <Button key="submit" type="primary" loading={saving} disabled={saving} onClick={handleConfirm}>确认新增 {batchPreviewItems.length} 条</Button>,
         ]}
       >
         <div style={{ maxHeight: 560, overflowY: 'auto' }}>

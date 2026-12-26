@@ -14,6 +14,7 @@ import { saveDataset } from './dataStore';
 import { fetchServerDataset, uploadWithUnionMerge } from './serverSync';
 import { resolveCompanyCred } from './nameSync';
 import { resolveSupplier } from './invoiceApply';
+import { uploadPaymentScreenshot } from './paymentImage';
 
 /** 供应商侧「新增收款」待登记行（一笔采购商已支付款项） */
 export interface SupplierReceiptInboxRow {
@@ -28,7 +29,7 @@ export interface SupplierReceiptInboxRow {
   amount: number;               // 付款金额（元）
   paidAt: string;               // 付款时间（出纳支付时刻）
   payAccount?: string;          // 采购商付款账户
-  screenshot?: string;          // 支付截图 dataURL（已压缩，可点开放大）
+  screenshot?: string;          // 支付截图图片空间地址（兼容历史 dataURL）
   handled?: boolean;            // 已处理墓碑：快速填充/删除后不再展示
   handledMode?: 'fill' | 'delete' | 'revoke';
   handledAt?: string;
@@ -147,6 +148,24 @@ export const pushPaidToSupplier = async (p: {
   if (!purchaserOwner || !supplierName || !p.paymentKey) return false;
   const supplierUsername = resolveSupplierAccount(purchaserOwner, supplierName, p.supplierUsername);
   if (!supplierUsername) return false; // 供应商未注册：无法投递，静默跳过（本方收款/记账不受影响）
+  let screenshotUrl = String(p.screenshot || '').trim();
+  if (/^data:image\//i.test(screenshotUrl)) {
+    try {
+      const uploaded = await uploadPaymentScreenshot({
+        screenshot: screenshotUrl,
+        recordKey: `pin-${purchaserOwner}-${p.paymentKey}`,
+        recordName: `${supplierName || '供应商'}付款截图`,
+        module: 'finance',
+        moduleLabel: '收付申请',
+        childKey: 'supplier-receipt-inbox',
+        folder: '收付申请',
+        tags: ['付款截图', '收款待登记'],
+      });
+      screenshotUrl = uploaded.url;
+    } catch {
+      return false;
+    }
+  }
 
   const me = readUser(purchaserOwner);
   const row: SupplierReceiptInboxRow = {
@@ -161,7 +180,7 @@ export const pushPaidToSupplier = async (p: {
     amount: Math.round((Number(p.amount) || 0) * 100) / 100,
     paidAt: p.paidAt || new Date().toLocaleString('zh-CN'),
     payAccount: p.payAccount || '',
-    screenshot: p.screenshot || '',
+    screenshot: screenshotUrl,
     handled: false,
     createdAt: new Date().toISOString(),
   };

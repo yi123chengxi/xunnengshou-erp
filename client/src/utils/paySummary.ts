@@ -11,6 +11,7 @@ import type { CredIndex } from './nameSync';
 import { uniqueSupplierCodeByName } from './entityCode';
 import { readFreshDataset } from './dataStore';
 import { pushBankTransaction } from './accountingBridge';
+import { uploadPaymentScreenshot } from './paymentImage';
 
 export interface SupplierSummaryEntry { purchaseTotal: number; paidTotal: number; paidCount: number; updatedAt: string; }
 export interface CustomerSummaryEntry { purchaseTotal: number; receivedTotal: number; receivedCount: number; updatedAt: string; }
@@ -332,7 +333,7 @@ export interface SupplierPaymentInput {
 }
 export const recordSupplierPayment = async (
   input: SupplierPaymentInput,
-): Promise<{ ok: boolean; msg?: string; key?: string }> => {
+): Promise<{ ok: boolean; msg?: string; key?: string; screenshotUrl?: string; screenshotImageId?: string }> => {
   const cents = toCents(input.amountYuan);
   if (cents <= 0) return { ok: false, msg: '付款金额必须大于 0' };
   if (!trimName(input.supplierName)) return { ok: false, msg: '供应商缺失' };
@@ -364,6 +365,23 @@ export const recordSupplierPayment = async (
     const shownBank = wantName || trimName(acc?.name || acc?.shortName);
     const now = new Date();
     const paymentRecordKey = `pay-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`;
+    let screenshot = { url: '', imageId: '' };
+    if (trimName(input.screenshot)) {
+      try {
+        screenshot = await uploadPaymentScreenshot({
+          screenshot: input.screenshot,
+          recordKey: paymentRecordKey,
+          recordName: `${trimName(input.supplierName) || '供应商'}付款截图`,
+          module: 'finance',
+          moduleLabel: '收付申请',
+          childKey: 'supplier-payments',
+          folder: '收付申请',
+          tags: ['付款截图'],
+        });
+      } catch (err: any) {
+        return { ok: false, msg: `付款截图上传图片空间失败：${String(err?.message || '请检查网络后重试')}` };
+      }
+    }
     const bankSourceKey = trimName(input.paymentRequestKey)
       ? `payment-request:${trimName(input.paymentRequestKey)}`
       : `supplier-payment:${paymentRecordKey}`;
@@ -380,7 +398,8 @@ export const recordSupplierPayment = async (
       // 开户银行/银行账号随台账留存（明细弹窗展示用，账号显示时脱敏）
       bankName: acc?.bankName || '',
       bankAccountNo: acc?.bankAccountNo || '',
-      screenshot: input.screenshot || '',
+      screenshot: screenshot.url,
+      screenshotImageId: screenshot.imageId,
       payDate: fmtTime(now),
       operator: input.operator || '',
       createdAt: now.toISOString(),
@@ -413,7 +432,7 @@ export const recordSupplierPayment = async (
       bankSourceKey,
     );
     if (!bankOk) throw new Error('银行流水写入未确认');
-    return { ok: true, key: rec.key };
+    return { ok: true, key: rec.key, screenshotUrl: screenshot.url, screenshotImageId: screenshot.imageId };
   } catch (err) {
     rollback();
     return { ok: false, msg: String((err as any)?.message || err) };

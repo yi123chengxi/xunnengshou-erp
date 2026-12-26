@@ -1,0 +1,74 @@
+let mockUploadImage: jest.Mock;
+
+jest.mock('../imageSpace', () => ({
+  uploadImage: (...args: any[]) => mockUploadImage(...args),
+  absoluteImageUrl: (url: string) => (url.startsWith('/uploads/images/')
+    ? `https://xns114.com/api/images/file/${url.slice('/uploads/images/'.length).replace(/\.[a-z0-9]+$/i, '')}`
+    : url),
+  isRenderableImageValue: (value: string) => /^(data:image\/|https?:\/\/|\/)/i.test(String(value || '')),
+}));
+
+import { uploadPaymentScreenshot } from '../paymentImage';
+
+describe('paymentImage 付款截图统一上传图片空间', () => {
+  beforeEach(() => {
+    mockUploadImage = jest.fn(async () => ({
+      id: 'img_pay_1',
+      url: '/uploads/images/buyer_123/img_pay_1.jpg',
+      thumbUrl: '/uploads/images/buyer_123/img_pay_1.jpg',
+    }));
+  });
+
+  it('空截图不请求图片空间', async () => {
+    expect(await uploadPaymentScreenshot({ screenshot: '', recordKey: 'pay-1' })).toEqual({ url: '', imageId: '' });
+    expect(mockUploadImage).not.toHaveBeenCalled();
+  });
+
+  it('已经上传过的图片地址直接复用，不重复上传', async () => {
+    const existing = '/api/images/file/buyer_123/img_pay_1';
+    expect(await uploadPaymentScreenshot({ screenshot: existing, recordKey: 'pay-1' })).toEqual({
+      url: existing,
+      imageId: 'img_pay_1',
+    });
+    expect(mockUploadImage).not.toHaveBeenCalled();
+  });
+
+  it('Base64 截图上传统一进入收付申请目录并只返回图片地址', async () => {
+    const dataUrl = 'data:image/jpeg;base64,AAAA';
+    const result = await uploadPaymentScreenshot({
+      screenshot: dataUrl,
+      recordKey: 'pay-88',
+      recordName: '测试供应商付款截图',
+    });
+    expect(result.imageId).toBe('img_pay_1');
+    expect(result.url).toBe('https://xns114.com/api/images/file/buyer_123/img_pay_1');
+    expect(result.url).not.toContain('data:image');
+    expect(mockUploadImage).toHaveBeenCalledTimes(1);
+    const payload = mockUploadImage.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      dataUrl,
+      folder: '收付申请',
+      public: false,
+      tags: ['付款截图'],
+      ref: {
+        module: 'finance',
+        moduleLabel: '收付申请',
+        childKey: 'supplier-payments',
+        recordKey: 'pay-88',
+        field: 'screenshot',
+      },
+    });
+  });
+
+  it('非图片内容拒绝写入台账', async () => {
+    let caught: any = null;
+    try {
+      await uploadPaymentScreenshot({ screenshot: 'not-an-image', recordKey: 'pay-1' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught instanceof Error).toBe(true);
+    expect(String(caught?.message || '')).toContain('付款截图格式不正确');
+    expect(mockUploadImage).not.toHaveBeenCalled();
+  });
+});

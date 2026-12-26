@@ -46,6 +46,8 @@ export interface StoreDriver {
   upsertTenantIdentities(identities: TenantIdentity[]): Promise<void>;
   // ---- 数据集（业务 JSON 总仓） ----
   getDataset(key: string): Promise<DatasetRow | undefined>;
+  /** 仅读取数据集版本（不拉取 JSON 正文），用于缓存指纹/增量判断。 */
+  getDatasetMeta(key: string): Promise<{ dataset_key: string; updated_at: number } | undefined>;
   getAllMeta(): Promise<{ dataset_key: string; updated_at: number }[]>;
   forceUpsertDataset(key: string, json: string, owner: string, ts: number): Promise<void>;
   deleteDataset(key: string): Promise<void>;
@@ -149,6 +151,17 @@ export const store: StoreDriver = {
       return { dataset_key: key, dataset_json: wb.json, updated_at: wb.updated_at, owner: wb.owner };
     }
     return row;
+  },
+  async getDatasetMeta(key) {
+    const row = await storeBase.getDatasetMeta(key);
+    const base = row ? { dataset_key: row.dataset_key, updated_at: normalizeTs(row.updated_at) } : undefined;
+    const wb = wbGet(key);
+    if (!wb) return base;
+    if (wb.tombstone) return base && base.updated_at > wb.updated_at ? base : undefined;
+    if (!base || wb.updated_at >= base.updated_at) {
+      return { dataset_key: key, updated_at: normalizeTs(wb.updated_at) };
+    }
+    return base;
   },
   async getAllMeta() {
     const rows = (await storeBase.getAllMeta()).map((r) => ({ ...r, updated_at: normalizeTs(r.updated_at) }));

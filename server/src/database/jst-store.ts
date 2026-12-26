@@ -19,7 +19,8 @@ export type JstResource =
   | 'inventory'
   | 'order'
   | 'outbound'
-  | 'refund';
+  | 'refund'
+  | 'distributor';
 
 export interface JstConnectionRow {
   connection_id: string;
@@ -632,6 +633,47 @@ export async function listJstRecords(input: {
       };
     }),
   };
+}
+
+/**
+ * 按记录键批量读取标题，供订单列表把分销商编号解析成公司名称。
+ * 只查同一租户、同一连接下的指定资源，不跨租户读取。
+ */
+export async function getJstRecordTitleMap(input: {
+  tenantOwner: string;
+  connectionId: string;
+  resource: JstResource;
+  keys: string[];
+}): Promise<Map<string, string>> {
+  const owner = text(input.tenantOwner, 191);
+  const connectionId = text(input.connectionId, 64);
+  const resource = input.resource;
+  const keys = Array.from(new Set(
+    (Array.isArray(input.keys) ? input.keys : [])
+      .map(key => text(key, 191))
+      .filter(Boolean),
+  )).slice(0, 5000);
+  const result = new Map<string, string>();
+  if (!owner || !connectionId || !resource || keys.length === 0) return result;
+
+  // SQLite 默认变量上限为 999；每批 250 个键，远低于该上限，MySQL 同样适用。
+  const CHUNK = 250;
+  for (let offset = 0; offset < keys.length; offset += CHUNK) {
+    const part = keys.slice(offset, offset + CHUNK);
+    const placeholders = part.map(() => '?').join(',');
+    const rows = await all(
+      `SELECT rec_key, title FROM jst_records
+       WHERE tenant_owner = ? AND connection_id = ? AND resource_type = ?
+         AND rec_key IN (${placeholders})`,
+      [owner, connectionId, resource, ...part],
+    );
+    for (const row of rows) {
+      const key = text(row.rec_key, 191);
+      const title = text(row.title, 500);
+      if (key && title) result.set(key, title);
+    }
+  }
+  return result;
 }
 
 export async function getJstCursor(tenantOwner: string, connectionId: string, resource: JstResource): Promise<{ cursorEnd: string; lastSuccessAt: number } | null> {

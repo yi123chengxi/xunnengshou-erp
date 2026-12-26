@@ -7,7 +7,8 @@ export type JstApiResource =
   | 'inventory'
   | 'order'
   | 'outbound'
-  | 'refund';
+  | 'refund'
+  | 'distributor';
 
 export interface JstApiResponse {
   code: number;
@@ -32,6 +33,7 @@ const RESOURCE_SUFFIX: Record<JstApiResource, string> = {
   order: '/orders/single/query',
   outbound: '/orders/out/simple/query',
   refund: '/refund/single/query',
+  distributor: '/api/drp/inneropen/partner/supplier/querymychannel',
 };
 
 function config() {
@@ -352,6 +354,7 @@ export function extractJstRows(response: JstApiResponse, resource: JstApiResourc
     order: ['orders', 'datas', 'list'],
     outbound: ['outs', 'orders', 'datas', 'list'],
     refund: ['refunds', 'aftersales', 'as_list', 'datas', 'list'],
+    distributor: ['channel_vos', 'channels', 'datas', 'items', 'list', 'distributor_list', 'drp_list'],
   };
   for (const key of keys[resource]) {
     if (Array.isArray(payload[key])) return payload[key];

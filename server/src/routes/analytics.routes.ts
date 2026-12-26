@@ -15,7 +15,9 @@ import {
   salaryReport,
   shopOperationsReport,
   supplierDashboard,
+  supplierPayDetail,
   supplierPaySummary,
+  supplierPaySummaryLight,
   warehouseReport,
 } from '../services/analytics';
 import { productionMaterialSummary } from '../services/productionMaterialSummary';
@@ -82,6 +84,19 @@ router.get('/summary', async (req: Request, res: Response) => {
     }
     if (scope === 'supplier-pay') {
       res.json({ code: 200, data: await supplierPaySummary(owner) });
+      return;
+    }
+    if (scope === 'supplier-pay-list') {
+      res.json({ code: 200, data: await supplierPaySummaryLight(owner) });
+      return;
+    }
+    if (scope === 'supplier-pay-detail') {
+      const identity = String(req.query.identity || '').trim();
+      if (!identity) {
+        res.status(400).json({ code: 400, message: '缺少供应商标识' });
+        return;
+      }
+      res.json({ code: 200, data: await supplierPayDetail(owner, identity) });
       return;
     }
     if (scope === 'customer-credit') {

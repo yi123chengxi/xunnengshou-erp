@@ -223,7 +223,7 @@ import {
 import type { BankBalanceAuditRow } from '../utils/accountingBridge';
 import { isInstallmentOrder, depositAmountOf, sumPayRecords, mergePayRecords, payProgressText, postInstallmentEffects, postShipRevenueEntry, installmentStatusOf } from '../utils/receiptWrite';
 import type { PayRecord } from '../utils/receiptWrite';
-import { compressImageFile, recompressDataUrl, OVERSIZE_DATAURL_CHARS } from '../utils/imageCompress';
+import { compressImageFile } from '../utils/imageCompress';
 
 const { Title, Text, Paragraph } = Typography;
 const { RangePicker } = DatePicker;
@@ -1988,6 +1988,33 @@ const ModuleChildPage: React.FC = () => {
   }, [pageConfig]);
 
   const [visibleColumnKeys, setVisibleColumnKeys] = useState<string[]>([]);
+  const [visibleColumnsHydrated, setVisibleColumnsHydrated] = useState(false);
+  const applyVisibleColumnsFromStorage = useCallback((): boolean => {
+    if (!pageConfig?.columnGroups) return false;
+    const storageKey = getVisibleColsStorageKey();
+    try {
+      const stored = localStorage.getItem(storageKey);
+      if (!stored) return false;
+      const parsed = JSON.parse(stored);
+      if (!Array.isArray(parsed)) return false;
+      const keys = parsed.map((key: any) => String(key));
+      // 新增字段迁移：新增的默认显示列首次发布时默认显示一次（之后用户手动隐藏仍生效）
+      const mergedFlagKey = `vc_merged_${storageKey}`;
+      let merged: string[] = [];
+      try { merged = JSON.parse(localStorage.getItem(mergedFlagKey) || '[]'); } catch { merged = []; }
+      const toAdd = (effectivePageConfig?.columns || [])
+        .filter((c: any) => c.defaultVisible !== false && !keys.includes(c.key) && !merged.includes(c.key))
+        .map((c: any) => c.key);
+      const next = toAdd.length > 0 ? [...keys, ...toAdd] : keys;
+      if (toAdd.length > 0) {
+        safeSetItem(mergedFlagKey, JSON.stringify([...merged, ...toAdd]));
+      }
+      setVisibleColumnKeys(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [pageConfig?.columnGroups, getVisibleColsStorageKey, effectivePageConfig]);
 
   // 打单拣货：字段显示配置（顺序+显隐）+ 分字段搜索
   const [pickFieldCfg, setPickFieldCfg] = useState<{ order: string[]; visibility: Record<string, boolean> }>(() => loadPickFieldCfg(getDataOwner()));
@@ -2014,42 +2041,62 @@ const ModuleChildPage: React.FC = () => {
   // 列宽调整状态（仅产品列表）
   const [colWidths, setColWidths] = useState<Record<string, number>>({});
   const [resizingCol, setResizingCol] = useState<{ colKey: string; startX: number; startWidth: number } | null>(null);
+  const getColWidthsStorageKey = useCallback(() => (
+    `colWidths_${moduleKey}_${childKey}_${getDataOwner()}`
+  ), [moduleKey, childKey, getDataOwner]);
+  const applyColWidthsFromStorage = useCallback((): boolean => {
+    try {
+      const saved = localStorage.getItem(getColWidthsStorageKey());
+      if (!saved) return false;
+      const parsed = JSON.parse(saved);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      setColWidths(prev => (JSON.stringify(prev) === JSON.stringify(parsed) ? prev : parsed));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [getColWidthsStorageKey]);
 
-  // 初始化可见列（从 localStorage 或默认值）
+  // 初始化可见列：先从服务器拉取配置，避免新电脑首次打开用默认列覆盖服务器上的自定义字段；
+  // 同步事件到达后也立即刷新当前页面，无需再手动刷新。
   useEffect(() => {
     if (!pageConfig?.columnGroups) {
       setVisibleColumnKeys([]);
+      setVisibleColumnsHydrated(false);
       return;
     }
-    try {
-      const stored = localStorage.getItem(getVisibleColsStorageKey());
-      if (stored) {
-        const keys: string[] = JSON.parse(stored);
-        // 新增字段迁移：新增的默认显示列首次发布时默认显示一次（之后用户手动隐藏仍生效）
-        const mergedFlagKey = `vc_merged_${getVisibleColsStorageKey()}`;
-        let merged: string[] = [];
-        try { merged = JSON.parse(localStorage.getItem(mergedFlagKey) || '[]'); } catch { merged = []; }
-        const toAdd = (effectivePageConfig?.columns || []).filter((c: any) => c.defaultVisible !== false && !keys.includes(c.key) && !merged.includes(c.key)).map((c: any) => c.key);
-        if (toAdd.length > 0) {
-          localStorage.setItem(mergedFlagKey, JSON.stringify([...merged, ...toAdd]));
-          setVisibleColumnKeys([...keys, ...toAdd]);
-        } else {
-          setVisibleColumnKeys(keys);
-        }
-      } else {
-        setVisibleColumnKeys(getDefaultVisibleKeys());
-      }
-    } catch {
-      setVisibleColumnKeys(getDefaultVisibleKeys());
-    }
-  }, [pageConfig, getVisibleColsStorageKey, getDefaultVisibleKeys]);
+    let cancelled = false;
+    const storageKey = getVisibleColsStorageKey();
+    const mergedFlagKey = `vc_merged_${storageKey}`;
+    const hadLocal = applyVisibleColumnsFromStorage();
+    if (hadLocal) setVisibleColumnsHydrated(true);
+    void pullDatasetsForKeys([storageKey, mergedFlagKey])
+      .catch(() => 0)
+      .then(() => {
+        if (cancelled) return;
+        const loaded = applyVisibleColumnsFromStorage();
+        if (!loaded && !hadLocal) setVisibleColumnKeys(getDefaultVisibleKeys());
+        setVisibleColumnsHydrated(true);
+      });
+    const onSync = () => { applyVisibleColumnsFromStorage(); };
+    window.addEventListener('sync-data-updated', onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sync-data-updated', onSync);
+    };
+  }, [pageConfig?.columnGroups, getVisibleColsStorageKey, applyVisibleColumnsFromStorage, getDefaultVisibleKeys]);
 
   // 持久化可见列配置
   useEffect(() => {
+    if (!visibleColumnsHydrated) return;
     if (pageConfig?.columnGroups && visibleColumnKeys.length > 0) {
-      localStorage.setItem(getVisibleColsStorageKey(), JSON.stringify(visibleColumnKeys));
+      const key = getVisibleColsStorageKey();
+      const json = JSON.stringify(visibleColumnKeys);
+      try {
+        if (localStorage.getItem(key) !== json) safeSetItem(key, json);
+      } catch { safeSetItem(key, json); }
     }
-  }, [visibleColumnKeys, pageConfig, getVisibleColsStorageKey]);
+  }, [visibleColumnKeys, visibleColumnsHydrated, pageConfig?.columnGroups, getVisibleColsStorageKey]);
 
   // ============ 导入功能 ============
   const [importVisible, setImportVisible] = useState(false);
@@ -2130,8 +2177,7 @@ const ModuleChildPage: React.FC = () => {
       setResizingCol(null);
       // 持久化列宽
       try {
-        const owner = getDataOwner();
-        safeSetItem(`colWidths_${moduleKey}_${childKey}_${owner}`, JSON.stringify(colWidths));
+        safeSetItem(getColWidthsStorageKey(), JSON.stringify(colWidths));
       } catch {}
     };
     document.addEventListener('mousemove', handleMouseMove);
@@ -2140,17 +2186,24 @@ const ModuleChildPage: React.FC = () => {
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [resizingCol, colWidths, getDataOwner, moduleKey, childKey]);
+  }, [resizingCol, colWidths, getColWidthsStorageKey]);
 
-  // 初始化列宽
+  // 初始化列宽：新电脑先从服务器拉取列宽配置，拉取完成/同步更新后立即刷新页面，不需再次刷新。
   useEffect(() => {
     if (!isProductList && pageConfig?.title !== '订单管理' && pageConfig?.title !== '账单明细' && pageConfig?.title !== '银行账户' && pageConfig?.title !== '加工订单') return;
-    try {
-      const owner = getDataOwner();
-      const saved = localStorage.getItem(`colWidths_${moduleKey}_${childKey}_${owner}`);
-      if (saved) setColWidths(JSON.parse(saved));
-    } catch {}
-  }, [isProductList, pageConfig, moduleKey, childKey, getDataOwner]);
+    let cancelled = false;
+    applyColWidthsFromStorage();
+    const key = getColWidthsStorageKey();
+    void pullDatasetsForKeys([key])
+      .catch(() => 0)
+      .then(() => { if (!cancelled) applyColWidthsFromStorage(); });
+    const onSync = () => { applyColWidthsFromStorage(); };
+    window.addEventListener('sync-data-updated', onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sync-data-updated', onSync);
+    };
+  }, [isProductList, pageConfig?.title, getColWidthsStorageKey, applyColWidthsFromStorage]);
 
   // 是否启用 BOM 管理（成品和半成品页面）
   const hasBomFeature = pageConfig?.productTypeFilter === '成品' || pageConfig?.productTypeFilter === '半成品';
@@ -4571,6 +4624,26 @@ const ModuleChildPage: React.FC = () => {
       .catch(() => message.error('图片处理失败'));
   }, []);
 
+  /** 账单图片统一入图片空间；已是图片地址则直接复用，避免重复上传。 */
+  const uploadBillImageToSpace = useCallback(async (raw: string, recordKey: string, recordName: string): Promise<string> => {
+    const value = String(raw || '').trim();
+    if (!value || !/^data:image\//i.test(value)) return value;
+    const attached = await attachImageToRecord(value, {
+      name: `账单图片-${recordName}`,
+      tags: ['账单图片', '账单明细'],
+      module: 'customer',
+      moduleLabel: '客户管理',
+      childKey: 'bill-detail',
+      childLabel: '账单明细',
+      recordKey,
+      recordName,
+      field: 'image',
+      folder: '账单明细',
+      public: false,
+    });
+    return attached.url;
+  }, []);
+
   useEffect(() => {
     if (!billAddImageUpVisible) return;
     const onPaste = (e: Event) => {
@@ -5917,7 +5990,7 @@ const ModuleChildPage: React.FC = () => {
   }, [billAddCustomer, billAddCustomerCode]);
 
   // 账单明细新增/编辑弹窗：保存单据（billAddEditKey 非空时为编辑更新）
-  const handleBillAddSave = useCallback(() => {
+  const handleBillAddSave = useCallback(async () => {
     const no = billAddNo.trim();
     if (!no) { message.warning('请填写单据编号'); return; }
     if (!billAddCustomer) { message.warning('请点击选择客户名称'); return; }
@@ -5950,6 +6023,13 @@ const ModuleChildPage: React.FC = () => {
         message.warning('账单已进入对账流程或已锁定，无法修改');
         return;
       }
+      let storedBillImage = '';
+      try {
+        storedBillImage = await uploadBillImageToSpace(billAddImage, billAddEditKey, `账单 ${no}`);
+      } catch (err: any) {
+        message.error(`账单图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      }
       const newRec = {
         outboundNo: no,
         customerName: billCustomerName,
@@ -5958,7 +6038,7 @@ const ModuleChildPage: React.FC = () => {
         productDetail,
         totalAmount,
         items: itemsOut,
-        image: billAddImage,
+        image: storedBillImage,
         // 订单派生账单一旦人工修改，刷新/查询重建时保留修改后的数量、单价与金额。
         ...(oldRec && isOrderDerived(oldRec) ? { _billEdited: true } : {}),
       };
@@ -6043,10 +6123,18 @@ const ModuleChildPage: React.FC = () => {
       });
     } catch { duplicateRows = []; }
 
-    const persistNewBill = () => {
+    const persistNewBill = async () => {
       const nowMs = Date.now();
+      const recordKey = `bill-manual-${nowMs}`;
+      let storedBillImage = '';
+      try {
+        storedBillImage = await uploadBillImageToSpace(billAddImage, recordKey, `账单 ${no}`);
+      } catch (err: any) {
+        message.error(`账单图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      }
       const record: Record<string, any> = {
-      key: `bill-manual-${nowMs}`,
+      key: recordKey,
       id: `SD-${String(nowMs).slice(-8)}`,
       outboundNo: no,
       customerName: billCustomerName,
@@ -6066,7 +6154,7 @@ const ModuleChildPage: React.FC = () => {
       reconResult: '待对账',
       diffDesc: '',
       items: itemsOut,
-      image: billAddImage,
+      image: storedBillImage,
       _manual: true,
       billLog: appendBillLogEntry(
         undefined,
@@ -6117,12 +6205,12 @@ const ModuleChildPage: React.FC = () => {
         okText: '继续保存',
         cancelText: '取消',
         centered: true,
-        onOk: persistNewBill,
+        onOk: () => persistNewBill(),
       });
       return;
     }
-    persistNewBill();
-  }, [billAddNo, billAddCustomer, billAddCustomerCode, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn, resolveOrderCustomerIdentity]);
+    await persistNewBill();
+  }, [billAddNo, billAddCustomer, billAddCustomerCode, billAddDate, billAddItems, billAddEditKey, billAddImage, billAddIsReturn, resolveOrderCustomerIdentity, uploadBillImageToSpace]);
 
   // 账单明细：对账库存活记录（未撤销）的单据编号集合——行状态滞后时作为「已发出去」的兜底真值源
   // 行内撤回/作废判据与批量撤回共用同一取数源，避免多处各写一套
@@ -8327,41 +8415,53 @@ const ModuleChildPage: React.FC = () => {
     } catch { /* ignore */ }
   }, []);
 
-  // 账单明细：历史备注图片自动瘦身
-  // 早期上传的 PNG 单据图未做有效压缩，单张 base64 可达数 MB（localStorage 按 UTF-16 双字节计），
-  // 进页面后后台按 1280px JPEG 回收一次；已处理过的记录记入 ref，不重复压缩
-  const billImageSlimRef = React.useRef<Set<string>>(new Set());
+  // 账单明细：历史 Base64 备注图片自动迁入图片空间，记录里只保留图片地址。
+  const billImageMigrationRef = React.useRef<Set<string>>(new Set());
   React.useEffect(() => {
     if (moduleKey !== 'customer' || childKey !== 'bill-detail') return;
     if (dataSource.length === 0) return;
-    const oversized = dataSource.filter((r: any) => {
+    const pending = dataSource.filter((r: any) => {
       const k = String(r?.key || r?.id || '');
-      return !!k && typeof r?.image === 'string' && r.image.length > OVERSIZE_DATAURL_CHARS && !billImageSlimRef.current.has(k);
+      return !!k && typeof r?.image === 'string' && /^data:image\//i.test(r.image.trim()) && !billImageMigrationRef.current.has(k);
     });
-    if (oversized.length === 0) return;
-    oversized.forEach((r: any) => billImageSlimRef.current.add(String(r.key || r.id)));
+    if (pending.length === 0) return;
+    pending.forEach((r: any) => billImageMigrationRef.current.add(String(r.key || r.id)));
     (async () => {
       const patch = new Map<string, string>();
-      let savedChars = 0;
-      for (const rec of oversized) {
+      let failed = 0;
+      for (const rec of pending) {
         const key = String(rec.key || rec.id || '');
         try {
-          const out = await recompressDataUrl(rec.image, 1280, 0.82, 500000);
-          if (out && out.length < rec.image.length) {
-            patch.set(key, out);
-            savedChars += rec.image.length - out.length;
-          }
-        } catch { /* 单张失败跳过 */ }
+          const recordName = `账单图片-${String(rec.outboundNo || rec.id || key)}`;
+          const attached = await attachImageToRecord(rec.image, {
+            name: recordName,
+            tags: ['账单图片', '账单明细'],
+            module: 'customer',
+            moduleLabel: '客户管理',
+            childKey: 'bill-detail',
+            childLabel: '账单明细',
+            recordKey: key,
+            recordName: String(rec.outboundNo || rec.id || key),
+            field: 'image',
+            folder: '账单明细',
+            public: false,
+          });
+          patch.set(key, attached.url);
+        } catch {
+          failed += 1;
+        }
       }
-      if (patch.size === 0) return;
+      if (patch.size === 0) {
+        if (failed > 0) message.warning(`有 ${failed} 张历史账单图片上传图片空间失败，下次打开页面会重试`);
+        return;
+      }
       const next = dataSourceRef.current.map((r: any) => {
         const img = patch.get(String(r.key || r.id || ''));
         return img ? { ...r, image: img } : r;
       });
       setDataSource(next);
       pushRecordToPage(sharedDataKey, next);
-      // localStorage 按 UTF-16 双字节计，节省的字符数需乘 2 才是实际释放空间
-      message.success(`已自动优化 ${patch.size} 张历史备注图片，释放约 ${((savedChars * 2) / 1024 / 1024).toFixed(1)} MB 本地空间`);
+      message.success(`已将 ${patch.size} 张历史账单图片迁移到图片空间${failed ? `（${failed} 张失败）` : ''}`);
     })();
   }, [moduleKey, childKey, dataSource, sharedDataKey, pushRecordToPage]);
 
@@ -21614,18 +21714,25 @@ const handleBatchAttrsConfirm = () => {
                     const rawItems = detailRowsOf(r);
                     let mProdList: any[] = [];
                     try { mProdList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
+                    const mProductIndex = buildProductMasterIndex(mProdList);
                     const sizes: string[] = [];
-                    const rowMap = new Map<string, { styleCode: string; color: string; qty: Record<string, number> }>();
+                    const rowMap = new Map<string, { styleCode: string; color: string; qty: Record<string, number>; total: number }>();
                     rawItems.forEach((it: any) => {
-                      const prod = mProdList.find((pp: any) => pp.productCode === it.productCode);
-                      const styleCode = it.styleCode || prod?.styleCode || it.productCode || '—';
-                      const color = it.color || prod?.color || '—';
-                      const spec = String(it.spec || prod?.spec || '').trim();
+                      // 与原横向表格一致：优先取明细/商品主数据；历史明细缺字段时从「款式-颜色-规格」编码回退，
+                      // 不能拿整个商品编码冒充款式编码，否则规格列会全部消失。
+                      const meta = resolveProductItemMeta(it, mProductIndex);
+                      const parsed = resolveItemColorSpec(it, mProductIndex);
+                      const rawCode = String(it.productCode || it.code || '').trim();
+                      const styleCode = String(meta.styleCode || rawCode.split('-')[0] || '—').trim() || '—';
+                      const color = String(meta.color || parsed.color || '').trim() || '—';
+                      const spec = String(meta.spec || parsed.spec || '').trim();
                       const qty = Number(it.quantity) || 0;
                       if (spec && !sizes.includes(spec)) sizes.push(spec);
                       const k = `${styleCode}|${color}`;
-                      if (!rowMap.has(k)) rowMap.set(k, { styleCode, color, qty: {} });
-                      if (spec) { const rw = rowMap.get(k)!; rw.qty[spec] = (rw.qty[spec] || 0) + qty; }
+                      if (!rowMap.has(k)) rowMap.set(k, { styleCode, color, qty: {}, total: 0 });
+                      const rw = rowMap.get(k)!;
+                      rw.total += qty;
+                      if (spec) rw.qty[spec] = (rw.qty[spec] || 0) + qty;
                     });
                     sizes.sort((a, b) => { const na = parseFloat(a); const nb = parseFloat(b); if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb; return a.localeCompare(b, 'zh-CN'); });
                     return { sizes, rows: Array.from(rowMap.values()) };
@@ -21645,12 +21752,14 @@ const handleBatchAttrsConfirm = () => {
                     const fsM = m.fontSize || 9;
                     const pad = fsM <= 7 ? '1px 2px' : '2px 3px';
                     const sizes = matrixData.sizes;
-                    const sizeW = sizes.length ? (68 / sizes.length) : 0;
+                    const subtotalW = 10;
+                    const sizeW = sizes.length ? ((68 - subtotalW) / sizes.length) : 0;
                     const diagTh = `<th style="border:1px solid #333;padding:0;position:relative;width:14%;height:${(fsM * 0.3528 + 1.8).toFixed(1)}mm;"><svg style="position:absolute;left:0;top:0;width:100%;height:100%;" viewBox="0 0 100 100" preserveAspectRatio="none"><line x1="0" y1="0" x2="100" y2="100" stroke="#333" stroke-width="1" vector-effect="non-scaling-stroke"/></svg><span style="position:absolute;left:3px;bottom:1px;">颜色</span><span style="position:absolute;right:3px;top:1px;">规格</span></th>`;
-                    let html = `<table style="border-collapse:collapse;width:100%;font-size:${fsM}pt;table-layout:fixed;word-break:break-all;-webkit-print-color-adjust:exact;print-color-adjust:exact;"><thead><tr><th style="border:1px solid #333;padding:${pad};font-weight:600;text-align:center;width:18%;">款式编码</th>${diagTh}${sizes.map(sz => `<th style="border:1px solid #333;padding:${pad};font-weight:600;text-align:center;width:${sizeW.toFixed(2)}%;">${sz}</th>`).join('')}</tr></thead><tbody>`;
-                    const bodyRows = matrixData.rows.length ? matrixData.rows : [{ styleCode: '—', color: '—', qty: {} }];
+                    let html = `<table style="border-collapse:collapse;width:100%;font-size:${fsM}pt;table-layout:fixed;word-break:break-all;-webkit-print-color-adjust:exact;print-color-adjust:exact;"><thead><tr><th style="border:1px solid #333;padding:${pad};font-weight:600;text-align:center;width:18%;">款式编码</th>${diagTh}${sizes.map(sz => `<th style="border:1px solid #333;padding:${pad};font-weight:600;text-align:center;width:${sizeW.toFixed(2)}%;">${sz}</th>`).join('')}<th style="border:1px solid #333;padding:${pad};font-weight:600;text-align:center;width:${subtotalW}%;">小计</th></tr></thead><tbody>`;
+                    const bodyRows = matrixData.rows.length ? matrixData.rows : [{ styleCode: '—', color: '—', qty: {}, total: 0 }];
                     bodyRows.forEach((rw: any) => {
-                      html += `<tr><td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.styleCode}</td><td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.color}</td>${sizes.map(sz => `<td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.qty[sz] ? String(rw.qty[sz]) : ''}</td>`).join('')}</tr>`;
+                      const rowTotal = Number(rw.total) || 0;
+                      html += `<tr><td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.styleCode}</td><td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.color}</td>${sizes.map(sz => `<td style="border:1px solid #333;padding:${pad};text-align:center;">${rw.qty[sz] ? String(rw.qty[sz]) : ''}</td>`).join('')}<td style="border:1px solid #333;padding:${pad};text-align:center;font-weight:600;">${rowTotal ? String(rowTotal) : ''}</td></tr>`;
                     });
                     html += '</tbody></table>';
                     return html;
@@ -24404,8 +24513,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 </Card>
                 {billDetailRecord.image && (
                   <Card size="small" style={{ marginBottom: 16 }} title={<Space><PictureOutlined /><span>备注图片</span></Space>}>
-                    <Image.PreviewGroup items={[billDetailRecord.image]}>
-                      <Image src={billDetailRecord.image} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #d9d9d9' }} />
+                    <Image.PreviewGroup items={[absoluteImageUrl(billDetailRecord.image)]}>
+                      <Image src={absoluteImageUrl(billDetailRecord.image)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #d9d9d9' }} />
                     </Image.PreviewGroup>
                   </Card>
                 )}
@@ -24773,8 +24882,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               {billDetailRecord.image && (
                 <div style={{ marginTop: 12 }}>
                   <Text style={{ fontSize: 12, color: '#666', display: 'block', marginBottom: 4 }}>备注图片</Text>
-                  <Image.PreviewGroup items={[billDetailRecord.image]}>
-                    <Image src={billDetailRecord.image} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #d9d9d9' }} />
+                  <Image.PreviewGroup items={[absoluteImageUrl(billDetailRecord.image)]}>
+                    <Image src={absoluteImageUrl(billDetailRecord.image)} width={80} height={80} style={{ objectFit: 'cover', borderRadius: 4, border: '1px solid #d9d9d9' }} />
                   </Image.PreviewGroup>
                 </div>
               )}
@@ -25031,7 +25140,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               tabIndex={0}
               style={{ width: 84, height: 84, minWidth: 84, border: '2px dashed #d9d9d9', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', background: '#fafafa' }}>
               {billAddImage ? (
-                <img src={billAddImage} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                <img src={absoluteImageUrl(billAddImage)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
               ) : (
                 <div style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
                   <PlusOutlined style={{ fontSize: 18, display: 'block', marginBottom: 2 }} />点击/粘贴
@@ -25064,7 +25173,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           {billAddImage && (
             <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}>
               <div style={{ position: 'relative', width: 72, height: 72 }}>
-                <img src={billAddImage} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 6, border: '1px solid #eee', display: 'block' }} />
+                <img src={absoluteImageUrl(billAddImage)} alt="" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 6, border: '1px solid #eee', display: 'block' }} />
                 <Button size="small" type="text" danger icon={<DeleteOutlined />}
                   style={{ position: 'absolute', top: -10, right: -10, background: '#fff', borderRadius: '50%', boxShadow: '0 1px 4px rgba(0,0,0,0.25)', width: 22, height: 22, padding: 0 }}
                   onClick={() => setBillAddImage('')} />
@@ -28412,6 +28521,7 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
                               {['35', '36', '37', '38', '39', '40'].map(s => (
                                 <th key={s} style={{ border: '1px solid #333', padding: '2px 3px', background: '#ffe7ba', fontWeight: 600 }}>{s}</th>
                               ))}
+                              <th style={{ border: '1px solid #333', padding: '2px 3px', background: '#e6f4ff', fontWeight: 600, width: '10%' }}>小计</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -28422,11 +28532,12 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
                                 {['35', '36', '37', '38', '39', '40'].map(s => (
                                   <td key={s} style={{ border: '1px solid #333', padding: '2px 3px', background: '#fffbe6', color: '#999' }}>—</td>
                                 ))}
+                                <td style={{ border: '1px solid #333', padding: '2px 3px', background: '#f0f7ff', color: '#999', fontWeight: 600 }}>—</td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
-                        <div style={{ fontSize: 8 * 1.3333, color: '#8c9bab', marginTop: 2 }}>打印时自动取订单规格列与数量矩阵；可加多个做多联单</div>
+                        <div style={{ fontSize: 8 * 1.3333, color: '#8c9bab', marginTop: 2 }}>打印时自动取订单规格列与数量矩阵，最后列自动统计该行数量合计；可加多个做多联单</div>
                       </div>
                     )}
                     {/* Resize handles */}
@@ -28590,7 +28701,7 @@ export function PrintTemplateEditor(props: PrintTemplateEditorProps = {}) {
                   if (!sel || sel.type !== 'matrixTable') return null;
                   return (
                     <div style={{ marginTop: 10, padding: 8, background: '#f6ffed', border: '1px solid #b7eb8f', borderRadius: 4, fontSize: 11, color: '#333', lineHeight: 1.7 }}>
-                      打印时自动汇总订单明细：固定列「款式编码/颜色」，规格列取订单内规格并集，数量格按「款式+颜色+规格」聚合。同一模板可添加多个横向表格（渲染同一份数据，适用多联单撕联留底）。
+                      打印时自动汇总订单明细：固定列「款式编码/颜色」，规格列取订单内规格并集，数量格按「款式+颜色+规格」聚合，最后列「小计」统计该行各规格数量总和。同一模板可添加多个横向表格（渲染同一份数据，适用多联单撕联留底）。
                     </div>
                   );
                 })()}

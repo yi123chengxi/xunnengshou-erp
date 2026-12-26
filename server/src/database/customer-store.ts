@@ -18,6 +18,7 @@
  */
 import { STORE_DRIVER } from './store';
 import * as s from './sqlite';
+import sqliteDb from './sqlite';
 import pool from './init';
 
 export interface OwnerRow {
@@ -94,6 +95,20 @@ export async function listCustomerProfileKeys(owner: string): Promise<string[]> 
     return rows.map(r => String(r.rec_key));
   }
   return (s.stmtCustProfKeys.all(owner) as any[]).map(r => String(r.rec_key));
+}
+
+/** 客户档案 + 额度调整的全局版本指纹：任一供应商调整我司授信额度时立即使供应商列表缓存失效。 */
+export async function latestCustomerCreditVersion(): Promise<string> {
+  const sql = `SELECT 'profiles' AS scope, COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM customer_profiles
+    UNION ALL
+    SELECT 'credit_adj' AS scope, COALESCE(MAX(updated_at), 0) AS ts, COUNT(*) AS n FROM customer_credit_adj`;
+  const rows = STORE_DRIVER === 'mysql'
+    ? await q(sql)
+    : sqliteDb.prepare(sql).all() as any[];
+  return rows
+    .map((row: any) => `${String(row.scope || '')}:${Number(row.ts) || 0}:${Number(row.n) || 0}`)
+    .sort()
+    .join('|');
 }
 
 export async function upsertCustomerProfileRow(owner: string, recKey: string, recordJson: string, updatedAt: number): Promise<void> {
