@@ -166,6 +166,9 @@ export const pushPaidToSupplier = async (p: {
       return false;
     }
   }
+  // 跨租户硬门禁：supplier_receipt_inbox_ 是对方租户可读的共享键，行内绝不得内嵌 Base64 凭证
+  // （旧实现靠压缩限制体积，现在靠“只传图片空间地址”）；任何仍是 dataURL 或超阈的值一律剔除。
+  if (/^data:image\//i.test(screenshotUrl) || screenshotUrl.length > 1000) screenshotUrl = '';
 
   const me = readUser(purchaserOwner);
   const row: SupplierReceiptInboxRow = {

@@ -71,4 +71,27 @@ describe('paymentImage 付款截图统一上传图片空间', () => {
     expect(String(caught?.message || '')).toContain('付款截图格式不正确');
     expect(mockUploadImage).not.toHaveBeenCalled();
   });
+
+  it('超过体积上界的 Base64 拒绝写入图片空间', async () => {
+    let caught: any = null;
+    try {
+      await uploadPaymentScreenshot({ screenshot: `data:image/jpeg;base64,${'A'.repeat(1_200_001)}`, recordKey: 'pay-2' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(String(caught?.message || '')).toContain('付款截图体积过大');
+    expect(mockUploadImage).not.toHaveBeenCalled();
+  });
+
+  it('上传未返回可用图片地址时 fail-closed', async () => {
+    // 本项目 jest 类型为精简版，不提供 mockImplementationOnce：直接换掉一层实现即可
+    mockUploadImage = jest.fn(async () => ({ id: 'img_bad', url: '', thumbUrl: '' }));
+    let caught: any = null;
+    try {
+      await uploadPaymentScreenshot({ screenshot: 'data:image/jpeg;base64,AAAA', recordKey: 'pay-3' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(String(caught?.message || '')).toContain('未写入图片空间');
+  });
 });

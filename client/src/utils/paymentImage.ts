@@ -11,6 +11,14 @@ export interface UploadedPaymentScreenshot {
   imageId: string;
 }
 
+/**
+ * 写入图片空间前的显式体积上界（Base64 字符数）。
+ * 页面粘贴/选图链路已由 compressImageFile 压到 ~800k 字符（约 600KB），这里兜住
+ * 未经压缩的历史大图与外部传入值：付款凭证一旦入图片空间就会以地址形式跨租户投递，
+ * 不能允许数 MB 的原图被永久落盘并对外可达。
+ */
+const MAX_SCREENSHOT_DATAURL_CHARS = 1_200_000;
+
 function imageIdFromUrl(value: string): string {
   const match = /\/(?:uploads\/images|api\/images\/file)\/[^?#]*?\/(img_[a-zA-Z0-9_-]+?)(?:_t)?(?:\.[a-z0-9]+)?(?:[?#]|$)/i.exec(value);
   return match ? match[1] : '';
@@ -35,6 +43,9 @@ export async function uploadPaymentScreenshot(input: {
   const raw = String(input.screenshot || '').trim();
   if (!raw) return { url: '', imageId: '' };
   if (/^data:image\//i.test(raw)) {
+    if (raw.length > MAX_SCREENSHOT_DATAURL_CHARS) {
+      throw new Error('付款截图体积过大，请重新截图或压缩后再试');
+    }
     const asset = await uploadImage({
       dataUrl: raw,
       thumbDataUrl: '',
@@ -55,10 +66,18 @@ export async function uploadPaymentScreenshot(input: {
       public: false,
     });
     // 写绝对读取地址：旧页面即使直接 <Image src={字段}> 也能正常显示。
-    return { url: absoluteImageUrl(asset.url), imageId: asset.id };
+    // fail-closed：服务端没回一个可用的图片空间地址就直接报错，调用方据此阻止付款写入，
+    // 不能把空地址写进台账后当作“已空图”默默放行。
+    const url = absoluteImageUrl(asset?.url || '');
+    if (!asset?.id || !url || !/(?:^|\/)(?:api\/images\/file|uploads\/images)\//i.test(url)) {
+      throw new Error('付款截图未写入图片空间，请重试后再付款');
+    }
+    return { url, imageId: asset.id };
   }
   if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('/')) {
-    return { url: isRenderableImageValue(raw) ? raw : absoluteImageUrl(raw), imageId: imageIdFromUrl(raw) };
+    const url = isRenderableImageValue(raw) ? raw : absoluteImageUrl(raw);
+    if (!url) throw new Error('付款截图地址无效，请重新选择图片');
+    return { url, imageId: imageIdFromUrl(url) || imageIdFromUrl(raw) };
   }
   throw new Error('付款截图格式不正确，请重新选择图片');
 }

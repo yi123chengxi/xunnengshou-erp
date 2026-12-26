@@ -692,13 +692,20 @@ const PaymentRequestPage: React.FC = () => {
     const paidAtText = new Date().toLocaleString('zh-CN');
     save(records.map(r => r.key === payTarget.key ? {
       ...r, status: 'paid' as const, payer: payerName, paidAt: paidAtText,
-      payAccount: bank.name, payScreenshot: paidShotUrl || undefined, linkedBookKey: bookKey, updatedAt: new Date().toISOString(),
+      // 只有真正拿到图片空间地址才写该字段：写 undefined 会在 JSON 序列化后变成「字段缺失」，
+      // 与「用户未上传凭证」无法区分，不能跨租户投递一个语义不明的凭证引用。
+      ...(paidShotUrl ? { payScreenshot: paidShotUrl } : {}),
+      payAccount: bank.name, linkedBookKey: bookKey, updatedAt: new Date().toISOString(),
     } : r));
     // 3.1 供应商货款：支付成功即投递到供应商「客户基础信息-客户列表-新增收款」待登记收件箱
     //     （跨租户键，行内含付款时间/金额/支付截图，供应商可快速填充金额或删除）
     if (payTarget.source === 'supplier' && payTarget.supplierName) {
       const pushTarget = payTarget;
-      void (async () => {
+      // 用户选了截图但图片空间未给出可用地址：不投递待登记行（fail-closed），
+      // 避免向跨租户同步键里写一个空/不可控的凭证引用。
+      if (payShot && !paidShotUrl) {
+        message.warning('付款截图未取得图片空间地址，本次未向供应商投递待登记提醒');
+      } else void (async () => {
         await pushPaidToSupplier({
           purchaserOwner: owner,
           supplierName: pushTarget.supplierName || '',
