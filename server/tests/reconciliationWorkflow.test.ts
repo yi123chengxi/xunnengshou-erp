@@ -70,6 +70,8 @@ async function seedBills(key: string, docNo: string, over: {
   supplierStatus?: string;
   purchaserStatus?: string;
   supplierTotal?: number;
+  supplierVoided?: boolean;
+  purchaserVoided?: boolean;
 } = {}): Promise<void> {
   await upsertBusinessRecordsBulk('bills', SUPPLIER, [{
     recKey: `sup-${docNo}`,
@@ -86,6 +88,7 @@ async function seedBills(key: string, docNo: string, over: {
       reconResult: over.supplierStatus || '已发起对账',
       diffDesc: '',
       createdAt: '2026-12-24 10:00:00',
+      ...(over.supplierVoided ? { voided: true, voidedAt: '2026-12-24T10:05:00.000Z' } : {}),
     }),
     updatedAt: Date.now() + 1,
     sortOrder: 1,
@@ -104,11 +107,38 @@ async function seedBills(key: string, docNo: string, over: {
       diffNote: '',
       auxDocNo: docNo,
       date: '2026-12-24',
+      ...(over.purchaserVoided ? { voided: true, voidedAt: '2026-12-24T10:05:00.000Z' } : {}),
     }),
     updatedAt: Date.now() + 2,
     sortOrder: 1,
   }]);
 }
+
+test('已作废采购账单不能参与对账完成或入账', async () => {
+  await seedUsers();
+  await ensureBusinessRecordTables();
+  const key = 'wf-recon-voided-purchase';
+  const docNo = 'VOID-PUR-0001';
+  await seedBills(key, docNo, { purchaserVoided: true, purchaserStatus: '一致' });
+  await createActiveRecord(key, docNo, { ourAmount: 160, theirAmount: 160, reconResult: 'matched' });
+
+  const result = await applyReconciliationWorkflowAction({
+    key,
+    actor: PURCHASER,
+    actorRoot: PURCHASER,
+    action: 'entryBySupplier',
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.status, 409);
+    assert.match(result.message, /作废/);
+  }
+  const supplierBill = await parseBusiness('bills', SUPPLIER, `sup-${docNo}`);
+  const purchaserBill = await parseBusiness('purchases', PURCHASER, `pur-${docNo}`);
+  assert.equal(supplierBill.reconResult, '已发起对账');
+  assert.equal(purchaserBill.reconcileResult, '一致');
+  assert.equal(purchaserBill.voided, true);
+});
 
 async function createActiveRecord(key: string, docNo: string, over: Record<string, any> = {}): Promise<void> {
   const saved = await saveReconciliationRecordForActor(SUPPLIER, 'supplier', reconRecord(key, docNo, over));

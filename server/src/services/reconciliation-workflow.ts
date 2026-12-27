@@ -61,6 +61,8 @@ interface BusinessRowRaw {
 interface BillTargets {
   supplierBillKey: string;
   purchaserBillKey: string;
+  supplierBillVoided?: boolean;
+  purchaserBillVoided?: boolean;
 }
 
 interface WorkflowContext {
@@ -288,40 +290,60 @@ export async function resolveWorkflowBillTargets(record: any, row: Reconciliatio
   const orderNo = text(record.orderNo, 191);
   const docNo = text(record.docNo, 191);
   let supplierBillKey = '';
+  let supplierBillVoided = false;
   if (orderNo) {
     const exact = supplierBills.find(item => item.key === orderNo || text(item.record.id, 191) === orderNo);
-    if (exact) supplierBillKey = exact.key;
+    if (exact) {
+      if (exact.record?.voided === true) supplierBillVoided = true;
+      else supplierBillKey = exact.key;
+    }
   }
-  if (!supplierBillKey && docNo) {
+  if (!supplierBillKey && !supplierBillVoided && docNo) {
     const hits = supplierBills.filter(item => (
       text(item.record.outboundNo, 191) === docNo
       && partyMatchesCustomer(record, item.record)
     ));
-    if (hits.length === 1) supplierBillKey = hits[0].key;
+    const activeHits = hits.filter(item => item.record?.voided !== true);
+    if (activeHits.length === 1) supplierBillKey = activeHits[0].key;
+    else if (activeHits.length === 0 && hits.length === 1) supplierBillVoided = true;
   }
 
   let purchaserBillKey = '';
+  let purchaserBillVoided = false;
+  let purchaserDirectMatched = false;
   const matchedBillKey = text(record.matchedBillKey, 191);
   if (matchedBillKey) {
     const hit = purchaseBills.find(item => (
       item.key === matchedBillKey && partyMatchesSupplier(record, item.record)
     ));
-    if (hit) purchaserBillKey = hit.key;
+    if (hit) {
+      purchaserDirectMatched = true;
+      if (hit.record?.voided === true) purchaserBillVoided = true;
+      else purchaserBillKey = hit.key;
+    }
   }
-  if (!purchaserBillKey && orderNo) {
+  if (!purchaserBillKey && !purchaserBillVoided && !purchaserDirectMatched && orderNo) {
     const hit = purchaseBills.find(item => item.key === orderNo && partyMatchesSupplier(record, item.record));
-    if (hit) purchaserBillKey = hit.key;
+    if (hit) {
+      purchaserDirectMatched = true;
+      if (hit.record?.voided === true) purchaserBillVoided = true;
+      else purchaserBillKey = hit.key;
+    }
   }
-  if (!purchaserBillKey && docNo) {
+  if (!purchaserBillKey && !purchaserBillVoided && !purchaserDirectMatched && docNo) {
     const hits = purchaseBills.filter(item => (
       text(item.record.outboundNo, 191) === docNo && partyMatchesSupplier(record, item.record)
     ));
-    if (hits.length === 1) purchaserBillKey = hits[0].key;
+    const activeHits = hits.filter(item => item.record?.voided !== true);
+    if (activeHits.length === 1) purchaserBillKey = activeHits[0].key;
+    else if (activeHits.length === 0 && hits.length === 1) purchaserBillVoided = true;
   }
 
   return {
     supplierBillKey: supplierBillKey || deterministicWorkflowBillKey(row.rec_key),
     purchaserBillKey: purchaserBillKey || deterministicWorkflowBillKey(row.rec_key),
+    supplierBillVoided,
+    purchaserBillVoided,
   };
 }
 
@@ -765,6 +787,12 @@ export async function applyReconciliationWorkflowAction(input: {
     });
   }
   const targets = await resolveWorkflowBillTargets(initial, row);
+  if (targets.supplierBillVoided || targets.purchaserBillVoided) {
+    return errorWithStatus('账单已作废，不能参与对账或入账', 409, {
+      ...initial,
+      _rowVersion: row.updated_at,
+    });
+  }
   const operatorName = text(input.operatorName || await readActorName(input.actor), 100) || input.actor;
   const nowMs = Number(input.nowMs) || Date.now();
   const supplierVersion = await reserveBusinessRecordVersion('bills', row.supplier_root, 2, nowMs);
@@ -902,6 +930,18 @@ function buildTransactionResult(
   purchaserBill?: { key: string; owner: string; record: any; sortOrder: number; version: number };
 } {
   const { targets, context } = input;
+  const supplierCurrent = supplierExisting && !supplierExisting.deleted
+    ? parseJson(supplierExisting.record_json)
+    : null;
+  const purchaserCurrent = purchaserExisting && !purchaserExisting.deleted
+    ? parseJson(purchaserExisting.record_json)
+    : null;
+  if (
+    context.action !== 'withdraw'
+    && (supplierCurrent?.voided === true || purchaserCurrent?.voided === true)
+  ) {
+    return { result: errorWithStatus('账单已作废，不能参与对账或入账', 409, validation.record) };
+  }
   if (validation.idempotent) {
     return {
       result: {
@@ -1271,6 +1311,10 @@ export async function backfillLegacyCompletedReconciliations(): Promise<number> 
     if (!row.supplier_root || !row.customer_root) continue;
     try {
       const targets = await resolveWorkflowBillTargets(record, row);
+      if (targets.supplierBillVoided || targets.purchaserBillVoided) {
+        console.warn(`[reconciliation-backfill] ${row.rec_key} 对应账单已作废，跳过修复`);
+        continue;
+      }
       const supplierVersion = await reserveBusinessRecordVersion('bills', row.supplier_root, 2);
       const purchaserVersion = await reserveBusinessRecordVersion('purchases', row.customer_root, 2);
       const result = await executeWorkflowTransaction({

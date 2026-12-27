@@ -991,8 +991,14 @@ const ReconciliationManage: React.FC = () => {
     const billsByKey = new Map<string, any>();
     const billsByDoc = new Map<string, any[]>();
     const billsByAux = new Map<string, any[]>();
+    const voidedBillKeys = new Set<string>();
     bills.forEach((bill: any) => {
       if (!bill) return;
+      // 已作废账单仍保留在业务列表供查看，但绝不能参与自动匹配或回写对账结果。
+      if (bill.voided) {
+        if (bill.key) voidedBillKeys.add(String(bill.key));
+        return;
+      }
       if (bill.key) billsByKey.set(String(bill.key), bill);
       const docNo = String(bill.outboundNo || '').trim();
       if (docNo) {
@@ -1034,6 +1040,7 @@ const ReconciliationManage: React.FC = () => {
       const supplierOwner = String(r.supplierUsername || '').trim() || resolveSupplierOwnerOfEntry(r);
       const supplierMaster = supplierOwner ? supplierProductMasters[supplierOwner] : undefined;
       if (!bill) {
+        const linkedVoided = !!r.matchedBillKey && voidedBillKeys.has(String(r.matchedBillKey));
         const details = (r.details || []).map(d => {
           const meta = resolveProductItemMeta({
             ...d,
@@ -1041,9 +1048,26 @@ const ReconciliationManage: React.FC = () => {
             styleCode: d.styleCode || '',
             shortName: d.itemName || '',
           }, supplierMaster);
-          return { ...d, styleCode: meta.styleCode, itemName: meta.productName };
+          return {
+            ...d,
+            styleCode: meta.styleCode,
+            itemName: meta.productName,
+            ...(linkedVoided ? { theirQty: 0, theirPrice: 0, theirSubTotal: 0, match: false } : {}),
+          };
         });
-        const upd: ReconRecord = { ...r, customerUsername: r.customerUsername || owner, matchedBillKey: undefined, theirAmount: 0, theirEntryDate: '-', details, reconResult: 'pending', diffDesc: '未匹配到采购账单，可手动关联单据' };
+        const upd: ReconRecord = {
+          ...r,
+          customerUsername: r.customerUsername || owner,
+          matchedBillKey: undefined,
+          theirAmount: 0,
+          theirEntryDate: '-',
+          details,
+          ...(linkedVoided ? { styleCompare: undefined } : {}),
+          reconResult: 'pending',
+          diffDesc: linkedVoided
+            ? '关联的采购账单已作废，已解除关联；作废账单不能参与对账'
+            : '未匹配到采购账单，可手动关联单据',
+        };
         if (stableJson(upd) !== stableJson(r)) { changed = true; updMap.set(r.key, upd); return upd; }
         return r;
       }
@@ -1169,8 +1193,13 @@ const ReconciliationManage: React.FC = () => {
     const rowsById = new Map<string, any>();
     const rowsByOutbound = new Map<string, any[]>();
     const rowsByAux = new Map<string, any[]>();
+    const voidedRowIds = new Set<string>();
     rows.forEach((row: any) => {
       if (!row) return;
+      if (row.voided) {
+        if (row.id) voidedRowIds.add(String(row.id));
+        return;
+      }
       if (row.id) rowsById.set(String(row.id), row);
       const outboundNo = String(row.outboundNo || '').trim();
       if (outboundNo) {
@@ -1200,14 +1229,35 @@ const ReconciliationManage: React.FC = () => {
       // 重复时不链（留待手动关联），避免两张同号行误链同一行
       const byIdRaw = r.orderNo ? rowsById.get(String(r.orderNo)) : undefined;
       const byId = byIdRaw && sameCp(byIdRaw) ? byIdRaw : undefined;
+      const linkedVoided = !!r.orderNo && voidedRowIds.has(String(r.orderNo));
       const docKey = String(r.docNo || '').trim();
       const docHits = docKey ? (rowsByOutbound.get(docKey) || []).filter(sameCp) : [];
       const duplicateOutbound = docHits.length > 1;
       const auxHits = docKey && !duplicateOutbound ? (rowsByAux.get(docKey) || []).filter(sameCp) : [];
-      const row = byId
+      const row = linkedVoided ? undefined : (byId
         || (!duplicateOutbound && docHits.length === 1 ? docHits[0] : undefined)
-        || (!duplicateOutbound && auxHits.length === 1 ? auxHits[0] : undefined);
-      if (!row) return r;
+        || (!duplicateOutbound && auxHits.length === 1 ? auxHits[0] : undefined));
+      if (!row) {
+        if (!linkedVoided) return r;
+        const upd: ReconRecord = {
+          ...r,
+          orderNo: '',
+          ourAmount: 0,
+          ourEntryDate: '-',
+          details: (r.details || []).map(d => ({
+            ...d,
+            ourQty: 0,
+            ourPrice: 0,
+            ourSubTotal: 0,
+            match: false,
+          })),
+          styleCompare: undefined,
+          reconResult: 'pending',
+          diffDesc: '关联的供应商账单已作废，已解除关联；作废账单不能参与对账',
+        };
+        if (stableJson(upd) !== stableJson(r)) { changed = true; updMap.set(r.key, upd); return upd; }
+        return r;
+      }
       const rowItems: any[] = (Array.isArray(row.items) ? row.items : []).map((it: any) => {
         const meta = resolveProductItemMeta({
           ...it,
@@ -1762,6 +1812,7 @@ const ReconciliationManage: React.FC = () => {
       const otherLinked = new Set<string>();
       dataSource.forEach((x: any) => { if (!x || x.key === record.key || isReconciliationHistoryStatus(x)) return; const t = String(x.matchedBillKey || ''); if (t) otherLinked.add(t); });
       bills = bills.filter((b: any) => {
+        if (b.voided) return false;
         const id = String(b.key || '');
         if (id && id === selfLink) return true;
         if (otherLinked.has(id)) return false;
@@ -1783,6 +1834,7 @@ const ReconciliationManage: React.FC = () => {
       const otherLinked = new Set<string>();
       dataSource.forEach((x: any) => { if (!x || x.key === record.key || isReconciliationHistoryStatus(x)) return; const t = String(x.orderNo || ''); if (t) otherLinked.add(t); });
       bills = bills.filter((b: any) => {
+        if (b.voided) return false;
         const id = String(b.id || '');
         if (id && id === selfLink) return true;
         if (otherLinked.has(id)) return false;
@@ -1800,7 +1852,9 @@ const ReconciliationManage: React.FC = () => {
     setLinkBills(bills);
     setLinkSearch({ ...emptyLinkSearch });
     setLinkSearchApplied({ ...emptyLinkSearch });
-    setLinkPick(record.matchedBillKey || record.orderNo || '');
+    const preferredLink = String(record.matchedBillKey || record.orderNo || '');
+    const preferredStillEligible = bills.some((bill: any) => String((isPurchaser ? bill.key : bill.id) || '') === preferredLink);
+    setLinkPick(preferredLink && preferredStillEligible ? preferredLink : '');
     setLinkRecord(record);
     setLinkVisible(true);
   }, [getOwner, isPurchaser, latestNameOf, dataSource]);
