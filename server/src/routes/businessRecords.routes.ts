@@ -28,6 +28,11 @@ import {
 import { notifyDatasetUpdated } from '../ws/chat-ws';
 import { touchMetaCache } from './sync.routes';
 import { completedReconciliationProtectsBill } from '../services/reconciliation-workflow';
+import {
+  productAvailabilityOverview,
+  productReservationDetail,
+  resolveProductAvailability,
+} from '../services/product-availability';
 
 const router = Router();
 router.use(verifyJWT);
@@ -93,6 +98,56 @@ async function canWriteTarget(
     return false;
   }
 }
+
+/**
+ * POST /api/bizdata/products/availability
+ * 订单编辑、商品列表与占用明细统一从服务端商品/订单记录表读取。
+ * mode=resolve 只解析当前单据涉及的编码；mode=overview 返回列表页库存汇总；
+ * mode=reservations 返回单个商品的占用订单明细，三者共用同一占用口径。
+ */
+router.post('/products/availability', async (req: Request, res: Response) => {
+  try {
+    const actor = actorOf(req);
+    const actorOwner = await marketOwnerOf(actor);
+    if (!actorOwner) {
+      res.status(401).json({ code: 401, message: '未认证' });
+      return;
+    }
+    const requestedOwner = String(req.body?.owner || actorOwner);
+    const targetOwner = await marketOwnerOf(requestedOwner);
+    if (!(await canReadTarget(req, 'products', targetOwner, actorOwner))) {
+      res.status(403).json({ code: 403, message: '无权读取该租户商品与库存' });
+      return;
+    }
+
+    const mode = String(req.body?.mode || 'resolve');
+    if (mode === 'overview') {
+      const data = await productAvailabilityOverview(targetOwner);
+      res.json({ code: 200, data });
+      return;
+    }
+    if (mode === 'reservations') {
+      const productCode = String(req.body?.productCode || '').trim();
+      if (!productCode) {
+        res.status(400).json({ code: 400, message: '缺少商品编码' });
+        return;
+      }
+      const data = await productReservationDetail(targetOwner, productCode);
+      res.json({ code: 200, data });
+      return;
+    }
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    const data = await resolveProductAvailability(
+      targetOwner,
+      items,
+      req.body?.excludeOrderIds,
+    );
+    res.json({ code: 200, data });
+  } catch (err: any) {
+    console.error('[bizdata] products availability error:', err?.message || err);
+    res.status(500).json({ code: 500, message: '商品与可用库存解析失败' });
+  }
+});
 
 /** GET /api/bizdata/:kind/snapshot?owner=&limit=&offset= */
 router.get('/:kind/snapshot', async (req: Request, res: Response) => {

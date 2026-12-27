@@ -117,6 +117,13 @@ import { isAutoReconDue, formatAutoReconDelay, hasAliveReconForBill } from '../u
 import { saveDataset, loadDataset, listDatasetKeys, readFreshDataset, setMemProductList, loadProductListLatest, readProductListSync } from '../utils/dataStore';
 import { enrichBomRowFromProduct, findProductForBomRow, moveOrderedItem } from '../utils/bomProductEnrichment';
 import { fetchProductionMaterialSummary } from '../utils/productionMaterialApi';
+import {
+  fetchProductAvailabilityOverview,
+  normalizeProductAvailabilityCode,
+  resolveProductsAvailability,
+  type ProductAvailabilityItem,
+  type ProductAvailabilityOverviewResponse,
+} from '../utils/productAvailabilityApi';
 import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarketCache } from '../utils/marketApi';
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
 import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
@@ -209,7 +216,7 @@ import ImageSlot from '../components/ImageSlot';
 import BillLogModal from '../components/BillLogModal';
 import StockHistoryModal from '../components/StockHistoryModal';
 import OrderReservedModal from '../components/OrderReservedModal';
-import { buildOrderOccupiedMap, syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
+import { syncOrderReserved, nextOrderIdFrom, collectOrderIdsForAlloc } from '../utils/orderOccupied';
 import { isTerminalOrderStatus } from '../utils/orderRepair';
 import {
   RECON_BOOKED, reconStateOf, orderStatusOkForRecon, canInitRecon, canConfirmBill, canWithdrawRecon, canRevertConfirm,
@@ -1180,6 +1187,26 @@ function pickSelectedRows(rows: any[], selectedKeys: React.Key[]): any[] {
   ].some(id => id && picked.has(id)));
 }
 
+type OrderProductItem = {
+  productCode: string;
+  quantity: number;
+  price: number;
+  discountInput?: string;
+  basePrice?: number;
+  discountType?: '折扣' | '减价' | '加价';
+  discountValue?: number;
+  productKey?: string;
+  productOwner?: string;
+  styleCode?: string;
+  shortName?: string;
+  productName?: string;
+  color?: string;
+  spec?: string;
+  unit?: string;
+  productType?: string;
+  [key: string]: any;
+};
+
 const ModuleChildPage: React.FC = () => {
   const { wrapColumns: wrapBankDetailCols } = useResizableColumns<any>('colWidths_bankDetail');
   // 银行流水表格：列宽拖拽自由调整（持久化）
@@ -1359,9 +1386,14 @@ const ModuleChildPage: React.FC = () => {
   const [previewImgSrc, setPreviewImgSrc] = useState<string | null>(null);
   const [orderItemsRecord, setOrderItemsRecord] = useState<Record<string, any> | null>(null);
   // 订单表单中的商品明细编辑
-  const [orderFormItems, setOrderFormItems] = useState<{ productCode: string; quantity: number; price: number; discountInput?: string; basePrice?: number; discountType?: '折扣' | '减价' | '加价'; discountValue?: number }[]>([]);
+  const [orderFormItems, setOrderFormItems] = useState<OrderProductItem[]>([]);
   // 订单编辑弹窗中的商品明细
-  const [orderEditItems, setOrderEditItems] = useState<{ productCode: string; quantity: number; price: number; discountInput?: string; basePrice?: number; discountType?: '折扣' | '减价' | '加价'; discountValue?: number }[]>([]);
+  const [orderEditItems, setOrderEditItems] = useState<OrderProductItem[]>([]);
+  // 订单弹窗的商品资料与可用库存由服务端按当前明细批量解析，不再读取本机商品/订单缓存。
+  const [orderAvailabilityByCode, setOrderAvailabilityByCode] = useState<Record<string, ProductAvailabilityItem>>({});
+  const [orderAvailabilityLoading, setOrderAvailabilityLoading] = useState(false);
+  const [orderAvailabilityError, setOrderAvailabilityError] = useState('');
+  const orderAvailabilitySeqRef = useRef(0);
 
   // 订单标签管理
   const DEFAULT_ORDER_TAGS = ['VIP', '加急', '普通', '批发', '零售', '新品', '当日发货', '紧急单', '精品', '大额批发', '禁止拆分', '风险订单', '换货订单', '分销订单', '包邮', '待合并'];
@@ -1869,6 +1901,10 @@ const ModuleChildPage: React.FC = () => {
 
   // 数据状态 - 支持运行时增删改，持久化到 localStorage
   const [dataSource, setDataSource] = useState<Record<string, any>[]>([]);
+  // 产品列表的订单占用/可用库存统一取服务端汇总，不能再拿本机订单快照自行相减。
+  const [serverStockOverview, setServerStockOverview] = useState<ProductAvailabilityOverviewResponse | null>(null);
+  const [serverStockOverviewLoading, setServerStockOverviewLoading] = useState(false);
+  const [serverStockOverviewError, setServerStockOverviewError] = useState('');
 
   // 首屏数据到达（空表→有行）会改变表体真实高度与卡片拉伸状态；补一次重算，
   // 避免空表期间的测量把表体高度锁死在下限（成品列表大数据量租户只显示一行的触发路径之一）
@@ -2113,6 +2149,45 @@ const ModuleChildPage: React.FC = () => {
 
   // 判断是否为产品列表页面（启用导入功能 + 行内编辑）
   const isProductList = moduleKey === 'basic-data' && (childKey === 'product-list' || isProductFamily);
+  const needsServerStockOverview = isProductList || pageConfig?.title === '采购申请单';
+  // 产品列表：订单占用和可用库存统一由服务端记录表汇总；本地订单缓存只保留作离线兼容，不再参与口径。
+  useEffect(() => {
+    if (!needsServerStockOverview) {
+      setServerStockOverview(null);
+      setServerStockOverviewLoading(false);
+      setServerStockOverviewError('');
+      return;
+    }
+    let cancelled = false;
+    const load = async () => {
+      setServerStockOverviewLoading(true);
+      setServerStockOverviewError('');
+      try {
+        const result = await fetchProductAvailabilityOverview(getDataOwner());
+        if (!cancelled) setServerStockOverview(result);
+      } catch (error: any) {
+        if (!cancelled) {
+          setServerStockOverview(null);
+          setServerStockOverviewError(String(error?.message || '库存汇总暂时无法加载'));
+        }
+      } finally {
+        if (!cancelled) setServerStockOverviewLoading(false);
+      }
+    };
+    void load();
+    const onOrderUpdated = () => { void load(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') void load(); };
+    window.addEventListener('order-data-updated', onOrderUpdated);
+    window.addEventListener('sync-data-updated', onOrderUpdated);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('order-data-updated', onOrderUpdated);
+      window.removeEventListener('sync-data-updated', onOrderUpdated);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [needsServerStockOverview, getDataOwner, dataSource]);
+
     // 基础数据-全部商品 主列表：按需求隐藏 批量新增/新增 按键
     const isMainProductList = moduleKey === 'basic-data' && childKey === 'product-list';
     // 基础数据商品族/生产工序：搜索框已按字段拆分、控件数量多，搜索栏沿用账单明细的紧凑尺寸（small + 8px 间距 + 每行 6 个）
@@ -4924,8 +4999,12 @@ const ModuleChildPage: React.FC = () => {
     let pos: any[] = [];
     try { pos = JSON.parse(localStorage.getItem(`pageData_production_production-order_${owner}`) || '[]'); } catch { /* ignore */ }
     const po = pos.find((p: any) => String(p.id || '') === String(rec.poId || ''));
-    // 订单占用数：可配货库存 = 实际库存 - 未发货订单占用
-    const occupiedMap = buildOrderOccupiedMap(owner);
+    // 可用库存取服务端汇总；本机商品/订单快照只负责 BOM 名称等展示信息，不参与库存相减。
+    const stockAvailabilityByCode = new Map(
+      (serverStockOverview?.rows || [])
+        .filter((row: any) => row.status === 'matched')
+        .map((row: any) => [normalizeProductAvailabilityCode(row.productCode), row]),
+    );
     const getBom = (pKey: string): any => {
       const product = resolveBomProductSync(pKey, owner, products);
       return loadProductBomLayers(product, owner, readLocalBomDataset).effective;
@@ -4951,17 +5030,19 @@ const ModuleChildPage: React.FC = () => {
     rows = rows.map((r: any) => {
       const enriched = enrichBomRowFromProduct(r, products);
       const prod = findProductForBomRow(products, enriched);
-      const actualStock = Number(prod?.actualStock) || 0;
-      const orderOccupied = prod?.productCode ? (occupiedMap[prod.productCode] || 0) : 0;
-      const stock = actualStock - orderOccupied;  // 可配货库存 = 实际库存 - 订单占用数
+      const stockKey = normalizeProductAvailabilityCode(prod?.productCode || enriched.code || r.code || r.productCode);
+      const stockRow: any = stockKey ? stockAvailabilityByCode.get(stockKey) : null;
+      const stock = stockRow ? (Number(stockRow.availableStock) || 0) : undefined;
       const totalQty = Number(r.totalQty) || 0;
-      const purchaseQty = Math.max(0, Math.round((totalQty - stock) * 100000) / 100000);
+      const purchaseQty = stock === undefined
+        ? (r.purchaseQty ?? 0)
+        : Math.max(0, Math.round((totalQty - stock) * 100000) / 100000);
       return { ...enriched, stock, purchaseQty };
     });
     // 表单中按照供应商名称排序（无供应商排最后）
     rows.sort((a: any, b: any) => (a.supplierName || '\uffff').localeCompare(b.supplierName || '\uffff', 'zh-Hans-CN'));
     return rows;
-  }, [getDataOwner]);
+  }, [getDataOwner, serverStockOverview]);
 
   const openPrBomList = useCallback((rec: any) => {
     const rows = computePrBomRows(rec);
@@ -10403,29 +10484,48 @@ const ModuleChildPage: React.FC = () => {
   };
 
   // 生产缺货：计算缺货数量填充到生产数量
-  const handleProductionShortage = () => {
+  const handleProductionShortage = async () => {
     const owner = getDataOwner();
-    // 订单占用数：可配货库存 = 实际库存 - 未发货订单占用（排除当前正在安排生产的订单，避免重复计算）
-    const occupied = buildOrderOccupiedMap(owner, arrangeProductionOrders.map((o: any) => o.id));
-    setArrangeProductionItems(prev => prev.map(item => {
-      // 查找产品列表中的可配货库存（实际库存 - 订单占用数）
-      let stock = 0;
-      try {
-        const productKeys = ['pageData_basic-data_product-list_' + owner, 'pageData_basic-data_finished_' + owner, 'pageData_basic-data_semi-finished_' + owner, 'pageData_basic-data_raw-material_' + owner];
-        for (const pk of productKeys) {
-          const pData = localStorage.getItem(pk);
-          if (pData) {
-            const products = JSON.parse(pData);
-            const match = products.find((p: any) => p.productCode === item.productCode);
-            if (match) { stock = (Number(match.actualStock ?? match.currentStock) || 0) - (occupied[item.productCode] || 0); break; }
-          }
+    const items = arrangeProductionItems
+      .map(item => ({ productKey: item.productKey || undefined, productCode: String(item.productCode || '') }))
+      .filter(item => item.productCode);
+    if (items.length === 0) return;
+    setOrderAvailabilityLoading(true);
+    setOrderAvailabilityError('');
+    try {
+      // 服务端返回“实际库存 - 其他占用中订单”。当前正在安排生产的订单显式排除，避免重复扣自己的占用。
+      const result = await resolveProductsAvailability(items, {
+        owner,
+        excludeOrderIds: arrangeProductionOrders.map((o: any) => String(o?.id || '')).filter(Boolean),
+      });
+      const map: Record<string, ProductAvailabilityItem> = {};
+      result.rows.forEach(row => {
+        const key = normalizeProductAvailabilityCode(row.inputCode || row.productCode || '');
+        if (key) map[key] = row;
+      });
+      setOrderAvailabilityByCode(map);
+      const unresolved: string[] = [];
+      setArrangeProductionItems(prev => prev.map(item => {
+        const row = map[normalizeProductAvailabilityCode(item.productCode)];
+        if (!row || row.status !== 'matched') {
+          unresolved.push(String(item.productCode || ''));
+          return item;
         }
-      } catch { /* ignore */ }
-      // 生产数量计算：勾选“计算负库存”→ 订单数量 - 可配货库存（负数则为0）；未勾选→ 可配货库存为负数时直接按订单数量填充
-      const qty = Number(item.quantity) || 0;
-      const shortage = shortageCalcNegative ? Math.max(0, qty - stock) : (stock < 0 ? qty : Math.max(0, qty - stock));
-      return { ...item, productionQty: shortage };
-    }));
+        const stock = Number(row.availableStock) || 0;
+        // 生产数量计算：勾选“计算负库存”→ 订单数量 - 可配货库存（负数则为0）；未勾选→ 可配货库存为负数时直接按订单数量填充
+        const qty = Number(item.quantity) || 0;
+        const shortage = shortageCalcNegative ? Math.max(0, qty - stock) : (stock < 0 ? qty : Math.max(0, qty - stock));
+        return { ...item, productionQty: shortage };
+      }));
+      if (unresolved.length > 0) {
+        message.warning(`${Array.from(new Set(unresolved)).join('、')} 暂时无法从服务器核验，未自动填写生产数量`);
+      }
+    } catch (error: any) {
+      setOrderAvailabilityError(String(error?.message || '暂时无法核验库存'));
+      message.error('可用库存暂时无法从服务器获取，未修改生产数量');
+    } finally {
+      setOrderAvailabilityLoading(false);
+    }
   };
 
   // 确认安排生产（手工新增订单先进入财务审核，审核通过后流转至生产订单）
@@ -11333,17 +11433,11 @@ const ModuleChildPage: React.FC = () => {
       } catch { /* ignore */ }
       // 无优惠方式且单价为0的历史数据：单价回填为基础售价，避免优惠值列显示负数差额
       if (Array.isArray(items) && items.length > 0) {
-        let pl: any[] = [];
-        try { pl = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${getDataOwner()}`) || '[]'); } catch { /* ignore */ }
         items = items.map((it: any) => {
           // 默认“折扣”且优惠值为0 等价于未选择优惠方式（历史数据），一并按无优惠处理
           const noDiscount = !it.discountType || (it.discountType === '折扣' && !(Number(it.discountValue) > 0));
           if (noDiscount && !(Number(it.price) > 0)) {
-            let bp = Number(it.basePrice) || 0;
-            if (!bp) {
-              const p = (Array.isArray(pl) ? pl : []).find((pp: any) => pp.productCode === it.productCode);
-              bp = Number(p?.suggestedPrice) || 0;
-            }
+            const bp = Number(it.basePrice) || 0;
             if (bp > 0) return { ...it, discountType: undefined, discountValue: undefined, basePrice: bp, price: bp };
           }
           return it;
@@ -11387,6 +11481,88 @@ const ModuleChildPage: React.FC = () => {
     })();
     return () => { cancelled = true; };
   }, [productSelectVisible, getDataOwner]);
+
+  let orderItemsPopupAvailability: OrderProductItem[] = [];
+  if (orderItemsVisible && orderItemsRecord?.orderItems) {
+    try {
+      const parsed = typeof orderItemsRecord.orderItems === 'string'
+        ? JSON.parse(orderItemsRecord.orderItems)
+        : orderItemsRecord.orderItems;
+      if (Array.isArray(parsed)) orderItemsPopupAvailability = parsed;
+    } catch { /* ignore */ }
+  }
+  const orderAvailabilityActive = (editVisible && isOrderEditCtx)
+    || (addVisible && pageConfig?.title === '生产订单')
+    || orderItemsVisible
+    || arrangeProductionVisible
+    || poDetailVisible;
+  const orderAvailabilityItems = editVisible && isOrderEditCtx
+    ? orderEditItems
+    : (addVisible && pageConfig?.title === '生产订单'
+      ? orderFormItems
+      : (orderItemsVisible
+        ? orderItemsPopupAvailability
+        : (arrangeProductionVisible ? arrangeProductionItems : poDetailItems)));
+  // 订单/商品列表统一展示全局可用库存（实际库存 - 全部占用）。只有“安排生产”按既有口径
+  // 排除正在安排的这批订单，避免把本批订单的占用重复扣一次。
+  const orderAvailabilityExcludedIds = arrangeProductionVisible
+    ? arrangeProductionOrders.map((o: any) => String(o?.id || '')).filter(Boolean)
+    : [];
+  const orderAvailabilityExcludedSignature = orderAvailabilityExcludedIds.join('\u0001');
+  const orderAvailabilitySignature = (orderAvailabilityActive ? orderAvailabilityItems : [])
+    .map(item => `${String(item.productKey || '').trim()}|${normalizeProductAvailabilityCode(item.productCode)}`)
+    .filter(value => value !== '|')
+    .join('\u0001');
+
+  // 订单新增/编辑：只把本单商品编码发给服务端批量解析，商品资料、占用数和可用库存一次返回。
+  useEffect(() => {
+    const seq = ++orderAvailabilitySeqRef.current;
+    if (!orderAvailabilityActive) {
+      setOrderAvailabilityLoading(false);
+      setOrderAvailabilityError('');
+      return;
+    }
+    const items = orderAvailabilityItems
+      .map(item => ({
+        productKey: String(item.productKey || '').trim() || undefined,
+        productCode: String(item.productCode || '').trim(),
+      }))
+      .filter(item => item.productKey || item.productCode);
+    if (items.length === 0) {
+      setOrderAvailabilityByCode({});
+      setOrderAvailabilityLoading(false);
+      setOrderAvailabilityError('');
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || orderAvailabilitySeqRef.current !== seq) return;
+      setOrderAvailabilityLoading(true);
+      setOrderAvailabilityError('');
+      try {
+        const result = await resolveProductsAvailability(items, {
+          owner: getDataOwner(),
+          excludeOrderIds: orderAvailabilityExcludedIds,
+        });
+        if (cancelled || orderAvailabilitySeqRef.current !== seq) return;
+        const map: Record<string, ProductAvailabilityItem> = {};
+        result.rows.forEach(row => {
+          const key = normalizeProductAvailabilityCode(row.inputCode || row.productCode || '');
+          if (key) map[key] = row;
+        });
+        setOrderAvailabilityByCode(map);
+      } catch (error: any) {
+        if (cancelled || orderAvailabilitySeqRef.current !== seq) return;
+        setOrderAvailabilityError(String(error?.message || '商品与库存暂时无法核验'));
+      } finally {
+        if (!cancelled && orderAvailabilitySeqRef.current === seq) setOrderAvailabilityLoading(false);
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [orderAvailabilityActive, orderAvailabilitySignature, orderAvailabilityExcludedSignature, getDataOwner]);
 
   // 订单管理编辑窗口：货品总额默认填充应付总金额（商品总成交金额+运费），用户手动修改后不再自动覆盖
   useEffect(() => {
@@ -13724,10 +13900,10 @@ const handleBatchAttrsConfirm = () => {
       configColumns = configColumns.filter(c => vSet.has(c.key));
       configColumns = configColumns.slice().sort((a: any, b: any) => pickFieldCfg.order.indexOf(a.key) - pickFieldCfg.order.indexOf(b.key));
     }
-    // 产品列表：订单占用数（未发货订单数量总和），用于计算可配货库存
-    const occupiedMap = isProductList ? buildOrderOccupiedMap(getDataOwner()) : {};
-    // 订单快照缺失时回退存储占用字段，不渲染 0（防“一会 0 一会占用数”抖动）
-    const ordersSnapshotMissing = isProductList ? localStorage.getItem(`pageData_sales_order-manage_${getDataOwner()}`) === null : false;
+    // 产品列表：占用数/可用库存取服务端汇总，本机订单快照不再参与计算。
+    const serverStockByKey = new Map(
+      (serverStockOverview?.rows || []).map(row => [String(row.productKey || ''), row]),
+    );
     // 账单明细：对账库存活记录（未撤销）id 集合——行状态滞后时作为“已发出去”的兜底真值源（与行内撤回、批量撤回同源取数）
     const billAliveReconIds = pageConfig?.title === '账单明细' ? getBillAliveReconIds() : new Set<string>();
     // 生产订单：物料清单/加工清单生成状态——按 poId 反查采购申请单/加工订单存储（poListGenVersion 变化时重算）
@@ -13796,8 +13972,15 @@ const handleBatchAttrsConfirm = () => {
       // 产品列表：可配货库存 = 实际库存数 - 订单占用数（实时计算）
       if (isProductList && col.dataIndex === 'allocatableStock') {
         baseCol.render = (_: any, record: any) => {
-          const occ = ordersSnapshotMissing ? (Number(record.orderReserved) || 0) : (occupiedMap[record.productCode] || 0);
-          const avail = (Number(record.actualStock) || 0) - occ;
+          const row = serverStockByKey.get(String(record.key || record.id || ''));
+          if (!row || row.status !== 'matched') {
+            return (
+              <Tooltip title={serverStockOverviewError || (serverStockOverviewLoading ? '正在从服务器汇总库存' : '该商品暂无库存汇总')}>
+                <Text type={serverStockOverviewError ? 'warning' : 'secondary'}>{serverStockOverviewLoading ? '…' : '—'}</Text>
+              </Tooltip>
+            );
+          }
+          const avail = Number(row.availableStock) || 0;
           return <Text strong style={{ color: avail > 0 ? '#52c41a' : '#ff4d4f' }}>{avail}</Text>;
         };
       }
@@ -13813,7 +13996,15 @@ const handleBatchAttrsConfirm = () => {
       // 产品列表：订单占用数单元格可点击查看订单占用明细（值取未发货订单实时汇总）
       if (isProductList && col.dataIndex === 'orderReserved') {
         baseCol.render = (_: any, record: any) => {
-          const occ = ordersSnapshotMissing ? (Number(record.orderReserved) || 0) : (occupiedMap[record.productCode] || 0);
+          const row = serverStockByKey.get(String(record.key || record.id || ''));
+          if (!row || row.status !== 'matched') {
+            return (
+              <Tooltip title={serverStockOverviewError || (serverStockOverviewLoading ? '正在从服务器汇总库存' : '该商品暂无库存汇总')}>
+                <Text type={serverStockOverviewError ? 'warning' : 'secondary'}>{serverStockOverviewLoading ? '…' : '—'}</Text>
+              </Tooltip>
+            );
+          }
+          const occ = Number(row.orderReserved) || 0;
           return (
             <a onClick={(e) => { e.stopPropagation(); setOrderReservedProduct(record); setOrderReservedVisible(true); }}
               style={{ color: occ > 0 ? '#fa8c16' : PRIMARY, fontWeight: 600, cursor: 'pointer', display: 'block', width: '100%', minHeight: 22 }}>
@@ -18853,8 +19044,6 @@ const handleBatchAttrsConfirm = () => {
                     label: <span style={{ fontWeight: 600, color: PRIMARY }}>货品明细</span>,
                     children: (() => {
                       const owner = getDataOwner();
-                      let productList: Record<string, any>[] = [];
-                      try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch {}
                       const totalQty = orderEditItems.reduce((s, it) => s + it.quantity, 0);
                       const totalAmt = orderEditItems.reduce((s, it) => s + it.price * it.quantity, 0);
                       const showField = (key: string) => editDisplay.fields.includes(key);
@@ -18890,9 +19079,13 @@ const handleBatchAttrsConfirm = () => {
                               </thead>
                               <tbody>
                                 {orderEditItems.map((item, idx) => {
-                                  const product = productList.find((p: any) => p.productCode === item.productCode);
-                                  const stock = product ? (Number(product.actualStock) || 0) : 0;
-                                  const imgKey = product ? `prodImg_${owner}_${product.key}` : '';
+                                  const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(item.productCode)];
+                                  const product = availability?.status === 'matched' ? availability : null;
+                                  const availabilityPending = !!item.productCode && !availability && (orderAvailabilityLoading || !orderAvailabilityError);
+                                  const availabilityMissing = !!item.productCode && !!availability && availability.status !== 'matched';
+                                  const stock = product ? (Number(product.availableStock) || 0) : undefined;
+                                  const resolvedProductKey = String(product?.productKey || item.productKey || '');
+                                  const imgKey = resolvedProductKey ? `prodImg_${owner}_${resolvedProductKey}` : '';
                                   const imgSrc = imgKey ? localStorage.getItem(imgKey) : null;
                                   return (
                                     <tr key={idx} style={{ borderBottom: '1px solid #f0f0f0' }}>
@@ -18908,23 +19101,38 @@ const handleBatchAttrsConfirm = () => {
                                         </div>
                                       </td>}
                                       {showField('name') && <td style={{ padding: '8px 10px' }}>
-                                        <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : ((item as any).productName || '')}</Text>
-                                        {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
+                                        <Text style={{ fontSize: 12 }} ellipsis>{item.shortName !== undefined ? item.shortName : (product ? productStoredShortName(product) : (item.productName || ''))}</Text>
+                                        {(product || item.color || item.spec) && <div><Text type="secondary" style={{ fontSize: 11 }}>{[item.color || product?.color, item.spec || product?.spec].filter(Boolean).join('-')}</Text></div>}
                                       </td>}
                                       {showField('productCode') && <td style={{ padding: '8px 10px' }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                                           <Input size="small" value={item.productCode} placeholder="商品编码" style={{ width: 120 }}
-                                            onChange={(e) => { const u = [...orderEditItems]; u[idx] = { ...u[idx], productCode: e.target.value }; setOrderEditItems(u); }} />
-                                          {item.productCode && !product && (
-                                            <Tooltip title="产品列表中未匹配到该商品">
+                                            onChange={(e) => {
+                                              const u = [...orderEditItems];
+                                              const nextCode = e.target.value;
+                                              u[idx] = {
+                                                ...u[idx],
+                                                productCode: nextCode,
+                                                // 手工改编码后旧快照失效，等待服务端按新编码重新解析。
+                                                productKey: undefined, styleCode: undefined, shortName: undefined, productName: undefined,
+                                                color: undefined, spec: undefined, unit: undefined, productType: undefined,
+                                              };
+                                              setOrderEditItems(u);
+                                            }} />
+                                          {availabilityPending && <Tooltip title="正在向服务器核验商品与库存"><Text type="secondary" style={{ fontSize: 11 }}>…</Text></Tooltip>}
+                                          {availabilityMissing && (
+                                            <Tooltip title={availability?.status === 'ambiguous' ? '商品编码重复，服务器无法确定唯一商品' : '服务器商品资料中不存在该编码'}>
                                               <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18, borderRadius: '50%', border: '1px solid #ff4d4f', color: '#ff4d4f', fontSize: 10, fontWeight: 600, flexShrink: 0, lineHeight: '18px', cursor: 'default' }}>缺</span>
                                             </Tooltip>
+                                          )}
+                                          {!!item.productCode && !availability && !orderAvailabilityLoading && !!orderAvailabilityError && (
+                                            <Tooltip title={`暂时无法核验：${orderAvailabilityError}`}><Text type="warning" style={{ fontSize: 11 }}>?</Text></Tooltip>
                                           )}
                                         </div>
                                       </td>}
                                       {showField('productType') && <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                                        {product?.productType
-                                          ? <Tag color={ptColors[product.productType] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product.productType}</Tag>
+                                        {(item.productType || product?.productType)
+                                          ? <Tag color={ptColors[item.productType || product?.productType || ''] || 'default'} style={{ margin: 0, fontSize: 11 }}>{item.productType || product?.productType}</Tag>
                                           : '—'}
                                       </td>}
                                       {showField('quantity') && <td style={{ padding: '8px 10px', textAlign: 'center' }}>
@@ -18933,7 +19141,7 @@ const handleBatchAttrsConfirm = () => {
                                           onChange={(v) => { const u = [...orderEditItems]; u[idx] = { ...u[idx], quantity: v || 1 }; setOrderEditItems(u); }} />
                                       </td>}
                                       {showField('basePrice') && <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                                        <InputNumber size="small" precision={2} prefix="¥" value={product ? (Number(product.suggestedPrice) || 0) : (item.basePrice || 0)}
+                                        <InputNumber size="small" precision={2} prefix="¥" value={item.basePrice ?? (product ? (Number(product.suggestedPrice) || 0) : 0)}
                                           style={{ width: 70, fontSize: 12 }} readOnly />
                                       </td>}
                                       {showField('discountValue') && <td style={{ padding: '8px 10px', textAlign: 'center' }}>
@@ -18961,7 +19169,9 @@ const handleBatchAttrsConfirm = () => {
                                         <Text style={{ fontSize: 12, fontWeight: 500 }}>¥{(item.price * item.quantity).toFixed(2)}</Text>
                                       </td>}
                                       {showField('stock') && <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                                        <Text strong style={{ color: (Number(stock) || 0) > 0 ? '#52c41a' : '#ff4d4f', fontSize: 13 }}>{stock}</Text>
+                                        {stock === undefined
+                                          ? <Text type={availabilityPending ? 'secondary' : 'warning'} style={{ fontSize: 12 }}>{availabilityPending ? '…' : '—'}</Text>
+                                          : <Text strong style={{ color: stock > 0 ? '#52c41a' : '#ff4d4f', fontSize: 13 }}>{stock}</Text>}
                                       </td>}
                                       <td style={{ padding: '8px 10px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                                         {orderReadonly
@@ -19006,7 +19216,8 @@ const handleBatchAttrsConfirm = () => {
                                   if (batchQty !== null) next.quantity = batchQty;
                                   if (batchDiscountType) next.discountType = batchDiscountType as any;
                                   if (batchDiscountType && batchDiscountValue !== null) next.discountValue = batchDiscountValue;
-                                  const prod = productList.find((p: any) => p.productCode === next.productCode);
+                                  const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(next.productCode)];
+                                  const prod = availability?.status === 'matched' ? availability : null;
                                   const bp = prod ? (Number(prod.suggestedPrice) || 0) : (next.basePrice || 0);
                                   next.basePrice = bp;
                                   if (next.discountType) next.price = calcUnitPrice(bp, next.discountType, next.discountValue || 0);
@@ -19927,8 +20138,6 @@ const handleBatchAttrsConfirm = () => {
                   style: { marginBottom: 10, borderRadius: 10, overflow: 'hidden', border: '1px solid #e8edf3' },
                   children: (() => {
                     const owner = getDataOwner();
-                    let productList: Record<string, any>[] = [];
-                    try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch {}
                     const totalQty = orderFormItems.reduce((s, it) => s + it.quantity, 0);
                     const totalAmt = orderFormItems.reduce((s, it) => s + (it.price || 0) * it.quantity, 0);
                     const showField = (key: string) => addDisplay.fields.includes(key);
@@ -19954,9 +20163,13 @@ const handleBatchAttrsConfirm = () => {
                             </thead>
                             <tbody>
                               {orderFormItems.map((item, idx) => {
-                                const product = productList.find((p: any) => p.productCode === item.productCode);
-                                const stock = product ? (Number(product.actualStock) || 0) : 0;
-                                const imgKey = product ? `prodImg_${owner}_${product.key}` : '';
+                                const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(item.productCode)];
+                                const product = availability?.status === 'matched' ? availability : null;
+                                const availabilityPending = !!item.productCode && !availability && (orderAvailabilityLoading || !orderAvailabilityError);
+                                const availabilityMissing = !!item.productCode && !!availability && availability.status !== 'matched';
+                                const stock = product ? (Number(product.availableStock) || 0) : undefined;
+                                const resolvedProductKey = String(product?.productKey || item.productKey || '');
+                                const imgKey = resolvedProductKey ? `prodImg_${owner}_${resolvedProductKey}` : '';
                                 const imgSrc = imgKey ? localStorage.getItem(imgKey) : null;
                                 return (
                                   <tr key={idx} style={{ borderBottom: '1px solid #f0f0f0' }}>
@@ -19969,19 +20182,31 @@ const handleBatchAttrsConfirm = () => {
                                     )}
                                     {showField('name') && (
                                       <td style={{ padding: '8px 10px' }}>
-                                        <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : ((item as any).productName || '')}</Text>
-                                        {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
+                                        <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : (item.shortName || item.productName || '')}</Text>
+                                        {(product || item.color || item.spec) && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product?.color || item.color, product?.spec || item.spec].filter(Boolean).join('-')}</Text></div>}
                                       </td>
                                     )}
                                     {showField('productCode') && (
                                       <td style={{ padding: '8px 10px' }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                                           <Input size="small" value={item.productCode} placeholder="商品编码" style={{ width: 120 }}
-                                            onChange={(e) => { const u = [...orderFormItems]; u[idx] = { ...u[idx], productCode: e.target.value }; setOrderFormItems(u); }} />
-                                          {item.productCode && !product && (
-                                            <Tooltip title="产品列表中未匹配到该商品">
+                                            onChange={(e) => {
+                                              const u = [...orderFormItems];
+                                              u[idx] = {
+                                                ...u[idx], productCode: e.target.value,
+                                                productKey: undefined, styleCode: undefined, shortName: undefined, productName: undefined,
+                                                color: undefined, spec: undefined, unit: undefined, productType: undefined,
+                                              };
+                                              setOrderFormItems(u);
+                                            }} />
+                                          {availabilityPending && <Tooltip title="正在向服务器核验商品与库存"><Text type="secondary" style={{ fontSize: 11 }}>…</Text></Tooltip>}
+                                          {availabilityMissing && (
+                                            <Tooltip title={availability?.status === 'ambiguous' ? '商品编码重复，服务器无法确定唯一商品' : '服务器商品资料中不存在该编码'}>
                                               <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18, borderRadius: '50%', border: '1px solid #ff4d4f', color: '#ff4d4f', fontSize: 10, fontWeight: 600, flexShrink: 0, lineHeight: '18px', cursor: 'default' }}>缺</span>
                                             </Tooltip>
+                                          )}
+                                          {!!item.productCode && !availability && !orderAvailabilityLoading && !!orderAvailabilityError && (
+                                            <Tooltip title={`暂时无法核验：${orderAvailabilityError}`}><Text type="warning" style={{ fontSize: 11 }}>?</Text></Tooltip>
                                           )}
                                         </div>
                                       </td>
@@ -20031,7 +20256,9 @@ const handleBatchAttrsConfirm = () => {
                                     )}
                                     {showField('stock') && (
                                       <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                                        <Text strong style={{ color: (Number(stock) || 0) > 0 ? '#52c41a' : '#ff4d4f', fontSize: 13 }}>{stock}</Text>
+                                        {stock === undefined
+                                          ? <Text type={availabilityPending ? 'secondary' : 'warning'} style={{ fontSize: 12 }}>{availabilityPending ? '…' : '—'}</Text>
+                                          : <Text strong style={{ color: stock > 0 ? '#52c41a' : '#ff4d4f', fontSize: 13 }}>{stock}</Text>}
                                       </td>
                                     )}
                                     <td style={{ padding: '8px 10px', textAlign: 'center' }}>
@@ -20266,9 +20493,6 @@ const handleBatchAttrsConfirm = () => {
           <Form autoComplete="off" form={addForm} layout="vertical" style={{ marginTop: 4 }}>
             {(() => {
               const owner = getDataOwner();
-              let productList: Record<string, any>[] = [];
-              try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-              const occupied = buildOrderOccupiedMap(owner);
               const ptColors: Record<string, string> = { '成品': 'blue', '半成品': 'cyan', '原材料': 'orange', '零部件': 'green' };
               const thStyle: React.CSSProperties = { padding: '6px 10px', borderBottom: '1px solid #f0f0f0', whiteSpace: 'nowrap', background: '#fafafa', position: 'sticky', top: 0, zIndex: 2 };
               const tdStyle: React.CSSProperties = { padding: '6px 10px', borderBottom: '1px solid #f0f0f0' };
@@ -20323,9 +20547,13 @@ const handleBatchAttrsConfirm = () => {
                       </thead>
                       <tbody>
                         {orderFormItems.map((item: any, idx: number) => {
-                          const product = productList.find((p: any) => p.productCode === item.productCode);
-                          const stock = product ? ((Number(product.actualStock) || 0) - (occupied[item.productCode] || 0)) : 0;
-                          const imgSrc = product ? localStorage.getItem(`prodImg_${owner}_${product.key}`) : null;
+                          const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(item.productCode)];
+                          const product = availability?.status === 'matched' ? availability : null;
+                          const availabilityPending = !!item.productCode && !availability && (orderAvailabilityLoading || !orderAvailabilityError);
+                          const availabilityMissing = !!item.productCode && !!availability && availability.status !== 'matched';
+                          const stock = product ? (Number(product.availableStock) || 0) : undefined;
+                          const resolvedProductKey = String(product?.productKey || item.productKey || '');
+                          const imgSrc = resolvedProductKey ? localStorage.getItem(`prodImg_${owner}_${resolvedProductKey}`) : null;
                           return (
                             <tr key={idx}>
                               <td style={{ ...tdStyle, textAlign: 'center' }}>
@@ -20343,19 +20571,27 @@ const handleBatchAttrsConfirm = () => {
                               )}
                               {showCol('name') && (
                                 <td style={tdStyle}>
-                                  <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : (item.productName || '')}</Text>
-                                  {product && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product.color, product.spec].filter(Boolean).join('-')}</Text></div>}
+                                  <Text style={{ fontSize: 12 }} ellipsis>{product ? productStoredShortName(product) : (item.shortName || item.productName || '')}</Text>
+                                  {(product || item.color || item.spec) && <div><Text type="secondary" style={{ fontSize: 11 }}>{[product?.color || item.color, product?.spec || item.spec].filter(Boolean).join('-')}</Text></div>}
                                 </td>
                               )}
                               {showCol('productCode') && (
                                 <td style={tdStyle}>
                                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                                     <Input size="small" value={item.productCode} placeholder="商品编码" style={{ width: 130 }}
-                                      onChange={e => setOrderFormItems(prev => prev.map((it, i) => (i === idx ? { ...it, productCode: e.target.value } : it)))} />
-                                    {item.productCode && !product && (
-                                      <Tooltip title="产品列表中未匹配到该商品">
+                                      onChange={e => setOrderFormItems(prev => prev.map((it, i) => (i === idx ? {
+                                        ...it, productCode: e.target.value,
+                                        productKey: undefined, styleCode: undefined, shortName: undefined, productName: undefined,
+                                        color: undefined, spec: undefined, unit: undefined, productType: undefined,
+                                      } : it)))} />
+                                    {availabilityPending && <Tooltip title="正在向服务器核验商品与库存"><Text type="secondary" style={{ fontSize: 11 }}>…</Text></Tooltip>}
+                                    {availabilityMissing && (
+                                      <Tooltip title={availability?.status === 'ambiguous' ? '商品编码重复，服务器无法确定唯一商品' : '服务器商品资料中不存在该编码'}>
                                         <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 18, height: 18, borderRadius: '50%', border: '1px solid #ff4d4f', color: '#ff4d4f', fontSize: 10, fontWeight: 600, flexShrink: 0, lineHeight: '18px', cursor: 'default' }}>缺</span>
                                       </Tooltip>
+                                    )}
+                                    {!!item.productCode && !availability && !orderAvailabilityLoading && !!orderAvailabilityError && (
+                                      <Tooltip title={`暂时无法核验：${orderAvailabilityError}`}><Text type="warning" style={{ fontSize: 11 }}>?</Text></Tooltip>
                                     )}
                                   </div>
                                 </td>
@@ -20374,7 +20610,11 @@ const handleBatchAttrsConfirm = () => {
                                 </td>
                               )}
                               {showCol('stock') && (
-                                <td style={{ ...tdStyle, textAlign: 'center' }}><Text strong style={{ color: (Number(stock) || 0) > 0 ? '#52c41a' : '#ff4d4f', fontSize: 12 }}>{stock}</Text></td>
+                                <td style={{ ...tdStyle, textAlign: 'center' }}>
+                                  {stock === undefined
+                                    ? <Text type={availabilityPending ? 'secondary' : 'warning'} style={{ fontSize: 12 }}>{availabilityPending ? '…' : '—'}</Text>
+                                    : <Text strong style={{ color: stock > 0 ? '#52c41a' : '#ff4d4f', fontSize: 12 }}>{stock}</Text>}
+                                </td>
                               )}
                               <td style={{ ...tdStyle, textAlign: 'center' }}>
                                 <a style={{ color: '#ff4d4f', fontSize: 12 }} onClick={() => {
@@ -20752,14 +20992,7 @@ const handleBatchAttrsConfirm = () => {
         destroyOnClose
       >
         {(() => {
-          // 从 localStorage 获取成品列表数据，用于查询实际库存
           const owner = getDataOwner();
-          let productList: Record<string, any>[] = [];
-          try {
-            productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]');
-          } catch { /* ignore */ }
-          // 订单占用数：可配货库存 = 实际库存 - 未发货订单占用
-          const occupied = buildOrderOccupiedMap(owner);
           // 解析订单商品明细
           let items: any[] = [];
           try {
@@ -20827,10 +21060,12 @@ const handleBatchAttrsConfirm = () => {
                 </thead>
                 <tbody>
                   {items.map((item, idx) => {
-                    // 根据商品编码查找成品库存
-                    const product = productList.find((p: any) => p.productCode === item.productCode);
-                    const stock = product ? ((Number(product.actualStock) || 0) - (occupied[item.productCode] || 0)) : 0;
-                    const imgKey = product ? `prodImg_${owner}_${product.key}` : '';
+                    const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(item.productCode)];
+                    const product = availability?.status === 'matched' ? availability : null;
+                    const availabilityPending = !!item.productCode && !availability && (orderAvailabilityLoading || !orderAvailabilityError);
+                    const stock = product ? (Number(product.availableStock) || 0) : undefined;
+                    const resolvedProductKey = String(product?.productKey || item.productKey || '');
+                    const imgKey = resolvedProductKey ? `prodImg_${owner}_${resolvedProductKey}` : '';
                     const imgSrc = imgKey ? localStorage.getItem(imgKey) : null;
                     const qty = isPlanMode ? (Number(item.productionQty ?? item.quantity) || 0) : (Number(item.quantity) || 0);
                     return (
@@ -20843,15 +21078,15 @@ const handleBatchAttrsConfirm = () => {
                               </div>
                             </td>
                           );
-                          if (c.key === 'productCode') return <td key={c.key} style={{ padding: '6px 10px' }}><Input size="small" value={item.productCode} placeholder="商品编码" style={{ width: 120 }} disabled={isOrderMode} onChange={(e) => updatePopupItem(idx, { productCode: e.target.value })} /></td>;
+                          if (c.key === 'productCode') return <td key={c.key} style={{ padding: '6px 10px' }}><Input size="small" value={item.productCode} placeholder="商品编码" style={{ width: 120 }} disabled={isOrderMode} onChange={(e) => updatePopupItem(idx, { productCode: e.target.value, productKey: undefined, styleCode: undefined, shortName: undefined, productName: undefined, color: undefined, spec: undefined, unit: undefined, productType: undefined })} /></td>;
                           if (c.key === 'productType') return (
                             <td key={c.key} style={{ padding: '6px 10px' }}>
-                              {product?.productType
-                                ? <Tag color={ptColors[product.productType] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product.productType}</Tag>
+                              {(product?.productType || item.productType)
+                                ? <Tag color={ptColors[product?.productType || item.productType || ''] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product?.productType || item.productType}</Tag>
                                 : '—'}
                             </td>
                           );
-                          if (c.key === 'name') return <td key={c.key} style={{ padding: '6px 10px' }}>{product ? productStoredShortName(product) : (item.productName || '')}</td>;
+                          if (c.key === 'name') return <td key={c.key} style={{ padding: '6px 10px' }}>{product ? productStoredShortName(product) : (item.shortName || item.productName || '')}</td>;
                           {/* 数量：去掉上下调整控件，直接输入 */}
                           if (c.key === 'quantity') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}><InputNumber size="small" min={1} precision={0} value={qty} style={{ width: 60 }} disabled={isOrderMode} controls={false} onChange={(v) => updatePopupItem(idx, isPlanMode ? { productionQty: v || 1 } : { quantity: v || 1 })} /></td>;
                           if (c.key === 'status') return (
@@ -20867,11 +21102,11 @@ const handleBatchAttrsConfirm = () => {
                               ) : <span>{item.status || '—'}</span>}
                             </td>
                           );
-                          if (c.key === 'styleCode') return <td key={c.key} style={{ padding: '6px 10px' }}>{product?.styleCode || '—'}</td>;
-                          if (c.key === 'color') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.color || '—'}</td>;
-                          if (c.key === 'spec') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.spec || '—'}</td>;
-                          if (c.key === 'moldCode') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.moldCode || '—'}</td>;
-                          if (c.key === 'stock') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}><Text strong style={{ color: (Number(stock) || 0) > 0 ? '#52c41a' : '#ff4d4f' }}>{stock}</Text></td>;
+                          if (c.key === 'styleCode') return <td key={c.key} style={{ padding: '6px 10px' }}>{product?.styleCode || item.styleCode || '—'}</td>;
+                          if (c.key === 'color') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.color || item.color || '—'}</td>;
+                          if (c.key === 'spec') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.spec || item.spec || '—'}</td>;
+                          if (c.key === 'moldCode') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{product?.moldCode || item.moldCode || '—'}</td>;
+                          if (c.key === 'stock') return <td key={c.key} style={{ padding: '6px 10px', textAlign: 'center' }}>{stock === undefined ? <Text type={availabilityPending ? 'secondary' : 'warning'}>{availabilityPending ? '…' : '—'}</Text> : <Text strong style={{ color: stock > 0 ? '#52c41a' : '#ff4d4f' }}>{stock}</Text>}</td>;
                           return null;
                         })}
                       </tr>
@@ -20961,9 +21196,6 @@ const handleBatchAttrsConfirm = () => {
       >
         {poDetailRecord && (() => {
           const owner = getDataOwner();
-          let productList: any[] = [];
-          try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-          const occupied = buildOrderOccupiedMap(owner);
           let order: any = null;
           try {
             const orders = JSON.parse(localStorage.getItem(`pageData_sales_order-manage_${owner}`) || '[]');
@@ -20994,9 +21226,12 @@ const handleBatchAttrsConfirm = () => {
                       <tr><td colSpan={8} style={{ ...tdStyle, textAlign: 'center', color: '#999', padding: 16 }}>暂无计划明细</td></tr>
                     )}
                     {poDetailItems.map((item: any, idx: number) => {
-                      const product = productList.find((p: any) => p.productCode === item.productCode);
-                      const stock = product ? ((Number(product.actualStock) || 0) - (occupied[item.productCode] || 0)) : 0;
-                      const imgSrc = product ? localStorage.getItem(`prodImg_${owner}_${product.key}`) : null;
+                      const availability = orderAvailabilityByCode[normalizeProductAvailabilityCode(item.productCode)];
+                      const product = availability?.status === 'matched' ? availability : null;
+                      const availabilityPending = !!item.productCode && !availability && (orderAvailabilityLoading || !orderAvailabilityError);
+                      const stock = product ? (Number(product.availableStock) || 0) : undefined;
+                      const resolvedProductKey = String(product?.productKey || item.productKey || '');
+                      const imgSrc = resolvedProductKey ? localStorage.getItem(`prodImg_${owner}_${resolvedProductKey}`) : null;
                       const qty = Number(item.productionQty ?? item.quantity) || 0;
                       return (
                         <tr key={idx}>
@@ -21005,15 +21240,15 @@ const handleBatchAttrsConfirm = () => {
                               {imgSrc ? <img src={imgSrc} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'zoom-in' }} onClick={(e) => { e.stopPropagation(); setPreviewImgSrc(imgSrc); }} /> : <PictureOutlined style={{ fontSize: 16, color: '#bbb' }} />}
                             </div>
                           </td>
-                          <td style={tdStyle}>{product ? productStoredShortName(product) : (item.productName || '')}</td>
+                          <td style={tdStyle}>{product ? productStoredShortName(product) : (item.shortName || item.productName || '')}</td>
                           <td style={tdStyle}><Input size="small" value={item.productCode} style={{ width: 140, color: '#000' }} disabled /></td>
-                          <td style={tdStyle}>{product?.productType ? <Tag color={ptColors[product.productType] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product.productType}</Tag> : '—'}</td>
-                          <td style={{ ...tdStyle, textAlign: 'center' }}>{product?.moldCode || '—'}</td>
+                          <td style={tdStyle}>{(product?.productType || item.productType) ? <Tag color={ptColors[product?.productType || item.productType || ''] || 'default'} style={{ margin: 0, fontSize: 11 }}>{product?.productType || item.productType}</Tag> : '—'}</td>
+                          <td style={{ ...tdStyle, textAlign: 'center' }}>{product?.moldCode || item.moldCode || '—'}</td>
                           <td style={{ ...tdStyle, textAlign: 'center' }}>
                             <InputNumber size="small" min={1} precision={0} controls={false} value={qty} style={{ width: 70 }}
                               onChange={(v) => setPoDetailItems(prev => prev.map((it, i) => (i === idx ? { ...it, productionQty: v || 1, quantity: v || 1 } : it)))} />
                           </td>
-                          <td style={{ ...tdStyle, textAlign: 'center' }}><Text strong style={{ color: (Number(stock) || 0) > 0 ? '#52c41a' : '#ff4d4f' }}>{stock}</Text></td>
+                          <td style={{ ...tdStyle, textAlign: 'center' }}>{stock === undefined ? <Text type={availabilityPending ? 'secondary' : 'warning'}>{availabilityPending ? '…' : '—'}</Text> : <Text strong style={{ color: stock > 0 ? '#52c41a' : '#ff4d4f' }}>{stock}</Text>}</td>
                           <td style={{ ...tdStyle, textAlign: 'center' }}>
                             <Button size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => setPoDetailItems(prev => prev.filter((_, i) => i !== idx))} />
                           </td>
@@ -21482,7 +21717,7 @@ const handleBatchAttrsConfirm = () => {
                     case '小计': return row.subtotal ? `¥${Number(row.subtotal).toFixed(2)}` : '';
                     case '供应商': return row.supplierName || '';
                     case '上级货品': return row.parentLabel || '';
-                    case '库存数量': return row.stock !== undefined && row.stock !== '' ? String(row.stock) : '0';
+                    case '库存数量': return row.stock !== undefined && row.stock !== '' ? String(row.stock) : '待核验';
                     case '需采购数量': return row.purchaseQty !== undefined && row.purchaseQty !== '' ? String(Number(row.purchaseQty).toFixed(2)) : '0';
                     case '打印时间': return new Date().toLocaleString('zh-CN');
                     default: return '';
@@ -26051,7 +26286,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
               price: { title: '单价', dataIndex: 'price', width: 80, align: 'center' as const, render: (v: number) => `¥${(v || 0).toFixed(2)}` },
               perPair: { title: '每双所需数量', dataIndex: 'perPair', width: 100, align: 'center' as const, render: (v: number) => (v || 0).toFixed(5) },
               planQty: { title: '计划生产数量', dataIndex: 'planQty', width: 110, align: 'center' as const },
-              stock: { title: '库存数量', dataIndex: 'stock', width: 90, align: 'center' as const, render: (v: number) => <Text style={{ color: (v || 0) > 0 ? '#3f8600' : '#cf1322', fontWeight: 500 }}>{v || 0}</Text> },
+              stock: { title: '库存数量', dataIndex: 'stock', width: 90, align: 'center' as const, render: (v: number | undefined) => v === undefined ? <Text type="secondary">—</Text> : <Text style={{ color: v > 0 ? '#3f8600' : '#cf1322', fontWeight: 500 }}>{v}</Text> },
               totalQty: { title: '需求总数量', dataIndex: 'totalQty', width: 100, align: 'center' as const, render: (v: number) => <Text strong style={{ color: '#f5222d' }}>{(v || 0).toFixed(2)}</Text> },
               purchaseQty: { title: '需采购数量', dataIndex: 'purchaseQty', width: 120, align: 'center' as const, render: (v: number, record: any) => (
                 <InputNumber
@@ -26161,6 +26396,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
             const useStrategy = Boolean(custRef && custRef.name) && productSelectTarget !== 'billAdd' && productSelectTarget !== 'detail';
             const newItems = selected.map(p => {
               const defPrice = Number(p.suggestedPrice) || 0;
+              const cs = resolveItemColorSpec(p);
               let price = defPrice;
               let priceSource = '';
               if (useStrategy) {
@@ -26168,7 +26404,17 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 if (hit) { price = hit.price; priceSource = `策略价·${hit.strategy.name}`; }
               }
               return {
+                // 订单本身保存商品快照；成品资料以后改名、改价或暂时未加载，历史订单仍能直接显示。
+                productKey: String(p.key || p.productKey || '').trim(),
+                productOwner: owner,
                 productCode: p.productCode || '',
+                styleCode: p.styleCode || '',
+                shortName: productStoredShortName(p),
+                productName: p.name || p.productName || '',
+                color: String(p.color || cs.color || '').trim(),
+                spec: String(p.spec || cs.spec || '').trim(),
+                unit: p.unit || '',
+                productType: p.productType || '',
                 quantity: 1,
                 price,
                 basePrice: defPrice,
@@ -26433,15 +26679,9 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           </div>
         </div>
         {(() => {
-          const owner = getDataOwner();
-          let productList: any[] = [];
-          try { productList = JSON.parse(localStorage.getItem(`pageData_basic-data_product-list_${owner}`) || '[]'); } catch { /* ignore */ }
-          // 可配货库存 = 实际库存 - 订单占用数（未发货订单，排除当前安排生产的订单）
-          const occupied = buildOrderOccupiedMap(owner, arrangeProductionOrders.map((o: any) => o.id));
           const stockOf = (code: string) => {
-            const p = productList.find((x: any) => x.productCode === code);
-            const actual = p ? (Number(p.actualStock ?? p.currentStock) || 0) : 0;
-            return actual - (occupied[code] || 0);
+            const row = orderAvailabilityByCode[normalizeProductAvailabilityCode(code)];
+            return row?.status === 'matched' ? (Number(row.availableStock) || 0) : undefined;
           };
           return (
             <Table
@@ -26460,6 +26700,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   title: '可配货库存', dataIndex: 'availableStock', width: 100, align: 'center' as const,
                   render: (_: any, record: any) => {
                     const s = stockOf(record.productCode);
+                    if (s === undefined) return <Text type={orderAvailabilityLoading ? 'secondary' : 'warning'}>{orderAvailabilityLoading ? '…' : '—'}</Text>;
                     return <Text strong style={{ color: s > 0 ? '#52c41a' : '#ff4d4f' }}>{s}</Text>;
                   },
                 },

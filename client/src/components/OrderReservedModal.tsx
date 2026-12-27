@@ -1,7 +1,8 @@
 import React from 'react';
 import { Modal, Table, Tag, Typography } from 'antd';
 import { ShoppingCartOutlined } from '@ant-design/icons';
-import { getOrderReservedDetail } from '../utils/orderOccupied';
+import { getSessionOwner } from '../utils/dataOwner';
+import { fetchProductReservationDetail, type ReservedOrderDetail } from '../utils/productAvailabilityApi';
 
 const { Text } = Typography;
 
@@ -12,18 +13,33 @@ interface Props {
   productName: string;
 }
 
-const getDataOwner = (): string => {
-  const isSub = localStorage.getItem('isSubAccount') === 'true';
-  if (isSub) return localStorage.getItem('parentAccount') || localStorage.getItem('username') || '';
-  return localStorage.getItem('username') || '';
-};
-
 // 订单占用明细弹窗（点击产品列表订单占用数单元格打开，版式参考实际库存明细）
 const OrderReservedModal: React.FC<Props> = ({ open, onClose, productCode, productName }) => {
-  const rows = React.useMemo(
-    () => (open && productCode ? getOrderReservedDetail(getDataOwner(), productCode) : []),
-    [open, productCode],
-  );
+  const [rows, setRows] = React.useState<ReservedOrderDetail[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState('');
+  React.useEffect(() => {
+    let cancelled = false;
+    if (!open || !productCode) {
+      setRows([]);
+      setLoading(false);
+      setError('');
+      return;
+    }
+    setLoading(true);
+    setError('');
+    fetchProductReservationDetail(getSessionOwner(), productCode).then(result => {
+      if (!cancelled) setRows(Array.isArray(result.rows) ? result.rows : []);
+    }).catch((err: any) => {
+      if (!cancelled) {
+        setRows([]);
+        setError(String(err?.message || '订单占用明细加载失败'));
+      }
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [open, productCode]);
 
   const totalQty = React.useMemo(() => rows.reduce((s, r) => s + (Number(r.quantity) || 0), 0), [rows]);
 
@@ -77,7 +93,11 @@ const OrderReservedModal: React.FC<Props> = ({ open, onClose, productCode, produ
       zIndex={1300}
       destroyOnClose
     >
-      {rows.length > 0 ? (
+      {loading ? (
+        <div style={{ textAlign: 'center', padding: '40px 0', color: '#999' }}>正在从服务器汇总订单占用…</div>
+      ) : error ? (
+        <div style={{ textAlign: 'center', padding: '40px 0', color: '#fa8c16' }}>{error}</div>
+      ) : rows.length > 0 ? (
         <Table
           bordered
           size="small"
