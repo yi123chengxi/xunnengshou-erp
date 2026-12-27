@@ -2729,6 +2729,8 @@ const ModuleChildPage: React.FC = () => {
   // 打单拣货：点击订单编号/出库单号打开订单详情（复用订单管理编辑弹窗上下文，仅查看）
   const [pickOrderDetailMode, setPickOrderDetailMode] = useState(false);
   const isOrderEditCtx = pageConfig?.title === '订单管理' || pickOrderDetailMode;
+  // 只读状态只属于正在编辑/查看的已有订单；新增订单必须始终可编辑，不能继承上一次详情状态。
+  const orderModalReadonly = isOrderEditCtx && editMode && orderReadonly;
   // 只读详情补收款：已审核/生产排期但货款未收清的订单允许在只读详情内补做「确认收款」，
   // 否则「已审核待发货」却因未付款进不了打单拣货、且订单只读无法补收款，形成死结（不放宽拣货准入）
   const postAuditCollectable = isOrderEditCtx && orderReadonly && !!selectedRecord
@@ -11278,6 +11280,8 @@ const ModuleChildPage: React.FC = () => {
   // 订单管理：新增订单（复用订单编辑窗口，创建模式）
   const handleAddOrder = useCallback(() => {
     setEditMode(false);
+    setOrderReadonly(false);
+    setPickOrderDetailMode(false);
     setSelectedRecord(null);
     editForm.resetFields();
     // 取号覆盖「当前列表 + 全量落盘数据」，避免筛选/分页态下取到重号（MC 号是订单主键）
@@ -18641,7 +18645,7 @@ const handleBatchAttrsConfirm = () => {
         onCancel={() => { setEditVisible(false); setPendingExchangeLogs([]); setPickOrderDetailMode(false); }}
         okText="保存"
         cancelText="取消"
-        footer={isOrderEditCtx && orderReadonly ? [
+        footer={orderModalReadonly ? [
           selectedRecord?.orderStatus === '待确认' ? (
             <Button key="confirm" type="primary" style={{ background: '#52c41a', borderColor: '#52c41a' }}
               onClick={() => {
@@ -18697,11 +18701,11 @@ const handleBatchAttrsConfirm = () => {
         ] : undefined}
         /* 订单新增/编辑/详情窗口宽度：原 (100vw - 80px) 基础上缩小三分之一 → ×2/3 ≈ 66.67vw - 53px */
         width={isOrderEditCtx ? 'calc(66.67vw - 53px)' : (isProductList ? 820 : 560)}
-        wrapClassName={isOrderEditCtx && orderReadonly ? 'order-readonly-modal' : ''}
+        wrapClassName={orderModalReadonly ? 'order-readonly-modal' : ''}
         styles={isOrderEditCtx ? { body: { overflowX: 'hidden' } } : undefined}
         destroyOnClose
       >
-        <ConfigProvider componentDisabled={isOrderEditCtx && orderReadonly}>
+        <ConfigProvider componentDisabled={orderModalReadonly}>
         {isProductList && editMode && selectedRecord && (
           <EditProductImageBlock
             record={dataSource.find((d: any) => d.key === selectedRecord.key) || selectedRecord}
