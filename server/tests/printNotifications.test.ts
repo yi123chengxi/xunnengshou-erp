@@ -107,7 +107,8 @@ before(async () => {
   }
   await store.forceUpsertDataset('registeredUsers', JSON.stringify([
     { username: OWNER, passwordHash: hash, role: 'factory', companyName: '打印提醒测试公司', companyNo: 'PN000001', status: 'active' },
-    { username: FINANCE, passwordHash: hash, role: 'factory', companyName: '打印提醒测试公司', companyNo: 'PN000001', isSubAccount: true, parentAccount: OWNER, status: 'active' },
+    // FINANCE 是报销审核负责人：小程序审批接口按网页版菜单点门禁放行，须具备「财务-报销」菜单权限
+    { username: FINANCE, passwordHash: hash, role: 'factory', companyName: '打印提醒测试公司', companyNo: 'PN000001', isSubAccount: true, parentAccount: OWNER, customPermissions: ['finance/reimbursement'], status: 'active' },
     { username: STAFF, passwordHash: hash, role: 'factory', companyName: '打印提醒测试公司', companyNo: 'PN000001', isSubAccount: true, parentAccount: OWNER, status: 'active' },
     { username: OTHER, passwordHash: hash, role: 'factory', companyName: '其他公司', companyNo: 'PN000002', status: 'active' },
     { username: LEGACY, passwordHash: hash, role: 'factory', companyName: '历史充值测试公司', companyNo: 'PN000003', status: 'active' },
@@ -599,6 +600,13 @@ test('报销进入待审核和审核通过进入待支付时，分别通知审�
     detail.json.data.form.summary.some((row: any) => row.label === '当前状态' && row.value === '待审核'),
     true,
   );
+
+  // 无「财务-报销」菜单权限的子账号不得绕过网页版可见性直接调审批接口（STAFF 仅负责付款）
+  const auditDenied = await POST(`/api/wx/approvals/reimbursement/${reimKey}/audit`, {
+    approved: true,
+    comment: '越权尝试',
+  }, staffToken);
+  assert.equal(auditDenied.status, 403, `无菜单权限的子账号审批应被拒绝: ${JSON.stringify(auditDenied.json)}`);
 
   const audit = await POST(`/api/wx/approvals/reimbursement/${reimKey}/audit`, {
     approved: true,

@@ -136,20 +136,55 @@ export const childTitle = (id: string): string => {
   return m?.children.find(c => c.key === ck)?.title || ck
 }
 
-/** 子菜单 → 网页版菜单点映射（服务端 /wx/menus 按 PERM_V2 复算下发）；未映射的子菜单默认可见。
+/** 平台级撮合入口标记：Web 端「商机市场」不受客户菜单白名单限制，小程序对应成品/发包/模具租售同样放行 */
+export const MARKET_PUBLIC_KEY = '__market_public__'
+
+/** 子菜单 → 网页版菜单点映射（服务端 /wx/menus 按 PERM_V2 复算下发）；全部 38 个子菜单显式登记，未登记一律拒绝。
  *  多个菜单点取「任一可见即可见」（如审批中心同时承载报销与收付款两类单据） */
 export const CHILD_MENU_KEYS: Record<string, string[]> = {
+  // 财务管理
   approvals: ['finance/reimbursement', 'finance/payment-request'],
+  reimburse: ['finance/reimbursement'],
+  bookkeeping: ['finance/daily-bookkeeping'],
   'bank-account': ['finance/bank-account'],
   'boss-dashboard': ['finance/boss-dashboard'],
+  // 订单管理
   orders: ['sales/order-manage'],
   'print-picking': ['sales/order-manage'],
   production: ['production/production-order'],
+  purchase: ['production/purchase-requisition'],
+  // 生产管理
   'production-order': ['production/production-order'],
   'processing-order': ['production/processing-order'],
   'purchase-requisition': ['production/purchase-requisition'],
   'workflow-templates': ['production/workflow-templates'],
   'production-schedule': ['production/production-schedule'],
+  // 仓库管理（库存查询/扫码查货与 Web「基础数据→全部商品」同源）
+  inventory: ['basic-data/product-list'],
+  check: ['inventory/inventory-check'],
+  scan: ['basic-data/product-list'],
+  // 商机市场（平台级撮合入口，与 Web 同口径不受客户菜单白名单限制）
+  finished: [MARKET_PUBLIC_KEY],
+  semi: [MARKET_PUBLIC_KEY],
+  mold: [MARKET_PUBLIC_KEY],
+  // 电商常用
+  progress: ['ecommerce/progress'],
+  'shop-management': ['ecommerce/shop-management'],
+  opportunity: ['ecommerce/opportunity'],
+  'warehouse-stats': ['ecommerce/warehouse-stats'],
+  manage: ['ecommerce/manage'],
+  // 人事管理
+  attendance: ['hr-manage/attendance'],
+  shift: ['hr-manage/shift'],
+  leave: ['hr-manage/leave'],
+  staff: ['hr-manage/employee'],
+  // 客户管理
+  customers: ['customer/customer-info'],
+  'bill-detail': ['customer/bill-detail'],
+  reconciliation: ['customer/reconciliation'],
+  // 商品资料
+  products: ['basic-data/product-list'],
+  molds: ['basic-data/mold'],
   // 采购商「供应商」模块：映射到网页版采购商平台菜单点（服务端按 resolvePerm('purchaser') 复算，
   // 且非采购商身份一律 false），因此供应商/加工厂账号在「查看更多」与首页常用里都看不到这些入口
   'sup-list': ['purchaser/suppliers/list'],
@@ -199,11 +234,12 @@ export function invalidateMenuPerms(): void {
   lastMenuPermError = ''
 }
 
-/** 子菜单是否可见（fail-closed）：已映射菜单点须显式允许（perms[k]===true），缺失或权限未知一律不可见；
- *  未映射子菜单无网页版对应菜单点，不在门禁范围保持可见 */
+/** 子菜单是否可见（fail-closed）：全部子菜单必须显式登记到 CHILD_MENU_KEYS，
+ *  未登记或权限未知（perms 为 null）一律不可见，杜绝新增页面默认绕过门禁 */
 export function childAllowed(perms: Record<string, boolean> | null, childKey: string): boolean {
   const keys = CHILD_MENU_KEYS[childKey]
-  if (!keys || !keys.length) return true
+  if (!keys || !keys.length) return false
+  if (keys.includes(MARKET_PUBLIC_KEY)) return true
   if (!perms) return false
   return keys.some(k => perms[k] === true)
 }

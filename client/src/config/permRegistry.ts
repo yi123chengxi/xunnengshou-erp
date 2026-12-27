@@ -79,6 +79,7 @@ export const PERM_MENUS: Record<PermScope, PermMenuGroup[]> = {
       key: 'finance', label: '财务管理', items: [
         { key: 'finance/boss-dashboard', label: '老板看板' },
         { key: 'finance/bank-account', label: '银行账户' },
+        { key: 'finance/daily-bookkeeping', label: '日常记账' },
         { key: 'finance/reimbursement', label: '报销' },
         { key: 'finance/payment-request', label: '收/付申请' },
         { key: 'finance/general-ledger', label: '会计账薄' },

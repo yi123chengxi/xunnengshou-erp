@@ -89,6 +89,7 @@ export const permissionModules: PermissionModule[] = [
     label: '财务管理',
     children: [
       { key: 'bank-account', label: '银行账户' },
+      { key: 'daily-bookkeeping', label: '日常记账' },
       { key: 'reimbursement', label: '报销' },
       { key: 'payment-request', label: '收/付申请' },
       { key: 'invoice-apply', label: '开票申请' },

@@ -29,14 +29,35 @@ async function readJson(key: string): Promise<any> {
   }
 }
 
-/** 供应商平台菜单点（网页版 config/permRegistry.ts PERM_MENUS.supplier 的看板相关子集） */
+/**
+ * 供应商平台菜单点（与网页版 config/permRegistry.ts PERM_MENUS.supplier 全量菜单点同口径）
+ * 原仅覆盖看板相关 12 键，导致小程序补全子菜单映射后 perms[k] 为 undefined 会被 fail-closed 全隐藏；
+ * 现按小程序 CHILD_MENU_KEYS 所需补齐，Web 端加菜单时须同步此表（架构收口阶段改为自动生成）。
+ */
 export const SUPPLIER_MENU_KEYS = [
+  // 电商常用
+  'ecommerce/progress', 'ecommerce/shop-management', 'ecommerce/opportunity',
+  'ecommerce/warehouse-stats', 'ecommerce/manage',
+  // 基础数据
+  'basic-data/product-list', 'basic-data/mold',
+  // 客户管理
+  'customer/customer-info', 'customer/bill-detail', 'customer/reconciliation',
+  // 销售管理
+  'sales/order-manage', 'sales/print-picking',
+  // 生产管理
   'production/production-pending-stats', 'production/production-order',
   'production/processing-order', 'production/purchase-requisition',
   'production/workflow-templates', 'production/production-schedule',
-  'sales/order-manage', 'finance/bank-account', 'finance/reimbursement', 'finance/payment-request',
-  // 老板看板：与网页端 finance/boss-dashboard 同键；子账号按角色/权限勾选判定，主账号恒放行
-  'finance/boss-dashboard',
+  // 库存管理
+  'inventory/prod-in-stats', 'inventory/purchase-receiving',
+  'inventory/inventory-check', 'inventory/inventory-outbound',
+  // 财务管理（含日常记账，与 Web 财务菜单点一起管）
+  'finance/boss-dashboard', 'finance/bank-account', 'finance/daily-bookkeeping',
+  'finance/reimbursement', 'finance/payment-request',
+  'finance/general-ledger', 'finance/simple-ledger',
+  // 人事管理
+  'hr-manage/attendance', 'hr-manage/salary', 'hr-manage/employee',
+  'hr-manage/shift', 'hr-manage/leave', 'hr-manage/resigned',
 ];
 /**
  * 采购商平台「供应商」分组菜单点（网页版 PERM_MENUS.purchaser 的 suppliers 分组）。
@@ -227,13 +248,21 @@ export async function canViewMenu(subject: PermSubject, key: string): Promise<bo
     const role: any = allRoles.find((r: any) => r && r.name === name);
     return role && Array.isArray(role.permissions) ? role.permissions.map(String) : [];
   };
+  // 同组全拒推导：历史角色快照早于新菜单点上线时不会包含新键；
+  // 若该角色对同组所有其他已登记菜单点均显式 deny，则新增键同样视为 deny（避免「关了整组权限却仍可见」）
+  const groupPrefix = key.slice(0, key.indexOf('/') + 1);
+  const siblingKeys = isMenuPoint(key)
+    ? SUPPLIER_MENU_KEYS.filter(k => k !== key && k.startsWith(groupPrefix))
+    : [];
   let roleAllow = false;
   for (const name of subject.roles) {
     const role: any = allRoles.find((r: any) => r && r.name === name);
     if (!role) continue;
-    const st = settings[role.key]?.[key];
+    const roleSetting: Record<string, string> = settings[role.key] || {};
+    const st = roleSetting[key];
     if (st === 'deny') return false;
     if (st === 'allow') roleAllow = true;
+    if (!st && siblingKeys.length > 0 && siblingKeys.every(k => roleSetting[k] === 'deny')) return false;
   }
   if (roleAllow) return true;
   // 3.2) legacy 白名单：角色 permissions ∪ 独立分配权限；菜单点未列入即不可见。

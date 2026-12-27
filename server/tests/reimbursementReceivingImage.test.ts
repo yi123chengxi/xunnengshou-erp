@@ -84,7 +84,8 @@ before(async () => {
   }
   await store.forceUpsertDataset('registeredUsers', JSON.stringify([
     { username: OWNER, passwordHash: hash, role: 'factory', companyName: '收款码测试公司', companyNo: 'RQ000001', status: 'active' },
-    { username: APPLICANT, passwordHash: hash, role: 'factory', companyName: '收款码测试公司', companyNo: 'RQ000001', isSubAccount: true, parentAccount: OWNER, status: 'active' },
+    // APPLICANT 需从手机提交报销并维护自己的收款码：菜单点门禁要求具备「财务-报销」权限
+    { username: APPLICANT, passwordHash: hash, role: 'factory', companyName: '收款码测试公司', companyNo: 'RQ000001', isSubAccount: true, parentAccount: OWNER, customPermissions: ['finance/reimbursement'], status: 'active' },
     { username: OTHER, passwordHash: hash, role: 'factory', companyName: '其他公司', companyNo: 'RQ000002', status: 'active' },
   ]), '', Date.now());
 

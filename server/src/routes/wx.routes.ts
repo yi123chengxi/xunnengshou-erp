@@ -223,6 +223,23 @@ async function requirePurchaserMenu(req: Request, res: Response, menuKey: string
   return true;
 }
 
+/** 供应商平台业务接口统一菜单点门禁：与 Web PERM_V2 可见性一致，无权限直接 403（调用方须 return）。
+ *  传数组时任一菜单点可见即放行（与小程序 childAllowed 同口径）。 */
+async function requireWxMenu(req: Request, res: Response, menuKeys: string | string[]): Promise<boolean> {
+  const user = (req as any).user as JWTPayload;
+  const keys = Array.isArray(menuKeys) ? menuKeys : [menuKeys];
+  if (!keys.length) {
+    res.status(403).json({ code: 403, message: '无该菜单权限（与网页版菜单权限一致）' });
+    return false;
+  }
+  const perms = await canViewMenus(user.username, keys);
+  if (!keys.some(k => perms[k] === true)) {
+    res.status(403).json({ code: 403, message: '无该菜单权限（与网页版菜单权限一致）' });
+    return false;
+  }
+  return true;
+}
+
 async function readBindings(): Promise<Record<string, string>> {
   try {
     const raw = await store.getSetting(BIND_KEY);
@@ -867,10 +884,14 @@ router.get('/summary', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    // 与 /dashboard 同口径：无菜单权限的统计不读取、不下发真实数值，防止首页角标绕过菜单门禁
+    const perms = await canViewMenus(user.username, [
+      'sales/order-manage', 'finance/reimbursement', 'finance/payment-request',
+    ]);
     const [reimbs, pays, orders] = await Promise.all([
-      readRows(`reimbursement_${owner}`),
-      readRows(`payment_requests_${owner}`),
-      readRows(`pageData_sales_order-manage_${owner}`),
+      perms['finance/reimbursement'] ? readRows(`reimbursement_${owner}`) : Promise.resolve([]),
+      perms['finance/payment-request'] ? readRows(`payment_requests_${owner}`) : Promise.resolve([]),
+      perms['sales/order-manage'] ? readRows(`pageData_sales_order-manage_${owner}`) : Promise.resolve([]),
     ]);
     const ymd = localYmd();
     const ym = ymd.slice(0, 7);
@@ -1053,6 +1074,7 @@ router.get('/approvals/:type/:key', verifyJWT, async (req: Request, res: Respons
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const type = req.params.type === 'payment' ? 'payment' : 'reimbursement';
+    if (!(await requireWxMenu(req, res, type === 'reimbursement' ? 'finance/reimbursement' : 'finance/payment-request'))) return;
     const rows = await readRows(type === 'reimbursement' ? `reimbursement_${owner}` : `payment_requests_${owner}`);
     const rec = rows.find((r: any) => String(r.key) === req.params.key);
     if (!rec) { res.status(404).json({ code: 404, message: '记录不存在或已删除' }); return; }
@@ -1078,6 +1100,7 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const type = req.params.type === 'payment' ? 'payment' : 'reimbursement';
+    if (!(await requireWxMenu(req, res, type === 'reimbursement' ? 'finance/reimbursement' : 'finance/payment-request'))) return;
     const approved = req.body.approved === true;
     const comment = String(req.body.comment || '').trim();
     if (!approved && !comment) {
@@ -1135,6 +1158,7 @@ router.post('/approvals/:type/:key/audit', verifyJWT, async (req: Request, res: 
 router.get('/receiving-accounts', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
+    if (!(await requireWxMenu(req, res, ['finance/reimbursement', 'finance/payment-request']))) return;
     const rows = await readRows(`receiving_accounts_${user.username}`);
     const list = rows.filter((r: any) => r && r.key).map((r: any) => ({
       key: String(r.key || ''),
@@ -1157,6 +1181,7 @@ router.post('/receiving-accounts', verifyJWT, async (req: Request, res: Response
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['finance/reimbursement', 'finance/payment-request']))) return;
     const type = String(req.body.type || '支付宝').trim();
     const name = String(req.body.name || '').trim();
     const account = String(req.body.account || '').trim();
@@ -1203,6 +1228,7 @@ const updateReceivingAccountImageHandler = async (req: Request, res: Response): 
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['finance/reimbursement', 'finance/payment-request']))) return;
     const key = `receiving_accounts_${user.username}`;
     const rows = await readRows(key);
     const idx = rows.findIndex((r: any) => String(r?.key || '') === String(req.params.key || ''));
@@ -1239,6 +1265,7 @@ router.post('/reimbursements', verifyJWT, async (req: Request, res: Response) =>
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'finance/reimbursement'))) return;
     const title = String(req.body.title || '').trim();
     const category = String(req.body.category || '').trim();
     const amount = Number(req.body.amount);
@@ -1306,6 +1333,7 @@ router.get('/reimbursements/:key/receiving-image', verifyJWT, async (req: Reques
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'finance/reimbursement'))) return;
     const rows = await readRows(`reimbursement_${owner}`);
     const record = rows.find((r: any) => String(r?.key || '') === String(req.params.key || ''));
     if (!record) {
@@ -1353,6 +1381,7 @@ router.post('/bookkeeping', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'finance/daily-bookkeeping'))) return;
     const bookType = req.body.bookType === '收入' ? '收入' : req.body.bookType === '支出' ? '支出' : '';
     const bookDate = String(req.body.bookDate || '');
     const mainCategory = String(req.body.mainCategory || '').trim();
@@ -1430,6 +1459,7 @@ router.get('/inventory', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['basic-data/product-list', 'inventory/inventory-check']))) return;
     const q = String(req.query.q || '').trim().toLowerCase();
     const rows = await readRows(`pageData_basic-data_product-list_${owner}`);
     const hit = q
@@ -1454,6 +1484,7 @@ router.get('/check-products', verifyJWT, async (req: Request, res: Response) => 
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['basic-data/product-list', 'inventory/inventory-check']))) return;
     const q = String(req.query.q || '').trim().toLowerCase();
     const rows = await readRows(`pageData_basic-data_product-list_${owner}`);
     // 只保留成品（与 Web 盘点弹窗默认成品页签同口径）；无款号/无编码的脏行不参与盘点
@@ -1500,6 +1531,7 @@ router.post('/inventory-check', verifyJWT, async (req: Request, res: Response) =
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'inventory/inventory-check'))) return;
     const operator = await displayNameOf(user.username);
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
     const remark = String(req.body?.remark || '').trim();
@@ -1601,6 +1633,7 @@ router.get('/inventory-checks', verifyJWT, async (req: Request, res: Response) =
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'inventory/inventory-check'))) return;
     const rows = await readRows(`inventory_check_${owner}`);
     const list = rows.map((r: any) => ({
       key: String(r.key || r.docNo || ''),
@@ -1633,6 +1666,7 @@ router.get('/product-cost/:key', verifyJWT, async (req: Request, res: Response) 
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['basic-data/product-list', 'inventory/inventory-check']))) return;
     const key = String(req.params.key || '');
     if (!key) { res.status(400).json({ code: 400, message: '缺少商品 key' }); return; }
     // 名称/单位回查产品列表（与 Web buildBomItemName 同口径：item 自带字段优先）
@@ -2076,6 +2110,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
     const kind = String(req.params.kind || '');
+    if (!(await requireWxMenu(req, res, 'ecommerce/warehouse-stats'))) return;
     const name = await displayNameOf(user.username);
     const ymd = localYmd();
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2192,6 +2227,7 @@ router.get('/ws/:kind/:key', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'ecommerce/warehouse-stats'))) return;
     const name = await displayNameOf(user.username);
     const kind = String(req.params.kind || '');
     if (!WS_KINDS.includes(kind)) {
@@ -2221,6 +2257,7 @@ router.put('/ws/:kind/:key', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'ecommerce/warehouse-stats'))) return;
     const kind = String(req.params.kind || '');
     if (!WS_KINDS.includes(kind)) {
       res.status(404).json({ code: 404, message: '未知记录类型' });
@@ -2335,6 +2372,7 @@ router.post('/newstyle', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'ecommerce/progress'))) return;
     const name = await displayNameOf(user.username);
     const styleCode = String(req.body.styleCode || '').trim();
     if (!styleCode) {
@@ -2382,6 +2420,7 @@ router.get('/ws-materials/:kind', verifyJWT, async (req: Request, res: Response)
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'ecommerce/warehouse-stats'))) return;
     const kind = String(req.params.kind || '');
     const wageKey = kind === 'urgent' ? `ws_urgentWage_${owner}` : `ws_wage_${owner}`;
     const recKey = kind === 'urgent' ? `ws_urgent_${owner}` : `ws_stock_${owner}`;
@@ -2609,6 +2648,7 @@ router.get('/recon-records', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'customer/reconciliation'))) return;
     const data = await listReconciliationRecordsForRole(owner, 'supplier');
     data.list = data.list.filter((record: any) => !isReconciliationHistoryRecord(record));
     const list = data.list.map((r: any) => ({
@@ -2822,6 +2862,7 @@ router.post('/payment-requests', verifyJWT, async (req: Request, res: Response) 
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'finance/payment-request'))) return;
     const supplierName = String(req.body.supplierName || '').trim();
     const amount = Number(req.body.amount);
     const accountName = String(req.body.accountName || '').trim();
@@ -2984,6 +3025,7 @@ router.post('/recon/:key/confirm', verifyJWT, async (req: Request, res: Response
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'customer/reconciliation'))) return;
     const operator = await displayNameOf(user.username);
     const result = await applyReconciliationWorkflowAction({
       key: String(req.params.key || ''),
@@ -3067,6 +3109,7 @@ router.get('/shifts', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/shift'))) return;
     const raw = await readRows(`hr_shifts_${owner}`);
     const list = raw.length ? raw.map(normalizeShiftSetting) : [{ ...DEFAULT_SHIFT_SETTING }];
     const groupRows = await readRows(`account_groups_${owner}`);
@@ -3093,6 +3136,7 @@ router.post('/shifts', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/shift'))) return;
     if (!Array.isArray(req.body?.list)) {
       res.status(400).json({ code: 400, message: '班次列表格式不合法' });
       return;
@@ -3156,6 +3200,7 @@ router.get('/attendance', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/attendance'))) return;
     const ymd = localYmd();
     const rows = await readRows(`hr_attendance_${owner}`);
     const rec = rows.find((r: any) => r.employeeUsername === user.username && r.date === ymd) || null;
@@ -3182,6 +3227,7 @@ router.post('/attendance', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/attendance'))) return;
     const type = req.body.type === 'out' ? 'out' : 'in';
     const shifts = await readRows(`hr_shifts_${owner}`);
     const shift = pickDefaultShift(shifts);
@@ -3244,6 +3290,7 @@ router.get('/leaves', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/leave'))) return;
     const tab = String(req.query.tab || 'mine');
     let rows = await readRows(`hr_leaves_${owner}`);
     if (tab === 'mine') rows = rows.filter((r: any) => r.employeeUsername === user.username);
@@ -3260,6 +3307,7 @@ router.post('/leaves', verifyJWT, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/leave'))) return;
     const type = String(req.body.type || '').trim();
     const startDate = String(req.body.startDate || '');
     const endDate = String(req.body.endDate || '');
@@ -3297,6 +3345,7 @@ router.post('/leaves/:key/audit', verifyJWT, async (req: Request, res: Response)
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, 'hr-manage/leave'))) return;
     const approved = req.body.approved === true;
     const rejectReason = String(req.body.rejectReason || '').trim();
     if (!approved && !rejectReason) {
@@ -3353,12 +3402,32 @@ function finishList(items: ListItem[], q: string, limit = 100): { list: ListItem
 
 const day10 = (v: any): string => pick(v).slice(0, 10);
 
-/** /wx/lists 页 → Web 菜单点映射（仅登记两端语义明确的页；purchase 等两端语义分歧的页暂不登记） */
-const LIST_MENU_KEYS: Record<string, string> = {
+/** /wx/lists 页 → Web 菜单点映射（与小程序 CHILD_MENU_KEYS 同口径，未登记页一律 403 防绕过） */
+const LIST_MENU_KEYS: Record<string, string | string[]> = {
+  bookkeeping: 'finance/daily-bookkeeping',
   production: 'production/production-order',
+  purchase: 'production/purchase-requisition',
+  picking: ['sales/order-manage', 'sales/print-picking'],
   'processing-order': 'production/processing-order',
   'workflow-templates': 'production/workflow-templates',
   'production-schedule': 'production/production-schedule',
+  progress: 'ecommerce/progress',
+  newstylePhoto: 'ecommerce/progress',
+  newstyleArrival: 'ecommerce/progress',
+  newstyleListing: 'ecommerce/progress',
+  shops: 'ecommerce/shop-management',
+  warehouseStats: 'ecommerce/warehouse-stats',
+  warehouseStock: 'ecommerce/warehouse-stats',
+  warehousePick: 'ecommerce/warehouse-stats',
+  warehouseUrgent: 'ecommerce/warehouse-stats',
+  warehouseNote: 'ecommerce/warehouse-stats',
+  warehouseSalary: 'ecommerce/warehouse-stats',
+  brands: 'ecommerce/manage',
+  staff: 'hr-manage/employee',
+  customers: 'customer/customer-info',
+  'bill-detail': 'customer/bill-detail',
+  reconciliation: 'customer/reconciliation',
+  molds: 'basic-data/mold',
 };
 
 /** GET /api/wx/menus —— 菜单点可见性（Web PERM_V2 菜单点链路服务端复算，供小程序菜单栏过滤）
@@ -3470,6 +3539,7 @@ router.post('/picking/:id/ship', verifyJWT, async (req: Request, res: Response) 
   try {
     const user = (req as any).user as JWTPayload;
     const owner = await ownerOf(user.username);
+    if (!(await requireWxMenu(req, res, ['sales/order-manage', 'sales/print-picking']))) return;
     const id = String(req.params.id || '');
     const operator = await displayNameOf(user.username);
     const now = new Date().toLocaleString('zh-CN');
@@ -3709,12 +3779,8 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
     const owner = await ownerOf(user.username);
     const page = String(req.params.page || '');
     const q = String(req.query.q || '');
-    // 菜单点闸：与 Web PERM_V2 菜单可见性一致，无权限直接 403（小程序侧展示无权限空态）
-    const listMenuKey = LIST_MENU_KEYS[page];
-    if (listMenuKey) {
-      const menuPerms = await canViewMenus(user.username, [listMenuKey]);
-      if (!menuPerms[listMenuKey]) { res.status(403).json({ code: 403, message: '无该菜单权限（与网页版菜单权限一致）' }); return; }
-    }
+    // 菜单点闸：与 Web PERM_V2 菜单可见性一致，未登记页或无权限均直接 403（小程序侧展示无权限空态）
+    if (!(await requireWxMenu(req, res, LIST_MENU_KEYS[page] || []))) return;
     // 快速筛选（今日/昨日/本月）：备货/配货/急采按记录日期过滤并下发汇总行
     const range = String(req.query.range || '');
     let sums: string[] | null = null;

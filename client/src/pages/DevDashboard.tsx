@@ -378,7 +378,12 @@ const v18Keys = allPermKeys().filter(k => PERM_V18_DEFAULT_KEYS.includes(k));
     const legacy19 = saved !== null && rawSet !== null && !rawSet.has(PERM_V19);
     const v19Keys = allPermKeys().filter(k => PERM_V19_DEFAULT_KEYS.includes(k));
     const checkedFinal19 = legacy19 ? Array.from(new Set([...checkedFinal18, ...v19Keys])) : checkedFinal18;
-    setPermChecked(checkedFinal19);
+    // 兼容：finance/daily-bookkeeping 此前只存在于哨兵表、未进 Web 菜单树，
+    // 含 __v8 的历史快照不可能显式取消它，打开编辑时补勾，避免纳入菜单树后误伤存量客户
+    const checkedFinalCompat = saved !== null && rawSet?.has(PERM_V8) && !checkedFinal19.includes('finance/daily-bookkeeping')
+      ? [...checkedFinal19, 'finance/daily-bookkeeping']
+      : checkedFinal19;
+    setPermChecked(checkedFinalCompat);
     setPermNote(saved
       ? (legacy
         ? `当前已保存自定义权限（旧版数据）：勾选 ${saved.length} 个菜单；采购商/加工厂平台为新增控制项，已默认全勾选，保存后按新勾选生效`
@@ -397,6 +402,10 @@ const v18Keys = allPermKeys().filter(k => PERM_V18_DEFAULT_KEYS.includes(k));
     }
     if (groupSaved && !groupSaved.includes(PERM_V19)) {
       PERM_V19_DEFAULT_KEYS.forEach(k => { if (!groupKeys.includes(k)) groupKeys.push(k); });
+    }
+    // 兼容：同上，含 __v8 的历史分组快照补勾日常记账键
+    if (groupSaved && groupSaved.includes(PERM_V8) && !groupKeys.includes('finance/daily-bookkeeping')) {
+      groupKeys.push('finance/daily-bookkeeping');
     }
     setPermChecked(groupKeys);
     setPermVisible(true);
