@@ -13,6 +13,12 @@ import { safeSetItem } from '../utils/storageQuota';
 import { saveFullImage } from '../utils/imageStore';
 import { attachImageToRecord, bindImageUrls, registerImageRef } from '../utils/imageSpace';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
+import {
+  formatBillDecimal,
+  formatBillDecimalInput,
+  normalizeBillUnitPrice,
+  parseBillDecimalInput,
+} from '../utils/billDecimal';
 import MoldPickerModal from './MoldPickerModal';
 
 const PRIMARY = '#1e4a7e';
@@ -168,13 +174,13 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
           image: batchColorChecked ? p.img : '',
           spec: batchSpecChecked ? spec : '',
           supplier: batchSupplier.trim(),
-          basePrice: batchBasePrice || 0,
+          basePrice: normalizeBillUnitPrice(batchBasePrice || 0),
           barcode: String(barcodeBase + ci * 100 + si).padStart(13, '0'),
           productTags: batchProductTags.trim(),
           shortName: batchShortName.trim(),
           moldNumber: batchMoldNumber.trim(),
           unit: batchUnit.trim(),
-          costPrice: batchCostPrice || 0,
+          costPrice: normalizeBillUnitPrice(batchCostPrice || 0),
           shoeUpper: batchShoeUpper.trim(),
           shoeSole: batchShoeSole.trim(),
         });
@@ -443,11 +449,11 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
               </div>
               <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
                 {labelSpan('基础售价')}
-                <InputNumber value={batchBasePrice} onChange={(v: number | null) => setBatchBasePrice(v === null ? undefined : v)} min={0} precision={2} placeholder="69" style={{ flex: 1, minWidth: 0, width: 'auto' }} />
+                <InputNumber value={batchBasePrice} onChange={(v: number | null) => setBatchBasePrice(v === null ? undefined : normalizeBillUnitPrice(v))} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput as any} placeholder="69" style={{ flex: 1, minWidth: 0, width: 'auto' }} />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
                 {labelSpan('成本价', isRaw, 72)}
-                <InputNumber value={batchCostPrice} onChange={(v: number | null) => setBatchCostPrice(v === null ? undefined : v)} min={0} precision={2} placeholder="0.00" style={{ flex: 1, minWidth: 0, width: 'auto' }} />
+                <InputNumber value={batchCostPrice} onChange={(v: number | null) => setBatchCostPrice(v === null ? undefined : normalizeBillUnitPrice(v))} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput as any} placeholder="0.00" style={{ flex: 1, minWidth: 0, width: 'auto' }} />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
                 {labelSpan('商品标签')}
@@ -594,8 +600,8 @@ const BatchAddProductModal: React.FC<BatchAddProductModalProps> = ({
                       {batchColorChecked && <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.color}</td>}
                       {batchSpecChecked && <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.spec}</td>}
                       <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.supplier}</td>
-                      <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.basePrice}</td>
-                      <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.costPrice}</td>
+                      <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{formatBillDecimal(item.basePrice)}</td>
+                      <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{formatBillDecimal(item.costPrice)}</td>
                       <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.shoeUpper || '—'}</td>
                       {isFinished ? (
                         <td style={{ padding: '6px 8px', borderBottom: '1px solid #e0e0e0', textAlign: 'center' }}>{item.shoeSole || '—'}</td>

@@ -3214,9 +3214,12 @@ const ModuleChildPage: React.FC = () => {
     setDataSource(prev => prev.map(item => {
       if (item.key !== recordKey) return item;
       const updated = { ...item, [dataIndex]: value };
+      if (dataIndex === 'suggestedPrice' || dataIndex === 'costPrice') {
+        updated[dataIndex] = normalizeBillUnitPrice(value);
+      }
       // 同步关联字段
       if (dataIndex === 'productCode') updated.id = value;
-      if (dataIndex === 'suggestedPrice') updated.amount = Number(value) || 0;
+      if (dataIndex === 'suggestedPrice') updated.amount = normalizeBillUnitPrice(value);
       if (dataIndex === 'actualStock') updated.quantity = Number(value) || 0;
       // 供应商名称 → 自动填充供应商编号（英文简称）
       if (dataIndex === 'supplierName') {
@@ -3276,7 +3279,22 @@ const ModuleChildPage: React.FC = () => {
     if (isEditing) {
       return (
         <div className="inline-edit-cell" style={{ margin: '-4px -8px' }} onClick={(e) => e.stopPropagation()}>
-          {(col.type === 'number' || col.type === 'money' || col.type === 'rate') ? (
+          {col.type === 'money' && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? (
+            <InputNumber
+              ref={inlineInputRef as any}
+              defaultValue={editingCell?.value ?? 0}
+              min={0}
+              precision={4}
+              formatter={formatBillDecimalInput}
+              parser={parseBillDecimalInput as any}
+              onChange={(v: any) => { inlineEditValueRef.current = v == null ? 0 : normalizeBillUnitPrice(v); }}
+              onKeyDown={handleInlineEditKeyDown}
+              onBlur={handleInlineEditSave}
+              autoFocus
+              style={{ width: '100%', border: 'none', borderBottom: `2px solid ${PRIMARY}`, borderRadius: 0, background: 'transparent' }}
+              size="small"
+            />
+          ) : (col.type === 'number' || col.type === 'money' || col.type === 'rate') ? (
             <Input
               ref={inlineInputRef as any}
               type="number"
@@ -11248,6 +11266,10 @@ const ModuleChildPage: React.FC = () => {
         updatedAt: now.toISOString().slice(0, 10),
         ...values,
       };
+      if (isProductList) {
+        if (values.suggestedPrice !== undefined) newRecord.suggestedPrice = normalizeBillUnitPrice(values.suggestedPrice);
+        if (values.costPrice !== undefined) newRecord.costPrice = normalizeBillUnitPrice(values.costPrice);
+      }
       // 生产订单：手工新增只录入计划明细 + 生产备注 + 生产图片，其余列表字段按明细汇总派生
       if (pageConfig?.title === '生产订单') {
         const poOwner = getDataOwner();
@@ -11974,6 +11996,10 @@ const ModuleChildPage: React.FC = () => {
         prev.map(item => {
           if (item.key !== selectedRecord?.key) return item;
           const updated = { ...item, ...values };
+          if (pageConfig?.productTypeFilter || isProductList) {
+            if (values.suggestedPrice !== undefined) updated.suggestedPrice = normalizeBillUnitPrice(values.suggestedPrice);
+            if (values.costPrice !== undefined) updated.costPrice = normalizeBillUnitPrice(values.costPrice);
+          }
           // 采购申请单合并单据：明细级字段始终由 items 汇总生成，避免编辑表单拼接值造成不同步
           if (Array.isArray((item as any).items)) {
             const its = (item as any).items;
@@ -12000,7 +12026,7 @@ const ModuleChildPage: React.FC = () => {
           if (!updated.person) updated.person = updated.creator || getCurrentUserDisplayName();
           // 同步关联字段
           if (values.productCode) updated.id = values.productCode;
-          if (values.suggestedPrice !== undefined) updated.amount = Number(values.suggestedPrice) || 0;
+          if (values.suggestedPrice !== undefined) updated.amount = normalizeBillUnitPrice(values.suggestedPrice);
           if (values.actualStock !== undefined) updated.quantity = Number(values.actualStock) || 0;
           if (values.supplierName !== undefined && values.supplierName !== item.supplierName) {
             const matched = supplierOptions.find(s => s.supplierName === values.supplierName);
@@ -12342,9 +12368,11 @@ const ModuleChildPage: React.FC = () => {
       setDataSource(prev => prev.map(item => {
         if (item.key !== styleDetailRecord?.key) return item;
         const updated = { ...item, ...values };
+        if (values.suggestedPrice !== undefined) updated.suggestedPrice = normalizeBillUnitPrice(values.suggestedPrice);
+        if (values.costPrice !== undefined) updated.costPrice = normalizeBillUnitPrice(values.costPrice);
         // 同步关联字段
         if (values.productCode) updated.id = values.productCode;
-        if (values.suggestedPrice !== undefined) updated.amount = Number(values.suggestedPrice) || 0;
+        if (values.suggestedPrice !== undefined) updated.amount = normalizeBillUnitPrice(values.suggestedPrice);
         if (values.actualStock !== undefined) updated.quantity = Number(values.actualStock) || 0;
         // 供应商名称变更时自动填充供应商编号
         if (values.supplierName !== undefined && values.supplierName !== item.supplierName) {
@@ -12636,7 +12664,7 @@ const ModuleChildPage: React.FC = () => {
     }
     // 更新产品列表中的成本价
     setDataSource(prev => prev.map(item =>
-      item.key === productKey ? { ...item, costPrice: totalCost.toFixed(2) } : item
+      item.key === productKey ? { ...item, costPrice: roundBillDecimal(totalCost) } : item
     ));
   }, [getBomKey, pageConfig, calcProductionFees, loadBom]);
 
@@ -12707,7 +12735,7 @@ const ModuleChildPage: React.FC = () => {
     // 计算并同步更新产品列表中的 costPrice
     const newCost = getSemiEffectivePrice({ ...top.target, price: 0 }); // 传price=0强制从子BOM计算
     setDataSource(prev => prev.map(item =>
-      item.key === top.target.key ? { ...item, costPrice: newCost.toFixed(2) } : item
+      item.key === top.target.key ? { ...item, costPrice: roundBillDecimal(newCost) } : item
     ));
     // 刷新展开状态
     setBomExpandedRows(prev => {
@@ -12717,7 +12745,7 @@ const ModuleChildPage: React.FC = () => {
     });
     // 触发半成品列表重新渲染以更新成本价
     setBomSemiProducts(prev => prev.map(i => ({ ...i })));
-    message.success(`「${top.target.name}」的子BOM已保存，成本价：¥${newCost.toFixed(2)}`);
+    message.success(`「${top.target.name}」的子BOM已保存，成本价：¥${formatBillDecimal(newCost)}`);
     // 关闭顶层并刷新上一层
     setBomSubEditorStack(prev => prev.slice(0, -1));
   }, [bomSubEditorStack, getBomKey]);
@@ -14138,9 +14166,9 @@ const handleBatchAttrsConfirm = () => {
           const total = semiTotal + rawTotal + procTotal + feeTotal;
           if (total <= 0) {
             const cp = Number(record.costPrice) || 0;
-            return <Text style={{ fontFamily: 'monospace', color: '#1a2b45', fontWeight: 500 }}>¥{cp.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text>;
+            return <Text style={{ fontFamily: 'monospace', color: '#1a2b45', fontWeight: 500 }}>¥{formatBillDecimalGrouped(cp)}</Text>;
           }
-          return <Text style={{ fontFamily: 'monospace', color: total > 0 ? '#722ed1' : undefined, fontWeight: total > 0 ? 600 : undefined }}>¥{total.toFixed(2)}</Text>;
+          return <Text style={{ fontFamily: 'monospace', color: total > 0 ? '#722ed1' : undefined, fontWeight: total > 0 ? 600 : undefined }}>¥{formatBillDecimalGrouped(total)}</Text>;
         };
       }
       // 账单明细：账单来源标签渲染
@@ -14406,9 +14434,10 @@ const handleBatchAttrsConfirm = () => {
           break;
         case 'money':
           if (!(isProductList && hasBomFeature && col.dataIndex === 'costPrice')) {
+            const adaptiveProductPrice = isProductList && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice');
             baseCol.render = (val: number) => (
               <Text style={{ fontFamily: 'monospace', color: '#1a2b45', fontWeight: 500 }}>
-                ¥{val?.toLocaleString?.('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}
+                ¥{adaptiveProductPrice ? formatBillDecimalGrouped(val) : (val?.toLocaleString?.('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00')}
               </Text>
             );
           }
@@ -19738,6 +19767,10 @@ const handleBatchAttrsConfirm = () => {
                             <Input size="small" disabled placeholder="创建时间" />
                           ) : col.dataIndex === 'updatedAt' ? (
                             <Input size="small" disabled placeholder="修改时间" />
+                          ) : col.type === 'money' && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? (
+                            <InputNumber size="small" style={{ width: '100%' }} min={0} precision={4}
+                              formatter={formatBillDecimalInput} parser={parseBillDecimalInput as any}
+                              prefix="¥" placeholder={col.title} />
                           ) : (col.type === 'number' || col.type === 'money') ? (
                             <Input size="small" type="number" placeholder={col.title}
                               prefix={col.type === 'money' ? '¥' : undefined} />
@@ -19846,7 +19879,9 @@ const handleBatchAttrsConfirm = () => {
                       />
                     ) : (col.type === 'number' || col.type === 'money') ? (
                       <InputNumber size="small" style={{ width: '100%' }} min={0}
-                        precision={col.type === 'money' ? 2 : undefined}
+                        precision={col.type === 'money' ? ((col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? 4 : 2) : undefined}
+                        formatter={col.type === 'money' && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? formatBillDecimalInput : undefined}
+                        parser={col.type === 'money' && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? (parseBillDecimalInput as any) : undefined}
                         prefix={col.type === 'money' ? '¥' : undefined} placeholder={col.title} />
                     ) : col.type === 'ellipsis' ? (
                       <Input.TextArea size="small" rows={2} placeholder={col.title} />
@@ -23026,7 +23061,8 @@ const handleBatchAttrsConfirm = () => {
                     </Col>
                     <Col span={6}>
                       <Form.Item name="costPrice" label="成本价">
-                        <InputNumber min={0} step={0.01} style={{ width: '100%' }} placeholder="成本价" />
+                        <InputNumber min={0} step={0.0001} precision={4} formatter={formatBillDecimalInput}
+                          parser={parseBillDecimalInput as any} style={{ width: '100%' }} placeholder="成本价" />
                       </Form.Item>
                     </Col>
                     <Col span={8} style={{ textAlign: 'right' }}>
@@ -23170,7 +23206,8 @@ const handleBatchAttrsConfirm = () => {
                   <Row gutter={16}>
                     <Col span={8}>
                       <Form.Item name="suggestedPrice" label="单价" rules={[{ required: true, message: '请输入单价' }]}>
-                        <InputNumber min={0} precision={2} style={{ width: '100%' }} prefix="¥" placeholder="请输入单价" />
+                        <InputNumber min={0} precision={4} formatter={formatBillDecimalInput}
+                          parser={parseBillDecimalInput as any} style={{ width: '100%' }} prefix="¥" placeholder="请输入单价" />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -23813,6 +23850,10 @@ const handleBatchAttrsConfirm = () => {
                               { label: '已同步', value: true },
                               { label: '未同步', value: false },
                             ]} />
+                          ) : col.type === 'money' && (col.dataIndex === 'suggestedPrice' || col.dataIndex === 'costPrice') ? (
+                            <InputNumber size="small" style={{ width: '100%' }} min={0} precision={4}
+                              formatter={formatBillDecimalInput} parser={parseBillDecimalInput as any}
+                              prefix="¥" placeholder={col.title} />
                           ) : (col.type === 'number' || col.type === 'money') ? (
                             <Input size="small" type="number"
                               placeholder={col.title}
