@@ -505,6 +505,7 @@ export const customerPages: Record<string, ChildPageConfig> = {
         { label: '订单', value: '订单' },
         { label: '手工新增', value: '手工新增' },
         { label: '退货登记', value: '退货登记' },
+        { label: '按采方入账', value: '按采方入账' },
       ], label: '账单来源' },
       { type: 'select', options: [
         { label: '全部状态', value: '' },

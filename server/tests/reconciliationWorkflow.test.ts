@@ -270,6 +270,7 @@ test('采购商按供方入账：服务器事务同时更新双方账单并归�
   assert.equal(supplierBill.totalAmount, 160);
   assert.equal(supplierBill._priceLock.totalAmount, 160);
   assert.equal(purchaserBill.reconcileResult, '按供方入账');
+  assert.equal(purchaserBill.billSource, '按供方入账');
   assert.equal(purchaserBill._priceLock.totalAmount, 160);
   assert.equal(await completedReconciliationProtectsBill('bills', SUPPLIER, {
     key: `sup-${docNo}`, outboundNo: docNo,
@@ -313,7 +314,7 @@ test('采购商按供方入账：服务器事务同时更新双方账单并归�
   assert.equal(repeat.ok, true);
 });
 
-test('按供方入账不会补建缺失的采购账单', async () => {
+test('采购商按供方账单入账时自动补建缺失采购账单，并记录完整明细、创建时间和创建人', async () => {
   await seedUsers();
   await ensureBusinessRecordTables();
   const key = 'wf-recon-auto-purchaser-bill';
@@ -331,15 +332,29 @@ test('按供方入账不会补建缺失的采购账单', async () => {
     action: 'entryBySupplier',
     nowMs,
   });
-  assert.equal(result.ok, false);
-  if (!result.ok) {
-    assert.equal(result.status, 409);
-    assert.match(result.message, /采购商先在采购账单页面手动新增/);
-  }
-  const missing = await getBusinessRecord('purchases', PURCHASER, `pur-${docNo}`);
-  assert.equal(missing, undefined);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+
+  const purchaserBill = await parseBusiness('purchases', PURCHASER, result.purchaserBillKey);
+  assert.equal(purchaserBill.key, result.purchaserBillKey);
+  assert.equal(purchaserBill.outboundNo, docNo);
+  assert.equal(purchaserBill.reconcileResult, '按供方入账');
+  assert.equal(purchaserBill.billSource, '按供方入账');
+  assert.equal(purchaserBill.totalQty, 4);
+  assert.equal(purchaserBill.totalAmount, 160);
+  assert.equal(purchaserBill.items.length, 1);
+  assert.equal(purchaserBill.items[0].productCode, 'BN019-4');
+  assert.equal(purchaserBill.items[0].quantity, 4);
+  assert.equal(purchaserBill.items[0].unitPrice, 40);
+  assert.equal(purchaserBill.items[0].amount, 160);
+  assert.equal(purchaserBill.supplierUsername, SUPPLIER);
+  assert.equal(purchaserBill.createdAt, '2026-12-24 16:06:57');
+  assert.equal(purchaserBill.creator, '采方经办人');
+  assert.equal(purchaserBill.recorder, '采方经办人');
+
   const supplierBill = await parseBusiness('bills', SUPPLIER, `sup-${docNo}`);
-  assert.equal(supplierBill.reconResult, '已发起对账');
+  assert.equal(supplierBill.reconResult, '对账完成');
+  assert.equal(supplierBill.diffDesc, '按供方入账，采购商已确认');
 });
 
 test('按采方入账自动补建供应商账单时记录完整创建时间和创建人', async () => {
@@ -373,6 +388,8 @@ test('按采方入账自动补建供应商账单时记录完整创建时间和�
   assert.equal(supplierBill.createdAt, '2026-12-24 16:06:57');
   assert.equal(supplierBill.creator, '供方经办人');
   assert.equal(supplierBill.recorder, '供方经办人');
+  assert.equal(supplierBill.billSource, '按采方入账');
+  assert.equal(supplierBill.reconResult, '按采方入账');
 });
 
 test('在途对账允许双方撤回：服务器原子还原双方账单和辅助单号', async () => {

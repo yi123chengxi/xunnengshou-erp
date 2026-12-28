@@ -25,6 +25,7 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import { BILL_SOURCE_BY_SUPPLIER, resolveBillSource } from '../utils/billSource';
 import {
   calculateBillLineAmount,
   formatBillDecimal,
@@ -167,7 +168,7 @@ interface BillRecord {
   billLog?: string;
   auxDocNo?: string;
   linkedSupplierBillId?: string;
-  billSource?: string; // 账单来源：手工新增 / 订单发货 / 退货登记
+  billSource?: string; // 账单来源：手工新增 / 订单发货 / 退货登记 / 按供方入账
   docType?: 'outbound' | 'return'; // 单据类型：return=退货登记负数账单
   returnNo?: string;
   linkedOutboundNo?: string;
@@ -1222,7 +1223,12 @@ const PurchaserBillPage: React.FC = () => {
         const auto = String(next.outboundNo || next.no || '').startsWith('MC-PUSH-')
           || next.orderSource === '采购商推送'
           || (!!next.orderId && !String(next.billSource || '').trim());
-        const source = String(next.billSource || (auto ? '订单发货' : '手工新增'));
+        const source = String(resolveBillSource(next) || (auto ? '订单发货' : '手工新增'));
+        // 历史“按供方入账”账单补齐账单来源；前端显示/筛选/导出同样有兜底，不依赖这一步迁移。
+        if (source === BILL_SOURCE_BY_SUPPLIER && next.billSource !== source) {
+          next = { ...next, billSource: source };
+          metaChanged = true;
+        }
         const creator = String(next.creator || next.recorder || (source === '订单发货' ? '系统' : '')).trim();
         if (creator && next.creator !== creator) {
           next = { ...next, creator };
@@ -1793,7 +1799,7 @@ const PurchaserBillPage: React.FC = () => {
     if (s.source) {
       // 存量账单无 billSource：与列渲染同口径回退（MC-PUSH-/采购商推送/订单id = 订单发货，其余手工新增）
       const auto = String(b.outboundNo || (b as any).no || '').startsWith('MC-PUSH-') || (b as any).orderSource === '采购商推送' || !!(b as any).orderId;
-      const src = b.billSource || (auto ? '订单发货' : '手工新增');
+      const src = resolveBillSource(b) || (auto ? '订单发货' : '手工新增');
       if (src !== s.source) return false;
     }
     // 数量/金额：区间搜索（留空一侧不限制），替换原「文本包含」模糊匹配
@@ -1819,6 +1825,7 @@ const PurchaserBillPage: React.FC = () => {
           date: b.date || '',
           counterparty: b.supplier || '',
           auxDocNo: b.auxDocNo || '',
+          billSource: resolveBillSource(b),
           reconResult: b.reconcileResult || '',
           diffDesc: b.diffNote || '',
           supplierReconPerson: b.supplierReconciler || '',
@@ -2176,8 +2183,9 @@ const PurchaserBillPage: React.FC = () => {
       render: (t: string, r: BillRecord) => {
         // 存量数据无来源字段：按出库单号前缀/推送标记回退判定（MC-PUSH- 或采购商推送订单生成 = 订单发货）
         const auto = String(r.outboundNo || (r as any).no || '').startsWith('MC-PUSH-') || (r as any).orderSource === '采购商推送' || !!(r as any).orderId;
-        const src = t || (auto ? '订单发货' : '手工新增');
+        const src = resolveBillSource(r) || (auto ? '订单发货' : '手工新增');
         if (src === '退货登记') return <Tag color="red">{src}</Tag>;
+        if (src === BILL_SOURCE_BY_SUPPLIER) return <Tag color="purple">{src}</Tag>;
         return <Tag color={src === '订单发货' ? 'blue' : 'green'}>{src}</Tag>;
       },
     },
@@ -2272,7 +2280,12 @@ const PurchaserBillPage: React.FC = () => {
           <Col xs={8} sm={2}>
             <Select size="small" style={{ width: '100%' }} allowClear placeholder="账单来源"
               value={pSearch.source || undefined}
-              options={[{ value: '手工新增', label: '手工新增' }, { value: '订单发货', label: '订单发货' }, { value: '退货登记', label: '退货登记' }]}
+              options={[
+                { value: '手工新增', label: '手工新增' },
+                { value: '订单发货', label: '订单发货' },
+                { value: '退货登记', label: '退货登记' },
+                { value: BILL_SOURCE_BY_SUPPLIER, label: BILL_SOURCE_BY_SUPPLIER },
+              ]}
               onChange={v => setPSearch(p => ({ ...p, source: v || '' }))} />
           </Col>
           <Col xs={8} sm={3}>
@@ -2328,7 +2341,7 @@ const PurchaserBillPage: React.FC = () => {
       {/* 页面底部：账单来源与账单对账等功能说明 */}
       <div style={{ marginTop: 12, padding: '10px 14px', background: '#f6f8fa', border: '1px solid #e3e8ee', borderRadius: 6, fontSize: 12, color: '#5a6d85', lineHeight: 1.9 }}>
         <div style={{ fontWeight: 600, color: '#1a2b45', marginBottom: 4 }}>账单来源与对账功能说明</div>
-        <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」由采购商手工录入的账单；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>采购商退货登记生成的负数账单。<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>仅用于标识历史版本自动生成的旧账单；新版已关闭供应商发货自动写入，采购商的采购账单只能由采购商自己新增。</div>
+        <div>1、账单来源：<Tag color="green" style={{ marginRight: 4 }}>手工新增</Tag>本页「新建单据」由采购商手工录入的账单；<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>采购商退货登记生成的负数账单。<Tag color="blue" style={{ marginRight: 4 }}>订单发货</Tag>仅用于标识历史版本自动生成的旧账单；新版已关闭供应商发货自动写入，采购商的采购账单只能由采购商自己新增。<Tag color="purple" style={{ marginRight: 4 }}>按供方入账</Tag>对账时按供应商账单明细确认入账的采购账单。</div>
         <div>2、账单对账：操作列默认只显示「查看」和「确认」，其余操作（发起对账 / 撤回确认 / 撤回对账 / 编辑 / 作废）按状态收进「更多」。勾选账单后点击「发起对账 / 批量发起对账」，账单发送至供应商平台对账管理，按出库单号自动匹配核对；发起后对账结果显示蓝色「已发起对账」标签，对账完成前可「撤回对账」；已对账完成/按供方入账、已确认无误或供应商已发起对账的账单不可重复发起。</div>
         <div>3、结果状态与联动：对账结果状态为 未对账、已发起对账、确认无误、对账完成、按供方入账、不相符，可用搜索栏「对账结果」筛选；「确认无误」是采购商单方核对（同时锁定该对账单，供应商侧不能再单方撤回），需先「撤回确认」才能编辑或再次发起，本身不生成会计分录；会计账薄开启时，对账结果变更为 对账完成/按供方入账 等终态自动生成 2 条会计分录，变更回其他状态时自动删除。未对账时可编辑数量和单价，进入对账终态后锁定；操作列「更多 → 操作日志」可查看创建、修改前后值、对账、撤回、作废及系统操作全过程。</div>
         <div>4、退货登记：点击「退货登记」生成负数退货账单（账单来源=<Tag color="red" style={{ marginRight: 4 }}>退货登记</Tag>，单号 RT- 前缀），自动镜像同步至供应商平台账单明细；库存联动：本侧退货出库、供应商侧退货仓入库；退货账单与正常账单走相同对账流程，对账完成后会计分录按负数冲抵。</div>

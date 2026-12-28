@@ -154,6 +154,7 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import { BILL_SOURCE_BY_PURCHASER, resolveBillSource } from '../utils/billSource';
 import {
   calculateBillLineAmount,
   formatBillDecimal,
@@ -8088,7 +8089,9 @@ const ModuleChildPage: React.FC = () => {
             if (field) {
               // 对账结果空值/未对账在列上显示为「待对账」标签，筛选与列同口径归一
               const cur = item[field];
-              const norm = (field === 'reconResult' && (cur === '' || cur == null || cur === '未对账')) ? '待对账' : cur;
+              const norm = field === 'billSource'
+                ? resolveBillSource(item)
+                : ((field === 'reconResult' && (cur === '' || cur == null || cur === '未对账')) ? '待对账' : cur);
               if (Array.isArray(val)) {
                 // 多选：组内 OR（命中任一所选状态即保留）
                 if (val.length > 0 && !val.includes(norm)) return false;
@@ -8314,7 +8317,7 @@ const ModuleChildPage: React.FC = () => {
           date: r.outboundDate || r.date || '',
           counterparty: r.customerName || '',
           auxDocNo: r.auxDocNo || '',
-          billSource: r.billSource || '',
+          billSource: resolveBillSource(r),
           orderStatus: r.orderStatus || '',
           reconResult: r.reconResult || '',
           diffDesc: r.diffDesc || '',
@@ -14173,10 +14176,11 @@ const handleBatchAttrsConfirm = () => {
       }
       // 账单明细：账单来源标签渲染
       if (pageConfig?.title === '账单明细' && col.dataIndex === 'billSource') {
-        const sourceColors: Record<string, string> = { '订单': 'blue', '手工新增': 'green', '退货登记': 'red' };
-        baseCol.render = (val: string) => (
-          <Tag color={sourceColors[val] || 'default'} style={{ fontWeight: 500 }}>{val || '-'}</Tag>
-        );
+        const sourceColors: Record<string, string> = { '订单': 'blue', '手工新增': 'green', '退货登记': 'red', [BILL_SOURCE_BY_PURCHASER]: 'purple' };
+        baseCol.render = (_val: string, record: any) => {
+          const source = resolveBillSource(record);
+          return <Tag color={sourceColors[source] || 'default'} style={{ fontWeight: 500 }}>{source || '-'}</Tag>;
+        };
       }
       // 订单管理：付款进度列（分段付款显示 已收/总额 + 部分付款标签；一次性付款显示占位符）
       if (pageConfig?.title === '订单管理' && col.dataIndex === 'payProgress') {

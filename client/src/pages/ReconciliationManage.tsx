@@ -1508,7 +1508,7 @@ const ReconciliationManage: React.FC = () => {
     message.success('反馈已提交，对方平台同步可见');
   }, [feedbackReasons, feedbackNote, feedbackImage, mySide, operatorName]);
 
-  /** 采购商：按供方账单入账（只更新已有的采购账单；采购账单缺失时要求先手动新增） */
+  /** 采购商：按供方账单入账（已有采购账单则更新；缺失时按供方明细自动新增采购账单） */
   const handleEntryBySupplier = useCallback(async (r: ReconRecord) => {
     const supItems = (r.details || [])
       .filter(d => (Number(d.ourQty) || 0) > 0 || (Number(d.ourPrice) || 0) > 0)
@@ -1542,7 +1542,7 @@ const ReconciliationManage: React.FC = () => {
     }
     const ok = await completeRecon(r, 'entryBySupplier', operatorName);
     if (ok) {
-      message.success(`已按供方账单入账：采购账单和供应商账单状态已由服务器同步更新`);
+      message.success(`已按供方账单入账：采购账单已自动新增或更新，供应商账单状态已同步完成`);
     }
     return ok;
   }, [operatorName, completeRecon]);
