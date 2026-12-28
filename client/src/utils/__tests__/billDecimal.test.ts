@@ -30,6 +30,17 @@ describe('账单单价/金额四位小数规则', () => {
     expect(formatBillDecimal(sumBillAmounts([12.345, 1.2345]))).toBe('13.5795');
   });
 
+  it('单价归一含非负钳制与非法值回退（调用点无需再写 Math.max）', () => {
+    expect(normalizeBillUnitPrice(-1)).toBe(0);
+    expect(normalizeBillUnitPrice(-0.00004)).toBe(0);
+    expect(normalizeBillUnitPrice('abc')).toBe(0);
+    expect(normalizeBillUnitPrice(null)).toBe(0);
+    expect(normalizeBillUnitPrice(undefined)).toBe(0);
+    expect(normalizeBillUnitPrice('12.34567')).toBe(12.3457);
+    expect(calculateBillLineAmount('2', 'x')).toBe(0);
+    expect(calculateBillLineAmount(-1, 5)).toBe(-5);
+  });
+
   it('输入过程保留小数点中间态并限制最多四位小数，失焦后按规则回显', () => {
     expect(formatBillDecimalInput('12.', { userTyping: true, input: '12.' })).toBe('12.');
     expect(formatBillDecimalInput('12.34567', { userTyping: true, input: '12.34567' })).toBe('12.3456');

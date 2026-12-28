@@ -150,6 +150,14 @@ export const PERM_V19_DEFAULT_KEYS = [
   'production/production-pending-stats',
 ];
 
+// 权限面板迁移标记 V20：仅用于开发者后台权限面板的「一次性补勾」门控，不参与 isPermAllowed 判定。
+// finance/daily-bookkeeping 的历史兼容已由 __v3/__v8 哨兵覆盖，若在判定里再放行一次会擦除管理员的显式取消；
+// 这里只保证面板打开时补勾一次，保存后写入标记，之后取消不会被补回
+export const PERM_V20 = '__v20';
+export const PERM_V20_DEFAULT_KEYS = [
+  'finance/daily-bookkeeping',
+];
+
 // 电商常用菜单键迁移映射（旧键 → 新键），用于加载旧版权限数据时自动转换
 export const ECOM_KEY_MIGRATION: Record<string, string> = {
   'newstyle/progress': 'ecommerce/progress',
@@ -198,6 +206,7 @@ export const isPermAllowed = (set: Set<string> | null, key: string): boolean => 
   if (!set.has(PERM_V17) && PERM_V17_DEFAULT_KEYS.includes(key)) return true;
   if (!set.has(PERM_V18) && PERM_V18_DEFAULT_KEYS.includes(key)) return true;
   if (!set.has(PERM_V19) && PERM_V19_DEFAULT_KEYS.includes(key)) return true;
+  // 注意：__v20 只是权限面板的补勾迁移标记，刻意不在此处判定，否则已显式取消的日常记账会被重新放行
   // 电商常用键迁移兼容：旧版权限数据含旧键时，新键也放行
   const reverseMap: Record<string, string> = {};
   Object.entries(ECOM_KEY_MIGRATION).forEach(([oldK, newK]) => { reverseMap[newK] = oldK; });

@@ -118,6 +118,8 @@ const SENTINEL_DEFAULT_GROUPS: { sentinel: string; keys: string[] }[] = [
   { sentinel: '__v17', keys: ['finance/boss-dashboard', 'purchaser/finance/boss-dashboard'] },
   { sentinel: '__v18', keys: ['basic-data/image-space'] },
   { sentinel: '__v19', keys: ['production/production-pending-stats'] },
+  // __v20 是网页版权限面板的补勾迁移标记，不参与放行判定；
+  // 日常记账的历史兼容已由上方 __v3/__v8 覆盖，服务端无需重复登记
 ];
 /** 电商常用/对账菜单键迁移（旧键 → 新键）：白名单含旧键时新键也放行 */
 const KEY_MIGRATION: Record<string, string> = {

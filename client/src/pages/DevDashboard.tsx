@@ -10,7 +10,7 @@ import request from '../utils/request';
 import { validatePassword } from '../utils/passwordPolicy';
 import useStickTableHeight from '../hooks/useStickTableHeight';
 import { getDevIdentity, loadGroups, saveGroups, loadGroupPerms, saveGroupPerms, applyGroupPermsToMembers, loadCustomerPerms, saveCustomerPerms, allPermKeys, buildPermTree, updateRegisteredUsers, getSubRole, loadDevSubAccounts, loadFollowups, addFollowup, loadCustomerLogs, addCustomerLog } from '../utils/devStore';
-import { readDevPermSet, ECOM_KEY_MIGRATION, PERM_V2, PERM_V3, PERM_V3_DEFAULT_KEYS, PERM_V4, PERM_V4_DEFAULT_KEYS, PERM_V5, PERM_V5_DEFAULT_KEYS, PERM_V6, PERM_V6_DEFAULT_KEYS, PERM_V7, PERM_V7_DEFAULT_KEYS, PERM_V8, PERM_V8_DEFAULT_KEYS, PERM_V9, PERM_V9_DEFAULT_KEYS, PERM_V10, PERM_V10_DEFAULT_KEYS, PERM_V16, PERM_V16_DEFAULT_KEYS, PERM_V17, PERM_V17_DEFAULT_KEYS, PERM_V18, PERM_V18_DEFAULT_KEYS, PERM_V19, PERM_V19_DEFAULT_KEYS } from '../utils/devPerms';
+import { readDevPermSet, ECOM_KEY_MIGRATION, PERM_V2, PERM_V3, PERM_V3_DEFAULT_KEYS, PERM_V4, PERM_V4_DEFAULT_KEYS, PERM_V5, PERM_V5_DEFAULT_KEYS, PERM_V6, PERM_V6_DEFAULT_KEYS, PERM_V7, PERM_V7_DEFAULT_KEYS, PERM_V8, PERM_V8_DEFAULT_KEYS, PERM_V9, PERM_V9_DEFAULT_KEYS, PERM_V10, PERM_V10_DEFAULT_KEYS, PERM_V16, PERM_V16_DEFAULT_KEYS, PERM_V17, PERM_V17_DEFAULT_KEYS, PERM_V18, PERM_V18_DEFAULT_KEYS, PERM_V19, PERM_V19_DEFAULT_KEYS, PERM_V20, PERM_V20_DEFAULT_KEYS } from '../utils/devPerms';
 import { loadDevDeny, saveDevDeny } from '../utils/perm';
 import { CertBadge, fetchCertBatch } from '../components/EnterpriseCertModal';
 import type { CertInfo } from '../components/EnterpriseCertModal';
@@ -379,10 +379,10 @@ const v18Keys = allPermKeys().filter(k => PERM_V18_DEFAULT_KEYS.includes(k));
     const v19Keys = allPermKeys().filter(k => PERM_V19_DEFAULT_KEYS.includes(k));
     const checkedFinal19 = legacy19 ? Array.from(new Set([...checkedFinal18, ...v19Keys])) : checkedFinal18;
     // 兼容：finance/daily-bookkeeping 此前只存在于哨兵表、未进 Web 菜单树，
-    // 含 __v8 的历史快照不可能显式取消它，打开编辑时补勾，避免纳入菜单树后误伤存量客户
-    const checkedFinalCompat = saved !== null && rawSet?.has(PERM_V8) && !checkedFinal19.includes('finance/daily-bookkeeping')
-      ? [...checkedFinal19, 'finance/daily-bookkeeping']
-      : checkedFinal19;
+    // 无 __v20 标记的历史快照不可能显式取消它，打开编辑时补勾；保存后写入 __v20，之后取消不会被补回
+    const legacy20 = saved !== null && rawSet !== null && !rawSet.has(PERM_V20);
+    const v20Keys = allPermKeys().filter(k => PERM_V20_DEFAULT_KEYS.includes(k));
+    const checkedFinalCompat = legacy20 ? Array.from(new Set([...checkedFinal19, ...v20Keys])) : checkedFinal19;
     setPermChecked(checkedFinalCompat);
     setPermNote(saved
       ? (legacy
@@ -403,9 +403,9 @@ const v18Keys = allPermKeys().filter(k => PERM_V18_DEFAULT_KEYS.includes(k));
     if (groupSaved && !groupSaved.includes(PERM_V19)) {
       PERM_V19_DEFAULT_KEYS.forEach(k => { if (!groupKeys.includes(k)) groupKeys.push(k); });
     }
-    // 兼容：同上，含 __v8 的历史分组快照补勾日常记账键
-    if (groupSaved && groupSaved.includes(PERM_V8) && !groupKeys.includes('finance/daily-bookkeeping')) {
-      groupKeys.push('finance/daily-bookkeeping');
+    // 兼容：同上，无 __v20 标记的历史分组快照补勾日常记账键（保存后写入标记，之后以勾选为准）
+    if (groupSaved && !groupSaved.includes(PERM_V20)) {
+      PERM_V20_DEFAULT_KEYS.forEach(k => { if (!groupKeys.includes(k)) groupKeys.push(k); });
     }
     setPermChecked(groupKeys);
     setPermVisible(true);
