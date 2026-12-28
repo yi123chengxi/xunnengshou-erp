@@ -2136,8 +2136,10 @@ const ReconciliationManage: React.FC = () => {
   ]);
 
   // ==================== 明细对账表格列 ====================
-  const ourBg = '#e6f7ff'; // 本方列蓝色底色
-  const theirBg = '#fff0f6'; // 对方列浅粉色底色
+  // 双方同类型字段使用同一底色：数量浅蓝、单价浅灰、小计浅黄。
+  const quantityBg = '#e6f7ff';
+  const unitPriceBg = '#f0f2f5';
+  const subtotalBg = '#fffbe6';
   // 弹窗明细实时用商品主数据校验字段（供应商侧有主数据；采购商侧保留供应商传来的正确值）。
   const selectedDetails = useMemo<ReconDetailItem[]>(() => {
     const source = Array.isArray(selectedRecord?.details) ? selectedRecord!.details : [];
@@ -2179,12 +2181,12 @@ const ReconciliationManage: React.FC = () => {
     { title: '货品名称', dataIndex: 'itemName', key: 'itemName', width: 130, align: 'center', render: (v: string) => v || '' },
     {
       title: `${lblOur}数量`, dataIndex: 'ourQty', key: 'ourQty', width: 90, align: 'center',
-      onCell: () => ({ style: { background: ourBg } }),
+      onCell: () => ({ style: { background: quantityBg } }),
       render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v}</Text>,
     },
     {
       title: `${lblTheir}数量`, dataIndex: 'theirQty', key: 'theirQty', width: 90, align: 'center',
-      onCell: () => ({ style: { background: theirBg } }),
+      onCell: () => ({ style: { background: quantityBg } }),
       render: (v: number, r: ReconDetailItem) => (
         <Text
           style={{
@@ -2199,12 +2201,12 @@ const ReconciliationManage: React.FC = () => {
     },
     {
       title: `${lblOur}单价`, dataIndex: 'ourPrice', key: 'ourPrice', width: 100, align: 'center',
-      onCell: () => ({ style: { background: ourBg } }),
-      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{v.toLocaleString()}</Text>,
+      onCell: () => ({ style: { background: unitPriceBg } }),
+      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v.toLocaleString()}</Text>,
     },
     {
       title: `${lblTheir}单价`, dataIndex: 'theirPrice', key: 'theirPrice', width: 100, align: 'center',
-      onCell: () => ({ style: { background: theirBg } }),
+      onCell: () => ({ style: { background: unitPriceBg } }),
       render: (v: number, r: ReconDetailItem) => (
         <Text
           style={{
@@ -2213,18 +2215,18 @@ const ReconciliationManage: React.FC = () => {
             fontWeight: v === r.ourPrice ? undefined : 'bold',
           }}
         >
-          {`¥${v.toLocaleString()}`}
+          {v.toLocaleString()}
         </Text>
       ),
     },
     {
       title: `${lblOur}小计`, dataIndex: 'ourSubTotal', key: 'ourSubTotal', width: 110, align: 'center',
-      onCell: () => ({ style: { background: ourBg } }),
-      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{v.toLocaleString()}</Text>,
+      onCell: () => ({ style: { background: subtotalBg } }),
+      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v.toLocaleString()}</Text>,
     },
     {
       title: `${lblTheir}小计`, dataIndex: 'theirSubTotal', key: 'theirSubTotal', width: 110, align: 'center',
-      onCell: () => ({ style: { background: theirBg } }),
+      onCell: () => ({ style: { background: subtotalBg } }),
       render: (v: number, r: ReconDetailItem) => (
         <Text
           style={{
@@ -2233,7 +2235,7 @@ const ReconciliationManage: React.FC = () => {
             fontWeight: v === r.ourSubTotal ? undefined : 'bold',
           }}
         >
-          {`¥${v.toLocaleString()}`}
+          {v.toLocaleString()}
         </Text>
       ),
     },
@@ -2771,14 +2773,12 @@ const ReconciliationManage: React.FC = () => {
                     { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode' },
                     {
                       title: '供应商数量', dataIndex: 'ourQty', key: 'ourQty', align: 'right' as const,
+                      onCell: () => ({ style: { background: quantityBg } }),
                       render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{v}</Text>,
                     },
                     {
-                      title: '供应商单价', dataIndex: 'ourPrice', key: 'ourPrice', align: 'right' as const,
-                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>¥{Number(v || 0).toFixed(2)}</Text>,
-                    },
-                    {
                       title: isPurchaser ? '本方数量' : '采购商数量', dataIndex: 'theirQty', key: 'theirQty', align: 'right' as const,
+                      onCell: () => ({ style: isPurchaser ? { background: quantityBg } : undefined }),
                       render: (v: number, s: any) => (
                         <Text style={{
                           fontFamily: 'monospace',
@@ -2790,14 +2790,20 @@ const ReconciliationManage: React.FC = () => {
                       ),
                     },
                     {
+                      title: '供应商单价', dataIndex: 'ourPrice', key: 'ourPrice', align: 'right' as const,
+                      onCell: () => ({ style: { background: unitPriceBg } }),
+                      render: (v: number) => <Text style={{ fontFamily: 'monospace' }}>{Number(v || 0).toFixed(2)}</Text>,
+                    },
+                    {
                       title: isPurchaser ? '本方单价' : '采购商单价', dataIndex: 'theirPrice', key: 'theirPrice', align: 'right' as const,
+                      onCell: () => ({ style: { background: unitPriceBg } }),
                       render: (v: number, s: any) => (
                         <Text style={{
                           fontFamily: 'monospace',
                           color: selectedRecord.reconResult === 'pending' ? undefined : selectedStyleResultMap.get(s.styleCode)?.priceEqual === false ? '#ff4d4f' : '#52c41a',
                           fontWeight: selectedStyleResultMap.get(s.styleCode)?.priceEqual === false ? 'bold' : undefined,
                         }}>
-                          ¥{Number(v || 0).toFixed(2)}
+                          {Number(v || 0).toFixed(2)}
                         </Text>
                       ),
                     },
@@ -2876,33 +2882,33 @@ const ReconciliationManage: React.FC = () => {
                       <Table.Summary.Row style={{ fontWeight: 'bold' }}>
                         <Table.Summary.Cell index={0} colSpan={3} align="center">合计</Table.Summary.Cell>
                         <Table.Summary.Cell index={3} align="center">
-                          <div style={{ background: ourBg, padding: '4px 8px' }}>
+                          <div style={{ background: quantityBg, padding: '4px 8px' }}>
                             <Text strong style={{ fontFamily: 'monospace' }}>{selectedDetails.reduce((s, d) => s + d.ourQty, 0)}</Text>
                           </div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={4} align="center">
-                          <div style={{ background: theirBg, padding: '4px 8px' }}>
+                          <div style={{ background: quantityBg, padding: '4px 8px' }}>
                             <Text strong style={{ fontFamily: 'monospace' }}>{selectedDetails.reduce((s, d) => s + d.theirQty, 0)}</Text>
                           </div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={5} align="center">
-                          <div style={{ background: ourBg, padding: '4px 8px' }}>-</div>
+                          <div style={{ background: unitPriceBg, padding: '4px 8px' }}>-</div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={6} align="center">
-                          <div style={{ background: theirBg, padding: '4px 8px' }}>-</div>
+                          <div style={{ background: unitPriceBg, padding: '4px 8px' }}>-</div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={7} align="center">
-                          <div style={{ background: ourBg, padding: '4px 8px' }}>
-                            <Text strong style={{ fontFamily: 'monospace' }}>¥{ourTotal.toLocaleString()}</Text>
+                          <div style={{ background: subtotalBg, padding: '4px 8px' }}>
+                            <Text strong style={{ fontFamily: 'monospace' }}>{ourTotal.toLocaleString()}</Text>
                           </div>
                         </Table.Summary.Cell>
                         <Table.Summary.Cell index={8} align="center">
-                          <div style={{ background: theirBg, padding: '4px 8px' }}>
+                          <div style={{ background: subtotalBg, padding: '4px 8px' }}>
                             <Text strong style={{
                               fontFamily: 'monospace',
                               color: ourTotal === theirTotal ? '#52c41a' : '#ff4d4f',
                             }}>
-                              {`¥${theirTotal.toLocaleString()}`}
+                              {theirTotal.toLocaleString()}
                             </Text>
                           </div>
                         </Table.Summary.Cell>
@@ -2911,7 +2917,7 @@ const ReconciliationManage: React.FC = () => {
                             ? <Tag color="green">一致</Tag>
                             : selectedRecord.reconResult === 'pending'
                               ? <Tag>待入账</Tag>
-                              : <Tag color="red">差额¥{Math.abs(ourTotal - theirTotal).toLocaleString()}</Tag>
+                              : <Tag color="red">差额{Math.abs(ourTotal - theirTotal).toLocaleString()}</Tag>
                           }
                         </Table.Summary.Cell>
                       </Table.Summary.Row>
