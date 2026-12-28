@@ -5,10 +5,12 @@ import { resolveCompanyRoot } from '../services/storageUsage';
 import {
   getJstRecordTitleMap,
   getJstConnectionForTenant,
+  getJstSyncSwitches,
   jstConnectionStats,
   listJstConnections,
   listJstRecords,
   listJstSyncLogs,
+  setJstSyncSwitch,
   type JstResource,
 } from '../database/jst-store';
 import {
@@ -20,8 +22,9 @@ import {
 } from '../services/jst-integration';
 import { isJstAppConfigured, jstPublicConfig } from '../services/jushuitan-client';
 import { isJstTokenEncryptionConfigured } from '../services/jst-token-crypto';
-import { JST_RESOURCES, syncJstConnection } from '../services/jst-sync';
+import { JST_RESOURCES, jstOrderBackfillDays, syncJstConnection } from '../services/jst-sync';
 import { applyJstDistributorNamesToOrderRows } from '../services/jst-distributor-map';
+import { jstStatusCodeForStatus } from '../services/jst-status';
 
 const router = Router();
 
@@ -123,6 +126,7 @@ router.get('/status', async (req: Request, res: Response) => {
           ? Math.max(1, Math.min(1440, Math.floor(intervalRaw)))
           : 5,
         initialSyncDays: Math.max(1, Math.min(7, Number(process.env.JST_INITIAL_SYNC_DAYS) || 7)),
+        orderBackfillDays: jstOrderBackfillDays(),
         activeConnectionCount: connections.filter(item => item.status === 'active').length,
         connectionCount: connections.length,
         resources: JST_RESOURCES.map(resource => ({
@@ -150,6 +154,7 @@ router.get('/connections', async (req: Request, res: Response) => {
     const items = await Promise.all(connections.map(async connection => ({
       ...toPublicJstConnection(connection),
       stats: await jstConnectionStats(owner, connection.connection_id).catch(() => ({})),
+      syncSettings: await getJstSyncSwitches(owner, connection.connection_id),
       lastSync: latestByConnection.get(connection.connection_id) || null,
     })));
     res.json({ code: 200, data: items });
@@ -197,9 +202,31 @@ router.post('/connections/:id/sync', async (req: Request, res: Response) => {
       res.status(400).json({ code: 400, message: '不支持的聚水潭资源类型' });
       return;
     }
+    const requestedList = Array.isArray(req.body?.resources) ? req.body.resources : [];
+    if (requestedList.some((item: unknown) => !isResource(item))) {
+      res.status(400).json({ code: 400, message: '同步分类中包含不支持的聚水潭资源类型' });
+      return;
+    }
+    const explicitResources = Array.from(new Set<string>(
+      requestedList.filter(isResource),
+    )) as JstResource[];
+    const enabledResources = JST_RESOURCES.filter(resource => {
+      if (explicitResources.length > 0) return explicitResources.includes(resource);
+      if (isResource(requestedResource)) return requestedResource === resource;
+      return true;
+    });
+    let resources: JstResource[] = enabledResources;
+    if (explicitResources.length === 0 && !isResource(requestedResource)) {
+      const switches = await getJstSyncSwitches(owner, connectionId);
+      resources = JST_RESOURCES.filter(resource => switches[resource] !== false);
+    }
+    if (resources.length === 0) {
+      res.status(409).json({ code: 409, message: '请先至少打开一个同步分类开关' });
+      return;
+    }
     const task = syncJstConnection(owner, connection, {
       action: 'manual',
-      resources: isResource(requestedResource) ? [requestedResource] : undefined,
+      resources,
     });
     // 大租户首次同步可能超过 Nginx 的 5 分钟代理超时，因此默认立即返回任务已启动，
     // 前端根据 /logs 中的 resource_type=all 主任务日志轮询完成状态。调试调用可传 wait=true。
@@ -217,9 +244,31 @@ router.post('/connections/:id/sync', async (req: Request, res: Response) => {
         started: true,
         connectionId,
         startedAt: Date.now(),
-        resource: isResource(requestedResource) ? requestedResource : undefined,
+        resource: resources.length === 1 ? resources[0] : undefined,
+        resources,
       },
     });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.post('/connections/:id/sync-settings', async (req: Request, res: Response) => {
+  try {
+    const { owner } = await mainAccountOf(req);
+    const connectionId = connectionIdOf(req);
+    const connection = await getJstConnectionForTenant(owner, connectionId);
+    if (!connection) {
+      res.status(404).json({ code: 404, message: '聚水潭连接不存在' });
+      return;
+    }
+    const resource = req.body?.resource;
+    if (!isResource(resource) || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ code: 400, message: '同步分类或开关状态无效' });
+      return;
+    }
+    const syncSettings = await setJstSyncSwitch(owner, connectionId, resource, req.body.enabled);
+    res.json({ code: 200, data: { connectionId, syncSettings } });
   } catch (err) {
     fail(res, err);
   }
@@ -254,12 +303,21 @@ router.get('/records', async (req: Request, res: Response) => {
       resource,
       connectionId: String(req.query.connectionId || '').trim().slice(0, 64) || undefined,
       search: String(req.query.search || '').trim().slice(0, 191) || undefined,
+      filters: resource === 'order' ? {
+        soId: String(req.query.soId || '').trim().slice(0, 191) || undefined,
+        oId: String(req.query.oId || '').trim().slice(0, 191) || undefined,
+        outerSoId: String(req.query.outerSoId || '').trim().slice(0, 191) || undefined,
+        shop: String(req.query.shop || '').trim().slice(0, 191) || undefined,
+        platform: String(req.query.platform || '').trim().slice(0, 64) || undefined,
+        status: jstStatusCodeForStatus(String(req.query.status || '').trim().slice(0, 64)) || undefined,
+        distributorSource: String(req.query.distributorSource || '').trim().slice(0, 191) || undefined,
+      } : undefined,
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
-    // 订单接口的 drp_from 在部分订单中可能为空；按分销商编号从已同步的分销商资料回填名称。
-    // 回填只作用于本次接口响应，不修改原始订单记录（金额、商品、状态等均保持不变）。
-    if (resource === 'order' && data.rows.length > 0) {
+    // 订单/退款接口的 drp_from 在部分记录中可能为空；按来源分销商编号从已同步的分销商资料回填名称。
+    // 回填只作用于本次接口响应，不修改数据库原始记录（金额、商品、状态等均保持不变）。
+    if ((resource === 'order' || resource === 'refund') && data.rows.length > 0) {
       try {
         const idsByConnection = new Map<string, Set<string>>();
         for (const row of data.rows) {
@@ -281,8 +339,8 @@ router.get('/records', async (req: Request, res: Response) => {
         }));
         data.rows = applyJstDistributorNamesToOrderRows(data.rows, namesByConnection);
       } catch (err: any) {
-        // 名称解析失败不能阻断订单列表读取；保留订单接口原有字段。
-        console.warn('[jst] 订单分销商名称回填失败:', String(err?.message || err).slice(0, 300));
+        // 名称解析失败不能阻断列表读取；保留接口原有字段。
+        console.warn('[jst] 分销商名称回填失败:', String(err?.message || err).slice(0, 300));
       }
     }
     res.json({ code: 200, data });

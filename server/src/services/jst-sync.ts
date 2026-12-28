@@ -4,6 +4,7 @@ import {
   finishJstSyncLog,
   getJstConnectionForTenant,
   getJstCursor,
+  jstHasRecordOccurredBy,
   listJstRecords,
   markJstConnectionExpired,
   saveJstCursor,
@@ -13,6 +14,7 @@ import {
   type JstRecordInput,
   type JstResource,
 } from '../database/jst-store';
+import { store } from '../database/store';
 import {
   callJstApi,
   extractJstRows,
@@ -21,6 +23,7 @@ import {
   type JstApiResponse,
 } from './jushuitan-client';
 import { getJstAccessToken } from './jst-integration';
+import { localizeJstStatus } from './jst-status';
 
 export const JST_RESOURCES: JstResource[] = [
   'shop',
@@ -56,6 +59,7 @@ export interface JstSyncResult {
 export interface JstSyncOptions {
   resources?: JstResource[];
   action?: 'manual' | 'background';
+  orderBackfillDays?: number;
   now?: () => number;
   apiCall?: (
     resource: JstResource,
@@ -109,6 +113,18 @@ function positiveInt(raw: unknown, fallback: number, min: number, max: number): 
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+/**
+ * 首次/升级后的订单历史回补天数。
+ * 聚水潭接口单次最多 7 天，因此这里会拆成多个 7 天窗口连续回补，避免只看到最近 7 天里某个平台的订单。
+ */
+export function jstOrderBackfillDays(): number {
+  return positiveInt(process.env.JST_ORDER_BACKFILL_DAYS, 90, 1, 365);
+}
+
+function jstOrderBackfillMarker(tenantOwner: string, connectionId: string, days: number): string {
+  return `jst_backfill_v1_order_${days}_${tenantOwner}_${connectionId}`;
 }
 
 function chineseTime(ms: number): string {
@@ -221,6 +237,10 @@ function recordKeyFor(resource: JstResource, row: any): string {
 export function mapJstRecord(resource: JstResource, original: any): JstRecordInput | null {
   if (!original || typeof original !== 'object' || Array.isArray(original)) return null;
   const raw = stripJstSensitiveFields(original);
+  if (resource === 'order' || resource === 'outbound' || resource === 'refund') {
+    const localized = localizeJstStatus(raw?.status || raw?.good_status, raw?.status_zh);
+    if (localized && !String(raw.status_zh ?? '').trim()) raw.status_zh = localized;
+  }
   const recordKey = recordKeyFor(resource, original);
   const shopId = firstText(original, ['shop_id', 'mall_id'], 64);
   const commonModified = firstText(original, ['modified', 'modified_at', 'updated_at', 'update_time'], 32);
@@ -276,7 +296,7 @@ export function mapJstRecord(resource: JstResource, original: any): JstRecordInp
         recordKey,
         shopId,
         docNo: firstText(original, ['o_id', 'so_id'], 191),
-        status: firstText(original, ['status_zh', 'status'], 64),
+        status: localizeJstStatus(original.status, original.status_zh).slice(0, 64),
         title: [firstText(original, ['shop_name'], 250), firstText(original, ['so_id', 'o_id'], 240)]
           .filter(Boolean)
           .join(' '),
@@ -291,7 +311,7 @@ export function mapJstRecord(resource: JstResource, original: any): JstRecordInp
         recordKey,
         shopId,
         docNo: firstText(original, ['io_id', 'o_id', 'so_id'], 191),
-        status: firstText(original, ['status_zh', 'status'], 64),
+        status: localizeJstStatus(original.status, original.status_zh).slice(0, 64),
         title: [
           firstText(original, ['shop_name'], 220),
           firstText(original, ['so_id', 'o_id'], 180),
@@ -308,7 +328,7 @@ export function mapJstRecord(resource: JstResource, original: any): JstRecordInp
         recordKey,
         shopId,
         docNo: firstText(original, ['as_id', 'refund_id', 'o_id', 'so_id'], 191),
-        status: firstText(original, ['status_zh', 'status', 'good_status'], 64),
+        status: localizeJstStatus(original.status || original.good_status, original.status_zh).slice(0, 64),
         title: [
           firstText(original, ['shop_name'], 220),
           firstText(original, ['as_id', 'refund_id'], 130),
@@ -374,6 +394,7 @@ async function syncOneResource(args: {
   accessToken: string;
   action: 'manual' | 'background';
   nowMs: number;
+  orderBackfillDays: number;
   apiCall: NonNullable<JstSyncOptions['apiCall']>;
 }): Promise<JstSyncResourceResult> {
   const { tenantOwner, connection, resource, accessToken, action, nowMs, apiCall } = args;
@@ -386,6 +407,28 @@ async function syncOneResource(args: {
     action,
   });
   const cursor = await getJstCursor(tenantOwner, connection.connection_id, resource);
+  const orderBackfillDays = resource === 'order'
+    ? positiveInt(args.orderBackfillDays, 90, 1, 365)
+    : 0;
+  const orderBackfillMarker = orderBackfillDays
+    ? jstOrderBackfillMarker(tenantOwner, connection.connection_id, orderBackfillDays)
+    : '';
+  let needsOrderBackfill = !!orderBackfillMarker
+    && !(await store.getDataset(orderBackfillMarker).catch(() => null));
+  if (
+    needsOrderBackfill
+    && orderBackfillDays > 0
+    && await jstHasRecordOccurredBy({
+      tenantOwner,
+      connectionId: connection.connection_id,
+      resource,
+      occurredBy: chineseTime(nowMs - orderBackfillDays * 24 * 60 * 60_000),
+    }).catch(() => false)
+  ) {
+    // 已有更深的历史订单（老版本或人工回补过）时只需落标记，避免升级后重复拉取数万条。
+    await store.forceUpsertDataset(orderBackfillMarker, '1', '', nowMs).catch(() => { /* 下次再判定 */ });
+    needsOrderBackfill = false;
+  }
   let fetched = 0;
   let upserted = 0;
   let pages = 0;
@@ -445,11 +488,11 @@ async function syncOneResource(args: {
       await runPages({});
     } else {
       const initialDays = positiveInt(process.env.JST_INITIAL_SYNC_DAYS, 7, 1, 7);
-      const runWindows = async () => {
+      const runWindows = async (override?: { cursorEnd?: string; initialDays?: number }) => {
         const windows = syncTimeWindows({
           nowMs: nowMs - Math.max(0, cfg.timeWindowEndLagMs || 0),
-          cursorEnd: cursor?.cursorEnd || '',
-          initialDays,
+          cursorEnd: override?.cursorEnd !== undefined ? override.cursorEnd : (cursor?.cursorEnd || ''),
+          initialDays: override?.initialDays ?? initialDays,
         });
         for (const window of windows) {
           await runPages({
@@ -459,7 +502,10 @@ async function syncOneResource(args: {
         }
       };
 
-      if (!cursor?.cursorEnd && cfg.fullSnapshotOnFirstSync) {
+      if (needsOrderBackfill) {
+        // 老账号可能已有 7 天游标；用独立版本标记补跑一次更长的订单历史窗口，兼容所有平台订单。
+        await runWindows({ cursorEnd: '', initialDays: orderBackfillDays });
+      } else if (!cursor?.cursorEnd && cfg.fullSnapshotOnFirstSync) {
         try {
           // 商品、店铺商品、库存属于当前快照：首次优先全量分页，避免只同步近 7 天导致旧资料空白。
           await runPages({});
@@ -486,6 +532,9 @@ async function syncOneResource(args: {
       resource,
       chineseTime(nowMs),
     );
+    if (needsOrderBackfill && orderBackfillMarker) {
+      await store.forceUpsertDataset(orderBackfillMarker, '1', '', nowMs).catch(() => { /* 下次同步重试回补 */ });
+    }
     await finishJstSyncLog(logId, {
       status: 'success',
       fetched,
@@ -597,6 +646,7 @@ async function performJstSync(
       accessToken,
       action,
       nowMs: now(),
+      orderBackfillDays: positiveInt(options.orderBackfillDays, jstOrderBackfillDays(), 1, 365),
       apiCall,
     });
     results.push(result);

@@ -7,7 +7,7 @@
  * - jst_sync_cursors / jst_sync_logs：增量游标与同步审计。
  */
 import crypto from 'crypto';
-import { STORE_DRIVER } from './store';
+import { STORE_DRIVER, store } from './store';
 import sqliteDb from './sqlite';
 import pool from './init';
 import { mysqlPageClause } from './mysqlPaging';
@@ -586,6 +586,15 @@ export async function listJstRecords(input: {
   connectionId?: string;
   resource: JstResource;
   search?: string;
+  filters?: {
+    soId?: string;
+    oId?: string;
+    outerSoId?: string;
+    shop?: string;
+    platform?: string;
+    status?: string;
+    distributorSource?: string;
+  };
   limit?: number;
   offset?: number;
 }): Promise<{ rows: any[]; total: number }> {
@@ -602,11 +611,50 @@ export async function listJstRecords(input: {
     const like = `%${keyword}%`;
     params.push(like, like, like, like);
   }
+  if (resource === 'order') {
+    const jsonExtract = (key: string) => `JSON_EXTRACT(jst_records.raw_json, '$."${key}"')`;
+    const jsonTextValue = (key: string) => (
+      STORE_DRIVER === 'mysql'
+        ? `JSON_UNQUOTE(${jsonExtract(key)})`
+        : `CAST(${jsonExtract(key)} AS TEXT)`
+    );
+    const rawText = (key: string) => `LOWER(COALESCE(${jsonTextValue(key)}, ''))`;
+    const addRawContains = (keys: string[], value: unknown) => {
+      const needle = text(value, 191).toLowerCase();
+      if (!needle) return;
+      const like = `%${needle}%`;
+      where.push(`(${keys.map(key => `${rawText(key)} LIKE ?`).join(' OR ')})`);
+      keys.forEach(() => params.push(like));
+    };
+    addRawContains(['so_id'], input.filters?.soId);
+    addRawContains(['o_id'], input.filters?.oId);
+    addRawContains(['outer_so_id'], input.filters?.outerSoId);
+    addRawContains(['shop_name', 'shop_id'], input.filters?.shop);
+    addRawContains(['shop_site'], input.filters?.platform);
+    addRawContains(['status_zh', 'status'], input.filters?.status);
+    const distributorKeyword = text(input.filters?.distributorSource, 191);
+    if (distributorKeyword) {
+      const like = `%${distributorKeyword.toLowerCase()}%`;
+      where.push(`(
+        ${rawText('drp_from')} LIKE ?
+        OR ${rawText('drp_co_id_from')} LIKE ?
+        OR EXISTS (
+          SELECT 1 FROM jst_records d
+          WHERE d.tenant_owner = jst_records.tenant_owner
+            AND d.connection_id = jst_records.connection_id
+            AND d.resource_type = 'distributor'
+            AND d.rec_key = ${jsonTextValue('drp_co_id_from')}
+            AND LOWER(d.title) LIKE ?
+        )
+      )`);
+      params.push(like, like, like);
+    }
+  }
   const clause = where.join(' AND ');
   const countRow = await one(`SELECT COUNT(*) AS n FROM jst_records WHERE ${clause}`, params);
   const rows = await all(
     `SELECT * FROM jst_records WHERE ${clause}
-     ORDER BY updated_at DESC, rec_key DESC
+     ORDER BY occurred_at DESC, updated_at DESC, rec_key DESC
      ${mysqlPageClause(limit, offset)}`,
     params,
   );
@@ -783,4 +831,73 @@ export async function jstConnectionStats(owner: string, connectionId: string): P
   const out: Record<string, number> = {};
   rows.forEach(row => { out[String(row.resource_type || '')] = Number(row.n) || 0; });
   return out;
+}
+
+export async function jstHasRecordOccurredBy(input: {
+  tenantOwner: string;
+  connectionId: string;
+  resource: JstResource;
+  occurredBy: string;
+}): Promise<boolean> {
+  const row = await one(
+    `SELECT 1 AS hit FROM jst_records
+     WHERE tenant_owner = ? AND connection_id = ? AND resource_type = ?
+       AND occurred_at <> '' AND occurred_at <= ?
+     LIMIT 1`,
+    [
+      text(input.tenantOwner, 191),
+      text(input.connectionId, 64),
+      input.resource,
+      text(input.occurredBy, 32),
+    ],
+  );
+  return !!row;
+}
+
+const JST_SWITCH_RESOURCES: JstResource[] = [
+  'shop',
+  'product',
+  'shop_sku',
+  'inventory',
+  'order',
+  'outbound',
+  'refund',
+  'distributor',
+];
+
+function jstSyncSwitchesKey(tenantOwner: string, connectionId: string): string {
+  return `jst_sync_switches_${text(tenantOwner, 191)}_${text(connectionId, 64)}`;
+}
+
+/** 每个连接的分类同步开关；没有保存过设置时默认全部开启，保持升级前行为。 */
+export async function getJstSyncSwitches(
+  tenantOwner: string,
+  connectionId: string,
+): Promise<Record<JstResource, boolean>> {
+  const result = Object.fromEntries(JST_SWITCH_RESOURCES.map(resource => [resource, true])) as Record<JstResource, boolean>;
+  try {
+    const dataset = await store.getDataset(jstSyncSwitchesKey(tenantOwner, connectionId));
+    const parsed = dataset ? JSON.parse(dataset.dataset_json || '{}') : {};
+    JST_SWITCH_RESOURCES.forEach(resource => {
+      if (typeof parsed?.[resource] === 'boolean') result[resource] = parsed[resource];
+    });
+  } catch { /* 配置损坏时按默认全开处理 */ }
+  return result;
+}
+
+export async function setJstSyncSwitch(
+  tenantOwner: string,
+  connectionId: string,
+  resource: JstResource,
+  enabled: boolean,
+): Promise<Record<JstResource, boolean>> {
+  const current = await getJstSyncSwitches(tenantOwner, connectionId);
+  const next = { ...current, [resource]: enabled === true };
+  await store.forceUpsertDataset(
+    jstSyncSwitchesKey(tenantOwner, connectionId),
+    JSON.stringify(next),
+    text(tenantOwner, 191),
+    Date.now(),
+  );
+  return next;
 }

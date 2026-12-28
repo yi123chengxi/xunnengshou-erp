@@ -18,17 +18,56 @@ import {
   CloudSyncOutlined,
   EyeOutlined,
   ReloadOutlined,
+  SettingOutlined,
 } from '@ant-design/icons';
 import {
   jstErrorMessage,
   jstGet,
   type JstConnection,
 } from '../utils/jstApi';
+import FieldConfigModal from '../components/FieldConfigModal';
+import useResizableColumns from '../hooks/useResizableColumns';
+import { localizeJstStatus } from '../utils/jstStatus';
 
 const { Text, Paragraph, Title } = Typography;
 const { Search } = Input;
 const JST_PAGE_SIZE_KEY = 'jstDataTablePageSize';
 const JST_PAGE_SIZE_OPTIONS = ['10', '20', '50', '100', '200', '500'];
+
+interface StoredColumnSettings {
+  order: string[];
+  visibility: Record<string, boolean>;
+}
+
+interface OrderSearchFilters {
+  soId: string;
+  oId: string;
+  outerSoId: string;
+  shop: string;
+  platform: string;
+  status: string;
+  distributorSource: string;
+}
+
+const EMPTY_ORDER_FILTERS: OrderSearchFilters = {
+  soId: '',
+  oId: '',
+  outerSoId: '',
+  shop: '',
+  platform: '',
+  status: '',
+  distributorSource: '',
+};
+
+const orderFilterValues = (value: OrderSearchFilters): OrderSearchFilters => ({
+  soId: value.soId.trim(),
+  oId: value.oId.trim(),
+  outerSoId: value.outerSoId.trim(),
+  shop: value.shop.trim(),
+  platform: value.platform.trim(),
+  status: value.status.trim(),
+  distributorSource: value.distributorSource.trim(),
+});
 
 function readJstPageSize(): number {
   try {
@@ -116,6 +155,7 @@ const DATA_CONFIG: Record<string, DataConfig> = {
       { key: 'so_id', label: '线上订单号' },
       { key: 'o_id', label: '内部订单号' },
       { key: 'shop_name', label: '店铺' },
+      { key: 'drp_from', label: '分销商来源' },
       { key: 'order_date', label: '订单时间' },
       { key: 'pay_amount', label: '应付金额', money: true, fallbackKeys: ['amount', 'total_amount'] },
       { key: 'freight', label: '运费', money: true },
@@ -151,6 +191,7 @@ const DATA_CONFIG: Record<string, DataConfig> = {
       { key: 'o_id', label: '内部订单号' },
       { key: 'so_id', label: '线上订单号' },
       { key: 'shop_name', label: '店铺' },
+      { key: 'drp_from', label: '分销商来源' },
       { key: 'type', label: '类型' },
       { key: 'status_zh', label: '状态' },
       { key: 'refund', label: '退款金额', money: true, fallbackKeys: ['refund_fee', 'refund_amount', 'seller_real_refund', 'payment'] },
@@ -201,7 +242,7 @@ const FIELD_LABELS: Record<string, string> = {
   question_type: '异常类型', question_desc: '异常说明', weight: '重量',
   skus: '商品编码汇总', node: '节点', shipment: '发货方式', is_cod: '是否货到付款',
   is_merge: '是否合并', is_split: '是否拆分', merge_so_id: '合并订单号', link_o_id: '关联订单号',
-  drp_from: '分销来源', drp_to: '分销去向', drp_co_id_from: '来源分销商编号', drp_co_id_to: '去向分销商编号',
+  drp_from: '分销商来源', drp_to: '分销去向', drp_co_id_from: '来源分销商编号', drp_co_id_to: '去向分销商编号',
   outer_drp_co_id: '外部分销商编号', referrer_id: '推荐人ID', referrer_name: '推荐人',
   creator: '创建人账号', warehouse: '仓库', shop_type: '店铺类型', result: '处理结果',
   open_id: '平台OpenID', f_freight: '预估运费', seller_flag: '卖家旗帜', glasses: '扩展字段',
@@ -273,6 +314,10 @@ function detailDisplayValue(key: string, value: any): React.ReactNode {
 }
 
 function valueOfColumn(raw: Record<string, any>, column: ColumnDef): any {
+  if (column.key === 'status_zh') {
+    const localized = localizeJstStatus(raw?.status || raw?.good_status, raw?.status_zh);
+    if (localized) return localized;
+  }
   for (const key of [column.key, ...(column.fallbackKeys || [])]) {
     const value = raw?.[key];
     if (value !== null && value !== undefined && value !== '') return value;
@@ -382,6 +427,7 @@ const JstRecordDetail: React.FC<{ selected: JstRecordRow; cfg: DataConfig }> = (
         <div>
           <Title level={5} style={{ margin: '4px 0 8px' }}>商品明细（{itemRows.length} 项）</Title>
           <Table
+            bordered
             size="small"
             rowKey={(row: any, index?: number) => String(row.oi_id || row.outer_oi_id || index)}
             columns={ITEM_COLUMNS as any}
@@ -396,6 +442,7 @@ const JstRecordDetail: React.FC<{ selected: JstRecordRow; cfg: DataConfig }> = (
         <div>
           <Title level={5} style={{ margin: '4px 0 8px' }}>支付信息（{payRows.length} 笔）</Title>
           <Table
+            bordered
             size="small"
             rowKey={(row: any, index?: number) => String(row.pay_id || row.outer_pay_id || index)}
             columns={PAY_COLUMNS as any}
@@ -438,6 +485,8 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
   const [connectionId, setConnectionId] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
+  const [orderFilterInput, setOrderFilterInput] = useState<OrderSearchFilters>({ ...EMPTY_ORDER_FILTERS });
+  const [orderFilterApplied, setOrderFilterApplied] = useState<OrderSearchFilters>({ ...EMPTY_ORDER_FILTERS });
   const [queryNonce, setQueryNonce] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(readJstPageSize);
@@ -446,6 +495,10 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<JstRecordRow | null>(null);
+  const [fieldConfigVisible, setFieldConfigVisible] = useState(false);
+  const [columnSettings, setColumnSettings] = useState<StoredColumnSettings | null>(null);
+  const columnSettingsKey = `jstDataColumnSettings_${cfg.resource}`;
+  const { wrapColumns } = useResizableColumns<any>(`jstDataColWidths_${cfg.resource}`);
   // 表格铺满窗口底部：以卡片真实底边为基准，扣掉表头和分页器，剩余高度全部给表体内部滚动
   const tableCardRef = useRef<HTMLDivElement>(null);
   const [tableBodyHeight, setTableBodyHeight] = useState(() => Math.max(window.innerHeight - 360, 180));
@@ -492,12 +545,26 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
   useEffect(() => {
     setSearchInput('');
     setAppliedSearch('');
+    setOrderFilterInput({ ...EMPTY_ORDER_FILTERS });
+    setOrderFilterApplied({ ...EMPTY_ORDER_FILTERS });
     setConnectionId('');
     setPage(1);
     setRows([]);
     setTotal(0);
     setSelected(null);
-  }, [cfg.resource]);
+    setFieldConfigVisible(false);
+    try {
+      const raw = localStorage.getItem(columnSettingsKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      setColumnSettings(
+        parsed && Array.isArray(parsed.order) && parsed.visibility && typeof parsed.visibility === 'object'
+          ? parsed as StoredColumnSettings
+          : null,
+      );
+    } catch {
+      setColumnSettings(null);
+    }
+  }, [cfg.resource, columnSettingsKey]);
 
   useEffect(() => {
     try { localStorage.removeItem('jst_access_token'); } catch { /* ignore */ }
@@ -513,7 +580,9 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
       const result = await jstGet<{ data: { rows: JstRecordRow[]; total: number } }>('/jst/records', {
         resource: cfg.resource,
         connectionId: connectionId || undefined,
-        search: appliedSearch || undefined,
+        ...(cfg.resource === 'order'
+          ? Object.fromEntries(Object.entries(orderFilterApplied).filter(([, value]) => value))
+          : { search: appliedSearch || undefined }),
         limit: pageSize,
         offset: (page - 1) * pageSize,
       });
@@ -524,7 +593,7 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
     } finally {
       setLoading(false);
     }
-  }, [cfg.resource, connectionId, appliedSearch, page, pageSize, queryNonce]);
+  }, [cfg.resource, connectionId, appliedSearch, orderFilterApplied, page, pageSize, queryNonce]);
 
   useEffect(() => {
     void loadRecords();
@@ -536,7 +605,20 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
     setQueryNonce(nonce => nonce + 1);
   };
 
-  const columns = useMemo(() => {
+  const submitOrderSearch = () => {
+    setPage(1);
+    setOrderFilterApplied(orderFilterValues(orderFilterInput));
+    setQueryNonce(nonce => nonce + 1);
+  };
+
+  const resetOrderSearch = () => {
+    setOrderFilterInput({ ...EMPTY_ORDER_FILTERS });
+    setOrderFilterApplied({ ...EMPTY_ORDER_FILTERS });
+    setPage(1);
+    setQueryNonce(nonce => nonce + 1);
+  };
+
+  const allColumns = useMemo(() => {
     // 已同步返回的字段全部展示：优先列在前，接口实际返回的其他字段自动补列。
     const preferredByKey = new Map(cfg.preferred.map(column => [column.key, column]));
     const preferredOrder = new Map(cfg.preferred.map((column, index) => [column.key, index]));
@@ -584,6 +666,45 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
     return base;
   }, [cfg, rows]);
 
+  const configurableFields = useMemo(() => allColumns
+    .filter((column: any) => column.key !== 'action')
+    .map((column: any) => ({
+      key: String(column.key),
+      label: typeof column.title === 'string' ? column.title : fieldLabel(String(column.key)),
+    })), [allColumns]);
+
+  const fieldOrder = useMemo(() => {
+    const known = new Set(configurableFields.map(field => field.key));
+    const order = (columnSettings?.order || []).filter(key => known.has(key));
+    configurableFields.forEach(field => { if (!order.includes(field.key)) order.push(field.key); });
+    return order;
+  }, [configurableFields, columnSettings]);
+
+  const fieldVisibility = useMemo(() => {
+    const out: Record<string, boolean> = {};
+    configurableFields.forEach(field => {
+      out[field.key] = columnSettings ? !!columnSettings.visibility[field.key] : true;
+    });
+    return out;
+  }, [configurableFields, columnSettings]);
+
+  const visibleColumns = useMemo(() => {
+    const action = allColumns.find((column: any) => column.key === 'action');
+    const configurable = allColumns.filter((column: any) => column.key !== 'action');
+    if (!columnSettings) return allColumns;
+    const byKey = new Map(configurable.map((column: any) => [String(column.key), column]));
+    const shown = fieldOrder
+      .filter(key => columnSettings.visibility[key] !== false)
+      .map(key => byKey.get(key))
+      .filter(Boolean);
+    return action ? [...shown, action] : shown;
+  }, [allColumns, columnSettings, fieldOrder]);
+
+  const columns = useMemo(
+    () => wrapColumns(visibleColumns as any),
+    [visibleColumns, wrapColumns],
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', padding: 8, background: '#f0f2f5' }}>
       <style>{`
@@ -595,6 +716,7 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
         .jst-table-card .ant-table { flex: 1; display: flex; flex-direction: column; min-height: 0; }
         .jst-table-card .ant-table-container { flex: 1; display: flex; flex-direction: column; min-height: 0; }
         .jst-table-card .ant-table-header { flex-shrink: 0; }
+        .jst-table-card .ant-table-thead > tr > th { position: relative; }
         .jst-table-card .ant-table-body { flex: 1; min-height: 0; overflow: auto !important; }
         .jst-table-card .ant-table-footer,
         .jst-table-card .ant-pagination { flex-shrink: 0; }
@@ -635,15 +757,46 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
               label: `${item.companyName || '聚水潭公司'}${item.coId ? `（${item.coId}）` : ''}`,
             }))}
           />
-          <Search
-            allowClear
-            enterButton="查询"
-            style={{ width: 360 }}
-            value={searchInput}
-            placeholder="搜索单号、名称、状态或店铺编号，按回车查询"
-            onChange={event => setSearchInput(event.target.value)}
-            onSearch={submitSearch}
-          />
+          {cfg.resource === 'order' ? (
+            <>
+              <Input allowClear style={{ width: 170 }} value={orderFilterInput.soId}
+                placeholder="线上订单号" onChange={e => setOrderFilterInput(prev => ({ ...prev, soId: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 160 }} value={orderFilterInput.oId}
+                placeholder="内部订单号" onChange={e => setOrderFilterInput(prev => ({ ...prev, oId: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 170 }} value={orderFilterInput.outerSoId}
+                placeholder="外部订单号" onChange={e => setOrderFilterInput(prev => ({ ...prev, outerSoId: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 170 }} value={orderFilterInput.shop}
+                placeholder="店铺名称/编号" onChange={e => setOrderFilterInput(prev => ({ ...prev, shop: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 130 }} value={orderFilterInput.platform}
+                placeholder="所属平台" onChange={e => setOrderFilterInput(prev => ({ ...prev, platform: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 150 }} value={orderFilterInput.status}
+                placeholder="状态/状态编码" onChange={e => setOrderFilterInput(prev => ({ ...prev, status: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Input allowClear style={{ width: 190 }} value={orderFilterInput.distributorSource}
+                placeholder="分销商来源（名称/编号）" onChange={e => setOrderFilterInput(prev => ({ ...prev, distributorSource: e.target.value }))}
+                onPressEnter={submitOrderSearch} />
+              <Button type="primary" onClick={submitOrderSearch}>查询</Button>
+              <Button onClick={resetOrderSearch}>重置</Button>
+            </>
+          ) : (
+            <Search
+              allowClear
+              enterButton="查询"
+              style={{ width: 360 }}
+              value={searchInput}
+              placeholder="搜索单号、名称、状态或店铺编号，按回车查询"
+              onChange={event => setSearchInput(event.target.value)}
+              onSearch={submitSearch}
+            />
+          )}
+          <Button icon={<SettingOutlined />} onClick={() => setFieldConfigVisible(true)}>
+            显示字段
+          </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadRecords()}>
             刷新
           </Button>
@@ -661,9 +814,19 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
           message="这是聚水潭同步的独立只读数据"
           description="买家姓名、手机号、收货地址等个人信息在服务端入库前已主动剔除；金额按聚水潭接口返回的元展示并保留两位小数，币种以接口返回为准。点击“查看”可看完整业务字段和商品明细。"
         />
+        {cfg.resource === 'order' && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginTop: -4, marginBottom: 10, flexShrink: 0 }}
+            message="聚水潭订单接口覆盖范围说明"
+            description="聚水潭官方 orders.single.query 接口不返回淘系和拼多多订单，需另接奇门或通过销售出库查询已出库部分；抖音、1688 等接口支持返回的平台会按订单修改时间回补。"
+          />
+        )}
         {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 10, flexShrink: 0 }} />}
 
         <Table
+          bordered
           size="small"
           rowKey="key"
           loading={loading}
@@ -699,6 +862,22 @@ const JstDataPage: React.FC<{ type: string }> = ({ type }) => {
           }}
         />
       </Card>
+
+      <FieldConfigModal
+        open={fieldConfigVisible}
+        fields={configurableFields}
+        order={fieldOrder}
+        visibility={fieldVisibility}
+        title={`${cfg.title}显示字段设置`}
+        hint="勾选要显示的字段，使用上下箭头或鼠标拖动调整顺序；列宽可直接拖动表头边缘调整"
+        onCancel={() => setFieldConfigVisible(false)}
+        onSave={(order, visibility) => {
+          const next = { order, visibility };
+          setColumnSettings(next);
+          try { localStorage.setItem(columnSettingsKey, JSON.stringify(next)); } catch { /* ignore */ }
+          setFieldConfigVisible(false);
+        }}
+      />
 
       <Drawer
         width="min(1120px, 94vw)"

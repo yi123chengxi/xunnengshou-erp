@@ -28,6 +28,7 @@ export interface JstConnection {
   updatedAt: number;
   lastError: string;
   stats?: Record<string, number>;
+  syncSettings?: Record<string, boolean>;
   lastSync?: JstSyncLog | null;
 }
 

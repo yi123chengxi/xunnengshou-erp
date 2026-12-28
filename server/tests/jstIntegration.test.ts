@@ -20,10 +20,12 @@ import {
   getJstConnectionForTenant,
   getJstCursor,
   getJstRecordTitleMap,
+  getJstSyncSwitches,
   jstConnectionStats,
   listJstRecords,
   newJstConnectionId,
   saveJstConnection,
+  setJstSyncSwitch,
   updateJstConnectionFields,
   upsertJstRecords,
 } from '../src/database/jst-store';
@@ -341,6 +343,8 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
               o_id: 'O2',
               so_id: 'S2',
               shop_id: 'sh1',
+              shop_site: '拼多多',
+              drp_co_id_from: 'D100',
               shop_name: '测试店',
               modified: '2026-01-10 07:01:00',
               pay_amount: 200,
@@ -356,7 +360,7 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
       data: {
         has_next: false,
         page_size: 100,
-        orders: [{ o_id: 'O3', so_id: 'S3', shop_name: '测试店', pay_amount: 300 }],
+        orders: [{ o_id: 'O3', so_id: 'S3', shop_name: '测试店', pay_amount: 300, status: 'WaitConfirm' }],
       },
     };
   };
@@ -364,6 +368,7 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
   const result = await syncJstConnection(owner, connection, {
     resources: ['order'],
     action: 'manual',
+    orderBackfillDays: 7,
     now: () => fixedNow,
     apiCall,
   });
@@ -384,12 +389,34 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
   assert.equal(serialized.includes('嵌套地址'), false);
   const order1 = all.rows.find(row => row.docNo === 'O1');
   assert.equal(order1?.raw?.items?.[0]?.name, '鞋子');
+  const order3 = all.rows.find(row => row.docNo === 'O3');
+  assert.equal(order3?.raw?.status_zh, '待确认');
+  assert.equal(order3?.status, '待确认');
   // 聚水潭接口金额单位为元，落库 amount_cents 统一换算为分。
   assert.equal(order1?.amountCents, 1234500);
 
   const byOnlineNo = await listJstRecords({ tenantOwner: owner, resource: 'order', search: 'S2' });
   assert.equal(byOnlineNo.total, 1);
   assert.equal(byOnlineNo.rows[0].docNo, 'O2');
+  const byPlatform = await listJstRecords({
+    tenantOwner: owner,
+    resource: 'order',
+    filters: { platform: '拼多多' },
+  });
+  assert.equal(byPlatform.total, 1);
+  assert.equal(byPlatform.rows[0].docNo, 'O2');
+  await upsertJstRecords(owner, connection, 'distributor', [{
+    recordKey: 'D100',
+    title: '抖音分销商',
+    raw: { channel_co_id: 'D100', co_name: '抖音分销商' },
+  }]);
+  const byDistributor = await listJstRecords({
+    tenantOwner: owner,
+    resource: 'order',
+    filters: { distributorSource: '抖音分销商' },
+  });
+  assert.equal(byDistributor.total, 1);
+  assert.equal(byDistributor.rows[0].docNo, 'O2');
 
   const cursor = await getJstCursor(owner, connectionId, 'order');
   assert.equal(cursor?.cursorEnd, '2026-01-10 08:00:00');
@@ -399,6 +426,7 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
   const secondNow = fixedNow + 10 * 60_000;
   await syncJstConnection(owner, connection, {
     resources: ['order'],
+    orderBackfillDays: 7,
     now: () => secondNow,
     apiCall: async (resource: any, biz: any) => {
       calls.push({ resource, biz });
@@ -407,6 +435,92 @@ test('同步分页、游标重叠、订单搜索与敏感收货字段剔除', as
   });
   assert.equal(calls[0].biz.modified_begin, '2026-01-10 07:55:00');
   assert.equal(calls[0].biz.modified_end, '2026-01-10 08:10:00');
+});
+
+test('订单历史平台补漏按 7 天窗口回补一次，完成后恢复普通增量', async () => {
+  configureJst();
+  const owner = `backfillowner${crypto.randomBytes(3).toString('hex')}`;
+  const connectionId = newJstConnectionId();
+  const fixedNow = Date.UTC(2026, 0, 10, 0, 0, 0);
+  await saveJstConnection({
+    connectionId,
+    tenantOwner: owner,
+    coId: 'co-backfill',
+    companyName: '历史回补测试公司',
+    appKey: TEST_KEY,
+    accessTokenEnc: encryptJstSecret('backfill-access-token'),
+    refreshTokenEnc: encryptJstSecret('backfill-refresh-token'),
+    tokenExpiresAt: fixedNow + 24 * 3600_000,
+    scope: 'all',
+    authorizedBy: owner,
+  });
+  const connection = (await getJstConnectionForTenant(owner, connectionId))!;
+  const calls: any[] = [];
+  await syncJstConnection(owner, connection, {
+    resources: ['order'],
+    orderBackfillDays: 14,
+    now: () => fixedNow,
+    apiCall: async (_resource: any, biz: any) => {
+      calls.push(biz);
+      return { code: 0, data: { orders: [], has_next: false } };
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].modified_begin, '2025-12-27 08:00:00');
+  assert.equal(calls[0].modified_end, '2026-01-03 08:00:00');
+  assert.equal(calls[1].modified_end, '2026-01-10 08:00:00');
+
+  calls.length = 0;
+  await syncJstConnection(owner, connection, {
+    resources: ['order'],
+    orderBackfillDays: 14,
+    now: () => fixedNow + 10 * 60_000,
+    apiCall: async (_resource: any, biz: any) => {
+      calls.push(biz);
+      return { code: 0, data: { orders: [], has_next: false } };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modified_begin, '2026-01-10 07:55:00');
+  assert.equal(calls[0].modified_end, '2026-01-10 08:10:00');
+});
+
+test('已有更早历史订单时升级不会重复执行大批量回补', async () => {
+  configureJst();
+  const owner = `existingorders${crypto.randomBytes(3).toString('hex')}`;
+  const connectionId = newJstConnectionId();
+  const fixedNow = Date.UTC(2026, 0, 10, 0, 0, 0);
+  await saveJstConnection({
+    connectionId,
+    tenantOwner: owner,
+    coId: 'co-existing',
+    companyName: '已有历史订单公司',
+    appKey: TEST_KEY,
+    accessTokenEnc: encryptJstSecret('existing-access-token'),
+    refreshTokenEnc: encryptJstSecret('existing-refresh-token'),
+    tokenExpiresAt: fixedNow + 24 * 3600_000,
+    scope: 'all',
+    authorizedBy: owner,
+  });
+  const connection = (await getJstConnectionForTenant(owner, connectionId))!;
+  await upsertJstRecords(owner, connection, 'order', [{
+    recordKey: 'OLD-O1',
+    docNo: 'OLD-O1',
+    occurredAt: '2025-10-01 10:00:00',
+    raw: { o_id: 'OLD-O1', order_date: '2025-10-01 10:00:00' },
+  }]);
+  const calls: any[] = [];
+  await syncJstConnection(owner, connection, {
+    resources: ['order'],
+    orderBackfillDays: 30,
+    now: () => fixedNow,
+    apiCall: async (_resource: any, biz: any) => {
+      calls.push(biz);
+      return { code: 0, data: { orders: [], has_next: false } };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modified_begin, '2026-01-03 08:00:00');
 });
 
 test('商品首次同步优先全量；接口强制时间窗时自动回退', async () => {
@@ -573,6 +687,19 @@ test('分销商接口使用 page_num 分页、channel_vos 响应并按 channel_c
   // 分销商接口要求 updated_end 严格早于接口服务器当前时间，预留 2 秒防同秒边界拒绝。
   assert.equal(calls[0].biz.updated_end, '2026-01-10 08:09:58');
   assert.equal(calls[0].biz.modified_begin, undefined);
+});
+
+test('分类同步开关默认全开，并可单独关闭指定资源', async () => {
+  const owner = `switchowner${crypto.randomBytes(3).toString('hex')}`;
+  const connectionId = newJstConnectionId();
+  const defaults = await getJstSyncSwitches(owner, connectionId);
+  assert.equal(JST_RESOURCES.every(resource => defaults[resource] === true), true);
+  const next = await setJstSyncSwitch(owner, connectionId, 'order', false);
+  assert.equal(next.order, false);
+  assert.equal(next.shop, true);
+  const reloaded = await getJstSyncSwitches(owner, connectionId);
+  assert.equal(reloaded.order, false);
+  assert.equal(reloaded.product, true);
 });
 
 test('单个资源无权限不会阻断其他资源，Token 超时会标记连接过期', async () => {

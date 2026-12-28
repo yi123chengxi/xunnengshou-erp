@@ -1,9 +1,10 @@
 import {
+  getJstSyncSwitches,
   listActiveJstConnections,
   pruneJstSyncLogs,
   type JstConnectionRow,
 } from '../database/jst-store';
-import { syncJstConnection } from './jst-sync';
+import { JST_RESOURCES, syncJstConnection } from './jst-sync';
 
 let runningPass: Promise<void> | null = null;
 let intervalHandle: NodeJS.Timeout | null = null;
@@ -33,10 +34,13 @@ export async function runJstBackgroundPass(): Promise<void> {
     }
     for (const connection of connections) {
       try {
+        const switches = await getJstSyncSwitches(connection.tenant_owner, connection.connection_id);
+        const resources = JST_RESOURCES.filter(resource => switches[resource] !== false);
+        if (resources.length === 0) continue;
         const result = await syncJstConnection(
           connection.tenant_owner,
           connection,
-          { action: 'background' },
+          { action: 'background', resources },
         );
         if (result.status !== 'success') {
           const failed = result.resources
