@@ -8,6 +8,7 @@
  * 这里把「哪些状态属于已入账终态」「行金额该锁还是该跟订单走」「按钮是否可点」
  * 收敛成单一判据，页面侧不再各写一套。
  */
+import { roundBillDecimal } from './billDecimal';
 
 /** 已入账终态：金额/明细锁定为对账时的数字，不再被订单重建覆盖，也不允许重复发起/撤回 */
 export const RECON_BOOKED: string[] = ['对账完成', '确认无误', '按采方入账'];
@@ -87,11 +88,10 @@ export interface BillLockedFields extends BillDerivedAmounts {
   _priceLock?: BillPriceLockSnapshot;
   /** 仅终态行且与订单值存在差额时写入：订单当前金额 */
   _orderAmount?: number;
-  /** 仅终态行且与订单值存在差额时写入：订单金额 − 账单锁定金额（元，两位小数） */
+  /** 仅终态行且与订单值存在差额时写入：订单金额 − 账单锁定金额（元，最多四位小数） */
   _orderDiff?: number;
 }
 
-const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
 const cloneJson = <T,>(value: T): T => {
   try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
 };
@@ -190,14 +190,14 @@ export const resolveBillAmountFields = (prev: any, derived: BillDerivedAmounts):
     if (prev?._billEdited === true && Array.isArray(prev.items)) {
       const items = cloneJson(prev.items);
       const computedQty = items.reduce((sum: number, it: any) => sum + (Number(it?.quantity) || 0), 0);
-      const computedAmount = round2(items.reduce(
+      const computedAmount = roundBillDecimal(items.reduce(
         (sum: number, it: any) => sum + (Number(it?.quantity) || 0) * (Number(it?.price ?? it?.unitPrice) || 0),
         0,
       ));
       return {
         items,
         totalCount: Number.isFinite(Number(prev.totalCount)) ? Number(prev.totalCount) : computedQty,
-        totalAmount: Number.isFinite(Number(prev.totalAmount)) ? round2(Number(prev.totalAmount)) : computedAmount,
+        totalAmount: Number.isFinite(Number(prev.totalAmount)) ? roundBillDecimal(Number(prev.totalAmount)) : computedAmount,
         productDetail: String(prev.productDetail || items.map(
           (it: any) => `${it.productCode || it.styleCode || ''}×${Number(it.quantity) || 0}`,
         ).join('，')),
@@ -212,7 +212,7 @@ export const resolveBillAmountFields = (prev: any, derived: BillDerivedAmounts):
     : createBillPriceLock(prev, reconStateOf(prev));
   const lockedAmount = Number(priceLock.totalAmount) || 0;
   const orderAmount = Number(derived.totalAmount) || 0;
-  const diff = round2(orderAmount - lockedAmount);
+  const diff = roundBillDecimal(orderAmount - lockedAmount);
   const lockedItems = priceLock.items.length ? priceLock.items : (Array.isArray(prev.items) ? prev.items : derived.items);
   const lockedCount = Number(priceLock.totalCount ?? priceLock.totalQty)
     || lockedItems.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
@@ -225,7 +225,7 @@ export const resolveBillAmountFields = (prev: any, derived: BillDerivedAmounts):
       || (lockedItems.length ? lockedItems.map((it: any) => `${it.productCode || ''}×${Number(it.quantity) || 0}`).join('，') : derived.productDetail),
     _priceLock: priceLock,
   };
-  if (Math.abs(diff) >= 0.005) { out._orderAmount = orderAmount; out._orderDiff = diff; }
+  if (Math.abs(diff) >= 0.00005) { out._orderAmount = orderAmount; out._orderDiff = diff; }
   return out;
 };
 

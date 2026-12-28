@@ -21,6 +21,7 @@ import { queuePut, queueDelete, queueAll } from './uploadQueue';
 import { takeRemovedIds, peekRemovedIds, declareShrink, tombstoneIds, removedIdSet, rowIdentities, rowPrimaryId, pruneTombstonesByRows, recordTombstones } from './shrinkRegistry';
 import { DatasetUploadCoordinator, UploadConcurrencyGate, UploadOutcome } from './datasetUploadCoordinator';
 import { isBootstrapSyncKey, isKeyInPathScope } from './syncScope';
+import { isOwnPersonalLayoutKey } from './layoutPreference';
 import {
   isBusinessRecordKey,
   scheduleBusinessRecordUpload,
@@ -93,7 +94,7 @@ const SYNC_PREFIXES = [
   'independent_purchasers_',   // 独立采购商（跨账号协作）
   'supplier_receipt_inbox_',   // 采购商已付款待登记（采购商支付成功 → 供应商「新增收款」弹窗）
   // ==== 表格列配置（换电脑后列顺序/显隐保持一致）====
-  'colWidths_', 'mainTablePageSize_', 'billAddColConfig_', 'billDetailColConfig_', 'billFieldOrder_', 'billFieldVisibility_', 'billItemDisplay_',
+  'colWidths_', 'mainTablePageSize_', 'detail_bom_name_fields_', 'billAddColConfig_', 'billDetailColConfig_', 'billFieldOrder_', 'billFieldVisibility_', 'billItemDisplay_',
   'pickListFields_', 'po_view_mode_', 'print_dialog_tpl_', 'bomPrintCols_', 'prBomFieldConfig_', 'returnRegColConfig_',
   'purchbill_debit_subject_', 'recon_feedback_seen_', 'inventoryBanner_',
   'monthEndFieldOrder_', 'monthEndFieldVis_', 'retFieldOrder_', 'retFieldVis_', 'shipFieldOrder_', 'shipFieldVis_',
@@ -296,6 +297,8 @@ function isGlobalKey(key: string): boolean {
 /** 仅同步当前账号自己的数据集 + 全局键（registeredUsers / market_*），避免拉取他人账号数据造成本地配额溢出/串号 */
 export function isSyncKeyForCurrentAccount(key: string): boolean {
   if (key.startsWith('dev_')) return true; // 开发者后台数据（子账号/客户分组/客户权限）为全局数据，跨浏览器同步
+  // 基础数据页面的布局可按登录子账号独立保存/跨端同步；旧版主账号共享键仍按 currentOwner 放行。
+  if (isOwnPersonalLayoutKey(key)) return true;
   // 本人垫付收款账户库按登录账号独立存储（receiving_accounts_<登录账号>）：
   // 子账号登录时键后缀是子账号名，而 currentOwner 是父账号，需显式放行本账号自己的库
   if (key.startsWith('receiving_accounts_')) {

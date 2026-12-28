@@ -30,6 +30,7 @@ const UI_CONFIG_PREFIXES = [
   'visible_columns_',
   'vc_merged_',
   'mainTablePageSize_',
+  'detail_bom_name_fields_',
   'print_template_',
 ];
 

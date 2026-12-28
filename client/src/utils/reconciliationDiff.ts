@@ -1,4 +1,5 @@
 import { buildReconStyleCompare } from './reconciliationStyle';
+import { formatBillDecimal, roundBillDecimal } from './billDecimal';
 
 export interface ReconDiffItemLike {
   itemNo?: string;
@@ -51,16 +52,15 @@ export interface ReconDiffAnalysis {
 }
 
 const QTY_EPS = 1e-6;
-const MONEY_EPS = 0.005;
+// 账单单价/金额允许最多 4 位小数，比较精度必须同步到万分之一。
+const MONEY_EPS = 0.00005;
 const qtyEqual = (a: number, b: number): boolean => Math.abs((Number(a) || 0) - (Number(b) || 0)) <= QTY_EPS;
 const moneyEqual = (a: number, b: number): boolean => Math.abs((Number(a) || 0) - (Number(b) || 0)) < MONEY_EPS;
-const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
 const qtyText = (n: number): string => {
   const v = Number(n) || 0;
   return Number.isInteger(v) ? String(v) : String(Math.round(v * 10000) / 10000);
 };
-const moneyText = (n: number): string =>
-  `¥${round2(Number(n) || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const moneyText = (n: number): string => `¥${formatBillDecimal(n)}`;
 
 export const analyzeReconDiff = (input: {
   ourAmount: number;
@@ -78,7 +78,7 @@ export const analyzeReconDiff = (input: {
   const ourAmount = Number(input.ourAmount) || 0;
   const theirAmount = Number(input.theirAmount) || 0;
   const amountEqual = moneyEqual(ourAmount, theirAmount);
-  const amountDiff = round2(Math.abs(ourAmount - theirAmount));
+  const amountDiff = roundBillDecimal(Math.abs(ourAmount - theirAmount));
   const issues: ReconDiffIssue[] = [];
   let lineItemNoEqual = true;
   let lineQtyEqualAll = true;

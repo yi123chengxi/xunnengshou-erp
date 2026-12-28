@@ -25,6 +25,15 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import {
+  calculateBillLineAmount,
+  formatBillDecimal,
+  formatBillDecimalInput,
+  normalizeBillUnitPrice,
+  parseBillDecimalInput,
+  roundBillDecimal,
+  sumBillAmounts,
+} from '../utils/billDecimal';
 import { findDuplicateOutboundBills } from '../utils/billDuplicateCheck';
 import { safeSetItem } from '../utils/storageQuota';
 import { saveDataset, loadDataset, readProductListSync, loadProductListLatest } from '../utils/dataStore';
@@ -99,21 +108,24 @@ const mergeDuplicateItems = (items: BillItem[]): BillItem[] => {
   const order: string[] = [];
   items.forEach(it => {
     const code = (it.productCode || '').trim();
+    const unitPrice = normalizeBillUnitPrice(it.unitPrice);
+    const quantity = Number(it.quantity) || 0;
     if (!code) { // 空编码行保留
       const key = `__empty_${Date.now()}_${Math.random()}`;
-      map.set(key, { ...it });
+      map.set(key, { ...it, quantity, unitPrice, amount: calculateBillLineAmount(quantity, unitPrice) });
       order.push(key);
       return;
     }
     if (map.has(code)) {
       const existing = map.get(code)!;
       existing.quantity += Number(it.quantity) || 0;
-      existing.amount = Math.round(existing.quantity * existing.unitPrice * 100) / 100;
+      existing.amount = calculateBillLineAmount(existing.quantity, existing.unitPrice);
     } else {
       map.set(code, {
         ...it,
-        quantity: Number(it.quantity) || 0,
-        amount: Math.round((Number(it.quantity) || 0) * (Number(it.unitPrice) || 0) * 100) / 100,
+        quantity,
+        unitPrice,
+        amount: calculateBillLineAmount(quantity, unitPrice),
       });
       order.push(code);
     }
@@ -369,7 +381,7 @@ const PurchaserBillPage: React.FC = () => {
     setCreateReconOptions(recs.map((r: any) => ({
       value: r.docNo,
       label: (
-        <span>{r.docNo}<span style={{ color: '#8c8c8c', marginLeft: 8, fontSize: 11 }}>{r.supplierName || r.counterparty || ''}　¥{Number(r.ourAmount || 0).toFixed(2)}</span></span>
+        <span>{r.docNo}<span style={{ color: '#8c8c8c', marginLeft: 8, fontSize: 11 }}>{r.supplierName || r.counterparty || ''}　¥{formatBillDecimal(r.ourAmount)}</span></span>
       ),
     })));
     return recs;
@@ -515,14 +527,14 @@ const PurchaserBillPage: React.FC = () => {
       if (createVisible) {
         setItems(prev => prev.map(it => {
           const match = t.rows.find(r => r.spec && it.spec && String(it.spec).trim() === String(r.spec).trim());
-          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, false); const amt = Math.round(qty * it.unitPrice * 100) / 100; return { ...it, quantity: qty, amount: amt }; }
+          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, false); const amt = calculateBillLineAmount(qty, it.unitPrice); return { ...it, quantity: qty, amount: amt }; }
           return it;
         }));
       } else if (editKey) {
         // 退货单的模版数量同样按退货口径转负数
         setEItems(prev => prev.map(it => {
           const match = t.rows.find(r => r.spec && it.spec && String(it.spec).trim() === String(r.spec).trim());
-          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, editingReturnBill); const amt = Math.round(qty * it.unitPrice * 100) / 100; return { ...it, quantity: qty, amount: amt }; }
+          if (match) { filled++; const qty = normalizeEditableBillQuantity(match.qty, editingReturnBill); const amt = calculateBillLineAmount(qty, it.unitPrice); return { ...it, quantity: qty, amount: amt }; }
           return it;
         }));
       }
@@ -1335,13 +1347,14 @@ const PurchaserBillPage: React.FC = () => {
       if (i !== idx) return it;
       const next = { ...it, ...patch };
       if (patch.productCode !== undefined) next.unit = productUnitMap.get(String(patch.productCode || '').trim()) || '';
-      next.amount = Math.round((Number(next.quantity) || 0) * (Number(next.unitPrice) || 0) * 100) / 100;
+      if (patch.unitPrice !== undefined) next.unitPrice = normalizeBillUnitPrice(patch.unitPrice);
+      next.amount = calculateBillLineAmount(next.quantity, next.unitPrice);
       return next;
     }));
   };
 
   const totalQty = useMemo(() => items.reduce((s, it) => s + (Number(it.quantity) || 0), 0), [items]);
-  const totalAmount = useMemo(() => Math.round(items.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100, [items]);
+  const totalAmount = useMemo(() => sumBillAmounts(items.map(it => it.amount)), [items]);
 
   const resetCreate = () => {
     setOutboundNo(''); setPrefix(''); setSupplier(''); setSupCred({ username: '', no: '', code: '' }); setBillDate(dayjs());
@@ -1391,6 +1404,8 @@ const PurchaserBillPage: React.FC = () => {
       message.error(`采购账单图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
       return;
     }
+    const savedTotalQty = validItems.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+    const savedTotalAmount = sumBillAmounts(validItems.map(it => it.amount));
     const rec: BillRecord = {
       key: newBillKey,
       outboundNo: noTrim,
@@ -1404,8 +1419,8 @@ const PurchaserBillPage: React.FC = () => {
       images: storedBillImage ? [storedBillImage] : [],
       recorder: getRecorderName(),
       creator: getRecorderName() || getCurrentUserDisplayName(),
-      totalQty,
-      totalAmount,
+      totalQty: savedTotalQty,
+      totalAmount: savedTotalAmount,
       reconcileResult: '',
       diffNote: '',
       supplierReconciler: '',
@@ -1418,7 +1433,7 @@ const PurchaserBillPage: React.FC = () => {
         undefined,
         '创建账单',
         getCurrentUserDisplayName(),
-        `手工新增采购账单 ${outboundNo.trim()}，供应商：${supplier}，数量 ${totalQty}，金额 ¥${totalAmount.toFixed(2)}`,
+        `手工新增采购账单 ${outboundNo.trim()}，供应商：${supplier}，数量 ${savedTotalQty}，金额 ¥${formatBillDecimal(savedTotalAmount)}`,
       ),
     } as any;
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -1544,7 +1559,7 @@ const PurchaserBillPage: React.FC = () => {
   }, [returnVisible, supplierOptions]);
   const returnLinkedOptions = useMemo(() => bills.filter(b => (b as any).docType !== 'return' && b.outboundNo).map(b => ({
     value: b.outboundNo,
-    label: `${b.outboundNo}（${b.supplier || '-'} ¥${Number(b.totalAmount || 0).toFixed(2)}）`,
+    label: `${b.outboundNo}（${b.supplier || '-'} ¥${formatBillDecimal(b.totalAmount)}）`,
     items: (b.items || []).map(it => ({ productCode: it.productCode, productName: (it as any).productName || '', color: it.color, spec: it.spec, quantity: it.quantity, unitPrice: it.unitPrice })),
   })), [bills]);
 
@@ -1659,13 +1674,13 @@ const PurchaserBillPage: React.FC = () => {
       const next = { ...it, ...patch };
       if (patch.productCode !== undefined) next.unit = productUnitMap.get(String(patch.productCode || '').trim()) || '';
       if (patch.quantity !== undefined) next.quantity = normalizeEditableBillQuantity(patch.quantity, editingReturnBill);
-      if (patch.unitPrice !== undefined) next.unitPrice = Math.max(0, Number(patch.unitPrice) || 0);
-      next.amount = Math.round((Number(next.quantity) || 0) * (Number(next.unitPrice) || 0) * 100) / 100;
+      if (patch.unitPrice !== undefined) next.unitPrice = normalizeBillUnitPrice(patch.unitPrice);
+      next.amount = calculateBillLineAmount(next.quantity, next.unitPrice);
       return next;
     }));
   };
   const eTotalQty = useMemo(() => eItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0), [eItems]);
-  const eTotalAmount = useMemo(() => Math.round(eItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100, [eItems]);
+  const eTotalAmount = useMemo(() => sumBillAmounts(eItems.map(it => calculateBillLineAmount(it.quantity, it.unitPrice))), [eItems]);
   const handleEditSave = async () => {
     if (!eOutboundNo.trim()) { message.warning('请填写出库单号'); return; }
     const all: BillRecord[] = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -1687,11 +1702,11 @@ const PurchaserBillPage: React.FC = () => {
     }
     const validItems = mergeDuplicateItems(eItems.filter(hasData).map(withUnitFromMaster).map(it => {
       const quantity = normalizeEditableBillQuantity(it.quantity, editingReturnBill);
-      const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
-      return { ...it, quantity, unitPrice, amount: Math.round(quantity * unitPrice * 100) / 100 };
+      const unitPrice = normalizeBillUnitPrice(it.unitPrice);
+      return { ...it, quantity, unitPrice, amount: calculateBillLineAmount(quantity, unitPrice) };
     }));
     const savedTotalQty = validItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
-    const savedTotalAmount = Math.round(validItems.reduce((s, it) => s + (Number(it.amount) || 0), 0) * 100) / 100;
+    const savedTotalAmount = sumBillAmounts(validItems.map(it => it.amount));
     const newFields: any = {
       outboundNo: eOutboundNo.trim(), prefix: ePrefix, supplier: eSupplier,
       date: eDate ? eDate.format('YYYY-MM-DD') : oldRec?.date,
@@ -1816,7 +1831,7 @@ const PurchaserBillPage: React.FC = () => {
           productType: it.productType || '',
           quantity: qty,
           price,
-          amount: Number(it.amount) || Math.round(qty * price * 100) / 100,
+          amount: Number(it.amount) || calculateBillLineAmount(qty, price),
         });
       });
     });
@@ -1867,7 +1882,7 @@ const PurchaserBillPage: React.FC = () => {
           ourPrice: 0,
           theirPrice: Number(i.unitPrice) || 0,
           ourSubTotal: 0,
-          theirSubTotal: Math.round((Number(i.quantity) || 0) * (Number(i.unitPrice) || 0) * 100) / 100,
+          theirSubTotal: calculateBillLineAmount(i.quantity, i.unitPrice),
           match: false,
         };
       });
@@ -1996,7 +2011,7 @@ const PurchaserBillPage: React.FC = () => {
     }
     Modal.confirm({
       title: '确认对账无误',
-      content: `确定出库单 ${r.outboundNo || r.key}（供应商：${r.supplier || '—'}）金额 ¥${(Number(r.totalAmount) || 0).toFixed(2)} 已对账确认无误吗？`,
+      content: `确定出库单 ${r.outboundNo || r.key}（供应商：${r.supplier || '—'}）金额 ¥${formatBillDecimal(r.totalAmount)} 已对账确认无误吗？`,
       okText: '确认无误', cancelText: '取消',
       onOk: () => {
         const now = new Date().toLocaleString('zh-CN');
@@ -2148,7 +2163,7 @@ const PurchaserBillPage: React.FC = () => {
       );
     } },
     qty: { title: '数量', dataIndex: 'totalQty', key: 'qty', width: 80, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>{n}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>{n}</Text>; } },
-    amount: { title: '采购金额', dataIndex: 'totalAmount', key: 'amount', width: 100, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>¥{n.toFixed(2)}</Text>; } },
+    amount: { title: '采购金额', dataIndex: 'totalAmount', key: 'amount', width: 110, align: 'center' as const, render: (v: any, r: any) => { const n = Number(v) || 0; const text = `¥${formatBillDecimal(n)}`; if (r?.voided) return <Text style={{ color: '#999', textDecoration: 'line-through', fontWeight: 'bold' }}>{text}</Text>; return <Text style={{ color: n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : undefined, fontWeight: 'bold' }}>{text}</Text>; } },
     supplier: { title: '供应商', dataIndex: 'supplier', key: 'supplier', width: 140, align: 'center' as const, render: (t: string, r: any) => supplierNameByCode.get(String(r?.supplierCode || '').trim().toUpperCase()) || t || '-' },
     reconcileResult: { title: '对账结果', dataIndex: 'reconcileResult', key: 'reconcileResult', width: 90, align: 'center' as const, render: (t: string, r: BillRecord) => { const val = t || (matchPurchaserRecon(reconRecords, r, bills) ? '已发起对账' : ''); const displayVal = val === '已对账' ? '对账完成' : val; return val ? <Tag color={val === '已发起对账' ? 'blue' : val === '一致' || val === '已对账' || val === '对账完成' || val === '按供方入账' || val === RECON_CONFIRMED ? 'green' : val === '不相符' ? 'red' : 'orange'}>{displayVal}</Tag> : '-'; } },
     diffNote: { title: '差异说明', dataIndex: 'diffNote', key: 'diffNote', width: 120, align: 'center' as const, ellipsis: true, render: (t: string) => t || '-' },
@@ -2294,7 +2309,7 @@ const PurchaserBillPage: React.FC = () => {
           {acctMode && <Text style={{ fontSize: 12, color: '#8c8c8c' }}>当前借方科目：<Text strong style={{ color: PRIMARY }}>{acctDebitSubject}</Text></Text>}
         </div>
         <div style={{ marginBottom: 10, fontSize: 12, color: '#5a6d85' }}>
-          服务端采购账单总额：<Text strong style={{ color: '#cf1322' }}>¥{serverPurchaseTotals.totalAmount.toFixed(2)}</Text>
+          服务端采购账单总额：<Text strong style={{ color: '#cf1322' }}>¥{formatBillDecimal(serverPurchaseTotals.totalAmount)}</Text>
           <span style={{ marginLeft: 12 }}>有效单据 {serverPurchaseTotals.count} 张</span>
           <span style={{ marginLeft: 12 }}>采购数量 {serverPurchaseTotals.totalQty}</span>
           {serverPurchaseTotals.voidedCount > 0 && <span style={{ marginLeft: 12 }}>作废 {serverPurchaseTotals.voidedCount} 张（未计入）</span>}
@@ -2345,7 +2360,7 @@ const PurchaserBillPage: React.FC = () => {
                   color: '', spec: '',
                   quantity: Number(d.ourQty) || 0,
                   unitPrice: Number(d.ourPrice) || 0,
-                  amount: Math.round((Number(d.ourQty) || 0) * (Number(d.ourPrice) || 0) * 100) / 100,
+                  amount: calculateBillLineAmount(d.ourQty, d.ourPrice),
                 }));
                 if (rows.length > 0) {
                   setItems(rows.length >= 5 ? rows : [...rows, ...emptyRows().slice(rows.length)]);
@@ -2411,8 +2426,8 @@ const PurchaserBillPage: React.FC = () => {
               billDisplay.showColor && { title: '颜色', key: 'c', width: 80, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].color} onChange={e => updateItem(i, { color: e.target.value })} /> },
               billDisplay.showSpec && { title: '规格', key: 'sp', width: 90, render: (_: any, __: any, i: number) => <Input size="small" value={items[i].spec} onChange={e => updateItem(i, { spec: e.target.value })} /> },
               billDisplay.showQty && { title: '数量', key: 'q', width: 80, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={0} value={items[i].quantity} onChange={v => updateItem(i, { quantity: Number(v) || 0 })} style={{ width: '100%' }} /> },
-              billDisplay.showPrice && { title: '单价', key: 'u', width: 90, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={0} precision={2} value={items[i].unitPrice} onChange={v => updateItem(i, { unitPrice: Number(v) || 0 })} style={{ width: '100%' }} /> },
-              billDisplay.showAmount && { title: '金额', key: 'a', width: 90, render: (_: any, __: any, i: number) => <Text style={{ color: '#f5222d' }}>{Number(items[i].amount || 0).toFixed(2)}</Text> },
+              billDisplay.showPrice && { title: '单价', key: 'u', width: 100, render: (_: any, __: any, i: number) => <InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} value={items[i].unitPrice} onChange={v => updateItem(i, { unitPrice: v == null ? 0 : normalizeBillUnitPrice(v) })} style={{ width: '100%' }} /> },
+              billDisplay.showAmount && { title: '金额', key: 'a', width: 100, render: (_: any, __: any, i: number) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(items[i].amount)}</Text> },
               { title: '', key: 'op', width: 40, render: (_: any, __: any, i: number) => <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => { setItems(prev => prev.length > 1 ? prev.filter((_, x) => x !== i) : prev); setCheckedRows(prev => { const s = new Set<number>(); prev.forEach(v => { if (v < i) s.add(v); else if (v > i) s.add(v - 1); }); return s; }); }} /> },
             ].filter(Boolean) as any}
           />
@@ -2425,14 +2440,15 @@ const PurchaserBillPage: React.FC = () => {
             </Space>
             <Space size={4}>
               <Text style={{ fontSize: 12 }}>批量单价</Text>
-              <InputNumber size="small" controls={false} min={0} precision={2} placeholder="单价" value={batchPrice ?? undefined} onChange={v => setBatchPrice(v != null ? Number(v) : null)} style={{ width: 90 }} />
+              <InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} placeholder="单价" value={batchPrice ?? undefined} onChange={v => setBatchPrice(v != null ? normalizeBillUnitPrice(v) : null)} style={{ width: 100 }} />
             </Space>
             <Button size="small" type="primary" disabled={checkedRows.size === 0 || (batchQty == null && batchPrice == null)} style={{ color: '#fff' }} onClick={() => {
               setItems(prev => prev.map((it, idx) => {
                 if (!checkedRows.has(idx)) return it;
                 const q = batchQty != null ? batchQty : it.quantity;
                 const p = batchPrice != null ? batchPrice : it.unitPrice;
-                return { ...it, quantity: q, unitPrice: p, amount: Math.round(q * p * 100) / 100 };
+                const unitPrice = normalizeBillUnitPrice(p);
+                return { ...it, quantity: q, unitPrice, amount: calculateBillLineAmount(q, unitPrice) };
               }));
               setBatchQty(null); setBatchPrice(null);
               message.success(`已填充 ${checkedRows.size} 行`);
@@ -2480,7 +2496,7 @@ const PurchaserBillPage: React.FC = () => {
           {/* 总数量 + 总金额 靠右对齐 */}
           <div style={{ display: 'flex', gap: 40, alignItems: 'center' }}>
             <div><Text type="secondary">总数量：</Text><Text strong style={{ color: PRIMARY }}>{totalQty}</Text></div>
-            <div><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{totalAmount.toFixed(2)}</Text></div>
+            <div><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{formatBillDecimal(totalAmount)}</Text></div>
           </div>
         </div>
       </Modal>
@@ -2586,8 +2602,8 @@ const PurchaserBillPage: React.FC = () => {
               billDisplay.showColor && { title: '颜色', key: 'c', width: 80, render: (_: any, __: any, i: number) => <Input size="small" value={eItems[i].color} onChange={e => updateEditItem(i, { color: e.target.value })} /> },
               billDisplay.showSpec && { title: '规格', key: 'sp', width: 90, render: (_: any, __: any, i: number) => <Input size="small" value={eItems[i].spec} onChange={e => updateEditItem(i, { spec: e.target.value })} /> },
               billDisplay.showQty && { title: '数量', key: 'q', width: 80, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={editingReturnBill ? undefined : 0} value={eItems[i].quantity} onChange={v => updateEditItem(i, { quantity: normalizeEditableBillQuantity(v, editingReturnBill) })} style={{ width: '100%' }} /> },
-              billDisplay.showPrice && { title: '单价', key: 'u', width: 90, render: (_: any, __: any, i: number) => <InputNumber size="small" controls={false} min={0} precision={2} value={eItems[i].unitPrice} onChange={v => updateEditItem(i, { unitPrice: Number(v) || 0 })} style={{ width: '100%' }} /> },
-              billDisplay.showAmount && { title: '金额', key: 'a', width: 90, render: (_: any, __: any, i: number) => <Text style={{ color: '#f5222d' }}>{Number(eItems[i].amount || 0).toFixed(2)}</Text> },
+              billDisplay.showPrice && { title: '单价', key: 'u', width: 100, render: (_: any, __: any, i: number) => <InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} value={eItems[i].unitPrice} onChange={v => updateEditItem(i, { unitPrice: v == null ? 0 : normalizeBillUnitPrice(v) })} style={{ width: '100%' }} /> },
+              billDisplay.showAmount && { title: '金额', key: 'a', width: 100, render: (_: any, __: any, i: number) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(eItems[i].amount)}</Text> },
               { title: '', key: 'op', width: 40, render: (_: any, __: any, i: number) => <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => { setEItems(prev => prev.length > 1 ? prev.filter((_, x) => x !== i) : prev); setECheckedRows(prev => { const s = new Set<number>(); prev.forEach(v => { if (v < i) s.add(v); else if (v > i) s.add(v - 1); }); return s; }); }} /> },
             ].filter(Boolean) as any} />
           {/* 批量填充 */}
@@ -2599,14 +2615,15 @@ const PurchaserBillPage: React.FC = () => {
             </Space>
             <Space size={4}>
               <Text style={{ fontSize: 12 }}>批量单价</Text>
-              <InputNumber size="small" controls={false} min={0} precision={2} placeholder="单价" value={eBatchPrice ?? undefined} onChange={v => setEBatchPrice(v != null ? Number(v) : null)} style={{ width: 90 }} />
+              <InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} placeholder="单价" value={eBatchPrice ?? undefined} onChange={v => setEBatchPrice(v != null ? normalizeBillUnitPrice(v) : null)} style={{ width: 100 }} />
             </Space>
             <Button size="small" type="primary" disabled={eCheckedRows.size === 0 || (eBatchQty == null && eBatchPrice == null)} style={{ color: '#fff' }} onClick={() => {
               setEItems(prev => prev.map((it, idx) => {
                 if (!eCheckedRows.has(idx)) return it;
                 const q = eBatchQty != null ? normalizeEditableBillQuantity(eBatchQty, editingReturnBill) : it.quantity;
                 const p = eBatchPrice != null ? eBatchPrice : it.unitPrice;
-                return { ...it, quantity: q, unitPrice: p, amount: Math.round(q * p * 100) / 100 };
+                const unitPrice = normalizeBillUnitPrice(p);
+                return { ...it, quantity: q, unitPrice, amount: calculateBillLineAmount(q, unitPrice) };
               }));
               setEBatchQty(null); setEBatchPrice(null);
               message.success(`已填充 ${eCheckedRows.size} 行`);
@@ -2637,7 +2654,7 @@ const PurchaserBillPage: React.FC = () => {
         <Row gutter={16} style={{ marginTop: 16, borderTop: '1px solid #f0f0f0', paddingTop: 12 }}>
           <Col span={8}><Text type="secondary">录入员：</Text><Text strong>{(bills.find(b => b.key === editKey)?.recorder) || getRecorderName()}</Text></Col>
           <Col span={8}><Text type="secondary">总数量：</Text><Text strong style={{ color: PRIMARY }}>{eTotalQty}</Text></Col>
-          <Col span={8}><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{eTotalAmount.toFixed(2)}</Text></Col>
+          <Col span={8}><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{formatBillDecimal(eTotalAmount)}</Text></Col>
         </Row>
       </Modal>
 
@@ -2659,7 +2676,7 @@ const PurchaserBillPage: React.FC = () => {
               <Descriptions.Item label="创建人">{detailBill.creator || detailBill.recorder || '-'}</Descriptions.Item>
               <Descriptions.Item label="创建时间">{detailBill.createdAt}</Descriptions.Item>
               <Descriptions.Item label="总数量">{detailBill.totalQty}</Descriptions.Item>
-              <Descriptions.Item label="采购金额"><Text style={{ color: '#f5222d' }}>¥{Number(detailBill.totalAmount || 0).toFixed(2)}</Text></Descriptions.Item>
+              <Descriptions.Item label="采购金额"><Text style={{ color: '#f5222d' }}>¥{formatBillDecimal(detailBill.totalAmount)}</Text></Descriptions.Item>
             </Descriptions>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
               <Radio.Group size="small" value={detailItemView} onChange={e => setDetailItemView(e.target.value)} optionType="button" buttonStyle="solid">
@@ -2674,8 +2691,8 @@ const PurchaserBillPage: React.FC = () => {
                   { title: <div style={{ textAlign: 'center' }}>商品编码</div>, dataIndex: 'productCode', key: 'p', align: 'center' as const },
                   { title: <div style={{ textAlign: 'center' }}>产品种类</div>, dataIndex: 'productType', key: 'pt', align: 'center' as const, render: (v: string) => v ? <Tag color={v === '原材料' ? 'orange' : 'blue'}>{v}</Tag> : '-' },
                   { title: <div style={{ textAlign: 'center' }}>数量</div>, dataIndex: 'quantity', key: 'q', align: 'center' as const },
-                  { title: <div style={{ textAlign: 'center' }}>单价</div>, dataIndex: 'unitPrice', key: 'u', align: 'center' as const },
-                  { title: <div style={{ textAlign: 'center' }}>金额</div>, dataIndex: 'amount', key: 'a', align: 'center' as const, render: (v: any) => <Text style={{ color: '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
+                  { title: <div style={{ textAlign: 'center' }}>单价</div>, dataIndex: 'unitPrice', key: 'u', align: 'center' as const, render: (v: any) => formatBillDecimal(v) },
+                  { title: <div style={{ textAlign: 'center' }}>金额</div>, dataIndex: 'amount', key: 'a', align: 'center' as const, render: (_: any, it: any) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(it.amount ?? calculateBillLineAmount(it.quantity, it.unitPrice))}</Text> },
                 ] as any} />
             ) : (() => {
               // 按款式编码汇总：数量/金额求和，单价=金额/数量（平均价），并列出该款式包含的商品编码
@@ -2684,7 +2701,7 @@ const PurchaserBillPage: React.FC = () => {
               (detailBill.items || []).forEach((it: any) => {
                 const sc = styleOf(it);
                 const qty = Number(it.quantity) || 0;
-                const amt = Number(it.amount) || Math.round(qty * (Number(it.unitPrice) || 0) * 100) / 100;
+                const amt = Number(it.amount) || calculateBillLineAmount(qty, it.unitPrice);
                 const cur = grouped.get(sc);
                 if (cur) {
                   cur.quantity += qty;
@@ -2697,7 +2714,7 @@ const PurchaserBillPage: React.FC = () => {
               const styleRows = Array.from(grouped.values()).map((g, i) => ({
                 ...g,
                 key: `style-${i}`,
-                price: g.quantity > 0 ? Math.round((g.amount / g.quantity) * 100) / 100 : 0,
+                price: g.quantity > 0 ? roundBillDecimal(g.amount / g.quantity) : 0,
               }));
               return (
                 <Table size="small" rowKey="key" pagination={false} bordered dataSource={styleRows}
@@ -2707,8 +2724,8 @@ const PurchaserBillPage: React.FC = () => {
                       <Tooltip title={codes.join('、')}><Text style={{ fontSize: 12 }}>{codes.length > 2 ? `${codes.slice(0, 2).join('、')}等${codes.length}项` : codes.join('、')}</Text></Tooltip>
                     ) },
                     { title: <div style={{ textAlign: 'center' }}>数量</div>, dataIndex: 'quantity', key: 'q', align: 'center' as const },
-                    { title: <div style={{ textAlign: 'center' }}>单价</div>, dataIndex: 'price', key: 'u', align: 'center' as const, render: (v: number) => Number(v || 0).toFixed(2) },
-                    { title: <div style={{ textAlign: 'center' }}>金额</div>, dataIndex: 'amount', key: 'a', align: 'center' as const, render: (v: number) => <Text style={{ color: '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
+                    { title: <div style={{ textAlign: 'center' }}>单价</div>, dataIndex: 'price', key: 'u', align: 'center' as const, render: (v: number) => formatBillDecimal(v) },
+                    { title: <div style={{ textAlign: 'center' }}>金额</div>, dataIndex: 'amount', key: 'a', align: 'center' as const, render: (v: number) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(v)}</Text> },
                   ] as any} />
               );
             })()}
@@ -2726,10 +2743,10 @@ const PurchaserBillPage: React.FC = () => {
                       { title: <div style={{ textAlign: 'center' }}>款式编码</div>, dataIndex: 'styleCode', key: 'style', align: 'center' as const, width: 80 },
                       { title: <div style={{ textAlign: 'center' }}>本方数量</div>, dataIndex: 'ourQty', key: 'oq', align: 'center' as const, width: 80, render: (v: number, row: any) => <Text style={{ color: v === row.theirQty ? undefined : '#f5222d' }}>{v}</Text> },
                       { title: <div style={{ textAlign: 'center' }}>对方数量</div>, dataIndex: 'theirQty', key: 'tq', align: 'center' as const, width: 80, render: (v: number, row: any) => <Text style={{ color: v === row.ourQty ? undefined : '#f5222d' }}>{v}</Text> },
-                      { title: <div style={{ textAlign: 'center' }}>本方单价</div>, dataIndex: 'ourPrice', key: 'op', align: 'center' as const, width: 80, render: (v: number, row: any) => <Text style={{ color: v === row.theirPrice ? undefined : '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
-                      { title: <div style={{ textAlign: 'center' }}>对方单价</div>, dataIndex: 'theirPrice', key: 'tp', align: 'center' as const, width: 80, render: (v: number, row: any) => <Text style={{ color: v === row.ourPrice ? undefined : '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
-                      { title: <div style={{ textAlign: 'center' }}>本方金额</div>, dataIndex: 'ourSubTotal', key: 'os', align: 'center' as const, width: 90, render: (v: number) => <Text style={{ color: '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
-                      { title: <div style={{ textAlign: 'center' }}>对方金额</div>, dataIndex: 'theirSubTotal', key: 'ts', align: 'center' as const, width: 90, render: (v: number) => <Text style={{ color: '#f5222d' }}>{Number(v || 0).toFixed(2)}</Text> },
+                      { title: <div style={{ textAlign: 'center' }}>本方单价</div>, dataIndex: 'ourPrice', key: 'op', align: 'center' as const, width: 90, render: (v: number, row: any) => <Text style={{ color: roundBillDecimal(v) === roundBillDecimal(row.theirPrice) ? undefined : '#f5222d' }}>{formatBillDecimal(v)}</Text> },
+                      { title: <div style={{ textAlign: 'center' }}>对方单价</div>, dataIndex: 'theirPrice', key: 'tp', align: 'center' as const, width: 90, render: (v: number, row: any) => <Text style={{ color: roundBillDecimal(v) === roundBillDecimal(row.ourPrice) ? undefined : '#f5222d' }}>{formatBillDecimal(v)}</Text> },
+                      { title: <div style={{ textAlign: 'center' }}>本方金额</div>, dataIndex: 'ourSubTotal', key: 'os', align: 'center' as const, width: 100, render: (v: number) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(v)}</Text> },
+                      { title: <div style={{ textAlign: 'center' }}>对方金额</div>, dataIndex: 'theirSubTotal', key: 'ts', align: 'center' as const, width: 100, render: (v: number) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(v)}</Text> },
                       { title: <div style={{ textAlign: 'center' }}>核对结果</div>, key: 'match', align: 'center' as const, width: 80, render: (_: any, row: any) => row.match ? <Tag color="green">一致</Tag> : <Tag color="red">不一致</Tag> },
                     ] as any} />
                 </div>
@@ -2888,7 +2905,8 @@ const PurchaserBillPage: React.FC = () => {
                   : (Number(prod.suggestedPrice) || Number(prod.basePrice) || 0);
                 const pType = addProductTab === 'own' ? '成品' : addProductTab === 'raw' ? '原材料' : (prod.productType || '成品');
                 const item: BillItem = { styleCode: prod.styleCode || '', productCode: prod.productCode || '', color: prod.color || '', spec: prod.spec || '', quantity: qty, unitPrice: price, amount: 0, productType: pType, unit: String((prod && prod.unit) || '') };
-                item.amount = Math.round(item.quantity * item.unitPrice * 100) / 100;
+                item.unitPrice = normalizeBillUnitPrice(item.unitPrice);
+                item.amount = calculateBillLineAmount(item.quantity, item.unitPrice);
                 newItems.push(item);
               });
               if (newItems.length === 0) return;
@@ -3359,8 +3377,8 @@ const PurchaserBillPage: React.FC = () => {
               { title: '颜色', dataIndex: 'color', key: 'color', width: 70, render: (v: string) => v || '-' },
               { title: '规格', dataIndex: 'spec', key: 'spec', width: 70, render: (v: string) => v || '-' },
               { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 70, align: 'right' as const },
-              { title: '单价', dataIndex: 'unitPrice', key: 'unitPrice', width: 80, align: 'right' as const, render: (v: number) => <Text>¥{Number(v || 0).toFixed(2)}</Text> },
-              { title: '金额', dataIndex: 'amount', key: 'amount', width: 90, align: 'right' as const, render: (v: number) => <Text style={{ color: '#f5222d' }}>¥{Number(v || 0).toFixed(2)}</Text> },
+              { title: '单价', dataIndex: 'unitPrice', key: 'unitPrice', width: 90, align: 'right' as const, render: (v: number) => <Text>¥{formatBillDecimal(v)}</Text> },
+              { title: '金额', dataIndex: 'amount', key: 'amount', width: 100, align: 'right' as const, render: (_: number, it: any) => <Text style={{ color: '#f5222d' }}>¥{formatBillDecimal(it.amount ?? calculateBillLineAmount(it.quantity, it.unitPrice))}</Text> },
             ]}
           />
         )}

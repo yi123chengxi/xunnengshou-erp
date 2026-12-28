@@ -161,7 +161,10 @@ const STRICT_PRIVATE_PREFIXES = [
   'bom_', 'mainTablePageSize_', 'bomPrintCols_', 'billDetailColConfig_', 'prBomFieldConfig_',
   'billAddColConfig_', 'pickListFields_',
   // 表格列显隐 / 列排序合并标记
-  'visible_columns_', 'vc_merged_', 'product_visible_columns_',
+  'visible_columns_', 'vc_merged_', 'product_visible_columns_', 'detail_bom_name_fields_',
+  // 基础数据页面的个人布局（子账号后缀只有本人可读写，避免同租户其他人或其他租户覆盖）
+  'colWidths_basic-data_', 'colWidths_mold_', 'colWidths_materialList_',
+  'moldFieldOrder_', 'moldFieldVis_',
   // 供应商/采购商平台绩效积分（键为 <platform>_analytics_<账号>_<后缀>）
   'supplier_analytics_', 'purchaser_analytics_',
   // BOM/款式设计图片的云端 URL 绑定表（prodImgUrl_<账号>）

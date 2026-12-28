@@ -15,6 +15,8 @@ import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText 
 import useResizableColumns from '../hooks/useResizableColumns';
 import FieldConfigModal from '../components/FieldConfigModal';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
+import { pullDatasetsForKeys } from '../utils/serverSync';
+import { getLayoutOwner, readLayoutPreference, ensureOwnLayoutPreference, writeLayoutPreference } from '../utils/layoutPreference';
 
 const PRIMARY = '#1e4a7e';
 
@@ -56,6 +58,18 @@ const getDisplayName = (): string => {
 };
 
 const STATUS_OPTS = ['在用', '停用', '报废'];
+const MOLD_ALL_FIELDS = [
+  { key: 'image', label: '主图' },
+  { key: 'moldCode', label: '模具编号' },
+  { key: 'moldName', label: '模具名称' },
+  { key: 'spec', label: '规格型号' },
+  { key: 'totalQuantity', label: '模具数量' },
+  { key: 'status', label: '状态' },
+  { key: 'publishStatus', label: '发布状态' },
+  { key: 'remark', label: '备注' },
+  { key: 'creator', label: '创建人' },
+  { key: 'createdAt', label: '创建时间' },
+];
 
 const emptyRecord = (): MoldRecord => ({
   key: '', moldCode: '', moldName: '', spec: '', status: '在用', remark: '', creator: '', createdAt: '', images: [], specs: [{ specName: '', quantity: 1 }], totalQuantity: 0,
@@ -63,6 +77,14 @@ const emptyRecord = (): MoldRecord => ({
 
 const MoldPage: React.FC = () => {
   const owner = getDataOwner();
+  // 布局按当前登录账号独立：子账号有自己的字段顺序/显隐/列宽，数据仍共用租户主账号。
+  const layoutOwner = getLayoutOwner();
+  const moldFieldOrderKey = `moldFieldOrder_${layoutOwner}`;
+  const moldFieldVisKey = `moldFieldVis_${layoutOwner}`;
+  const legacyMoldFieldOrderKey = `moldFieldOrder_${owner}`;
+  const legacyMoldFieldVisKey = `moldFieldVis_${owner}`;
+  const moldWidthsKey = `colWidths_mold_${layoutOwner}`;
+  const legacyMoldWidthsKey = `colWidths_mold_${owner}`;
 
   // 模具数据以服务端真表为权威源：挂载时服务端优先加载，本地仅 IndexedDB 只读缓存
   const [records, setRecords] = useState<MoldRecord[]>([]);
@@ -101,36 +123,68 @@ const MoldPage: React.FC = () => {
   }, [moldListings]);
 
   // ===================== 字段显示控制 =====================
-  const MOLD_ALL_FIELDS = [
-    { key: 'image', label: '主图' },
-    { key: 'moldCode', label: '模具编号' },
-    { key: 'moldName', label: '模具名称' },
-    { key: 'spec', label: '规格型号' },
-    { key: 'totalQuantity', label: '模具数量' },
-    { key: 'status', label: '状态' },
-    { key: 'publishStatus', label: '发布状态' },
-    { key: 'remark', label: '备注' },
-    { key: 'creator', label: '创建人' },
-    { key: 'createdAt', label: '创建时间' },
-  ];
   const [fieldOrder, setFieldOrder] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem(`moldFieldOrder_${owner}`);
+      const saved = readLayoutPreference(moldFieldOrderKey, legacyMoldFieldOrderKey);
       if (saved) { const arr = JSON.parse(saved); if (Array.isArray(arr) && arr.length) { MOLD_ALL_FIELDS.forEach(f => { if (!arr.includes(f.key)) arr.push(f.key); }); return arr; } }
     } catch { /* ignore */ }
     return MOLD_ALL_FIELDS.map(f => f.key);
   });
   const [fieldVis, setFieldVis] = useState<Record<string, boolean>>(() => {
     try {
-      const saved = localStorage.getItem(`moldFieldVis_${owner}`);
+      const saved = readLayoutPreference(moldFieldVisKey, legacyMoldFieldVisKey);
       if (saved) { const d = JSON.parse(saved); MOLD_ALL_FIELDS.forEach(f => { if (d[f.key] === undefined) d[f.key] = true; }); return d; }
     } catch { /* ignore */ }
     const def: Record<string, boolean> = {}; MOLD_ALL_FIELDS.forEach(f => { def[f.key] = true; }); return def;
   });
   const [fieldCfgVisible, setFieldCfgVisible] = useState(false);
   const saveFieldConfig = useCallback((o: string[], v: Record<string, boolean>) => {
-    try { localStorage.setItem(`moldFieldOrder_${owner}`, JSON.stringify(o)); localStorage.setItem(`moldFieldVis_${owner}`, JSON.stringify(v)); } catch { /* ignore */ }
-  }, [owner]);
+    try {
+      writeLayoutPreference(moldFieldOrderKey, JSON.stringify(o));
+      writeLayoutPreference(moldFieldVisKey, JSON.stringify(v));
+    } catch { /* ignore */ }
+  }, [moldFieldOrderKey, moldFieldVisKey]);
+
+  // 同一子账号换电脑：先拉自己的布局；首次没有个人布局时继承旧共享布局并固化为个人副本。
+  useEffect(() => {
+    let cancelled = false;
+    const applyLocal = () => {
+      try {
+        const savedOrder = readLayoutPreference(moldFieldOrderKey, legacyMoldFieldOrderKey);
+        if (savedOrder) {
+          const arr = JSON.parse(savedOrder);
+          if (Array.isArray(arr) && arr.length) {
+            MOLD_ALL_FIELDS.forEach(f => { if (!arr.includes(f.key)) arr.push(f.key); });
+            setFieldOrder(prev => (JSON.stringify(prev) === JSON.stringify(arr) ? prev : arr));
+          }
+        }
+        const savedVis = readLayoutPreference(moldFieldVisKey, legacyMoldFieldVisKey);
+        if (savedVis) {
+          const d = JSON.parse(savedVis);
+          MOLD_ALL_FIELDS.forEach(f => { if (d[f.key] === undefined) d[f.key] = true; });
+          setFieldVis(prev => (JSON.stringify(prev) === JSON.stringify(d) ? prev : d));
+        }
+      } catch { /* ignore */ }
+    };
+    void pullDatasetsForKeys(Array.from(new Set([moldFieldOrderKey, moldFieldVisKey, moldWidthsKey, legacyMoldFieldOrderKey, legacyMoldFieldVisKey, legacyMoldWidthsKey])))
+      .catch(() => 0)
+      .then(() => {
+        if (cancelled) return;
+        ensureOwnLayoutPreference(moldFieldOrderKey, legacyMoldFieldOrderKey);
+        ensureOwnLayoutPreference(moldFieldVisKey, legacyMoldFieldVisKey);
+        ensureOwnLayoutPreference(moldWidthsKey, legacyMoldWidthsKey);
+        applyLocal();
+      });
+    const onSync = () => applyLocal();
+    window.addEventListener('sync-data-updated', onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sync-data-updated', onSync);
+    };
+  }, [
+    moldFieldOrderKey, moldFieldVisKey, moldWidthsKey,
+    legacyMoldFieldOrderKey, legacyMoldFieldVisKey, legacyMoldWidthsKey,
+  ]);
 
   // 服务端优先加载：成功更新页面与 IndexedDB 缓存；失败读缓存并提示离线
   const refresh = useCallback(async () => {
@@ -171,7 +225,7 @@ const MoldPage: React.FC = () => {
   }, []);
 
   // ===================== 列宽拖拽 =====================
-  const { wrapColumns } = useResizableColumns<MoldRecord>(`colWidths_mold_${owner}`);
+  const { wrapColumns } = useResizableColumns<MoldRecord>(moldWidthsKey, legacyMoldWidthsKey);
 
   const handleImageFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files) as File[];

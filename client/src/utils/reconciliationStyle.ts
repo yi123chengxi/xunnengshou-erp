@@ -1,4 +1,5 @@
 /** 对账明细按款式编码汇总：同时保留双方数量与加权平均单价。 */
+import { roundBillDecimal } from './billDecimal';
 export interface ReconStyleEntry {
   styleCode: string;
   qty: number;
@@ -19,8 +20,6 @@ interface StyleAccumulator {
   theirQty: number;
   theirAmount: number;
 }
-
-const round2 = (value: number): number => Math.round((Number(value) || 0) * 100) / 100;
 
 export const buildReconStyleCompare = (
   ourEntries: ReconStyleEntry[],
@@ -54,9 +53,9 @@ export const buildReconStyleCompare = (
 
   return Array.from(grouped.entries()).map(([styleCode, bucket]) => ({
     styleCode,
-    ourQty: round2(bucket.ourQty),
-    theirQty: round2(bucket.theirQty),
-    ourPrice: bucket.ourQty !== 0 ? round2(bucket.ourAmount / bucket.ourQty) : 0,
-    theirPrice: bucket.theirQty !== 0 ? round2(bucket.theirAmount / bucket.theirQty) : 0,
+    ourQty: roundBillDecimal(bucket.ourQty),
+    theirQty: roundBillDecimal(bucket.theirQty),
+    ourPrice: bucket.ourQty !== 0 ? roundBillDecimal(bucket.ourAmount / bucket.ourQty) : 0,
+    theirPrice: bucket.theirQty !== 0 ? roundBillDecimal(bucket.theirAmount / bucket.theirQty) : 0,
   }));
 };

@@ -134,4 +134,35 @@ describe('reconciliationDiff 对账差异分类', () => {
       && issue.theirQty === 4
     ))).toBe(true);
   });
+
+  it('四位小数口径下，千分位金额差与单价差都能识别出来', () => {
+    const amountDiff = analyzeReconDiff({
+      ourAmount: 1000,
+      theirAmount: 1000.001,
+      details: [item({ ourSubTotal: 1000, theirSubTotal: 1000.001 })],
+    });
+    expect(amountDiff.amountEqual).toBe(false);
+    expect(amountDiff.amountDiff).toBe(0.001);
+    expect(amountDiff.summary).toContain('¥0.001');
+
+    const priceDiff = analyzeReconDiff({
+      ourAmount: 1000.01,
+      theirAmount: 1000.01,
+      details: [
+        item({
+          ourQty: 10, theirQty: 10,
+          ourPrice: 100.001, theirPrice: 100.002,
+          ourSubTotal: 1000.01, theirSubTotal: 1000.02,
+        }),
+      ],
+      styleCompare: [
+        { styleCode: 'ZGSX', ourQty: 10, theirQty: 10, ourPrice: 100.001, theirPrice: 100.002 },
+      ],
+    });
+    expect(priceDiff.amountEqual).toBe(true);
+    expect(priceDiff.priceEqual).toBe(false);
+    expect(priceDiff.issues.some(issue => (
+      issue.kind === 'price' && issue.ourPrice === 100.001 && issue.theirPrice === 100.002
+    ))).toBe(true);
+  });
 });

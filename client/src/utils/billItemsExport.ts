@@ -6,6 +6,7 @@
  * 导出为带 BOM 的 CSV（Excel 直接打开不乱码）。
  */
 import { cleanProductShortName, productStoredShortName } from './productShortName';
+import { roundBillDecimal } from './billDecimal';
 export interface BillItemExportRow {
   billNo: string;
   date: string;
@@ -34,7 +35,6 @@ export interface BillItemExportRow {
 
 export type BillExportMode = 'product' | 'style';
 
-const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 const normDate = (d: string) => (d || '').slice(0, 10).replace(/\//g, '-');
 
 // 导出字段定义（key=数据键，label=CSV 表头；顺序即导出列顺序）
@@ -135,7 +135,7 @@ export const buildBillKeyedRows = (rows: BillItemExportRow[], mode: BillExportMo
       supplierReconPerson: r.supplierReconPerson || '',
       purchaserReconPerson: r.purchaserReconPerson || '',
       totalCount: r.totalCount ?? '',
-      totalAmount: r.totalAmount != null ? round2(r.totalAmount) : '',
+      totalAmount: r.totalAmount != null ? roundBillDecimal(r.totalAmount) : '',
       styleCode: r.styleCode,
       productCode: r.productCode,
       productName: r.productName || '',
@@ -143,8 +143,8 @@ export const buildBillKeyedRows = (rows: BillItemExportRow[], mode: BillExportMo
       spec: r.spec || '',
       productType: r.productType || '',
       quantity: r.quantity,
-      price: round2(r.price),
-      amount: round2(r.amount),
+      price: roundBillDecimal(r.price),
+      amount: roundBillDecimal(r.amount),
     }));
   }
   // 按款式编码：以日期+款式编码汇总并按单据号分组（同单据内同款式汇总；不同单据/不同日期不汇总）；不含商品编码字段
@@ -166,8 +166,8 @@ export const buildBillKeyedRows = (rows: BillItemExportRow[], mode: BillExportMo
       date: v.date,
       styleCode: v.style,
       quantity: v.qty,
-      amount: round2(v.amount),
-      avgPrice: v.qty ? round2(v.amount / v.qty) : 0,
+      amount: roundBillDecimal(v.amount),
+      avgPrice: v.qty ? roundBillDecimal(v.amount / v.qty) : 0,
       bills: v.billNo,
       counterparty: v.party,
     }));

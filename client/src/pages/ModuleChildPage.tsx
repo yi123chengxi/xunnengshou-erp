@@ -102,6 +102,7 @@ import { getFullImage, saveFullImage, deleteFullImage, batchDeleteFullImages } f
 import { absoluteImageUrl, registerImageRef, uploadImage, attachImageToRecord, bindImageUrl, bindImageUrls, unbindImageUrl, loadImageUrlMap, isRenderableImageValue, invalidateImageUrlMap } from '../utils/imageSpace';
 import { isImageUnloadable, markImageUnloadable, resolveProductImage } from '../utils/productImage';
 import { readScopedItem, writeScopedItem, readOwnerSuffixItem, writeOwnerSuffixItem, removeOwnerSuffixItem } from '../utils/scopedStorage';
+import { getLayoutOwner, readLayoutPreference, ensureOwnLayoutPreference, writeLayoutPreference } from '../utils/layoutPreference';
 import BatchAddProductModal from '../components/BatchAddProductModal';
 import ScheduleBoard from '../components/ScheduleBoard';
 import MoldPickerModal from '../components/MoldPickerModal';
@@ -153,6 +154,16 @@ import ReturnRegisterModal from '../components/ReturnRegisterModal';
 import type { ReturnRegisterPayload } from '../components/ReturnRegisterModal';
 import { buildSupplierReturnRow, buildPurchaserReturnBill, writeReturnStockFlows, getOwnCompanyName, optionValueOf } from '../utils/returnRegister';
 import { hasBillItemData, isReturnBill, normalizeEditableBillQuantity } from '../utils/billReturnEdit';
+import {
+  calculateBillLineAmount,
+  formatBillDecimal,
+  formatBillDecimalGrouped,
+  formatBillDecimalInput,
+  normalizeBillUnitPrice,
+  parseBillDecimalInput,
+  roundBillDecimal,
+  sumBillAmounts,
+} from '../utils/billDecimal';
 import { findDuplicateOutboundBills } from '../utils/billDuplicateCheck';
 import { appendStockLog, updateProductStock } from '../utils/stockUtils';
 import { loadTenantUsers } from '../utils/tenantUsers';
@@ -1235,6 +1246,10 @@ const ModuleChildPage: React.FC = () => {
     // 旧实现只读 localStorage 会话字段，陈旧/缺失时子账号订单会写进个人桶
     return getSessionOwner();
   }, []);
+  // 页面布局（显隐/顺序/列宽/每页条数）：基础数据模块按当前登录子账号独立，其余模块保持租户共享。
+  const getPreferenceOwner = useCallback(() => (
+    moduleKey === 'basic-data' ? getLayoutOwner() : getDataOwner()
+  ), [moduleKey, getDataOwner]);
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [dateRange, setDateRange] = useState<[any, any] | null>(null);
@@ -1583,8 +1598,40 @@ const ModuleChildPage: React.FC = () => {
   // 主表格分页状态
   const [mainTablePage, setMainTablePage] = useState(1);
   const [mainTablePageSize, setMainTablePageSize] = useState(() => {
-    try { return Number(readScopedItem('mainTablePageSize')) || 10; } catch { return 10; }
+    try {
+      if (moduleKey === 'basic-data') {
+        const ownKey = `mainTablePageSize_${getPreferenceOwner()}`;
+        const legacyKey = `mainTablePageSize_${getDataOwner()}`;
+        return Number(readLayoutPreference(ownKey, legacyKey)) || 10;
+      }
+      return Number(readScopedItem('mainTablePageSize')) || 10;
+    } catch { return 10; }
   });
+  // 基础数据：每页条数按子账号独立，并同步同一子账号的其他电脑。
+  useEffect(() => {
+    if (moduleKey !== 'basic-data') return undefined;
+    let cancelled = false;
+    const ownKey = `mainTablePageSize_${getPreferenceOwner()}`;
+    const legacyKey = `mainTablePageSize_${getDataOwner()}`;
+    const applyLocal = () => {
+      const raw = readLayoutPreference(ownKey, legacyKey);
+      const size = Number(raw);
+      if (Number.isFinite(size) && size > 0) setMainTablePageSize(prev => (prev === size ? prev : size));
+    };
+    void pullDatasetsForKeys(Array.from(new Set([ownKey, legacyKey])))
+      .catch(() => 0)
+      .then(() => {
+        if (cancelled) return;
+        ensureOwnLayoutPreference(ownKey, legacyKey);
+        applyLocal();
+      });
+    const onSync = () => applyLocal();
+    window.addEventListener('sync-data-updated', onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sync-data-updated', onSync);
+    };
+  }, [moduleKey, getPreferenceOwner, getDataOwner]);
   // 表格体动态高度：以「表格卡片真实底边」为基准（而非窗口底边），
   // 减去固定表头与分页器的实际占位，得到表体精确高度。
   // 卡片下方若存在兄弟节点（如账单明细底部的说明块）会压缩卡片可用高度，
@@ -1691,19 +1738,45 @@ const ModuleChildPage: React.FC = () => {
   ];
   // 系统默认拼「款式编码 + 商品编码」；账号自己调过则按其落盘的字段与顺序显示
   const DEFAULT_BOM_NAME_FIELDS = ['styleCode', 'code'];
-  const bomNameFieldsKey = `detail_bom_name_fields_${getDataOwner()}`;
+  const bomNameFieldsKey = `detail_bom_name_fields_${getPreferenceOwner()}`;
+  const legacyBomNameFieldsKey = `detail_bom_name_fields_${getDataOwner()}`;
   const [detailBomNameFields, setDetailBomNameFields] = useState<string[]>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(bomNameFieldsKey) || 'null');
+      const saved = JSON.parse(readLayoutPreference(bomNameFieldsKey, legacyBomNameFieldsKey) || 'null');
       if (Array.isArray(saved) && saved.every((k: any) => typeof k === 'string')) return saved;
     } catch { /* ignore */ }
     return DEFAULT_BOM_NAME_FIELDS;
   });
+  useEffect(() => {
+    if (moduleKey !== 'basic-data') return undefined;
+    let cancelled = false;
+    const applyLocal = () => {
+      try {
+        const saved = JSON.parse(readLayoutPreference(bomNameFieldsKey, legacyBomNameFieldsKey) || 'null');
+        if (Array.isArray(saved) && saved.every((k: any) => typeof k === 'string')) {
+          setDetailBomNameFields(prev => (JSON.stringify(prev) === JSON.stringify(saved) ? prev : saved));
+        }
+      } catch { /* ignore */ }
+    };
+    void pullDatasetsForKeys(Array.from(new Set([bomNameFieldsKey, legacyBomNameFieldsKey])))
+      .catch(() => 0)
+      .then(() => {
+        if (cancelled) return;
+        ensureOwnLayoutPreference(bomNameFieldsKey, legacyBomNameFieldsKey);
+        applyLocal();
+      });
+    const onSync = () => applyLocal();
+    window.addEventListener('sync-data-updated', onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sync-data-updated', onSync);
+    };
+  }, [moduleKey, bomNameFieldsKey, legacyBomNameFieldsKey]);
   // 仅在用户主动改动时落盘，避免首帧归属账号未定时把默认值写进错误的账号桶
   const applyDetailBomNameFields = useCallback((fields: string[]) => {
     setDetailBomNameFields(fields);
-    try { safeSetItem(`detail_bom_name_fields_${getDataOwner()}`, JSON.stringify(fields)); } catch { /* ignore */ }
-  }, [getDataOwner]);
+    try { writeLayoutPreference(bomNameFieldsKey, JSON.stringify(fields)); } catch { /* ignore */ }
+  }, [bomNameFieldsKey]);
   // BOM编辑弹窗字段配置（与新款研发相同）
   const BOM_FIELD_OPTIONS = [
     { key: 'styleCode', label: '款式编码', defaultVisible: true },
@@ -2010,13 +2083,19 @@ const ModuleChildPage: React.FC = () => {
   // 列可见性状态（仅当 pageConfig 有 columnGroups 时启用）
   const [colPopoverVisible, setColPopoverVisible] = useState(false);
   const getVisibleColsStorageKey = useCallback(() => {
-    const dataOwner = getDataOwner();
+    const preferenceOwner = getPreferenceOwner();
     // 成品/半成品/原材料共享产品列表的列配置
     if (isProductFamily) {
-      return `visible_columns_basic-data_product-list_${dataOwner}`;
+      return `visible_columns_basic-data_product-list_${preferenceOwner}`;
     }
+    return `visible_columns_${moduleKey}_${childKey}_${preferenceOwner}`;
+  }, [moduleKey, childKey, isProductFamily, getPreferenceOwner]);
+  // 旧版：同一租户主账号/子账号共用主账号后缀，仅用于首次回退与迁移。
+  const getLegacyVisibleColsStorageKey = useCallback(() => {
+    const dataOwner = getDataOwner();
+    if (isProductFamily) return `visible_columns_basic-data_product-list_${dataOwner}`;
     return `visible_columns_${moduleKey}_${childKey}_${dataOwner}`;
-  }, [moduleKey, childKey, isProductFamily]);
+  }, [moduleKey, childKey, isProductFamily, getDataOwner]);
 
   const getDefaultVisibleKeys = useCallback(() => {
     if (!effectivePageConfig?.columns) return [];
@@ -2028,16 +2107,22 @@ const ModuleChildPage: React.FC = () => {
   const applyVisibleColumnsFromStorage = useCallback((): boolean => {
     if (!pageConfig?.columnGroups) return false;
     const storageKey = getVisibleColsStorageKey();
+    const legacyStorageKey = getLegacyVisibleColsStorageKey();
     try {
-      const stored = localStorage.getItem(storageKey);
+      const stored = readLayoutPreference(storageKey, legacyStorageKey);
       if (!stored) return false;
       const parsed = JSON.parse(stored);
       if (!Array.isArray(parsed)) return false;
       const keys = parsed.map((key: any) => String(key));
       // 新增字段迁移：新增的默认显示列首次发布时默认显示一次（之后用户手动隐藏仍生效）
       const mergedFlagKey = `vc_merged_${storageKey}`;
+      const legacyMergedFlagKey = `vc_merged_${legacyStorageKey}`;
       let merged: string[] = [];
-      try { merged = JSON.parse(localStorage.getItem(mergedFlagKey) || '[]'); } catch { merged = []; }
+      try {
+        const mergedRaw = localStorage.getItem(mergedFlagKey)
+          ?? (legacyMergedFlagKey !== mergedFlagKey ? localStorage.getItem(legacyMergedFlagKey) : null);
+        merged = JSON.parse(mergedRaw || '[]');
+      } catch { merged = []; }
       const toAdd = (effectivePageConfig?.columns || [])
         .filter((c: any) => c.defaultVisible !== false && !keys.includes(c.key) && !merged.includes(c.key))
         .map((c: any) => c.key);
@@ -2050,7 +2135,7 @@ const ModuleChildPage: React.FC = () => {
     } catch {
       return false;
     }
-  }, [pageConfig?.columnGroups, getVisibleColsStorageKey, effectivePageConfig]);
+  }, [pageConfig?.columnGroups, getVisibleColsStorageKey, getLegacyVisibleColsStorageKey, effectivePageConfig]);
 
   // 打单拣货：字段显示配置（顺序+显隐）+ 分字段搜索
   const [pickFieldCfg, setPickFieldCfg] = useState<{ order: string[]; visibility: Record<string, boolean> }>(() => loadPickFieldCfg(getDataOwner()));
@@ -2078,11 +2163,14 @@ const ModuleChildPage: React.FC = () => {
   const [colWidths, setColWidths] = useState<Record<string, number>>({});
   const [resizingCol, setResizingCol] = useState<{ colKey: string; startX: number; startWidth: number } | null>(null);
   const getColWidthsStorageKey = useCallback(() => (
+    `colWidths_${moduleKey}_${childKey}_${getPreferenceOwner()}`
+  ), [moduleKey, childKey, getPreferenceOwner]);
+  const getLegacyColWidthsStorageKey = useCallback(() => (
     `colWidths_${moduleKey}_${childKey}_${getDataOwner()}`
   ), [moduleKey, childKey, getDataOwner]);
   const applyColWidthsFromStorage = useCallback((): boolean => {
     try {
-      const saved = localStorage.getItem(getColWidthsStorageKey());
+      const saved = readLayoutPreference(getColWidthsStorageKey(), getLegacyColWidthsStorageKey());
       if (!saved) return false;
       const parsed = JSON.parse(saved);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
@@ -2091,7 +2179,7 @@ const ModuleChildPage: React.FC = () => {
     } catch {
       return false;
     }
-  }, [getColWidthsStorageKey]);
+  }, [getColWidthsStorageKey, getLegacyColWidthsStorageKey]);
 
   // 初始化可见列：先从服务器拉取配置，避免新电脑首次打开用默认列覆盖服务器上的自定义字段；
   // 同步事件到达后也立即刷新当前页面，无需再手动刷新。
@@ -2103,13 +2191,22 @@ const ModuleChildPage: React.FC = () => {
     }
     let cancelled = false;
     const storageKey = getVisibleColsStorageKey();
+    const legacyStorageKey = getLegacyVisibleColsStorageKey();
     const mergedFlagKey = `vc_merged_${storageKey}`;
-    const hadLocal = applyVisibleColumnsFromStorage();
+    const legacyMergedFlagKey = `vc_merged_${legacyStorageKey}`;
+    // 只有本账号自己的本地键存在时才立即水合；若只存在旧共享键，必须先拉服务端确认本账号是否已有独立配置，
+    // 否则用旧共享值生成个人键会覆盖同一子账号在另一台电脑上已保存的布局。
+    let hasOwnLocal = false;
+    try { hasOwnLocal = localStorage.getItem(storageKey) !== null; } catch { /* ignore */ }
+    const hadLocal = hasOwnLocal ? applyVisibleColumnsFromStorage() : false;
     if (hadLocal) setVisibleColumnsHydrated(true);
-    void pullDatasetsForKeys([storageKey, mergedFlagKey])
+    void pullDatasetsForKeys(Array.from(new Set([storageKey, legacyStorageKey, mergedFlagKey, legacyMergedFlagKey])))
       .catch(() => 0)
       .then(() => {
         if (cancelled) return;
+        // 子账号首次加载：确认服务端没有自己的布局后，才继承旧共享布局并固化为个人副本。
+        ensureOwnLayoutPreference(storageKey, legacyStorageKey);
+        ensureOwnLayoutPreference(mergedFlagKey, legacyMergedFlagKey);
         const loaded = applyVisibleColumnsFromStorage();
         if (!loaded && !hadLocal) setVisibleColumnKeys(getDefaultVisibleKeys());
         setVisibleColumnsHydrated(true);
@@ -2120,7 +2217,10 @@ const ModuleChildPage: React.FC = () => {
       cancelled = true;
       window.removeEventListener('sync-data-updated', onSync);
     };
-  }, [pageConfig?.columnGroups, getVisibleColsStorageKey, applyVisibleColumnsFromStorage, getDefaultVisibleKeys]);
+  }, [
+    pageConfig?.columnGroups, getVisibleColsStorageKey, getLegacyVisibleColsStorageKey,
+    applyVisibleColumnsFromStorage, getDefaultVisibleKeys,
+  ]);
 
   // 持久化可见列配置
   useEffect(() => {
@@ -2269,16 +2369,21 @@ const ModuleChildPage: React.FC = () => {
     let cancelled = false;
     applyColWidthsFromStorage();
     const key = getColWidthsStorageKey();
-    void pullDatasetsForKeys([key])
+    const legacyKey = getLegacyColWidthsStorageKey();
+    void pullDatasetsForKeys(Array.from(new Set([key, legacyKey])))
       .catch(() => 0)
-      .then(() => { if (!cancelled) applyColWidthsFromStorage(); });
+      .then(() => {
+        if (cancelled) return;
+        ensureOwnLayoutPreference(key, legacyKey);
+        applyColWidthsFromStorage();
+      });
     const onSync = () => { applyColWidthsFromStorage(); };
     window.addEventListener('sync-data-updated', onSync);
     return () => {
       cancelled = true;
       window.removeEventListener('sync-data-updated', onSync);
     };
-  }, [isProductList, pageConfig?.title, getColWidthsStorageKey, applyColWidthsFromStorage]);
+  }, [isProductList, pageConfig?.title, getColWidthsStorageKey, getLegacyColWidthsStorageKey, applyColWidthsFromStorage]);
 
   // 是否启用 BOM 管理（成品和半成品页面）
   const hasBomFeature = pageConfig?.productTypeFilter === '成品' || pageConfig?.productTypeFilter === '半成品';
@@ -4106,7 +4211,7 @@ const ModuleChildPage: React.FC = () => {
     .filter(r => r && r.docType !== 'return' && r.outboundNo)
     .map(r => ({
       value: String(r.outboundNo),
-      label: `${r.outboundNo}（${r.customerName || '-'} ¥${Number(r.totalAmount || 0).toFixed(2)}）`,
+      label: `${r.outboundNo}（${r.customerName || '-'} ¥${formatBillDecimal(r.totalAmount)}）`,
       items: (Array.isArray(r.items) ? r.items : []).map((it: any) => ({ productCode: it.productCode || '', productName: it.productName || '', color: it.color || '', spec: it.spec || '', quantity: Number(it.quantity) || 0, unitPrice: Number(it.price ?? it.unitPrice) || 0 })),
     })), [dataSource]);
 
@@ -4172,7 +4277,7 @@ const ModuleChildPage: React.FC = () => {
           record.billLog,
           '确认无误',
           displayName,
-          `账单 ${record.id || record.outboundNo || ''} 供应商确认对账无误，金额锁定为 ¥${(Number(record.totalAmount) || 0).toFixed(2)}`,
+          `账单 ${record.id || record.outboundNo || ''} 供应商确认对账无误，金额锁定为 ¥${formatBillDecimal(record.totalAmount)}`,
         );
         setDataSource(prev => prev.map(r => r.key === record.key ? {
           ...r,
@@ -4394,7 +4499,7 @@ const ModuleChildPage: React.FC = () => {
     const details = items.map((it: any, i: number) => {
       const meta = resolveProductItemMeta(it, productMaster);
       const qty = Number(it.quantity) || 0;
-      const price = Number(it.price ?? it.unitPrice) || 0;
+      const price = normalizeBillUnitPrice(it.price ?? it.unitPrice);
       return {
         itemNo: it.productCode || it.code || `ITEM-${i + 1}`,
         styleCode: meta.styleCode,
@@ -4403,7 +4508,7 @@ const ModuleChildPage: React.FC = () => {
         theirQty: 0,
         ourPrice: price,
         theirPrice: 0,
-        ourSubTotal: qty * price,
+        ourSubTotal: calculateBillLineAmount(qty, price),
         theirSubTotal: 0,
         match: false,
       };
@@ -4675,7 +4780,7 @@ const ModuleChildPage: React.FC = () => {
     setBillAddReconOptions(recs.map((r: any) => ({
       value: r.docNo,
       label: (
-        <span>{r.docNo}<span style={{ color: '#8c8c8c', marginLeft: 8, fontSize: 11 }}>{r.customerName || r.counterparty || ''}　¥{Number(r.theirAmount || 0).toFixed(2)}</span></span>
+        <span>{r.docNo}<span style={{ color: '#8c8c8c', marginLeft: 8, fontSize: 11 }}>{r.customerName || r.counterparty || ''}　¥{formatBillDecimal(r.theirAmount)}</span></span>
       ),
     })));
     return recs;
@@ -6079,16 +6184,17 @@ const ModuleChildPage: React.FC = () => {
     if (!billAddCustomer) { message.warning('请点击选择客户名称'); return; }
     const valid = billAddItems.filter((it: any) => hasBillItemData(it)).map((it: any) => {
       const quantity = normalizeEditableBillQuantity(it.quantity, billAddIsReturn);
-      const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
-      return { ...it, quantity, unitPrice };
+      const unitPrice = normalizeBillUnitPrice(it.unitPrice);
+      return { ...it, quantity, unitPrice, amount: calculateBillLineAmount(quantity, unitPrice) };
     });
     const totalQty = valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0);
-    const totalAmount = Math.round(valid.reduce((s: number, it: any) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0) * 100) / 100;
+    const totalAmount = sumBillAmounts(valid.map((it: any) => it.amount));
     const itemsOut = valid.map((it: any) => ({
       styleCode: it.styleCode || '', productCode: it.productCode || '',
       shortName: cleanProductShortName(it.shortName, it.productCode), productType: it.productType || '', color: it.color || '', spec: it.spec || '',
       unit: it.unit || '', note: it.note || '',
-      quantity: Number(it.quantity) || 0, price: Number(it.unitPrice) || 0,
+      quantity: Number(it.quantity) || 0, price: normalizeBillUnitPrice(it.unitPrice),
+      amount: calculateBillLineAmount(it.quantity, it.unitPrice),
     }));
     const productDetail = valid.map((it: any) => `${it.productCode || it.styleCode || ''}×${Number(it.quantity) || 0}`).join('，');
     const outboundDate = billAddDate ? billAddDate.format('YYYY-MM-DD') : '';
@@ -6243,7 +6349,7 @@ const ModuleChildPage: React.FC = () => {
         undefined,
         '创建账单',
         getCurrentUserDisplayName(),
-        `手工新增账单 ${no}，客户：${billCustomerName}，数量 ${totalQty}，金额 ¥${totalAmount.toFixed(2)}`,
+        `手工新增账单 ${no}，客户：${billCustomerName}，数量 ${totalQty}，金额 ¥${formatBillDecimal(totalAmount)}`,
       ),
       };
       // 新增落盘即直写三store+服务端（与订单管理新增同口径）：不依赖持久化 effect 时机，
@@ -11344,7 +11450,7 @@ const ModuleChildPage: React.FC = () => {
               || productStoredShortName(prod || {}),
             productType: it.productType || prod?.productType || '',
             color: it.color || cs.color || '', spec: it.spec || cs.spec || '',
-            quantity: normalizeEditableBillQuantity(it.quantity, returnBill), unitPrice: Math.max(0, Number(it.price ?? it.unitPrice) || 0),
+            quantity: normalizeEditableBillQuantity(it.quantity, returnBill), unitPrice: normalizeBillUnitPrice(it.price ?? it.unitPrice),
           };
         })
         : [];
@@ -13795,7 +13901,7 @@ const handleBatchAttrsConfirm = () => {
       cache.set(k, { row: r, val });
       sum += val;
     });
-    return sum;
+    return roundBillDecimal(sum);
   }, [filteredData, isBillDetail]);
   const billUnreconCount = useMemo(() => (isBillDetail ? filteredData.filter((r: any) => !r.voided && !BILL_RECON_DONE.includes(String(r.reconResult || ''))).length : 0), [filteredData, isBillDetail]);
   const billQtyTotal = useMemo(() => (isBillDetail ? filteredData.reduce((s: number, r: any) => (r.voided ? s : s + (Number(r.totalCount) || 0)), 0) : 0), [filteredData, isBillDetail]);
@@ -14476,7 +14582,7 @@ const handleBatchAttrsConfirm = () => {
           const color = voided ? '#999' : (n > 0 ? '#52c41a' : n < 0 ? '#ff4d4f' : '#1a2b45');
           const node = (
             <Text style={{ fontFamily: 'monospace', color, fontWeight: 'bold', ...(voided ? { textDecoration: 'line-through' } : {}) }}>
-              {money ? `¥${n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : n}
+              {money ? `¥${formatBillDecimalGrouped(n)}` : n}
             </Text>
           );
           // 已入账行金额锁定时，订单侧后续改数不覆盖账面，仅挂“差”标提示双方不一致（作废行不提示）
@@ -14485,7 +14591,7 @@ const handleBatchAttrsConfirm = () => {
           const orderAmt = Number(record?._orderAmount) || 0;
           return (
             <Tooltip
-              title={`订单金额已变更为 ¥${orderAmt.toFixed(2)}，本账单按已入账金额 ¥${n.toFixed(2)} 锁定（差额 ¥${diff.toFixed(2)}）；如需按订单重算请先撤回对账`}
+              title={`订单金额已变更为 ¥${formatBillDecimal(orderAmt)}，本账单按已入账金额 ¥${formatBillDecimal(n)} 锁定（差额 ¥${formatBillDecimal(diff)}）；如需按订单重算请先撤回对账`}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 {node}
@@ -17260,7 +17366,7 @@ const handleBatchAttrsConfirm = () => {
               ) : pageConfig?.title === '账单明细' ? (
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}>账单总额</span>
-                  <Text strong style={{ color: PRIMARY, fontSize: 16 }}>¥{billTotalAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text>
+                  <Text strong style={{ color: PRIMARY, fontSize: 16 }}>¥{formatBillDecimalGrouped(billTotalAmount)}</Text>
                 </div>
               ) : (
                 <Statistic title="涉及金额" value={totalAmount} precision={0}
@@ -18266,7 +18372,13 @@ const handleBatchAttrsConfirm = () => {
               if (size !== mainTablePageSize) {
                 setMainTablePageSize(size);
                 setMainTablePage(1);
-                try { writeScopedItem('mainTablePageSize', String(size)); } catch {}
+                try {
+                  if (moduleKey === 'basic-data') {
+                    writeLayoutPreference(`mainTablePageSize_${getPreferenceOwner()}`, String(size));
+                  } else {
+                    writeScopedItem('mainTablePageSize', String(size));
+                  }
+                } catch {}
               }
             },
           }}
@@ -24726,12 +24838,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     <Descriptions.Item label="创建人">{billDetailRecord.creator || '—'}</Descriptions.Item>
                     <Descriptions.Item label="创建时间">{billDetailRecord.createdAt || '—'}</Descriptions.Item>
                     <Descriptions.Item label="本方金额（供应商）">
-                      <Text strong style={{ fontFamily: 'monospace', color: PRIMARY }}>¥{(Number(billDetailRecord.totalAmount) || 0).toFixed(2)}</Text>
+                      <Text strong style={{ fontFamily: 'monospace', color: PRIMARY }}>¥{formatBillDecimal(billDetailRecord.totalAmount)}</Text>
                     </Descriptions.Item>
                     {reconRecord && (
                       <Descriptions.Item label="对方金额（采购商）">
                         <Text strong style={{ fontFamily: 'monospace', color: reconRecord.theirAmount === billDetailRecord.totalAmount ? '#52c41a' : '#ff4d4f' }}>
-                          ¥{(Number(reconRecord.theirAmount) || 0).toFixed(2)}
+                          ¥{formatBillDecimal(reconRecord.theirAmount)}
                         </Text>
                       </Descriptions.Item>
                     )}
@@ -24768,10 +24880,10 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                         { title: '款式编码', dataIndex: 'styleCode', key: 'styleCode', width: 100 },
                         { title: '本方数量', dataIndex: 'ourQty', key: 'ourQty', width: 80, align: 'right' as const },
                         { title: '对方数量', dataIndex: 'theirQty', key: 'theirQty', width: 80, align: 'right' as const },
-                        { title: '本方单价', dataIndex: 'ourPrice', key: 'ourPrice', width: 90, align: 'right' as const, render: (v: number) => `¥${(v || 0).toFixed(2)}` },
-                        { title: '对方单价', dataIndex: 'theirPrice', key: 'theirPrice', width: 90, align: 'right' as const, render: (v: number) => `¥${(v || 0).toFixed(2)}` },
-                        { title: '本方小计', key: 'ourSub', width: 100, align: 'right' as const, render: (_: any, d: any) => `¥${((d.ourQty || 0) * (d.ourPrice || 0)).toFixed(2)}` },
-                        { title: '对方小计', key: 'theirSub', width: 100, align: 'right' as const, render: (_: any, d: any) => `¥${((d.theirQty || 0) * (d.theirPrice || 0)).toFixed(2)}` },
+                        { title: '本方单价', dataIndex: 'ourPrice', key: 'ourPrice', width: 100, align: 'right' as const, render: (v: number) => `¥${formatBillDecimal(v)}` },
+                        { title: '对方单价', dataIndex: 'theirPrice', key: 'theirPrice', width: 100, align: 'right' as const, render: (v: number) => `¥${formatBillDecimal(v)}` },
+                        { title: '本方小计', key: 'ourSub', width: 110, align: 'right' as const, render: (_: any, d: any) => `¥${formatBillDecimal(calculateBillLineAmount(d.ourQty, d.ourPrice))}` },
+                        { title: '对方小计', key: 'theirSub', width: 110, align: 'right' as const, render: (_: any, d: any) => `¥${formatBillDecimal(calculateBillLineAmount(d.theirQty, d.theirPrice))}` },
                         { title: '匹配', dataIndex: 'match', key: 'match', width: 70, align: 'center' as const, render: (v: boolean) => v ? <Tag color="green">✓</Tag> : <Tag color="red">✗</Tag> },
                       ]}
                     />
@@ -24876,8 +24988,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                         color: { title: '颜色', key: 'color', width: 70, align: 'center' as const, render: (_: any, it: any) => colorOf(it) || '—' },
                         spec: { title: '规格', key: 'spec', width: 70, align: 'center' as const, render: (_: any, it: any) => specOf(it) || '—' },
                         quantity: { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 70, align: 'center' as const },
-                        price: { title: '单价', dataIndex: 'price', key: 'price', width: 90, align: 'center' as const, render: (v: any) => `¥${(Number(v) || 0).toFixed(2)}` },
-                        subtotal: { title: '小计', key: 'subtotal', width: 100, align: 'center' as const, render: (_: any, it: any) => `¥${((Number(it.quantity) || 0) * (Number(it.price) || 0)).toFixed(2)}` },
+                        price: { title: '单价', dataIndex: 'price', key: 'price', width: 100, align: 'center' as const, render: (v: any) => `¥${formatBillDecimal(v)}` },
+                        subtotal: { title: '小计', key: 'subtotal', width: 110, align: 'center' as const, render: (_: any, it: any) => `¥${formatBillDecimal(calculateBillLineAmount(it.quantity, it.price))}` },
                         note: { title: '备注', dataIndex: 'note', key: 'note', width: 100, align: 'center' as const, ellipsis: true, render: (v: string) => v || '—' },
                       };
                       const dynamicCols = billDetailColConfig.keys
@@ -24926,8 +25038,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                               <Tooltip title={codes.join('、')}><Text style={{ fontSize: 12 }}>{codes.length > 2 ? `${codes.slice(0, 2).join('、')}等${codes.length}项` : codes.join('、')}</Text></Tooltip>
                             )},
                             { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 80, align: 'center' as const },
-                            { title: '单价', dataIndex: 'price', key: 'price', width: 100, align: 'center' as const, render: (v: number) => `¥${(v || 0).toFixed(2)}` },
-                            { title: '小计', key: 'subtotal', width: 110, align: 'center' as const, render: (_: any, r: any) => `¥${((r.quantity || 0) * (r.price || 0)).toFixed(2)}` },
+                            { title: '单价', dataIndex: 'price', key: 'price', width: 110, align: 'center' as const, render: (v: number) => `¥${formatBillDecimal(v)}` },
+                            { title: '小计', key: 'subtotal', width: 120, align: 'center' as const, render: (_: any, r: any) => `¥${formatBillDecimal(calculateBillLineAmount(r.quantity, r.price))}` },
                           ]}
                         />
                       );
@@ -24968,7 +25080,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 <Descriptions.Item label="创建人">{billDetailRecord.creator || '—'}</Descriptions.Item>
                 <Descriptions.Item label="创建时间">{billDetailRecord.createdAt || '—'}</Descriptions.Item>
                 <Descriptions.Item label="商品总数" contentStyle={{ background: '#fffbe6', fontWeight: 600 }}>{billDetailRecord.totalCount ?? 0}</Descriptions.Item>
-                <Descriptions.Item label="商品总额" contentStyle={{ background: '#fffbe6', fontWeight: 600 }}>¥{(Number(billDetailRecord.totalAmount) || 0).toFixed(2)}</Descriptions.Item>
+                <Descriptions.Item label="商品总额" contentStyle={{ background: '#fffbe6', fontWeight: 600 }}>¥{formatBillDecimal(billDetailRecord.totalAmount)}</Descriptions.Item>
                 <Descriptions.Item label="对账结果">
                   <Tag color={billDetailRecord.reconResult === '确认无误' || billDetailRecord.reconResult === '对账完成' || billDetailRecord.reconResult === '按采方入账' ? 'green' : billDetailRecord.reconResult === '待对账' ? 'orange' : 'red'}>{billDetailRecord.reconResult || '—'}</Tag>
                 </Descriptions.Item>
@@ -25058,8 +25170,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   color: { title: '颜色', key: 'color', width: 70, align: 'center' as const, render: (_: any, it: any) => colorOf(it) || '—' },
                   spec: { title: '规格', key: 'spec', width: 70, align: 'center' as const, render: (_: any, it: any) => specOf(it) || '—' },
                   quantity: { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 70, align: 'center' as const },
-                  price: { title: '单价', dataIndex: 'price', key: 'price', width: 90, align: 'center' as const, render: (v: any) => `¥${(Number(v) || 0).toFixed(2)}` },
-                  subtotal: { title: '小计', key: 'subtotal', width: 100, align: 'center' as const, render: (_: any, it: any) => `¥${((Number(it.quantity) || 0) * (Number(it.price) || 0)).toFixed(2)}` },
+                  price: { title: '单价', dataIndex: 'price', key: 'price', width: 100, align: 'center' as const, render: (v: any) => `¥${formatBillDecimal(v)}` },
+                  subtotal: { title: '小计', key: 'subtotal', width: 110, align: 'center' as const, render: (_: any, it: any) => `¥${formatBillDecimal(calculateBillLineAmount(it.quantity, it.price))}` },
                   note: { title: '备注', dataIndex: 'note', key: 'note', width: 100, align: 'center' as const, ellipsis: true, render: (v: string) => v || '—' },
                 };
                 const dynamicCols = billDetailColConfig.keys
@@ -25112,8 +25224,8 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                         <Tooltip title={codes.join('、')}><Text style={{ fontSize: 12 }}>{codes.length > 2 ? `${codes.slice(0, 2).join('、')}等${codes.length}项` : codes.join('、')}</Text></Tooltip>
                       )},
                       { title: '数量', dataIndex: 'quantity', key: 'quantity', width: 80, align: 'center' as const },
-                      { title: '单价', dataIndex: 'price', key: 'price', width: 100, align: 'center' as const, render: (v: number) => `¥${(v || 0).toFixed(2)}` },
-                      { title: '小计', key: 'subtotal', width: 110, align: 'center' as const, render: (_: any, r: any) => `¥${((r.quantity || 0) * (r.price || 0)).toFixed(2)}` },
+                      { title: '单价', dataIndex: 'price', key: 'price', width: 110, align: 'center' as const, render: (v: number) => `¥${formatBillDecimal(v)}` },
+                      { title: '小计', key: 'subtotal', width: 120, align: 'center' as const, render: (_: any, r: any) => `¥${formatBillDecimal(calculateBillLineAmount(r.quantity, r.price))}` },
                     ]}
                   />
                 );
@@ -25198,7 +25310,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                     productType: prod?.productType || '',
                     color: cs.color || '', spec: cs.spec || '',
                     quantity: normalizeEditableBillQuantity(d.theirQty, billAddIsReturn),
-                    unitPrice: Number(d.theirPrice) || 0,
+                    unitPrice: normalizeBillUnitPrice(d.theirPrice),
                   };
                 });
                 if (rows.length > 0) {
@@ -25264,12 +25376,12 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                 render: (_: any, r: any) => <InputNumber size="small" controls={false} min={billAddIsReturn ? undefined : 0} value={r.quantity} style={{ width: '100%' }} onChange={v => setBillAddItems(prev => prev.map((row, i) => i === r._i ? { ...row, quantity: normalizeEditableBillQuantity(v, billAddIsReturn) } : row))} />,
               },
               unitPrice: {
-                title: '单价', dataIndex: 'unitPrice', width: 110,
-                render: (_: any, r: any) => <InputNumber size="small" controls={false} min={0} precision={2} value={r.unitPrice} style={{ width: '100%' }} onChange={v => setBillAddItems(prev => prev.map((row, i) => i === r._i ? { ...row, unitPrice: Number(v) || 0 } : row))} />,
+                title: '单价', dataIndex: 'unitPrice', width: 120,
+                render: (_: any, r: any) => <InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} value={r.unitPrice} style={{ width: '100%' }} onChange={v => setBillAddItems(prev => prev.map((row, i) => i === r._i ? { ...row, unitPrice: v == null ? 0 : normalizeBillUnitPrice(v) } : row))} />,
               },
               amount: {
-                title: '金额', width: 100,
-                render: (_: any, r: any) => <Text style={{ color: '#f5222d' }}>{((Number(r.quantity) || 0) * (Number(r.unitPrice) || 0)).toFixed(2)}</Text>,
+                title: '金额', width: 110,
+                render: (_: any, r: any) => <Text style={{ color: '#f5222d' }}>{formatBillDecimal(calculateBillLineAmount(r.quantity, r.unitPrice))}</Text>,
               },
             };
             return [
@@ -25295,13 +25407,13 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
         />
         <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <Space size={4}><Text style={{ fontSize: 12 }}>批量数量</Text><InputNumber size="small" controls={false} min={billAddIsReturn ? undefined : 0} placeholder="数量" value={billAddBatchQty ?? undefined} onChange={v => setBillAddBatchQty(v != null ? normalizeEditableBillQuantity(v, billAddIsReturn) : null)} style={{ width: 80 }} /></Space>
-          <Space size={4}><Text style={{ fontSize: 12 }}>批量单价</Text><InputNumber size="small" controls={false} min={0} precision={2} placeholder="单价" value={billAddBatchPrice ?? undefined} onChange={v => setBillAddBatchPrice(v != null ? Number(v) : null)} style={{ width: 90 }} /></Space>
+          <Space size={4}><Text style={{ fontSize: 12 }}>批量单价</Text><InputNumber<string | number> size="small" controls={false} min={0} precision={4} formatter={formatBillDecimalInput} parser={parseBillDecimalInput} placeholder="单价" value={billAddBatchPrice ?? undefined} onChange={v => setBillAddBatchPrice(v != null ? normalizeBillUnitPrice(v) : null)} style={{ width: 100 }} /></Space>
           <Button size="small" type="primary" style={{ color: '#fff' }} disabled={billAddCheckedRows.size === 0 || (billAddBatchQty == null && billAddBatchPrice == null)} onClick={() => {
             setBillAddItems(prev => prev.map((it, idx) => {
               if (!billAddCheckedRows.has(idx)) return it;
               const q = billAddBatchQty != null ? normalizeEditableBillQuantity(billAddBatchQty, billAddIsReturn) : it.quantity;
               const p = billAddBatchPrice != null ? billAddBatchPrice : it.unitPrice;
-              return { ...it, quantity: q, unitPrice: p };
+              return { ...it, quantity: q, unitPrice: normalizeBillUnitPrice(p) };
             }));
             setBillAddBatchQty(null); setBillAddBatchPrice(null);
             message.success(`已填充 ${billAddCheckedRows.size} 行`);
@@ -25395,7 +25507,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
           {/* 总数量 + 总金额 靠右 */}
           <div style={{ display: 'flex', gap: 40, alignItems: 'center' }}>
             <div><Text type="secondary">总数量：</Text><Text strong style={{ color: PRIMARY }}>{billAddItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0)}</Text></div>
-            <div><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{billAddItems.reduce((s, it) => s + (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0), 0).toFixed(2)}</Text></div>
+            <div><Text type="secondary">总金额：</Text><Text strong style={{ color: '#f5222d' }}>¥{formatBillDecimal(sumBillAmounts(billAddItems.map((it: any) => calculateBillLineAmount(it.quantity, it.unitPrice))))}</Text></div>
           </div>
         </div>
       </Modal>
@@ -26435,7 +26547,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   shortName: productStoredShortName(p),
                   productType: p.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
-                  quantity: normalizeEditableBillQuantity(1, billAddIsReturn), unitPrice: Number(p.suggestedPrice) || 0,
+                  quantity: normalizeEditableBillQuantity(1, billAddIsReturn), unitPrice: normalizeBillUnitPrice(p.suggestedPrice),
                 };
               });
               setBillAddItems(prev => {
@@ -27055,7 +27167,7 @@ tr.voided-row td { color: #999; text-decoration: line-through; }
                   shortName: productStoredShortName(prod || {}),
                   productType: prod?.productType || '',
                   color: cs.color || '', spec: cs.spec || '',
-                  quantity: normalizeEditableBillQuantity(it.quantity, billAddIsReturn), unitPrice: it.price,
+                  quantity: normalizeEditableBillQuantity(it.quantity, billAddIsReturn), unitPrice: normalizeBillUnitPrice(it.price),
                 };
               })]);
             } else if (manualAddTarget === 'orderAdd') {

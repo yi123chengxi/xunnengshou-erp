@@ -1251,6 +1251,26 @@ function validatePreparedSync(
       _rowVersion: row.updated_at,
     });
   }
+  // 普通“确认对账/确认入账”只以双方总金额是否一致为门槛；
+  // 明细差异仍完整展示供人工核对，但金额不一致或尚未入账时不得完成对账。
+  if (context.action === 'confirm' || context.action === 'confirmSupplier') {
+    const hasAmount = (value: any): boolean => (
+      value !== null
+      && value !== undefined
+      && String(value).trim() !== ''
+      && Number.isFinite(Number(value))
+    );
+    const amountEqual = hasAmount(record.ourAmount)
+      && hasAmount(record.theirAmount)
+      && Math.abs(Number(record.ourAmount) - Number(record.theirAmount)) < 0.00005;
+    if (text(record.reconResult, 32) === 'pending' || !amountEqual) {
+      return errorWithStatus(
+        '仅双方金额一致的对账记录可以完成对账，金额不一致或尚未入账时请先核对明细',
+        409,
+        { ...record, _rowVersion: row.updated_at },
+      );
+    }
+  }
   return { ok: true, plan: { idempotent: false, record, status, role } };
 }
 

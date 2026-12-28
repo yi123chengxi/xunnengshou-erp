@@ -41,6 +41,8 @@ describe('syncScope', () => {
     const path = '/basic-data/product-list';
     expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(true);
     expect(isKeyInPathScope('bom_product1_main001', path)).toBe(true);
+    expect(isKeyInPathScope('detail_bom_name_fields_sub001', path)).toBe(true);
+    expect(isKeyInPathScope('colWidths_mold_sub001', path)).toBe(true);
     expect(isKeyInPathScope('pageData_sales_order-manage_main001', path)).toBe(false);
     expect(isKeyInPathScope('brandauth_apps_main001', path)).toBe(false);
   });

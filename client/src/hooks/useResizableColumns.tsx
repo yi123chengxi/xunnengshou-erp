@@ -1,25 +1,38 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import type { ColumnsType } from 'antd/es/table';
+import { readLayoutPreference } from '../utils/layoutPreference';
 
 const PRIMARY = '#1e4a7e';
 
 /**
  * 为 Ant Design Table 列添加拖拽调整宽度功能。
  * @param storageKey localStorage 持久化 key（为空则不持久化）
+ * @param legacyKey 旧版共享键（可选）：当前账号自己的键不存在时只读回退，不改写
  * @returns { colWidths, handleResizeStart, wrapColumns }
  */
-export default function useResizableColumns<T = any>(storageKey: string) {
+export default function useResizableColumns<T = any>(storageKey: string, legacyKey = '') {
   const [colWidths, setColWidths] = useState<Record<string, number>>({});
   const [resizingCol, setResizingCol] = useState<{ colKey: string; startX: number; startWidth: number } | null>(null);
 
-  // 初始化：从 localStorage 读取保存的列宽
+  // 初始化/跨端同步：读取当前账号的列宽；旧共享键仅作首次回退，用户调整后才写入个人键。
   useEffect(() => {
     if (!storageKey) return;
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) setColWidths(JSON.parse(saved));
-    } catch { /* ignore */ }
-  }, [storageKey]);
+    const applySaved = () => {
+      try {
+        const saved = readLayoutPreference(storageKey, legacyKey);
+        if (!saved) {
+          setColWidths(prev => (Object.keys(prev).length === 0 ? prev : {}));
+          return;
+        }
+        const parsed = JSON.parse(saved);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        setColWidths(prev => (JSON.stringify(prev) === JSON.stringify(parsed) ? prev : parsed));
+      } catch { /* ignore */ }
+    };
+    applySaved();
+    window.addEventListener('sync-data-updated', applySaved);
+    return () => window.removeEventListener('sync-data-updated', applySaved);
+  }, [storageKey, legacyKey]);
 
   // 拖拽开始
   const handleResizeStart = useCallback((e: React.MouseEvent, colKey: string, currentWidth: number) => {

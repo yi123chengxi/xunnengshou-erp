@@ -793,6 +793,14 @@ const ReconciliationManage: React.FC = () => {
   // 详情抽屉
   const [detailVisible, setDetailVisible] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<ReconRecord | null>(null);
+  // 确认对账模式：复用对账详情弹窗，底部提供“完成对账 / 取消对账”。
+  const [confirmingAction, setConfirmingAction] = useState<'confirm' | 'confirmSupplier' | null>(null);
+  const [confirmSubmitting, setConfirmSubmitting] = useState(false);
+  const closeDetail = useCallback(() => {
+    setDetailVisible(false);
+    setConfirmingAction(null);
+    setConfirmSubmitting(false);
+  }, []);
 
   // 跨标签页同步对方反馈
   useEffect(() => {
@@ -1373,6 +1381,7 @@ const ReconciliationManage: React.FC = () => {
 
   /** 查看详情 */
   const handleView = useCallback((record: ReconRecord) => {
+    setConfirmingAction(null);
     setSelectedRecord(record);
     setDetailVisible(true);
   }, []);
@@ -1384,7 +1393,11 @@ const ReconciliationManage: React.FC = () => {
     if (latest && latest !== selectedRecord) setSelectedRecord(latest);
   }, [dataSource, detailVisible, selectedRecord]);
 
-  /** 采购商：确认入账（仅金额一致可确认；确认后采购账单对账结果→已对账） */
+  /**
+   * 采购商：确认入账。
+   * 只要双方金额一致即可进入对账详情确认；数量、货号、单价等明细差异继续在详情中展示。
+   * 金额不一致或尚未入账时仍展示原提醒，不允许确认。
+   */
   const handleConfirmEntry = useCallback((r: ReconRecord) => {
     const analysis = analyzeReconDiff({
       ourAmount: r.ourAmount,
@@ -1392,10 +1405,8 @@ const ReconciliationManage: React.FC = () => {
       details: r.details,
       styleCompare: r.styleCompare,
     });
-    // 特例：总额、数量、货号都一致，仅行级明细（如单价）不同。
-    // 金额相等说明整体已核对平衡，允许查看具体差异后人工确认完整对账。
-    const canConfirmDetailOnly = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
-    if (r.reconResult !== 'matched' && !canConfirmDetailOnly) {
+    const amountMatched = r.reconResult !== 'pending' && analysis.amountEqual;
+    if (!amountMatched) {
       // 拦截弹窗：「知道了」左侧提供「查看明细」直达明细弹窗（内含按供方账单入账/账单不符操作）
       let inst: ReturnType<typeof Modal.warning> | null = null;
       inst = Modal.warning({
@@ -1412,44 +1423,11 @@ const ReconciliationManage: React.FC = () => {
       });
       return false;
     }
-    const finishEntryConfirm = async () => {
-      const ok = await completeRecon(r, 'confirm', operatorName);
-      if (ok) message.success(`单据 ${r.docNo} 已完成对账，双方账单状态已同步更新`);
-    };
-    if (canConfirmDetailOnly) {
-      const ourLabel = isPurchaser ? '供应商' : '本方';
-      const theirLabel = isPurchaser ? '采购商' : '对方';
-      Modal.confirm({
-        title: '确认完整对账',
-        width: 560,
-        centered: true,
-        content: (
-          <div>
-            <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
-            <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
-              {analysis.issues.map((issue, index) => (
-                <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
-                  {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
-                </li>
-              ))}
-            </ul>
-            <p style={{ marginBottom: 0 }}>是否确认完整对账？确认后该单据将标记为已完成对账。</p>
-          </div>
-        ),
-        okText: '确定对账',
-        cancelText: '取消',
-        onOk: finishEntryConfirm,
-      });
-      return;
-    }
-    Modal.confirm({
-      title: '确认入账',
-      content: '是否确认无误完成对账？',
-      okText: '确认',
-      cancelText: '取消',
-      onOk: finishEntryConfirm,
-    });
-  }, [resultLabel, operatorName, completeRecon, handleView, isPurchaser]);
+    setSelectedRecord(r);
+    setConfirmingAction('confirm');
+    setDetailVisible(true);
+    return true;
+  }, [handleView]);
 
   /** 采购商：账单不符 → 打开账目不符弹窗（原因选项+自定义+备注+图片） */
   const handleBillMismatch = useCallback((r: ReconRecord) => {
@@ -1724,7 +1702,11 @@ const ReconciliationManage: React.FC = () => {
     setManualReconVisible(true);
   }, []);
 
-  /** 供应商：确认对账（仅金额一致可确认；确认后供应商账单明细→对账完成并移除对账记录） */
+  /**
+   * 供应商：确认对账。
+   * 只要双方金额一致即可打开对账详情并完成对账；明细差异继续展示供人工核对。
+   * 金额不一致或尚未入账时保留原提醒弹窗。
+   */
   const handleConfirmRecon = useCallback((r: ReconRecord) => {
     const analysis = analyzeReconDiff({
       ourAmount: r.ourAmount,
@@ -1732,55 +1714,36 @@ const ReconciliationManage: React.FC = () => {
       details: r.details,
       styleCompare: r.styleCompare,
     });
-    const canConfirmDetailOnly = r.reconResult === 'detail_diff' && analysis.canConfirmComplete;
-    if (r.reconResult !== 'matched' && !canConfirmDetailOnly) {
+    const amountMatched = r.reconResult !== 'pending' && analysis.amountEqual;
+    if (!amountMatched) {
       Modal.warning({
         title: '无法确认对账',
         content: `当前对账结果为“${r.reconResult === 'pending' ? pendingLabel(r) : displayReconResultLabel(r.reconResult, analysis)}”，仅“金额一致”的单据可确认无误；存在差异时请在查看明细中使用“按采购商账单入账”或标记“账目不符”。`,
         centered: true,
         width: 400,
       });
-      return;
+      return false;
     }
-    const finishSupplierConfirm = async () => {
-      const ok = await completeRecon(r, 'confirmSupplier', operatorName);
-      if (ok) message.success(`单据 ${r.docNo} 已确认对账，双方账单状态已同步完成`);
-    };
-    if (canConfirmDetailOnly) {
-      const ourLabel = isPurchaser ? '供应商' : '本方';
-      const theirLabel = isPurchaser ? '采购商' : '对方';
-      Modal.confirm({
-        title: '确认完整对账',
-        width: 560,
-        centered: true,
-        content: (
-          <div>
-            <p>单据 <strong>{r.docNo}</strong> 的金额、数量、货号一致，但以下明细不一致：</p>
-            <ul style={{ paddingLeft: 18, margin: '8px 0', color: '#cf1322' }}>
-              {analysis.issues.map((issue, index) => (
-                <li key={`${issue.kind}-${issue.kind === 'styleQty' || issue.kind === 'stylePrice' ? issue.styleCode : issue.itemNo}-${index}`}>
-                  {formatReconDiffIssue(issue, { ourLabel, theirLabel })}
-                </li>
-              ))}
-            </ul>
-            <p style={{ marginBottom: 0 }}>是否确认完整对账？确认后该单据将标记为对账完成。</p>
-          </div>
-        ),
-        okText: '确定对账',
-        cancelText: '取消',
-        onOk: finishSupplierConfirm,
-      });
-      return;
+    setSelectedRecord(r);
+    setConfirmingAction('confirmSupplier');
+    setDetailVisible(true);
+    return true;
+  }, [pendingLabel]);
+
+  /** 确认对账详情弹窗底部“完成对账”：执行服务器事务并关闭弹窗。 */
+  const finishConfirmAction = useCallback(async () => {
+    if (!selectedRecord || !confirmingAction || confirmSubmitting) return;
+    setConfirmSubmitting(true);
+    try {
+      const ok = await completeRecon(selectedRecord, confirmingAction, operatorName);
+      if (ok) {
+        message.success(`单据 ${selectedRecord.docNo} 已完成对账，双方账单状态已同步更新`);
+        closeDetail();
+      }
+    } finally {
+      setConfirmSubmitting(false);
     }
-    Modal.confirm({
-      title: '确认对账',
-      content: `确认单据 ${r.docNo} 与采购商账单金额（¥${(Number(r.theirAmount) || 0).toLocaleString()}）一致无误？确认后双方账单将同步标记完成，本条记录归档到“已完成/历史”。`,
-      okText: '确认对账',
-      cancelText: '取消',
-      centered: true,
-      onOk: finishSupplierConfirm,
-    });
-  }, [completeRecon, pendingLabel, isPurchaser, operatorName]);
+  }, [selectedRecord, confirmingAction, confirmSubmitting, completeRecon, operatorName, closeDetail]);
 
   /** 供应商：按采购商账单入账（账目不一致/本方无账单时：按采购商账单数据更新或新增供应商账单明细，并标记“按采方入账”） */
   const handleEntryByPurchaser = useCallback((r: ReconRecord) => {
@@ -1793,12 +1756,12 @@ const ReconciliationManage: React.FC = () => {
       onOk: async () => {
         const ok = await completeRecon(r, 'entryByPurchaser', operatorName);
         if (ok) {
-          setDetailVisible(false);
+          closeDetail();
           message.success('已按采购商账单入账：双方账单已由服务器同步更新');
         }
       },
     });
-  }, [operatorName, completeRecon]);
+  }, [operatorName, completeRecon, closeDetail]);
 
   /** 打开手动关联单据弹窗（采购商平台：选择采购账单；供应商平台：选择未完成对账的供应商账单） */
   const handleOpenLink = useCallback((record: ReconRecord) => {
@@ -2071,11 +2034,11 @@ const ReconciliationManage: React.FC = () => {
         const analysis = diffAnalysisMap.get(r.key);
         const text = analysis?.summary || (r.reconResult === 'matched' ? '' : (v || ''));
         if (!text) return <Text type="secondary">-</Text>;
-        const specialConfirm = r.reconResult === 'detail_diff' && !!analysis?.canConfirmComplete;
+        const specialConfirm = r.reconResult === 'detail_diff' && !!analysis?.amountEqual;
         const detailLines = (analysis?.issues || []).map(issue => formatReconDiffIssue(issue));
         return (
           <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{[text].concat(detailLines).join('\n')}</span>}>
-            {/* 特殊“仅明细不一致”用橙色提示可人工确认；其余不一致全部红色 */}
+            {/* 金额一致的明细差异用橙色提示可人工确认；金额不一致用红色 */}
             <Text type={specialConfirm ? 'warning' : 'danger'}>{text}</Text>
           </Tooltip>
         );
@@ -2289,8 +2252,9 @@ const ReconciliationManage: React.FC = () => {
       ? selectedRecord.diffDesc
       : (selectedDiffAnalysis?.summary || selectedRecord.diffDesc))
     : '';
+  // 业务规则：只要双方总金额一致，明细差异可查看后由人工确认完成对账。
   const selectedDiffCanConfirm = selectedRecord?.reconResult === 'detail_diff'
-    && !!selectedDiffAnalysis?.canConfirmComplete;
+    && !!selectedDiffAnalysis?.amountEqual;
 
   return (
     <div>
@@ -2340,7 +2304,7 @@ const ReconciliationManage: React.FC = () => {
               <InfoCircleOutlined style={{ color: '#52c41a', marginRight: 6 }} />
               <Text style={{ color: '#389e0d', fontSize: 12 }}>
                 对账规则：优先按单据编号匹配，比对同一单据金额是否一致。
-                <br />金额一致时继续核对数量、货号和单价；数量和货号一致、仅明细单价不一致时可人工确认完整对账，其余差异按具体原因提示。
+                <br />双方金额一致即可打开对账详情并人工确认完成对账，数量、货号、单价等明细差异仍会完整展示供核对；金额不一致时按具体原因提醒，不能直接确认。
               </Text>
             </div>
           </Col>
@@ -2548,9 +2512,9 @@ const ReconciliationManage: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 32 }}>
             <Space>
               <FileTextOutlined style={{ color: PRIMARY }} />
-              <span>对账明细</span>
+              <span>{confirmingAction ? '确认对账 · 对账详情' : '对账明细'}</span>
             </Space>
-            {selectedRecord && (
+            {selectedRecord && !confirmingAction && (
               <Space>
                 {/* 对方反馈（供应商/采购商完全同步；对方新增内容数量闪烁提示） */}
                 <Badge count={feedbackInfoMap.get(selectedRecord.key)?.unseen || 0} className={(feedbackInfoMap.get(selectedRecord.key)?.unseen || 0) > 0 ? 'recon-badge-blink' : ''}>
@@ -2562,7 +2526,7 @@ const ReconciliationManage: React.FC = () => {
                     type="primary"
                     icon={<DownloadOutlined />}
                     onClick={async () => {
-                      if (await handleEntryBySupplier(selectedRecord)) setDetailVisible(false);
+                      if (await handleEntryBySupplier(selectedRecord)) closeDetail();
                     }}
                   >
                     按供方账单入账
@@ -2584,12 +2548,26 @@ const ReconciliationManage: React.FC = () => {
           </div>
         }
         open={detailVisible}
-        onCancel={() => setDetailVisible(false)}
+        onCancel={() => { if (!confirmSubmitting) closeDetail(); }}
         width={1100}
         centered
-        footer={null}
+        closable={!confirmSubmitting}
+        maskClosable={!confirmSubmitting}
+        footer={confirmingAction ? (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button disabled={confirmSubmitting} onClick={closeDetail}>取消对账</Button>
+            <Button
+              type="primary"
+              icon={<CheckCircleOutlined />}
+              loading={confirmSubmitting}
+              onClick={() => void finishConfirmAction()}
+            >
+              完成对账
+            </Button>
+          </div>
+        ) : null}
         destroyOnClose
-        bodyStyle={{ maxHeight: '72vh', overflowY: 'auto' }}
+        bodyStyle={{ maxHeight: confirmingAction ? '66vh' : '72vh', overflowY: 'auto' }}
       >
         {selectedRecord && (
           <>
@@ -2961,7 +2939,11 @@ const ReconciliationManage: React.FC = () => {
                       </ul>
                     )}
                     {selectedDiffCanConfirm && (
-                      <div style={{ marginTop: 6 }}>数量和货号一致、仅明细不一致，可在操作列点击“确认入账”，核对以上差异后确认完整对账。</div>
+                      <div style={{ marginTop: 6 }}>
+                        {confirmingAction
+                          ? '双方金额一致，请核对以上明细差异后点击底部“完成对账”。'
+                          : `双方金额一致，可核对以上明细差异后点击“${isPurchaser ? '确认入账' : '确认对账'}”打开详情并完成对账。`}
+                      </div>
                     )}
                   </div>
                 )}

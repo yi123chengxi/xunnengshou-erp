@@ -24,6 +24,33 @@ describe('财务域同步白名单', () => {
     expect(isSyncKeyForCurrentAccount('registeredUsers')).toBe(true);
   });
 
+  it('基础数据布局按子账号独立同步，同时兼容旧版主账号共享键', () => {
+    localStorage.clear();
+    localStorage.setItem('username', 'sublayout01');
+    localStorage.setItem('isSubAccount', 'true');
+    localStorage.setItem('parentAccount', 'mainlayout01');
+    const personalKeys = [
+      'visible_columns_basic-data_product-list_sublayout01',
+      'vc_merged_visible_columns_basic-data_product-list_sublayout01',
+      'colWidths_basic-data_finished-product_sublayout01',
+      'mainTablePageSize_sublayout01',
+      'detail_bom_name_fields_sublayout01',
+      'moldFieldOrder_sublayout01',
+      'moldFieldVis_sublayout01',
+      'colWidths_mold_sublayout01',
+      'colWidths_materialList_sublayout01',
+    ];
+    personalKeys.forEach(key => {
+      expect(isSyncKey(key)).toBe(true);
+      expect(isSyncKeyForCurrentAccount(key)).toBe(true);
+      expect(canUploadKey(key)).toBe(true);
+    });
+    // 同租户旧版共享键仍可读取，用于首次继承；其他账号的独立键不拉取、不上传。
+    expect(isSyncKeyForCurrentAccount('visible_columns_basic-data_product-list_mainlayout01')).toBe(true);
+    expect(isSyncKeyForCurrentAccount('visible_columns_basic-data_product-list_otheruser')).toBe(false);
+    expect(canUploadKey('colWidths_basic-data_finished-product_otheruser')).toBe(false);
+  });
+
   it('财务菜单全部存储键都纳入跨端同步白名单', () => {
     FINANCE_KEYS.forEach(k => expect(isSyncKey(k)).toBe(true));
   });

@@ -967,6 +967,37 @@ test('6b. 打印模板按租户隔离：本租户可读写，匿名/其他租户
   assert.equal(legacyGlobal.status, 403, '旧版无租户后缀的全局模板键不可再读取');
 });
 
+test('6b2. 基础数据页面布局可按子账号独立保存，同时保留主账号旧共享键回退', async () => {
+  const subVisibleKey = `visible_columns_basic-data_product-list_${A_SUB}`;
+  const subWidthKey = `colWidths_basic-data_finished-product_${A_SUB}`;
+  const legacySharedKey = `visible_columns_basic-data_product-list_${A}`;
+
+  const savedSub = await putDataset(subVisibleKey, ['styleCode', 'productCode'], tokASub);
+  assert.equal(savedSub.status, 200, '子账号应可保存自己的列布局');
+  const readSub = await GET(`/api/sync/dataset?key=${encodeURIComponent(subVisibleKey)}`, tokASub);
+  assert.equal(readSub.status, 200);
+  assert.deepEqual(JSON.parse(readSub.json.json), ['styleCode', 'productCode']);
+
+  // 个人布局只有本人可读写：主账号、其他租户都不能修改/冒用子账号布局。
+  const mainReadSub = await GET(`/api/sync/dataset?key=${encodeURIComponent(subVisibleKey)}`, tokA);
+  assert.equal(mainReadSub.status, 403);
+  const otherReadSub = await GET(`/api/sync/dataset?key=${encodeURIComponent(subVisibleKey)}`, tokB);
+  assert.equal(otherReadSub.status, 403);
+  const otherWriteSub = await putDataset(subVisibleKey, ['name'], tokB);
+  assert.equal(otherWriteSub.status, 403);
+
+  const savedSubWidth = await putDataset(subWidthKey, { productCode: 220 }, tokASub);
+  assert.equal(savedSubWidth.status, 200, '子账号应可保存自己的列宽');
+  const otherReadSubWidth = await GET(`/api/sync/dataset?key=${encodeURIComponent(subWidthKey)}`, tokB);
+  assert.equal(otherReadSubWidth.status, 403, '其他租户不得读取子账号个人列宽');
+
+  // 旧版主账号共享键仍可被子账号读取，首次加载用于继承布局。
+  const savedLegacy = await putDataset(legacySharedKey, ['styleCode'], tokA);
+  assert.equal(savedLegacy.status, 200);
+  const subReadLegacy = await GET(`/api/sync/dataset?key=${encodeURIComponent(legacySharedKey)}`, tokASub);
+  assert.equal(subReadLegacy.status, 200);
+});
+
 test('6c. 仅主账号管理员可以撤销付款/收款台账，子账号直调接口也被拒绝', async () => {
   const key = `supplier_payments_${A}`;
   const payload = {

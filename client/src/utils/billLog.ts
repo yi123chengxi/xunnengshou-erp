@@ -3,6 +3,7 @@
  * 存储方式：JSON 字符串存储在账单记录的 billLog 字段内
  * 每条日志：{ time, action, operator, detail? }
  */
+import { formatBillDecimal } from './billDecimal';
 
 // ==================== 类型 ====================
 
@@ -231,12 +232,12 @@ const diffBillItems = (oldItems: any, newItems: any): string[] => {
     const newEntry = newMap.get(key);
     if (!oldEntry && newEntry) {
       const it = newEntry.item;
-      changes.push(`新增货品明细 ${newEntry.label}：数量 ${numberText(itemQtyOf(it))}，单价 ¥${itemPriceOf(it).toFixed(2)}`);
+      changes.push(`新增货品明细 ${newEntry.label}：数量 ${numberText(itemQtyOf(it))}，单价 ¥${formatBillDecimal(itemPriceOf(it))}`);
       return;
     }
     if (oldEntry && !newEntry) {
       const it = oldEntry.item;
-      changes.push(`删除货品明细 ${oldEntry.label}：原数量 ${numberText(itemQtyOf(it))}，原单价 ¥${itemPriceOf(it).toFixed(2)}`);
+      changes.push(`删除货品明细 ${oldEntry.label}：原数量 ${numberText(itemQtyOf(it))}，原单价 ¥${formatBillDecimal(itemPriceOf(it))}`);
       return;
     }
     if (!oldEntry || !newEntry) return;
@@ -248,7 +249,7 @@ const diffBillItems = (oldItems: any, newItems: any): string[] => {
     const np = itemPriceOf(newIt);
     const parts: string[] = [];
     if (Math.abs(oq - nq) >= 1e-9) parts.push(`数量 ${numberText(oq)} → ${numberText(nq)}`);
-    if (Math.abs(op - np) >= 0.000001) parts.push(`单价 ¥${op.toFixed(2)} → ¥${np.toFixed(2)}`);
+    if (Math.abs(op - np) >= 0.000001) parts.push(`单价 ¥${formatBillDecimal(op)} → ¥${formatBillDecimal(np)}`);
     const metaFields: Array<[string, string, string]> = [
       ['styleCode', '款式编码', '款式编码'],
       ['color', '颜色', '颜色'],

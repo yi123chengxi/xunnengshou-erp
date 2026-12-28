@@ -140,6 +140,102 @@ test('已作废采购账单不能参与对账完成或入账', async () => {
   assert.equal(purchaserBill.voided, true);
 });
 
+test('金额一致但明细不一致时，采购商与供应商均可确认完成对账', async () => {
+  await seedUsers();
+  await ensureBusinessRecordTables();
+  const detailDiff = [
+    {
+      itemNo: 'BN019-4', styleCode: 'BN019', itemName: '蓝色皮料',
+      ourQty: 4, theirQty: 3, ourPrice: 40, theirPrice: 40,
+      ourSubTotal: 160, theirSubTotal: 120, match: false,
+    },
+  ];
+
+  const purchaserKey = 'wf-recon-amount-equal-detail-purchaser';
+  const purchaserDocNo = 'EQ-DETAIL-P-01';
+  await seedBills(purchaserKey, purchaserDocNo);
+  await createActiveRecord(purchaserKey, purchaserDocNo, {
+    ourAmount: 160,
+    theirAmount: 160,
+    reconResult: 'detail_diff',
+    diffDesc: '明细不一致',
+    details: detailDiff,
+  });
+  const purchaserResult = await applyReconciliationWorkflowAction({
+    key: purchaserKey,
+    actor: PURCHASER,
+    actorRoot: PURCHASER,
+    action: 'confirm',
+  });
+  assert.equal(purchaserResult.ok, true);
+  if (purchaserResult.ok) assert.equal(purchaserResult.workflowStatus, 'completed');
+  assert.equal((await parseBusiness('bills', SUPPLIER, `sup-${purchaserDocNo}`)).reconResult, '对账完成');
+  assert.equal((await parseBusiness('purchases', PURCHASER, `pur-${purchaserDocNo}`)).reconcileResult, '已对账');
+
+  const supplierKey = 'wf-recon-amount-equal-detail-supplier';
+  const supplierDocNo = 'EQ-DETAIL-S-01';
+  await seedBills(supplierKey, supplierDocNo);
+  await createActiveRecord(supplierKey, supplierDocNo, {
+    initiator: 'purchaser',
+    ourAmount: 160,
+    theirAmount: 160,
+    reconResult: 'detail_diff',
+    diffDesc: '明细不一致',
+    details: detailDiff,
+  });
+  const supplierResult = await applyReconciliationWorkflowAction({
+    key: supplierKey,
+    actor: SUPPLIER,
+    actorRoot: SUPPLIER,
+    action: 'confirmSupplier',
+  });
+  assert.equal(supplierResult.ok, true);
+  if (supplierResult.ok) assert.equal(supplierResult.workflowStatus, 'completed');
+  assert.equal((await parseBusiness('bills', SUPPLIER, `sup-${supplierDocNo}`)).reconResult, '对账完成');
+  assert.equal((await parseBusiness('purchases', PURCHASER, `pur-${supplierDocNo}`)).reconcileResult, '已对账');
+});
+
+test('金额不一致或尚未入账时，服务器拒绝确认对账且不修改双方账单', async () => {
+  await seedUsers();
+  await ensureBusinessRecordTables();
+  const key = 'wf-recon-amount-mismatch-blocked';
+  const docNo = 'AMOUNT-DIFF-01';
+  await seedBills(key, docNo, { supplierStatus: '已发起对账', purchaserStatus: '一致' });
+  await createActiveRecord(key, docNo, {
+    // 千分位差异也必须识别为金额不一致（账单已支持四位小数单价/金额）。
+    ourAmount: 160.001,
+    theirAmount: 160,
+    reconResult: 'amount_diff',
+    diffDesc: '金额不一致',
+  });
+
+  const purchaserResult = await applyReconciliationWorkflowAction({
+    key,
+    actor: PURCHASER,
+    actorRoot: PURCHASER,
+    action: 'confirm',
+  });
+  assert.equal(purchaserResult.ok, false);
+  if (!purchaserResult.ok) {
+    assert.equal(purchaserResult.status, 409);
+    assert.match(purchaserResult.message, /金额一致/);
+  }
+  const supplierResult = await applyReconciliationWorkflowAction({
+    key,
+    actor: SUPPLIER,
+    actorRoot: SUPPLIER,
+    action: 'confirmSupplier',
+  });
+  assert.equal(supplierResult.ok, false);
+  if (!supplierResult.ok) assert.equal(supplierResult.status, 409);
+
+  const row = await getReconciliationDocument(key);
+  const record = JSON.parse(row?.record_json || '{}');
+  assert.notEqual(record._workflowStatus, 'completed');
+  assert.equal((await parseBusiness('bills', SUPPLIER, `sup-${docNo}`)).reconResult, '已发起对账');
+  assert.equal((await parseBusiness('purchases', PURCHASER, `pur-${docNo}`)).reconcileResult, '一致');
+});
+
 async function createActiveRecord(key: string, docNo: string, over: Record<string, any> = {}): Promise<void> {
   const saved = await saveReconciliationRecordForActor(SUPPLIER, 'supplier', reconRecord(key, docNo, over));
   assert.equal(saved.ok, true);

@@ -167,6 +167,13 @@ export async function loadAnalyticsSources(
 
 const num = (value: any): number => Number(value) || 0;
 const money = (value: any): number => Math.round((Number(value) || 0) * 100) / 100;
+// 采购账单单价/金额允许 4 位小数，汇总时不能先按分（2 位）四舍五入。
+const billMoney = (value: any): number => {
+  const n = Number(value) || 0;
+  const sign = n < 0 ? -1 : 1;
+  const rounded = sign * Math.round((Math.abs(n) + Number.EPSILON) * 10000) / 10000;
+  return rounded === 0 ? 0 : rounded;
+};
 const textOf = (value: any): string => String(value == null ? '' : value).trim();
 
 function recordsOf(rows: Array<{ rec_key?: string; record_json: string }>): any[] {
@@ -2056,7 +2063,7 @@ export async function purchaserBillsReport(owner: string) {
   return {
     generatedAt: new Date().toISOString(),
     totals: {
-      totalAmount: money(active.reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)),
+      totalAmount: billMoney(active.reduce((sum: number, row: any) => sum + num(row.totalAmount), 0)),
       totalQty: active.reduce((sum: number, row: any) => sum + num(row.totalQty), 0),
       count: active.length,
       voidedCount: all.length - active.length,

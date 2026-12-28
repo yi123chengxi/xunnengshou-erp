@@ -29,6 +29,7 @@ import { reconcileServerFirst } from '../utils/serverFirstDataset';
 import { getSessionOwner } from '../utils/dataOwner';
 import { safeSearchText, safeText } from '../utils/safeText';
 import { readScopedItem, writeScopedItem } from '../utils/scopedStorage';
+import { getLayoutOwner } from '../utils/layoutPreference';
 import { escapeHtml } from '../utils/printSafe';
 import useResizableColumns from '../hooks/useResizableColumns';
 import BatchAddProductModal from '../components/BatchAddProductModal';
@@ -703,8 +704,12 @@ const subBomPathCategory = (record: any): 'semi' | 'raw' =>
     : 'semi';
 
 const PlanDesignPage: React.FC<PlanDesignPageProps> = ({ pageConfig, moduleKey }) => {
-  // 物料清单列宽调整
-  const { wrapColumns: wrapMaterialListCols } = useResizableColumns<any>('colWidths_materialList');
+  // 物料清单列宽按当前登录账号独立保存；旧裸键仅在个人键不存在时只读回退。
+  const materialListLayoutOwner = getLayoutOwner();
+  const { wrapColumns: wrapMaterialListCols } = useResizableColumns<any>(
+    `colWidths_materialList_${materialListLayoutOwner}`,
+    'colWidths_materialList',
+  );
   // 数据状态
   const [finishedProducts, setFinishedProducts] = useState<any[]>([]);
   const [bomMap, setBomMap] = useState<Record<string, { semiProducts: any[]; rawMaterials: any[]; processes: any[] }>>({});
