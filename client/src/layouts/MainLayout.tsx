@@ -1008,7 +1008,9 @@ const MainLayout: React.FC = () => {
             localStorage.removeItem('userCustomPermissions');
             clearBrowserSession();
             message.success('已安全退出，即将跳转到登录页');
-            setTimeout(() => navigate('/login'), 1000);
+            // 彻底重建 JS 运行环境，清掉记录同步的 pending/内存基线，
+            // 防止上一账号尚未发出的商品快照在下一账号登录后继续参与上传判断。
+            setTimeout(() => window.location.replace('/login'), 1000);
           },
         });
         break;

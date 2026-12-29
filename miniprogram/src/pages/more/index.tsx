@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import './index.scss'
 import { View, Text, Image } from '@tarojs/components'
-import Taro from '@tarojs/taro'
+import Taro, { useDidShow } from '@tarojs/taro'
 import { MODULES, CHILD_ICONS, openMenuChild, loadMenuPerms, invalidateMenuPerms, childAllowed } from '../../config/menu'
 import { isFav, toggleFav } from '../../services/favorites'
 import AppTabBar from '../../components/AppTabBar'
@@ -16,12 +16,12 @@ const More = () => {
   const [failed, setFailed] = useState(false)
   const loadPerms = () => {
     setFailed(false)
-    loadMenuPerms().then(p => { setPerms(p); if (!p) setFailed(true) })
+    setPerms(null)
+    loadMenuPerms(true).then(p => { setPerms(p); if (!p) setFailed(true) })
   }
-  useEffect(() => {
+  useDidShow(() => {
     loadPerms()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  })
 
   const onToggle = (id: string, title: string) => {
     const added = toggleFav(id)

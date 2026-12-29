@@ -201,7 +201,13 @@ let menuPermCache: Promise<Record<string, boolean> | null> | null = null
 // 最近一次权限加载失败的真实原因，供页面展示，避免把网络故障伪装成权限不足
 let lastMenuPermError = ''
 export const getMenuPermError = (): string => lastMenuPermError
-export function loadMenuPerms(): Promise<Record<string, boolean> | null> {
+export function loadMenuPerms(force = false): Promise<Record<string, boolean> | null> {
+  // 管理员可能在小程序未关闭时调整了账号权限；页面重新显示时强制回源，
+  // 不能把首次拉取的菜单结果缓存到整个小程序生命周期结束。
+  if (force) {
+    menuPermCache = null
+    lastMenuPermError = ''
+  }
   if (!menuPermCache) {
     if (isPreviewMode() || isGuestMode()) {
       const allowAll: Record<string, boolean> = {}

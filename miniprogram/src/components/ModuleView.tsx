@@ -67,12 +67,13 @@ const ModuleView = ({
   const [permFailed, setPermFailed] = useState(false)
   const loadPerms = () => {
     setPermFailed(false)
-    loadMenuPerms().then(p => { setPerms(p); if (!p) setPermFailed(true) })
+    setPerms(null)
+    loadMenuPerms(true).then(p => { setPerms(p); if (!p) setPermFailed(true) })
   }
   useEffect(() => {
     loadPerms()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [tick])
   // 底部子菜单条须钉在 Tab 栏正上方：Tab 栏实际高度受字号/安全区影响，
   // 硬编码偏移会在部分端被遮挡，改为挂载后实测 .app-tab-bar 高度再定位
   const [tabBarH, setTabBarH] = useState(0)

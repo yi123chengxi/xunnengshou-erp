@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import './index.scss'
 import { View, Text, Image } from '@tarojs/components'
 import Taro, { useDidShow } from '@tarojs/taro'
@@ -56,9 +56,6 @@ const Workbench = () => {
   const [updatedAt, setUpdatedAt] = useState('')
   // 菜单点权限：常用功能宫格中无权限的收藏入口隐藏（与网页版菜单可见性同源）
   const [perms, setPerms] = useState<Record<string, boolean> | null>(null)
-  useEffect(() => {
-    loadMenuPerms().then(setPerms)
-  }, [])
   const user = getUser()
   // 游客态：微信登录规范要求小程序不得强制登录，未登录时留在首页以浏览模式渲染，
   // 由用户主动点「登录」才进登录页（且用 navigateTo 保留左上角返回）
@@ -72,8 +69,10 @@ const Workbench = () => {
       return
     }
     setGuest(false)
-    // 菜单权限首载失败（失败不入缓存）时回首页自愈重拉，避免常用宫格入口一直缺失
-    if (!perms) loadMenuPerms().then(setPerms)
+    // 每次回到首页都强制回源菜单权限：管理员刚撤销/新增的权限立即生效，
+    // 不沿用本小程序进程里上一轮登录或页面停留期间的旧权限快照。
+    setPerms(null)
+    loadMenuPerms(true).then(setPerms)
     // 待办数沿用 /wx/summary；经营看板走 /wx/dashboard（服务端按网页版同口径计算并做权限裁剪）
     getSummary()
       .then(d => {

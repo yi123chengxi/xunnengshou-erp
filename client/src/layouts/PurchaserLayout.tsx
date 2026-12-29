@@ -552,7 +552,7 @@ const PurchaserLayout: React.FC = () => {
             localStorage.removeItem('isViewOnly');
             clearBrowserSession();
             message.success('已安全退出');
-            setTimeout(() => navigate('/login'), 1000);
+            setTimeout(() => window.location.replace('/login'), 1000);
           },
         });
         break;

@@ -146,7 +146,7 @@ const FactoryLayout: React.FC = () => {
       localStorage.removeItem('isSubAccount');
       localStorage.removeItem('parentAccount');
       clearBrowserSession();
-      navigate('/login');
+      window.location.replace('/login');
     }
   }, [navigate]);
 
