@@ -309,12 +309,11 @@ db.exec(`
     content_hash TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, rec_key)
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS uniq_product_records_uid
-    ON product_records(record_uid);
-  CREATE INDEX IF NOT EXISTS idx_product_records_source_uid
-    ON product_records(source_record_uid);
-  CREATE INDEX IF NOT EXISTS idx_product_records_content_hash
-    ON product_records(content_hash);
+  /* 溯源三列（record_uid / source_record_uid / content_hash）的索引不能写在这里：
+     存量库中 product_records 早已建好，上面的 CREATE TABLE IF NOT EXISTS 会被整体跳过，
+     新列并不存在，此时 CREATE INDEX 会在模块加载期抛 "no such column: record_uid" 直接把进程打崩
+     （business-record-store 无条件 import 本文件，即使 DB_DRIVER=mysql 也逃不掉）。
+     补列与建索引统一由 ensureProductProvenanceSchema() 在 ALTER 之后幂等完成。 */
   CREATE INDEX IF NOT EXISTS idx_product_records_owner_list
     ON product_records(owner, deleted, sort_order, rec_key);
   CREATE INDEX IF NOT EXISTS idx_product_records_owner_version
