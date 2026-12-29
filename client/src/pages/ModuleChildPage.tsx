@@ -380,6 +380,25 @@ const DraftFilterInput = React.memo(({
   );
 });
 
+type StableRenderBoundaryProps = {
+  renderDeps: readonly unknown[];
+  render: () => React.ReactNode;
+};
+
+/**
+ * 商品主表渲染边界：弹窗开关等与表格无关的状态变化时，直接复用上一次主表渲染结果。
+ * renderDeps 只要包含所有真正影响主表数据的引用/标量即可，避免整表重新创建列和单元格。
+ */
+const StableRenderBoundary = React.memo(
+  function StableRenderBoundary({ render }: StableRenderBoundaryProps) {
+    return <>{render()}</>;
+  },
+  (prev, next) => (
+    prev.renderDeps.length === next.renderDeps.length
+    && prev.renderDeps.every((dep, index) => Object.is(dep, next.renderDeps[index]))
+  ),
+);
+
 // 加工订单图片单元格：按商品编码查找产品key，再从 IndexedDB 懒加载图片
 const PrPoImgCell = ({ productCode, owner }: { productCode: string; owner: string }) => {
   const [src, setSrc] = useState('');
@@ -461,7 +480,7 @@ const useSharedProductImg = (recKey: string, fallback?: string) => {
 
 // 商品列表图片单元格：默认显示共享库（新品研发）图片，悬停浮层支持预览，点击换图
 // （列表单元格不再放删除键以防误操作，修改/删除统一在编辑窗口内提供）
-const ProductImageCell = ({ record, val, onUpload, onPreview }: {
+const ProductImageCell = React.memo(({ record, val, onUpload, onPreview }: {
   record: any; val: string;
   onUpload: (r: any) => void;
   onPreview: (p: { url: string; visible: boolean }) => void;
@@ -505,7 +524,7 @@ const ProductImageCell = ({ record, val, onUpload, onPreview }: {
       )}
     </div>
   );
-};
+});
 
 // 编辑窗口图片区：显示当前图片 + 修改/删除（列表单元格的删除键已移除，防误操作）
 const EditProductImageBlock = ({ record, onUpload, onRemove, onPreview }: {
@@ -2466,8 +2485,8 @@ const ModuleChildPage: React.FC = () => {
   useEffect(() => { refreshBankAccountList(); }, [refreshBankAccountList]);
   // 打开订单弹窗时重拉一次：在「财务管理-银行账户」里新增/修改过账户后，不必刷新页面就能直接搜到
   useEffect(() => {
-    if (editVisible || addVisible || faOrderDetailVisible || faApproveVisible) refreshBankAccountList();
-  }, [editVisible, addVisible, faOrderDetailVisible, faApproveVisible, refreshBankAccountList]);
+    if ((editVisible && !isProductList) || addVisible || faOrderDetailVisible || faApproveVisible) refreshBankAccountList();
+  }, [editVisible, isProductList, addVisible, faOrderDetailVisible, faApproveVisible, refreshBankAccountList]);
 
   // 收款账户下拉选项（检索字段：账户名称/账户简称/银行账号），值为账户名称（新增订单弹窗沿用）
   const getBankAccountOptions = useCallback(() => {
@@ -11530,15 +11549,18 @@ const ModuleChildPage: React.FC = () => {
     const openBalancePay = record.payMethod === '余额支付'
       || String(record.orderTag || '').includes('余额支付')
       || String(record.orderTags || '').includes('余额支付');
-    if (openBalancePay) {
-      void refreshOrderBalanceCredit({
-        customerName: record.customerName || record.name || '',
-        customerCode: record.customerCode,
-        customerUsername: record.customerUsername,
-        customerNo: record.customerNo,
-      });
-    } else {
-      void refreshOrderBalanceCredit(null);
+    // 商品编辑等非订单页面不读写订单客户余额状态，避免打开弹窗后再触发一轮整页状态更新。
+    if (orderCtx) {
+      if (openBalancePay) {
+        void refreshOrderBalanceCredit({
+          customerName: record.customerName || record.name || '',
+          customerCode: record.customerCode,
+          customerUsername: record.customerUsername,
+          customerNo: record.customerNo,
+        });
+      } else {
+        void refreshOrderBalanceCredit(null);
+      }
     }
     // 确认收款锁定初始化：已付款订单打开时先锁定，修改已付金额/收款账户/付款截图后才可重新点击
     // （快照与表单同用唯一键表示，否则名称/键口径不一致会误解锁）
@@ -14900,16 +14922,24 @@ const handleBatchAttrsConfirm = () => {
               if (!dragSelectRef.current.active) return;
               const tbody = document.querySelector('.ant-table-tbody');
               if (!tbody) return;
-              const rows = Array.from(tbody.querySelectorAll('tr[data-row-key]'));
-              const startIdx = rows.findIndex(r => r.getAttribute('data-row-key') === dragSelectRef.current.startRowKey);
-              const curIdx = rows.findIndex(r => {
+              // AntD 虚拟表格的行节点是 div.ant-table-row（不是 tr），两种结构都兼容。
+              const rows = Array.from(tbody.querySelectorAll('.ant-table-row[data-row-key]'));
+              const hovered = rows.find(r => {
                 const rect = r.getBoundingClientRect();
                 return me.clientY >= rect.top && me.clientY <= rect.bottom;
               });
+              const hoveredKey = hovered?.getAttribute('data-row-key') || '';
+              // 虚拟滚动只会挂载可见行，不能再用可见 DOM 的起止下标做范围。
+              // 以当前页完整数据计算起止 key，起止行滚出可视区后仍能保持正确选区。
+              const pageStart = (mainTablePage - 1) * mainTablePageSize;
+              const pageRows = filteredData.slice(pageStart, pageStart + mainTablePageSize);
+              const keyOf = (r: any) => String(r?.key ?? r?.id ?? '');
+              const startIdx = pageRows.findIndex((r: any) => keyOf(r) === String(dragSelectRef.current.startRowKey));
+              const curIdx = pageRows.findIndex((r: any) => keyOf(r) === hoveredKey);
               if (startIdx >= 0 && curIdx >= 0) {
                 const minIdx = Math.min(startIdx, curIdx);
                 const maxIdx = Math.max(startIdx, curIdx);
-                const keys = rows.slice(minIdx, maxIdx + 1).map(r => r.getAttribute('data-row-key')!);
+                const keys = pageRows.slice(minIdx, maxIdx + 1).map(keyOf);
                 setColSelection({ colKey: dragSelectRef.current.colKey, rowKeys: keys });
               }
             };
@@ -16995,6 +17025,126 @@ const handleBatchAttrsConfirm = () => {
     }
   }
 
+  /**
+   * 商品主表独立渲染。边界只观察真正影响表格的依赖：
+   * 打开详情/编辑只改变弹窗状态时，下面的列配置和全部虚拟单元格不会重新创建。
+   */
+  const productTableRenderDeps = [
+    isProductList,
+    moduleKey,
+    childKey,
+    pageConfig,
+    effectivePageConfig,
+    dataSource,
+    filteredData,
+    visibleColumnKeys,
+    colWidths,
+    resizingCol,
+    permTick,
+    serverStockOverview,
+    serverStockOverviewLoading,
+    serverStockOverviewError,
+    selectedRowKeys,
+    mainTablePage,
+    mainTablePageSize,
+    tableBodyHeight,
+    editingCell,
+    supplierOptions,
+    colSelection,
+    clickedRowKey,
+    isViewOnly,
+    isProductFamily,
+    hasBomFeature,
+    getDataOwner(),
+  ];
+
+  const renderMainTable = () => (
+    <Table
+      ref={tableRef}
+      className={`mcp-main-table${isBillDetail ? ' bill-detail-table' : ''}`}
+      columns={buildColumns()}
+      dataSource={filteredData}
+      bordered={moduleKey === 'basic-data' || pageConfig?.title === '订单管理' || pageConfig?.title === '生产订单' || pageConfig?.title === '账单明细' || pageConfig?.title === '银行账户' || pageConfig?.title === '采购申请单' || pageConfig?.title === '加工订单' || pageConfig?.title === '打单拣货'}
+      summary={pageConfig?.title === '银行账户' && bankActiveTab !== 'flow' ? () => {
+        const cols = buildColumns();
+        const balIdx = cols.findIndex((c: any) => c.dataIndex === 'balance');
+        const total = filteredData.reduce((s, r) => s + (Number(r.balance) || 0), 0);
+        const renderedCount = cols.length + 1; // +勾选列
+        const cells: any[] = [];
+        for (let i = 0; i < renderedCount; i++) {
+          if (i === 1) {
+            cells.push(<Table.Summary.Cell key={i} index={i}><Text strong>账户余额合计</Text></Table.Summary.Cell>);
+          } else if (balIdx >= 0 && i === balIdx + 1) {
+            cells.push(<Table.Summary.Cell key={i} index={i}><Text strong style={{ color: '#000', fontWeight: 700 }}>¥{total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text></Table.Summary.Cell>);
+          } else {
+            cells.push(<Table.Summary.Cell key={i} index={i} />);
+          }
+        }
+        return <Table.Summary.Row>{cells}</Table.Summary.Row>;
+      } : undefined}
+      virtual={isProductList}
+      pagination={{
+        current: mainTablePage,
+        pageSize: mainTablePageSize,
+        total: filteredData.length,
+        showSizeChanger: true,
+        pageSizeOptions: ['10', '20', '50', '100', '500'],
+        showQuickJumper: true,
+        showTotal: (total) => `共 ${total} 条记录`,
+        onChange: (page, size) => {
+          if (page !== mainTablePage) setMainTablePage(page);
+          if (size !== mainTablePageSize) {
+            setMainTablePageSize(size);
+            setMainTablePage(1);
+            try {
+              if (moduleKey === 'basic-data') {
+                writeLayoutPreference(`mainTablePageSize_${getPreferenceOwner()}`, String(size));
+              } else {
+                writeScopedItem('mainTablePageSize', String(size));
+              }
+            } catch {}
+          }
+        },
+      }}
+      scroll={{ x: pageConfig?.title === '打单拣货' || pageConfig?.title === '账单明细' ? buildColumns().reduce((s, c: any) => s + (Number(c.width) || 120), 0) + 80 : 1400, y: tableBodyHeight }}
+      tableLayout={pageConfig?.title === '打单拣货' || pageConfig?.title === '账单明细' ? 'fixed' : undefined}
+      locale={{ emptyText: <Empty description="暂无数据，请调整筛选条件" /> }}
+      size="middle"
+      rowClassName={(record, index) => {
+        const classes: string[] = [];
+        if (index % 2 === 0) classes.push('table-row-even');
+        if (hideHeaderBanner && record.key === clickedRowKey) classes.push('table-row-clicked');
+        if (pageConfig?.title === '生产订单' && record.status === '已拆分') classes.push('table-row-split');
+        if (pageConfig?.title === '生产订单' && record.status === 'completed') classes.push('table-row-split');
+        // 生产订单：已用时超过流程预计用时合计（模板未填按 7 天）→ 整行浅红
+        if (pageConfig?.title === '生产订单' && poIsOverdue(record, poWfData)) classes.push('table-row-overdue');
+        // 银行账户：每行矩形边框 + 按开户银行分色的浅色底（见 index.css bank-row-box）
+        if (pageConfig?.title === '银行账户') classes.push('bank-row-box');
+        return classes.join(' ');
+      }}
+      onRow={(record, index) => ({
+        onClick: () => {
+          if (hideHeaderBanner) {
+            if ((pageConfig?.title === '生产订单' || pageConfig?.title === '加工订单') && record.status === '已拆分') return;
+            setClickedRowKey(prev => prev === record.key ? null : record.key);
+          }
+        },
+        style: (pageConfig?.title === '生产订单' || pageConfig?.title === '加工订单') && record.status === '已拆分'
+          ? { background: '#f5f5f5', color: '#999', cursor: 'not-allowed' }
+          : (pageConfig?.title === '银行账户'
+            ? ({ '--row-tint': bankRowTintOf(filteredData, (mainTablePage - 1) * mainTablePageSize, index, record) } as React.CSSProperties)
+            : undefined),
+      })}
+      rowSelection={{
+        type: 'checkbox',
+        selectedRowKeys,
+        onChange: (keys) => {
+          setSelectedRowKeys(keys);
+        },
+      }}
+    />
+  );
+
   // 新款研发：使用专属组件
   if (pageConfig?.title === '新款研发') {
     return <PlanDesignPage pageConfig={pageConfig} moduleKey={moduleKey} />;
@@ -18369,89 +18519,9 @@ const handleBatchAttrsConfirm = () => {
             说明与处理逻辑（会计账薄版本）：当账单的「对账结果」变更为对账完成、确认无误、按采方入账时，系统自动在「会计账薄-会计分录」生成 2 条分录（借：应收账款、贷：库存商品，金额=商品总额），摘要写明客户名称与账单编号；当对账结果变更回其他状态时，自动删除该账单对应的自动分录。
           </div>
         )}
-        <Table
-          ref={tableRef}
-          className={`mcp-main-table${isBillDetail ? ' bill-detail-table' : ''}`}
-          columns={buildColumns()}
-          dataSource={filteredData}
-          bordered={moduleKey === 'basic-data' || pageConfig?.title === '订单管理' || pageConfig?.title === '生产订单' || pageConfig?.title === '账单明细' || pageConfig?.title === '银行账户' || pageConfig?.title === '采购申请单' || pageConfig?.title === '加工订单' || pageConfig?.title === '打单拣货'}
-          summary={pageConfig?.title === '银行账户' && bankActiveTab !== 'flow' ? () => {
-            const cols = buildColumns();
-            const balIdx = cols.findIndex((c: any) => c.dataIndex === 'balance');
-            const total = filteredData.reduce((s, r) => s + (Number(r.balance) || 0), 0);
-            const renderedCount = cols.length + 1; // +勾选列
-            const cells: any[] = [];
-            for (let i = 0; i < renderedCount; i++) {
-              if (i === 1) {
-                cells.push(<Table.Summary.Cell key={i} index={i}><Text strong>账户余额合计</Text></Table.Summary.Cell>);
-              } else if (balIdx >= 0 && i === balIdx + 1) {
-                cells.push(<Table.Summary.Cell key={i} index={i}><Text strong style={{ color: '#000', fontWeight: 700 }}>¥{total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</Text></Table.Summary.Cell>);
-              } else {
-                cells.push(<Table.Summary.Cell key={i} index={i} />);
-              }
-            }
-            return <Table.Summary.Row>{cells}</Table.Summary.Row>;
-          } : undefined}
-          pagination={{
-            current: mainTablePage,
-            pageSize: mainTablePageSize,
-            total: filteredData.length,
-            showSizeChanger: true,
-            pageSizeOptions: ['10', '20', '50', '100', '500'],
-            showQuickJumper: true,
-            showTotal: (total) => `共 ${total} 条记录`,
-            onChange: (page, size) => {
-              if (page !== mainTablePage) setMainTablePage(page);
-              if (size !== mainTablePageSize) {
-                setMainTablePageSize(size);
-                setMainTablePage(1);
-                try {
-                  if (moduleKey === 'basic-data') {
-                    writeLayoutPreference(`mainTablePageSize_${getPreferenceOwner()}`, String(size));
-                  } else {
-                    writeScopedItem('mainTablePageSize', String(size));
-                  }
-                } catch {}
-              }
-            },
-          }}
-          scroll={{ x: pageConfig?.title === '打单拣货' || pageConfig?.title === '账单明细' ? buildColumns().reduce((s, c: any) => s + (Number(c.width) || 120), 0) + 80 : 1400, y: tableBodyHeight }}
-          tableLayout={pageConfig?.title === '打单拣货' || pageConfig?.title === '账单明细' ? 'fixed' : undefined}
-          locale={{ emptyText: <Empty description="暂无数据，请调整筛选条件" /> }}
-          size="middle"
-          rowClassName={(record, index) => {
-            const classes: string[] = [];
-            if (index % 2 === 0) classes.push('table-row-even');
-            if (hideHeaderBanner && record.key === clickedRowKey) classes.push('table-row-clicked');
-            if (pageConfig?.title === '生产订单' && record.status === '已拆分') classes.push('table-row-split');
-            if (pageConfig?.title === '生产订单' && record.status === 'completed') classes.push('table-row-split');
-            // 生产订单：已用时超过流程预计用时合计（模板未填按 7 天）→ 整行浅红
-            if (pageConfig?.title === '生产订单' && poIsOverdue(record, poWfData)) classes.push('table-row-overdue');
-            // 银行账户：每行矩形边框 + 按开户银行分色的浅色底（见 index.css bank-row-box）
-            if (pageConfig?.title === '银行账户') classes.push('bank-row-box');
-            return classes.join(' ');
-          }}
-          onRow={(record, index) => ({
-            onClick: () => {
-              if (hideHeaderBanner) {
-                if ((pageConfig?.title === '生产订单' || pageConfig?.title === '加工订单') && record.status === '已拆分') return;
-                setClickedRowKey(prev => prev === record.key ? null : record.key);
-              }
-            },
-            style: (pageConfig?.title === '生产订单' || pageConfig?.title === '加工订单') && record.status === '已拆分'
-              ? { background: '#f5f5f5', color: '#999', cursor: 'not-allowed' }
-              : (pageConfig?.title === '银行账户'
-                ? ({ '--row-tint': bankRowTintOf(filteredData, (mainTablePage - 1) * mainTablePageSize, index, record) } as React.CSSProperties)
-                : undefined),
-          })}
-          rowSelection={{
-            type: 'checkbox',
-            selectedRowKeys,
-            onChange: (keys) => {
-              setSelectedRowKeys(keys);
-            },
-          }}
-        />
+        {isProductList ? (
+          <StableRenderBoundary renderDeps={productTableRenderDeps} render={renderMainTable} />
+        ) : renderMainTable()}
         </>
         )}
       </Card>
@@ -18480,7 +18550,7 @@ const handleBatchAttrsConfirm = () => {
               onClick={() => {
                 setDetailVisible(false);
                 if (selectedRecord) {
-                  setTimeout(() => handleEdit(selectedRecord), 300);
+                  handleEdit(selectedRecord);
                 }
               }}>
               编辑
