@@ -261,27 +261,41 @@ router.post('/check-device-trust', async (req: Request, res: Response) => {
 });
 
 /**
+ * 「本机是否需要新设备验证」的唯一裁决点（抽成纯函数，便于对四种配置组合做回归断言）。
+ * 注意：测试机与生产机的 NODE_ENV 都是 production（探针实测：测试机 /send-device-code 返回的
+ * 是「生产回退」文案），因此不能拿构建环境区分两台机器，判据只能来自服务端配置本身：
+ *   1) DEVICE_VERIFY=false —— 运维显式关闭新设备验证（测试机可设，生产不要设）；
+ *   2) 未配置阿里云短信四键 —— 发不出验证码，验证无从完成，按既有契约回退免验证；
+ *   3) 但生产设了 DEVICE_VERIFY_STRICT=true 时 —— 未配短信也照常要求验证（宁锁定不放开）。
+ *      该开关原本只作用于 /send-device-code，而客户端一旦拿到 required=false 就不会再调那个端点，
+ *      503 硬锁会退化成不可达代码，「生产强制验证」的配置意图被本端点静默绕过，故必须在此一并生效。
+ * 生产机短信四键已配置（实测命中阿里云 isv.MOBILE_NUMBER_ILLEGAL），走 required=true 分支，
+ * 与新增本端点之前的行为逐字一致；判定为免验证只可能发生在未配短信的测试机或显式关闭的环境。
+ */
+export function resolveDeviceVerifyPolicy(env: NodeJS.ProcessEnv, smsConfigured: boolean): { required: boolean; reason: string } {
+  if (String(env.DEVICE_VERIFY || '').trim().toLowerCase() === 'false') {
+    return { required: false, reason: '服务端已关闭新设备验证（DEVICE_VERIFY=false）' };
+  }
+  const strict = String(env.DEVICE_VERIFY_STRICT || '').trim().toLowerCase() === 'true';
+  if (!smsConfigured && !(String(env.NODE_ENV || '') === 'production' && strict)) {
+    return { required: false, reason: '服务器未配置短信服务' };
+  }
+  return { required: true, reason: '' };
+}
+
+/**
  * 新设备验证策略（登录前查询，免鉴权，只回布尔与原因，不下发任何凭证）。
  *
  * 为何需要这个端点：是否需要验证曾完全由客户端判断，而客户端在「账号未绑定手机号」时
  * 会先于任何请求把流程卡死（提示联系管理员补手机号），导致服务器未配置短信时的跳过回退
- * 根本没机会执行——测试机因此无法登录。把裁决收归服务端后，环境差异由服务端配置决定：
- *   1) 环境变量 DEVICE_VERIFY=false —— 运维显式关闭新设备验证；
- *   2) 未配置阿里云短信四键（isSmsConfigured=false）—— 发不出验证码，验证无从完成，直接免验证；
- * 两者都不满足才要求验证。客户端查询失败按 fail-closed 处理（照旧弹验证），本端点不构成绕过。
+ * 根本没机会执行——测试机因此无法登录。把裁决收归服务端后，环境差异由上面的
+ * resolveDeviceVerifyPolicy 统一判定。客户端查询失败按 fail-closed 处理（照旧弹验证），本端点不构成绕过。
  */
 router.post('/device-verify-policy', async (req: Request, res: Response) => {
   try {
     const smsConfigured = isSmsConfigured();
-    if (String(process.env.DEVICE_VERIFY || '').trim().toLowerCase() === 'false') {
-      res.json({ code: 0, data: { required: false, reason: '服务端已关闭新设备验证（DEVICE_VERIFY=false）', smsConfigured } });
-      return;
-    }
-    if (!smsConfigured) {
-      res.json({ code: 0, data: { required: false, reason: '服务器未配置短信服务', smsConfigured } });
-      return;
-    }
-    res.json({ code: 0, data: { required: true, reason: '', smsConfigured } });
+    const policy = resolveDeviceVerifyPolicy(process.env, smsConfigured);
+    res.json({ code: 0, data: { required: policy.required, reason: policy.reason, smsConfigured } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
