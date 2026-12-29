@@ -206,6 +206,27 @@ const describeTrustMiss = (t: LoginTrustDetail): string => {
   return '本机设备凭证已超过 90 天信任期，且当前网络不在 30 天信任期内';
 };
 
+// 是否需要新设备验证由服务端裁决：未配置短信服务（测试环境常态）或运维显式关闭时直接免验证。
+// 以前只靠客户端判断，会在「账号未绑定手机号」时先于任何请求把流程卡死，让服务端的跳过回退
+// 根本没机会执行；查询失败一律按 fail-closed 照旧要求验证，不因接口异常放开安全门。
+const fetchDeviceVerifyPolicy = async (username: string): Promise<{ required: boolean; reason: string }> => {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(`${SMS_API_BASE}/sms/device-verify-policy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+      const data = await resp.json();
+      if (data && data.code === 0 && typeof data.data?.required === 'boolean') {
+        return { required: data.data.required, reason: String(data.data.reason || '') };
+      }
+    } catch { /* 网络抖动：重试一次后按 fail-closed 处理 */ }
+    if (attempt === 0) await new Promise(r => setTimeout(r, 500));
+  }
+  return { required: true, reason: '' };
+};
+
 // 用本次登录的 JWT 静默补绑本机：仅用于「靠 IP 信任进来、但本机没有设备凭证」的场景，
 // 服务端还会再校一次出口 IP 是否在信任名单内；失败不影响登录，下次换 IP 最多再验证一次
 const bindCurrentDevice = async (username: string) => {
@@ -891,8 +912,12 @@ const Auth: React.FC = () => {
     // 短信验证码登录已验证手机号身份，跳过；开发环境也跳过
     const isProduction = process.env.NODE_ENV === 'production';
     if (loginMethod !== 'sms' && isProduction) {
-      const trust = await checkLoginTrust(foundUser.username);
-      if (!trust.trusted) {
+      // 信任查询与策略查询并发，延迟等同单次；策略说不需要验证就不弹窗
+      const [trust, policy] = await Promise.all([checkLoginTrust(foundUser.username), fetchDeviceVerifyPolicy(foundUser.username)]);
+      if (!policy.required) {
+        // 服务端判定本环境不执行新设备验证（未配置短信或已关闭开关）：留痕便于运维区分“信任命中”与“策略免验证”
+        recordLoginLog(foundUser.username, true, `新设备验证已按服务端策略跳过（${policy.reason || '服务端判定免验证'}）`);
+      } else if (!trust.trusted) {
         // 本机无有效设备凭证且出口 IP 陌生，需要验证
         setDeviceVerifyReason(describeTrustMiss(trust));
         setPendingLoginUser(foundUser);
@@ -906,10 +931,11 @@ const Auth: React.FC = () => {
         recordLoginLog(foundUser.username, true, `未信任设备登录，等待短信验证（${describeTrustMiss(trust)}）`);
         setLoading(false);
         return;
+      } else if (!trust.viaDevice && !trust.hasToken) {
+        // 本次是靠出口 IP 进来的、但本机没有设备凭证（写盘失败/被清理/历史上从未签过）：
+        // 用已拿到的 JWT 静默补绑一次，此后该浏览器不再依赖会天天变的出口 IP
+        void bindCurrentDevice(foundUser.username);
       }
-      // 本次是靠出口 IP 进来的、但本机没有设备凭证（写盘失败/被清理/历史上从未签过）：
-      // 用已拿到的 JWT 静默补绑一次，此后该浏览器不再依赖会天天变的出口 IP
-      if (!trust.viaDevice && !trust.hasToken) void bindCurrentDevice(foundUser.username);
     }
 
     // 信任 IP，直接登录

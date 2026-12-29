@@ -5,6 +5,7 @@
  * POST /api/sms/login      { phone, code }  — 验证码校验通过后返回对应账号 username
  * POST /api/sms/check-ip-trust      { username }                  — 出口 IP 是否在 30 天信任期
  * POST /api/sms/check-device-trust  { username, deviceToken }     — 设备凭证是否在 90 天信任期
+ * POST /api/sms/device-verify-policy { username }                 — 本机是否仍需新设备验证（服务端裁决）
  * POST /api/sms/bind-device         { deviceToken }  (需 JWT)     — 登录后补绑本机设备凭证（仅信任网络内可用）
  *
  * 验证码 5 分钟有效、最多错 5 次；服务端内存存储（重启即失效，属预期）。
@@ -254,6 +255,33 @@ router.post('/check-device-trust', async (req: Request, res: Response) => {
     const username = String(req.body?.username || '').trim();
     if (!username) { res.json({ code: 400, message: '缺少 username' }); return; }
     res.json({ code: 0, data: { trusted: await isDeviceTrustedFor(username, String(req.body?.deviceToken || ''), req) } });
+  } catch (err: any) {
+    res.status(500).json({ code: 500, message: err.message });
+  }
+});
+
+/**
+ * 新设备验证策略（登录前查询，免鉴权，只回布尔与原因，不下发任何凭证）。
+ *
+ * 为何需要这个端点：是否需要验证曾完全由客户端判断，而客户端在「账号未绑定手机号」时
+ * 会先于任何请求把流程卡死（提示联系管理员补手机号），导致服务器未配置短信时的跳过回退
+ * 根本没机会执行——测试机因此无法登录。把裁决收归服务端后，环境差异由服务端配置决定：
+ *   1) 环境变量 DEVICE_VERIFY=false —— 运维显式关闭新设备验证；
+ *   2) 未配置阿里云短信四键（isSmsConfigured=false）—— 发不出验证码，验证无从完成，直接免验证；
+ * 两者都不满足才要求验证。客户端查询失败按 fail-closed 处理（照旧弹验证），本端点不构成绕过。
+ */
+router.post('/device-verify-policy', async (req: Request, res: Response) => {
+  try {
+    const smsConfigured = isSmsConfigured();
+    if (String(process.env.DEVICE_VERIFY || '').trim().toLowerCase() === 'false') {
+      res.json({ code: 0, data: { required: false, reason: '服务端已关闭新设备验证（DEVICE_VERIFY=false）', smsConfigured } });
+      return;
+    }
+    if (!smsConfigured) {
+      res.json({ code: 0, data: { required: false, reason: '服务器未配置短信服务', smsConfigured } });
+      return;
+    }
+    res.json({ code: 0, data: { required: true, reason: '', smsConfigured } });
   } catch (err: any) {
     res.status(500).json({ code: 500, message: err.message });
   }
