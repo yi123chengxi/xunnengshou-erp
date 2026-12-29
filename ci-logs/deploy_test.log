@@ -1,11 +1,34 @@
 Warning: Permanently added '118.178.135.64' (ED25519) to the list of known hosts.
 Warning: Permanently added '118.178.135.64' (ED25519) to the list of known hosts.
-[0/6] 首次部署，无现有 .env，跳过运行时备份
+[0/6] 备份数据库、上传文件与写兜底数据...
+WARN 一致性快照备份失败，降级为不锁表导出：/usr/bin/mysqldump 退出码 2: mysqldump: Couldn't execute 'FLUSH TABLES': Access denied; you need (at least one of) the RELOAD or FLUSH_TABLES privilege(s) for this operation (1227)
+BACKUP_OK /var/backups/factory-management/20261229-174948
+BACKUP_DIR /var/backups/factory-management/20261229-174948
 [1/6] 同步后端代码与预编译产物...
 [2/6] 同步前端构建产物...
 [3/6] 同步配置...
 [4/6] 更新后端运行时依赖...
-/root/factory-deploy/server-update.sh: line 194: npm: command not found
-/root/factory-deploy/server-update.sh: line 194: npm: command not found
-FATAL: 后端依赖安装失败，已回滚上一份 node_modules，本次部署中止（服务继续跑旧进程）
-FATAL: 没有可用的上一版代码快照，需要手工回滚部署包
+npm warn deprecated multer@1.4.5-lts.2: Multer 1.x is impacted by a number of vulnerabilities, which have been patched in 2.x. You should upgrade to the latest 2.x version.
+npm warn deprecated prebuild-install@7.1.3: No longer maintained. Please contact the author of the relevant native addon; alternatives are available.
+
+added 212 packages, and audited 213 packages in 2m
+
+30 packages are looking for funding
+  run `npm fund` for details
+
+3 vulnerabilities (1 moderate, 2 high)
+
+To address all issues, run:
+  npm audit fix
+
+Run `npm audit` for details.
+后端运行时依赖安装完成；上一份 node_modules 保留到部署自检通过
+[5/6] 重载服务...
+[PM2] Applying action reloadProcessId on app [factory-management-server](ids: [ 0 ])
+[PM2] [factory-management-server](0) ✓
+[PM2] Saving current process list...
+[PM2] Successfully saved in /root/.pm2/dump.pm2
+FATAL: readiness 自检失败 http://127.0.0.1/api/ready (Host: localhost) -> 502（预期 200）
+可恢复备份：/var/backups/factory-management/20261229-174948
+ROLLBACK: 恢复上一版服务端、前端构建和 PM2 配置...
+FATAL: 已恢复上一版文件，但 /api/health -> 502；请立即检查 PM2、数据库和 nginx
