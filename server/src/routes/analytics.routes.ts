@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { verifyJWT, JWTPayload } from './auth.routes';
 import { resolveCompanyRoot } from '../services/storageUsage';
+import { canViewMenus } from '../services/wxPerms';
 import { store } from '../database/store';
 import {
   accountingReport,
@@ -53,6 +54,26 @@ async function ownerOf(req: Request): Promise<{ username: string; owner: string 
   const username = String(user.username || '');
   const owner = await resolveCompanyRoot(user.owner || username).catch(() => user.owner || username);
   return { username, owner };
+}
+
+/** 老板看板是独立菜单点，不能只靠小程序隐藏入口；接口本身必须复算同一权限。 */
+async function canUseBossDashboard(username: string): Promise<boolean> {
+  if (!username) return false;
+  const perms = await canViewMenus(username, [
+    'finance/boss-dashboard',
+    'purchaser/finance/boss-dashboard',
+  ]);
+  if (perms['finance/boss-dashboard']) return true;
+  if (!perms['purchaser/finance/boss-dashboard']) return false;
+  try {
+    const registry = await store.getDataset('registeredUsers');
+    const users = JSON.parse(registry?.dataset_json || '[]');
+    const me = Array.isArray(users) ? users.find((u: any) => String(u?.username || '') === username) : null;
+    const role = String(me?.role || '').toLowerCase();
+    return role.split(',').map((s: string) => s.trim()).some((s: string) => s === 'purchaser' || s === 'both');
+  } catch {
+    return false;
+  }
 }
 
 async function warehouseAnalysisDisplayScope(owner: string, username: string): Promise<string | null> {
@@ -146,6 +167,10 @@ router.get('/summary', async (req: Request, res: Response) => {
       return;
     }
     if (scope === 'boss') {
+      if (!(await canUseBossDashboard(username))) {
+        res.status(403).json({ code: 403, message: '无老板看板菜单权限，请联系管理员开通' });
+        return;
+      }
       res.json({ code: 200, data: await bossDashboard(owner) });
       return;
     }
