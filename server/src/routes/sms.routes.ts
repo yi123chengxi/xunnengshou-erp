@@ -17,6 +17,7 @@ import { businessDateDash } from '../utils/businessDate';
 import { store } from '../database/store';
 import { readSyncUser } from '../middleware/syncGuard';
 import { issueToken, isCredentialAccountDisabled } from './auth.routes';
+import { setSessionCookie } from '../utils/sessionCookie';
 
 const router = Router();
 
@@ -227,6 +228,7 @@ router.post('/login', async (req: Request, res: Response) => {
     // 短信验证码已证明手机号归属：直接签发 JWT，供 /api/sync 鉴权使用
     let token = '';
     try { token = await issueToken(String(u.username), String(u.role || 'supplier')); } catch { /* 签发失败不阻断登录，前端会回退本地模式 */ }
+    if (token) setSessionCookie(req, res, token);
     // 同样签发设备凭证：短信登录本身已完成手机号校验，记住本机后下次换 IP 也不会再弹验证
     const deviceToken = await issueDeviceToken(String(u.username), req);
     res.json({ code: 0, data: { username: u.username, token, deviceToken } });

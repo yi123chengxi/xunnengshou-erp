@@ -31,6 +31,7 @@ request.interceptors.response.use(
     const reqUrl = String(error.config?.url || '');
     const isPrintApi = /\/print(\/|$)/.test(reqUrl);
     if (error.response?.status === 401 && !isPrintApi) {
+      localStorage.removeItem('authSession');
       localStorage.removeItem('token');
       window.location.href = '/login';
     }

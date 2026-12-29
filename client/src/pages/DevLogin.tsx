@@ -4,6 +4,7 @@ import { LockOutlined, UserOutlined, ToolOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo';
 import { API_BASE } from '../utils/apiBase';
+import { markBrowserSession } from '../utils/browserSession';
 
 const { Title, Text } = Typography;
 
@@ -37,8 +38,8 @@ const DevLogin: React.FC = () => {
           return;
         }
         const u = data.data.user || {};
-        // 保存同步令牌：后续 /sync/meta 与数据集拉取携此令牌，dev_ 共享键（意见反馈等）方可读写
-        localStorage.setItem('token', data.data.token);
+        // JWT 由服务端写入 HttpOnly Cookie；localStorage 仅记录非敏感登录标记。
+        markBrowserSession();
         localStorage.setItem('devLoggedIn', 'true');
         localStorage.setItem('devUser', u.username || 'dev');
         localStorage.setItem('devUserName', u.displayName || u.username || '主开发者');

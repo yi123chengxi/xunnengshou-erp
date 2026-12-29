@@ -2,20 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Modal, Popconfirm, Space, Spin, Tag, Typography, message } from 'antd';
 import { ReloadOutlined, WechatOutlined } from '@ant-design/icons';
 import { API_BASE } from '../utils/apiBase';
+import { hasBrowserSession } from '../utils/browserSession';
 
 const { Text } = Typography;
 
-const tokenOf = (): string => localStorage.getItem('token') || '';
-const authHeader = (): Record<string, string> => ({ Authorization: `Bearer ${tokenOf()}` });
+// 网页会话由 HttpOnly Cookie 自动携带；同源 fetch 不再手工拼 Bearer。
+const authHeader = (): Record<string, string> => ({});
 
 interface SelfBind { bound: boolean; wechats: string[] }
 
 /** 供布局在菜单渲染前预取绑定状态，使入口文案能直接显示「绑定微信 / 解绑微信」 */
 export const fetchWxBound = async (): Promise<boolean> => {
-  const t = localStorage.getItem('token') || '';
-  if (!t) return false;
+  if (!hasBrowserSession()) return false;
   try {
-    const res = await fetch(`${API_BASE}/wx/bind/self`, { headers: { Authorization: `Bearer ${t}` } });
+    const res = await fetch(`${API_BASE}/wx/bind/self`, { credentials: 'same-origin' });
     const d = await res.json().catch(() => null);
     return !!(res.ok && d?.data?.bound);
   } catch { return false; }
@@ -46,7 +46,7 @@ const WxBindModal = ({ open, onClose, onChanged }: {
 
   /** 查当前账号的绑定状态，并回传给外层用于切换菜单文案「绑定微信 / 解绑微信」 */
   const loadSelf = useCallback(async () => {
-    if (!tokenOf()) { setInfo({ bound: false, wechats: [] }); onChanged?.(false); return; }
+    if (!hasBrowserSession()) { setInfo({ bound: false, wechats: [] }); onChanged?.(false); return; }
     setLoading(true);
     let next: SelfBind = { bound: false, wechats: [] };
     try {
@@ -135,7 +135,7 @@ const WxBindModal = ({ open, onClose, onChanged }: {
   };
 
   const body = () => {
-    if (!tokenOf()) return <Alert type="error" showIcon message="会话已失效，请刷新页面重新登录后再试" />;
+    if (!hasBrowserSession()) return <Alert type="error" showIcon message="会话已失效，请刷新页面重新登录后再试" />;
     if (loading) return <div style={{ textAlign: 'center', padding: '48px 0' }}><Spin /><div style={{ marginTop: 12 }}><Text type="secondary">加载中…</Text></div></div>;
     if (info.bound) {
       return (

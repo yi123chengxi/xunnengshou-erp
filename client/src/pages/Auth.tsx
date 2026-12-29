@@ -26,6 +26,7 @@ import { API_BASE as SMS_API_BASE } from '../utils/apiBase';
 import { cleanupDemoAccountsAndSession } from '../utils/demoAccountCleanup';
 import { validatePassword } from '../utils/passwordPolicy';
 import { validateTenantUsername } from '../utils/tenantUsername';
+import { markBrowserSession } from '../utils/browserSession';
 
 /**
  * Web 登录服务端裁决：服务端可用时以其结论为准（服务端只存 bcrypt 哈希，本地不再作为凭据来源）。
@@ -210,11 +211,11 @@ const describeTrustMiss = (t: LoginTrustDetail): string => {
 const bindCurrentDevice = async (username: string) => {
   if (!username) return;
   try {
-    const jwt = String(localStorage.getItem('token') || '').trim();
-    if (!jwt) return;
+    // 登录会话在 HttpOnly Cookie 中，同源 fetch 会自动携带，无需读取 JWT。
     const resp = await fetch(`${SMS_API_BASE}/sms/bind-device`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}` },
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deviceToken: getDeviceToken(username) }),
     });
     const data = await resp.json().catch(() => null);
@@ -1007,7 +1008,6 @@ const Auth: React.FC = () => {
 
         // === 服务端裁决（账号密码）：服务端可用时以其结论为准；网络不通才回退本地比对 ===
         // 手机号输入先由本地解析成账号再裁决（服务端登录接口只接受账号名）
-        const phoneLike = /^1[3-9]\d{9}$/.test(String(username).trim());
         let serverAuthed = false;
         let serverUser: any = null;
         const failLocal = (reason: string, serverMessage?: string) => {
@@ -1023,7 +1023,8 @@ const Auth: React.FC = () => {
           }
           setLoading(false);
         };
-        if (!phoneLike) {
+        // 用户名和手机号都由服务端统一解析；匿名浏览器不再下载全量账号表来查手机号归属。
+        {
           let verdict = await serverWebLogin(username, password);
           if (verdict.status === 'busy') {
             // 服务端暂时不可用：重试一次，仍失败则明确告知“稍后重试”，
@@ -1043,7 +1044,8 @@ const Auth: React.FC = () => {
             serverAuthed = true;
             serverUser = verdict.user;
             if (verdict.token) {
-              try { localStorage.setItem('token', verdict.token); } catch { /* ignore */ }
+              // JWT 已由服务端写入 HttpOnly Cookie；网页不再把令牌暴露给 localStorage。
+              markBrowserSession();
             }
             try {
               if (verdict.user?.tenantId) localStorage.setItem('tenantId', String(verdict.user.tenantId));
@@ -1170,7 +1172,7 @@ const Auth: React.FC = () => {
               serverAuthed = true;
               serverUser = phoneVerdict.user;
               if (phoneVerdict.token) {
-                try { localStorage.setItem('token', phoneVerdict.token); } catch { /* ignore */ }
+                markBrowserSession();
               }
             }
           }
@@ -1214,8 +1216,10 @@ const Auth: React.FC = () => {
           let role = String(serverUser.role || 'supplier');
           if (role === 'supplier,purchaser' || role === 'purchaser,supplier') role = 'both';
           const tokenUser = String(serverUser.username || loginName);
-          let tokenOwner = '';
-          try { tokenOwner = readOwnerFromToken(localStorage.getItem('token') || '', tokenUser); } catch { /* ignore */ }
+          let tokenOwner = String(serverUser.owner || '');
+          if (!tokenOwner) {
+            try { tokenOwner = readOwnerFromToken(localStorage.getItem('token') || '', tokenUser); } catch { /* ignore */ }
+          }
           const tokenIsSub = !!tokenOwner && tokenOwner !== tokenUser;
           foundUser = {
             username: tokenUser,
@@ -1293,7 +1297,7 @@ const Auth: React.FC = () => {
       if (j.code !== 0) { message.error(j.message || '登录失败'); setSmsLoading(false); return; }
       // 短信登录服务端直接签发 JWT（验证码已证明手机号归属）
       if (j.data?.token) {
-        try { localStorage.setItem('token', String(j.data.token)); } catch { /* ignore */ }
+        markBrowserSession();
       }
       const username = j.data?.username;
       // 短信登录已完成手机号校验：落盘服务端下发的设备凭证，下次换 IP 也不再弹验证
@@ -1587,35 +1591,10 @@ const Auth: React.FC = () => {
           setLoading(false);
           return;
         }
-        // 服务端权威去重：本地副本可能缺其他租户账号（新机器/拉取失败/数据库故障期）
-        let remoteUsers: any[] = [];
-        try {
-          const rec = await fetchServerDataset('registeredUsers');
-          if (rec) {
-            const remote = JSON.parse(rec.json || '[]');
-            if (Array.isArray(remote)) remoteUsers = remote;
-          }
-        } catch { /* 服务端不可用时退化为本地校验，提交后仍有服务端准入兑底 */ }
-        if (remoteUsers.some((u: any) => String(u?.username || '').toLowerCase() === String(username).toLowerCase())) {
-          message.error('该账号已存在（含其他租户），请使用其他账号');
-          setLoading(false);
-          return;
-        }
-        // 公司编号唯一性强校验（含跨租户）：编号是合作关系的 key，两家共用一个编号会让商品/账单/额度全部串号，
-        // 因此被别家占用时必须换号（子账号不携 companyNo，不会误伤）
-        const allKnown = [...existingUsers, ...remoteUsers];
-        const noTakenByOther = (no: string): boolean => !!no && allKnown.some((u: any) => u
-          && String(u?.username || '') !== String(username) && String(u?.companyNo || '') === String(no));
-        if (noTakenByOther(newUser.companyNo)) {
-          let newNo = generateUniqueCompanyNo();
-          for (let i = 0; i < 20 && noTakenByOther(newNo); i++) newNo = generateUniqueCompanyNo();
-          form.setFieldValue('companyNo', newNo);
-          Object.assign(newUser, { companyNo: newNo, companyShortName: newNo, companyId: `${newNo}-${Math.random().toString(36).substring(2, 6).toUpperCase()}` });
-        }
         // 同名二次确认：允许两家不同公司恰好同名（合法场景，不硬禁），但必须让用户核对公司编号，
         // 避免误把别家公司当成自己已合作的那家（合作关系一律以编号/账号绑定，名称不参与）
         const myName = String(newUser.companyName || '').trim();
-        const sameNameOthers = allKnown.filter((u: any) => u && String(u?.username || '') !== String(username)
+        const sameNameOthers = existingUsers.filter((u: any) => u && String(u?.username || '') !== String(username)
           && String(u?.companyName || '').trim() === myName);
         if (myName && sameNameOthers.length) {
           const nos = Array.from(new Set(sameNameOthers.map((u: any) => String(u?.companyNo || u?.companyShortName || '').trim()).filter(Boolean)));
@@ -1639,29 +1618,47 @@ const Auth: React.FC = () => {
           });
           if (!confirmed) { setLoading(false); return; }
         }
-        existingUsers.push({ ...newUser, _createTs: Date.now() });
-        safeSetItem('registeredUsers', JSON.stringify(existingUsers));
-        // 立即上传账号到服务器并等待确认：失败要明确告知「尚未上云、暂不能登录」
-        const upOk = await flushDatasetUploadAsync('registeredUsers', JSON.stringify(existingUsers));
-        const rejected = takeRegisteredUsersRejections().filter(r => r.username === username);
-        if (rejected.length) {
-          const rest = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).filter(u => u.username !== username);
-          safeSetItem('registeredUsers', JSON.stringify(rest));
-          message.error(rejected[0].reason);
+
+        // 注册走服务端专用接口：匿名浏览器不再读取或整表上传 registeredUsers。
+        // 公司编号/订单号前缀冲突时仅重生成对应字段并有限重试，账号或手机号冲突直接提示。
+        let registerResponse: any = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const response = await fetch(`${SMS_API_BASE}/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(newUser),
+          });
+          registerResponse = await response.json().catch(() => null);
+          if (response.ok) break;
+          const codeText = String(registerResponse?.codeText || '');
+          if (codeText === 'COMPANY_NO_TAKEN' && attempt < 3) {
+            const newNo = generateUniqueCompanyNo();
+            form.setFieldValue('companyNo', newNo);
+            Object.assign(newUser, { companyNo: newNo, companyShortName: newNo });
+            continue;
+          }
+          if (codeText === 'ORDER_PREFIX_TAKEN' && attempt < 3) {
+            const newPrefix = generateNextOrderPrefix();
+            form.setFieldValue('orderPrefix', newPrefix);
+            newUser.orderPrefix = newPrefix;
+            continue;
+          }
+          message.error(registerResponse?.message || '注册失败，请稍后重试');
           setLoading(false);
           return;
         }
-        if (!upOk) {
-          message.warning('注册已在本机保存，但云端同步失败（服务器当前不可写）：同步成功前该账号无法在其他设备登录，系统将自动重试');
+        if (!registerResponse || Number(registerResponse.code) !== 0) {
+          message.error(registerResponse?.message || '注册服务暂时不可用，请稍后重试');
+          setLoading(false);
+          return;
         }
-        
-        // 同时添加到 mockUsers 以便登录（实际项目中不需要，这里只是演示）
-        mockUsers.push({
-          username,
-          password,
-          role: Array.isArray(role) ? (role.includes('supplier') && role.includes('purchaser') ? 'both' : role[0]) : role,
-          name: form.getFieldValue('companyName'),
-        });
+
+        // 只在本地保留不含密码的公开资料镜像；真实凭据仅在服务端以 bcrypt 哈希保存。
+        const localRow: any = { ...newUser, _createTs: Date.now() };
+        delete localRow.password;
+        const nextLocal = existingUsers.filter((u: any) => u?.username !== username);
+        nextLocal.push(localRow);
+        safeSetItem('registeredUsers', JSON.stringify(nextLocal));
         
         setRegisteredAccount(username);
         setRegisterSuccess(true);

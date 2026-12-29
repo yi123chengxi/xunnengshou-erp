@@ -20,6 +20,7 @@ import { Server as HTTPServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../utils/jwtSecret';
+import { readSessionToken } from '../utils/sessionCookie';
 import { saveMessage, markConvRead, makeConvId, getHistory, getDispatchPool, findPoolOwnerForUser, savePendingMessage, getPendingMessages, deletePendingMessage, canAccessConversation, clampHistoryPaging } from './chat-store';
 import { checkChatContent, blockReason } from '../utils/chatFilter';
 
@@ -163,7 +164,8 @@ export function initChatWebSocket(server: HTTPServer) {
         }
         // 身份加固（P1）：不再只认客户端自报用户名——携带 token 时须 JWT 校验通过且主体一致；
         // 无 token/校验失败一律拒连（Web 端登录后恒持有 token，小程序走 /wx/chat HTTP 不走本通道）
-        const token = String(msg.token || '');
+        // 网页已改用 HttpOnly Cookie；小程序/旧客户端仍可传 token。
+        const token = String(msg.token || '') || readSessionToken(req as any) || '';
         let jwtName = '';
         if (token) {
           try { jwtName = String((jwt.verify(token, getJwtSecret()) as any).username || ''); } catch { jwtName = ''; }

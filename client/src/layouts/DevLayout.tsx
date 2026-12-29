@@ -9,6 +9,7 @@ import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import PageLoading from '../components/PageLoading';
 import { getDevIdentity, getSubRole } from '../utils/devStore';
+import { clearBrowserSession } from '../utils/browserSession';
 import { menuVisible, menuKeyFromPath, usePermTick } from '../utils/perm';
 import { Result as AntResult } from 'antd';
 
@@ -118,7 +119,7 @@ const DevLayout: React.FC = () => {
       localStorage.removeItem('devUserName');
       localStorage.removeItem('devIsSub');
       localStorage.removeItem('devParent');
-      localStorage.removeItem('token'); // 同步接口鉴权令牌
+      clearBrowserSession();
       navigate('/xunnengs/entry-7x2qf9');
     }
   }, [navigate]);

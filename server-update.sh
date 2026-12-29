@@ -70,6 +70,8 @@ rollback_previous_release() {
   if [ -d /www/server/panel/vhost/nginx ] && [ -d /root/nginx-vhost-backup ]; then
     LAST_BAK=$(ls -t /root/nginx-vhost-backup/0.default.conf.*.bak 2>/dev/null | head -1 || true)
     if [ -n "$LAST_BAK" ]; then cp -a "$LAST_BAK" /www/server/panel/vhost/nginx/0.default.conf; fi
+    LAST_WWW_BAK=$(ls -t /root/nginx-vhost-backup/www.xns114.com.conf.*.bak 2>/dev/null | head -1 || true)
+    if [ -n "$LAST_WWW_BAK" ]; then cp -a "$LAST_WWW_BAK" /www/server/panel/vhost/nginx/www.xns114.com.conf; fi
   fi
 
   # npm ci 前把旧依赖移到了备份；部署失败时必须在旧代码恢复后一并换回，
@@ -166,6 +168,8 @@ rsync -a --delete \
 
 echo "[2/6] 同步前端构建产物..."
 rsync -a --delete "$SRC/client/build/" "$APP/client/build/"
+# source map 会还原完整前端源码与接口注释；无论构建机如何配置都不允许发布到生产。
+find "$APP/client/build" -type f -name '*.map' -delete 2>/dev/null || true
 
 echo "[3/6] 同步配置..."
 cp "$SRC/ecosystem.config.js" "$APP/"
@@ -188,6 +192,14 @@ if [ -d "$BT_VHOST" ] && [ -f "$SRC/nginx/baota-ip-default.conf" ]; then
   # 必须补 || true：脚本开了 set -e，首次安装时旧文件不存在会让这一行把整个部署带崩
   [ -f "$BT_VHOST/0.default.conf" ] && cp -a "$BT_VHOST/0.default.conf" "$BT_BAK/0.default.conf.$(date +%Y%m%d-%H%M%S).bak" || true
   cp "$SRC/nginx/baota-ip-default.conf" "$BT_VHOST/0.default.conf"
+fi
+# 生产域名实际由宝塔 vhost 提供服务。同步强制 HTTPS、CSP 与浏览器安全头，
+# 避免“仓库改了 Nginx 但线上仍加载旧 vhost”的假修复。
+if [ -d "$BT_VHOST" ] && [ -f "$SRC/nginx/baota-xns114.conf" ]; then
+  mkdir -p "$BT_BAK"
+  [ -f "$BT_VHOST/www.xns114.com.conf" ] && cp -a "$BT_VHOST/www.xns114.com.conf" "$BT_BAK/www.xns114.com.conf.$(date +%Y%m%d-%H%M%S).bak" || true
+  cp "$SRC/nginx/baota-xns114.conf" "$BT_VHOST/www.xns114.com.conf"
+  [ -f "$SRC/nginx/xns114-security-headers.conf" ] && cp "$SRC/nginx/xns114-security-headers.conf" "$BT_VHOST/xns114-security-headers.conf"
 fi
 if [ -n "$ENV_BAK" ]; then
   cp -a "$ENV_BAK" "$APP/server/.env"
@@ -242,6 +254,8 @@ if [ "$NGX_OK" -ne 1 ]; then
   LAST_BAK=$(ls -t "$BT_BAK"/0.default.conf.*.bak 2>/dev/null | head -1 || true)
   if [ -n "$LAST_BAK" ] && [ -d "$BT_VHOST" ]; then
     cp -a "$LAST_BAK" "$BT_VHOST/0.default.conf"
+    LAST_WWW_BAK=$(ls -t "$BT_BAK"/www.xns114.com.conf.*.bak 2>/dev/null | head -1 || true)
+    [ -n "$LAST_WWW_BAK" ] && cp -a "$LAST_WWW_BAK" "$BT_VHOST/www.xns114.com.conf"
     "$NGINX_BIN" -t >/dev/null 2>&1 && reload_nginx || true
   fi
   echo "FATAL: nginx 配置校验/重载失败，已回滚站点配置，本次部署中止：" >&2

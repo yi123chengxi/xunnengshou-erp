@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useViewOnlyBlocker } from '../hooks/useViewOnlyBlocker';
+import { clearBrowserSession } from '../utils/browserSession';
 import { Layout, Menu, theme, Badge, Avatar, Dropdown, Space, Typography, Modal, message, Drawer, List, Tabs, Button, Popover, Descriptions, Tag, Progress, Tooltip, Form, Input, Select, AutoComplete, Alert, notification } from 'antd';
 import {
   DashboardOutlined,
@@ -1005,7 +1006,7 @@ const MainLayout: React.FC = () => {
             localStorage.removeItem('parentAccount');
             localStorage.removeItem('userRoles');
             localStorage.removeItem('userCustomPermissions');
-            localStorage.removeItem('token'); // 同步接口鉴权令牌
+            clearBrowserSession();
             message.success('已安全退出，即将跳转到登录页');
             setTimeout(() => navigate('/login'), 1000);
           },

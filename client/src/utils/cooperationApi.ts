@@ -14,6 +14,7 @@
  * - 离线：/snapshot 或 /push 失败时保留本地镜像不作权威覆写，页面照常读镜像；恢复后下次触发收敛。
  */
 import { API_BASE } from './apiBase';
+import { hasBrowserSession } from './browserSession';
 import { saveDataset } from './dataStore';
 import { getOriginalSetItem } from './storageQuota';
 import { filterArchivedBound } from './customerArchive';
@@ -107,7 +108,7 @@ function snapshotToMirrors(data: any): boolean {
 let hydrating: Promise<boolean> | null = null;
 export async function hydrateCooperation(force = false): Promise<boolean> {
   // 登录页/退出态没有令牌时服务端必然 401，直接跳过，避免启动阶段刷错误请求。
-  try { if (!localStorage.getItem('token')) return false; } catch { return false; }
+  try { if (!hasBrowserSession() && !localStorage.getItem('token')) return false; } catch { return false; }
   if (!force && hydrating) return hydrating;
   const p = (async () => {
     try {

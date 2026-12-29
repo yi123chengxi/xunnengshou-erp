@@ -11,6 +11,7 @@ import { pruneGenericOperations } from './database/generic-record-store';
 import { STORE_DRIVER, store, storeBase } from './database/store';
 import { startWriteBehindReplay, wbAll } from './database/writeBehind';
 import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
+import { adoptBearerSession } from './utils/sessionCookie';
 import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware/syncGuard';
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
 import { purgeExpiredProductRecycleBin } from './services/generic-sync';
@@ -68,6 +69,7 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1); // Nginx 反代：取真实客户端 IP 用于限流
 app.use(securityHeaders);
 app.use(corsGuard);
+app.use(adoptBearerSession);
 // P2 任务16：请求体上限与 Nginx client_max_body_size 对齐，取消此前全局 60mb（远超 Nginx 20m，代理链路永不可达且徒增 DoS 面）。
 // 分级：/api/print/render 打印 HTML 收紧到 <2m；/api/images 图片 base64（原图+缩略图）放宽到 24m；其余普通 API 20m。
 // 专用解析器必须先于全局解析器挂载——express.json 见 req._body 已置即跳过，故按路径命中的更严/更宽上限生效。
@@ -88,6 +90,7 @@ app.use('/downloads', express.static(path.join(__dirname, '../downloads')));
 
 // API路由（先挂限流，再挂业务路由）
 app.use('/api/auth/login', rateLimit({ name: 'auth-login', windowMs: 5 * 60_000, max: 30, message: '登录尝试过于频繁，请稍后再试' }));
+app.use('/api/auth/register', rateLimit({ name: 'auth-register', windowMs: 10 * 60_000, max: 10, message: '注册请求过于频繁，请稍后再试' }));
 app.use('/api/auth', rateLimit({ name: 'auth', windowMs: 60_000, max: 120 }));
 // 微信小程序接口：登录/绑定含微信 code 换取与凭据校验，与 auth 同档限流
 app.use('/api/wx', rateLimit({ name: 'wx', windowMs: 60_000, max: 120 }));

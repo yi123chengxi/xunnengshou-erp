@@ -16,6 +16,7 @@
  */
 import { API_BASE } from './apiBase';
 import { isRowRemoved } from './shrinkRegistry';
+import { hasBrowserSession } from './browserSession';
 
 const TOKEN_KEY = 'token';
 
@@ -216,12 +217,13 @@ export const authoritativeTenantMembers = async (owner: string): Promise<string[
 const fetchOwnerFromServer = async (): Promise<string> => {
   try {
     const token = safeGet(TOKEN_KEY);
-    if (!token) return '';
+    if (!token && !hasBrowserSession()) return '';
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1500);
     try {
       const res = await fetch(`${API_BASE}/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'same-origin',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
         signal: ctrl.signal,
       });
       if (!res.ok) return '';

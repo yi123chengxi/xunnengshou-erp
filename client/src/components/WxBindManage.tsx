@@ -2,10 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, List, Tag, message, Popconfirm, Empty, Spin } from 'antd';
 import { WechatOutlined } from '@ant-design/icons';
 import { API_BASE } from '../utils/apiBase';
+import { hasBrowserSession } from '../utils/browserSession';
 
 interface BindBrief { username: string; name: string; company: string }
 
-const tokenOf = (): string => localStorage.getItem('wxToken') || localStorage.getItem('token') || '';
+const tokenOf = (): string => localStorage.getItem('wxToken') || '';
 
 /**
  * 微信绑定管理（个人中心页签）：展示当前微信已绑定的公司账号列表并支持解绑。
@@ -20,9 +21,9 @@ const WxBindManage = () => {
 
   const load = useCallback(() => {
     const token = tokenOf();
-    if (!token) { setErr('未获取到会话令牌'); return; }
+    if (!token && !hasBrowserSession()) { setErr('未获取到会话令牌'); return; }
     setErr('');
-    fetch(`${API_BASE}/wx/bindings`, { headers: { Authorization: `Bearer ${token}` } })
+    fetch(`${API_BASE}/wx/bindings`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status === 400 ? '当前会话非微信登录，无法查看绑定列表' : `加载失败(${r.status})`))))
       .then(d => { setList(d.data.list || []); setCurrent(String(d.data.current || '')); })
       .catch(e => { setErr(e?.message || '加载失败'); setList(null); });
@@ -33,7 +34,7 @@ const WxBindManage = () => {
     setBusy(username);
     fetch(`${API_BASE}/wx/unbind`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenOf()}` },
+      headers: { 'Content-Type': 'application/json', ...(tokenOf() ? { Authorization: `Bearer ${tokenOf()}` } : {}) },
       body: JSON.stringify({ username }),
     })
       .then(r => r.json().then(d => ({ ok: r.ok, d })))

@@ -28,6 +28,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import Logo from '../components/Logo';
 import KeepAliveOutlet from '../components/KeepAliveOutlet';
+import { clearBrowserSession } from '../utils/browserSession';
 import PageLoading from '../components/PageLoading';
 import RouteLoadBoundary from '../components/RouteLoadBoundary';
 import ServiceOrdersModal from '../components/ServiceOrdersModal';
@@ -549,7 +550,7 @@ const PurchaserLayout: React.FC = () => {
             localStorage.removeItem('userRole');
             localStorage.removeItem('username');
             localStorage.removeItem('isViewOnly');
-            localStorage.removeItem('token'); // 同步接口鉴权令牌
+            clearBrowserSession();
             message.success('已安全退出');
             setTimeout(() => navigate('/login'), 1000);
           },

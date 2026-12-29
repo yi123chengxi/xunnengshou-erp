@@ -1019,26 +1019,38 @@ function mergeRegisteredUsers(serverJson: string): any[] | null {
     const serverUsers = JSON.parse(serverJson);
     if (!Array.isArray(serverUsers)) return null;
     const local: any[] = JSON.parse(localStorage.getItem('registeredUsers') || '[]');
+    // 服务端已按“本人/合作方完整、其他租户仅目录”的规则投影。
+    // 对本机旧版本曾缓存过的敏感字段，服务端未下发即视为无权查看并主动清除，
+    // 防止升级后旧 localStorage 副本继续保留全网手机号、税号、银行账户和权限明细。
+    const SERVER_AUTHORITATIVE_FIELDS = [
+      'password', 'passwordHash', 'contactPerson', 'displayName', 'phone', 'email',
+      'province', 'city', 'district', 'addressDetail', 'businessAddress', 'legalPerson',
+      'taxpayerCode', 'creditCode', 'unifiedSocialCreditCode', 'accountName', 'bankAccountNo',
+      'bankName', 'branchName', 'payBankInfo', 'payQrImage', 'wechatQr', 'orderPrefix',
+      'trialEndDate', 'authorizedUntil', 'needsPasswordChange', 'isSubAccount', 'parentAccount',
+      'roles', 'customPermissions', 'permOverrides', 'groupPermissions', 'status', 'accountStatus',
+      'group', '_createTs', '_permTs',
+    ] as const;
     let changed = false;
     let permsChanged = false;
     serverUsers.forEach((su: any) => {
       if (!su || !su.username) return;
       const lu = local.find((u: any) => u.username === su.username);
       if (!lu) { local.push(su); changed = true; return; }
-      // 手机号字段级同步：管理端编辑补绑/改绑后上传的服务端值须传播到所有设备，
-      // 否则子账号登录端本地旧副本 phone 恒空→新设备验证报「未绑定有效手机号」；
-      // 服务端空号不回清本地已有号码（防修复前的旧服务端副本反向清除）
-      const sp = String(su.phone || '').trim();
-      const lp = String(lu.phone || '').trim();
-      if (sp && sp !== lp) { lu.phone = sp; changed = true; }
-      // 管理端权威字段传播：主账号编辑的角色/独立权限/个人三态覆写/姓名/状态/所属分组须同步到子账号设备，
-      // 否则子账号本地副本停留在「新增账号时」的权限快照，刷新/重登都不更新；
-      // _permTs 版本守卫：仅服务端编辑版本更新才采纳，防主账号未上传的本地新编辑被服务端旧值回滚
-      // （子账号会话不上传 registeredUsers，主账号为唯一编辑方）
-      if ((Number(su._permTs) || 0) > (Number(lu._permTs) || 0)) {
-        (['roles', 'customPermissions', 'permOverrides', 'displayName', 'status', 'accountStatus', 'group', 'groupPermissions', '_permTs'] as const).forEach(f => {
-          if ((su as any)[f] !== undefined) { (lu as any)[f] = (su as any)[f]; changed = true; permsChanged = true; }
-        });
+      for (const field of SERVER_AUTHORITATIVE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(su, field)) {
+          const before = JSON.stringify(lu[field]);
+          const after = JSON.stringify(su[field]);
+          if (before !== after) {
+            lu[field] = su[field];
+            changed = true;
+            if (field !== 'password' && field !== 'phone') permsChanged = true;
+          }
+        } else if (Object.prototype.hasOwnProperty.call(lu, field)) {
+          delete lu[field];
+          changed = true;
+          permsChanged = true;
+        }
       }
     });
     if (changed) {

@@ -12,7 +12,7 @@ import {
 } from '../services/storageUsage';
 import {
   attachSyncUser, currentSyncUser, requireSyncAuth, isKeyAllowed, filterMetaForUser, keyOwnerOf,
-  sanitizeRegisteredUsersJson, hashRegisteredUsersJson, hashPassword, mergeRegisteredUsersJson,
+  sanitizeRegisteredUsersJson, projectRegisteredUsersForReader, hashRegisteredUsersJson, hashPassword, mergeRegisteredUsersJson,
   filterRegisteredUsersCreations, guardRegisteredUsersWrite, sanitizeNewRegisteredUserRows, tenantFamilySuffix, isEmptyOwnerFamilyKey, mergeRowsUnionJson, SyncUser,
   filterResurrectedUsersJson, applyDeletedUsersLedger, DELETED_USERS_LEDGER_KEY, foreignRemovableIds, isPublicKey,
 } from '../middleware/syncGuard';
@@ -503,8 +503,34 @@ router.get('/dataset', async (req: Request, res: Response) => {
     }
     const row = await store.getDataset(key);
     if (!row) { res.status(404).json({ error: 'not found' }); return; }
-    // 账号数据集读取脱敏：不下发任何密码凭据
-    let json = key === 'registeredUsers' ? sanitizeRegisteredUsersJson(row.dataset_json) : row.dataset_json;
+    // 账号数据集读取：先去除密码凭据，再按登录租户/有效合作关系做最小权限投影。
+    // 匿名访问在 isKeyAllowed 已返回 401；这里仍按 fail-closed 口径生成空数组。
+    let json = row.dataset_json;
+    if (key === 'registeredUsers') {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      const safeJson = sanitizeRegisteredUsersJson(row.dataset_json);
+      if (!user) {
+        denyKey(res, null, key, '读取');
+        return;
+      }
+      const fullRoots: string[] = [];
+      if (user.role !== 'dev') {
+        const idx = await companyIndex();
+        const callerRoot = rootOfAccount(idx, user.username) || user.owner || user.username;
+        fullRoots.push(callerRoot, user.owner || callerRoot);
+        const candidateRoots = new Set<string>();
+        idx.rootOf.forEach((root) => { if (root) candidateRoots.add(root); });
+        for (const targetRoot of candidateRoots) {
+          if (!targetRoot || fullRoots.includes(targetRoot)) continue;
+          try {
+            if (await hasCooperationRelation(callerRoot, targetRoot, idx)) fullRoots.push(targetRoot);
+          } catch (err: any) {
+            console.warn(`[sync] 合作方账号投影判定失败 user=${user.username} target=${targetRoot}:`, err?.message || err);
+          }
+        }
+      }
+      json = projectRegisteredUsersForReader(safeJson, user, fullRoots);
+    }
     // 全局改名登记簿读侧过滤：伪造的他人改名行会随各端 nameSync 把历史快照批量改错名，
     // 下发仅保留「本人 / 与调用者存在握手凭证的合作方 / 开发者」的行（fail-closed，过滤失败下发空表）
     if (key === 'company_renames' && user && user.role !== 'dev') {

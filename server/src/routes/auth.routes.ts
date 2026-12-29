@@ -6,10 +6,13 @@ import dotenv from 'dotenv';
 import { store } from '../database/store';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { resolveCompanyRoot } from '../services/storageUsage';
-import { sanitizeDatasetRole } from '../middleware/syncGuard';
+import { hashPassword as hashRegisteredPassword, sanitizeDatasetRole } from '../middleware/syncGuard';
 import { getTokenVersion, getTokenVersionSync } from '../services/authVersions';
-import { getTenantIdentity } from '../services/tenantIdentity';
+import { getTenantIdentity, refreshTenantIdentities } from '../services/tenantIdentity';
 import type { TenantIdentity } from '../database/store';
+import { validateTenantUsername } from '../utils/tenantUsername';
+import { applyUsageDeltaForWrite } from '../services/storageUsage';
+import { readSessionToken, setSessionCookie, clearSessionCookie } from '../utils/sessionCookie';
 
 dotenv.config();
 
@@ -39,12 +42,11 @@ export interface JWTPayload {
 }
 
 export function verifyJWT(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const token = readSessionToken(req);
+  if (!token) {
     res.status(401).json({ code: 401, message: '未提供认证令牌' });
     return;
   }
-  const token = authHeader.slice(7);
   try {
     const payload = jwt.verify(token, JWT_SECRET) as JWTPayload;
     // P2 任务14：令牌版本校验——账号改密/停用/改角色/强制下线后版本自增，旧令牌 tv 落后即失效
@@ -207,6 +209,32 @@ async function findDatasetCredentialUser(username: string): Promise<DatasetCrede
   return users.find((u: any) => u && u.username === username) || null;
 }
 
+/**
+ * 手机号登录只在服务端解析账号，不再把全量账号表下发给匿名浏览器。
+ * 同号多账号仍拒绝登录，提示与旧前端口径保持一致。
+ */
+async function resolveLoginIdentifier(input: string): Promise<
+  { ok: true; username: string } | { ok: false; status: number; message: string }
+> {
+  const raw = String(input || '').trim();
+  if (!/^1[3-9]\d{9}$/.test(raw)) return { ok: true, username: raw };
+  const rec = await store.getDataset('registeredUsers');
+  const users = rec ? JSON.parse(rec.dataset_json || '[]') : [];
+  const hits = Array.isArray(users)
+    ? users.filter((u: any) => u && String(u.phone || '').trim() === raw)
+    : [];
+  if (hits.length > 1) {
+    const tenants = hits.filter((h: any) => !h.isSubAccount).length;
+    const subs = hits.length - tenants;
+    return {
+      ok: false,
+      status: 409,
+      message: `无法使用手机号登录：该号码同时绑定 ${hits.length} 个账号（租户主账号 ${tenants} 个、子账号 ${subs} 个），号码不唯一，请使用对应的用户名登录。`,
+    };
+  }
+  return { ok: true, username: hits.length === 1 ? String(hits[0].username || raw) : raw };
+}
+
 /** 数据集停用态在历史上存在 accountStatus/status 两种字段，任一处明确停用都必须拒绝登录。 */
 function isDisabledDatasetUser(user: DatasetCredentialUser | null): boolean {
   if (!user) return false;
@@ -243,6 +271,9 @@ export async function verifyCredentials(
   username: string,
   password: string,
 ): Promise<{ ok: true; user: CredentialUser } | { ok: false; status: number; message: string }> {
+  const resolved = await resolveLoginIdentifier(username);
+  if (!resolved.ok) return resolved;
+  username = resolved.username;
   // 1. mock 用户（演示账号已取消，数组恒空，保留分支以维持三源顺序契约）
   const mockUser = MOCK_USERS.find(u => u.username === username && u.password === password);
   if (mockUser) {
@@ -342,6 +373,150 @@ function safeEqual(a: string, b: string): boolean {
 // ============ 路由 ============
 const router = Router();
 
+// 单实例部署下串行化注册写入，避免两个并发请求同时读到旧账号表、互相覆盖。
+let registrationTail: Promise<void> = Promise.resolve();
+async function withRegistrationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = registrationTail;
+  let release!: () => void;
+  registrationTail = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try { return await fn(); } finally { release(); }
+}
+
+function cleanText(value: unknown, maxLength: number): string {
+  return String(value == null ? '' : value).trim().slice(0, maxLength);
+}
+
+function todayDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * POST /api/auth/register
+ * 公开注册专用入口。客户端不再匿名读取/整表上传 registeredUsers。
+ * 仅接受注册所需字段；角色、状态、账号类型、权限、租户关系全部由服务端生成。
+ */
+router.post('/register', async (req: Request, res: Response) => {
+  const username = cleanText(req.body?.username, 32);
+  const password = String(req.body?.password || '');
+  const usernameCheck = validateTenantUsername(username);
+  if (!usernameCheck.ok) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_USERNAME', message: usernameCheck.message });
+    return;
+  }
+  const passwordCheck = validatePasswordPolicy(password, username);
+  if (!passwordCheck.ok) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_PASSWORD', message: passwordCheck.message });
+    return;
+  }
+
+  const companyName = cleanText(req.body?.companyName, 120);
+  const contactPerson = cleanText(req.body?.contactPerson, 60);
+  const phone = cleanText(req.body?.phone, 20);
+  const email = cleanText(req.body?.email, 254).toLowerCase();
+  const companyNoRaw = cleanText(req.body?.companyNo, 16).toUpperCase();
+  const orderPrefix = cleanText(req.body?.orderPrefix, 12).toUpperCase();
+  if (!companyName || !contactPerson) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_PROFILE', message: '公司名称和联系人不能为空' });
+    return;
+  }
+  if (!/^1[3-9]\d{9}$/.test(phone)) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_PHONE', message: '请输入正确的手机号' });
+    return;
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_EMAIL', message: '邮箱格式不正确' });
+    return;
+  }
+  if (!/^[A-Z0-9]{6,16}$/.test(companyNoRaw)) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_COMPANY_NO', message: '公司编号格式不正确，请刷新页面后重试' });
+    return;
+  }
+  if (!/^[A-Z0-9]{3,12}$/.test(orderPrefix)) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_ORDER_PREFIX', message: '订单号前缀格式不正确，请刷新页面后重试' });
+    return;
+  }
+  const rawRole = req.body?.role;
+  const role = sanitizeDatasetRole(Array.isArray(rawRole) ? rawRole.join(',') : rawRole);
+  if (!role) {
+    res.status(400).json({ code: 400, codeText: 'INVALID_ROLE', message: '请选择正确的注册角色' });
+    return;
+  }
+
+  try {
+    const created = await withRegistrationLock(async () => {
+      const row = await store.getDataset('registeredUsers');
+      const existingJson = row?.dataset_json || '[]';
+      let users: any[] = [];
+      try {
+        const parsed = JSON.parse(existingJson);
+        if (Array.isArray(parsed)) users = parsed;
+      } catch {
+        throw Object.assign(new Error('账号注册表暂时不可用，请稍后重试'), { status: 503 });
+      }
+      if (users.some((u: any) => u && String(u.username || '').toLowerCase() === username.toLowerCase())) {
+        throw Object.assign(new Error('该账号已存在，请使用其他账号'), { status: 409, codeText: 'USERNAME_TAKEN' });
+      }
+      if (users.some((u: any) => u && String(u.companyNo || '').toUpperCase() === companyNoRaw)) {
+        throw Object.assign(new Error('公司编号已被占用，请刷新后重试'), { status: 409, codeText: 'COMPANY_NO_TAKEN' });
+      }
+      if (users.some((u: any) => u && String(u.orderPrefix || '').toUpperCase() === orderPrefix)) {
+        throw Object.assign(new Error('订单号前缀已被占用，请刷新后重试'), { status: 409, codeText: 'ORDER_PREFIX_TAKEN' });
+      }
+      if (users.some((u: any) => u && String(u.phone || '').trim() === phone)) {
+        throw Object.assign(new Error('该手机号已绑定其他账号，请使用用户名登录或更换手机号'), { status: 409, codeText: 'PHONE_TAKEN' });
+      }
+
+      const trialEnd = new Date();
+      trialEnd.setDate(trialEnd.getDate() + 30);
+      const trialEndDate = trialEnd.toISOString().slice(0, 10);
+      const processTypes = Array.isArray(req.body?.processTypes)
+        ? req.body.processTypes.map((x: any) => cleanText(x, 40)).filter(Boolean).slice(0, 30)
+        : [];
+      const newUser: Record<string, any> = {
+        username,
+        passwordHash: await hashRegisteredPassword(password),
+        role,
+        companyName,
+        companyNo: companyNoRaw,
+        companyShortName: companyNoRaw,
+        companyId: `${companyNoRaw}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        orderPrefix,
+        contactPerson,
+        phone,
+        email,
+        province: cleanText(req.body?.province, 40),
+        city: cleanText(req.body?.city, 40),
+        district: cleanText(req.body?.district, 40),
+        addressDetail: cleanText(req.body?.addressDetail, 200),
+        registerDate: todayDate(),
+        status: '已审核',
+        trialEndDate,
+        authorizedUntil: trialEndDate,
+        _createTs: Date.now(),
+      };
+      if (processTypes.length) newUser.processTypes = processTypes;
+
+      const next = [...users, newUser];
+      const nextJson = JSON.stringify(next);
+      const ts = Date.now();
+      await store.forceUpsertDataset('registeredUsers', nextJson, '', ts);
+      try { await applyUsageDeltaForWrite('registeredUsers', existingJson, nextJson); } catch { /* 用量统计失败不影响注册 */ }
+      try { await refreshTenantIdentities(); } catch { /* 身份索引可稍后重试自愈 */ }
+      return { username, companyName, companyNo: companyNoRaw, orderPrefix };
+    });
+    res.status(201).json({ code: 0, message: '注册成功', data: created });
+  } catch (err: any) {
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('[auth] register error:', err?.message || err);
+    res.status(status).json({
+      code: status,
+      ...(err?.codeText ? { codeText: err.codeText } : {}),
+      message: status >= 500 ? '注册服务暂时不可用，请稍后重试' : String(err?.message || '注册失败'),
+    });
+  }
+});
+
 /**
  * POST /api/auth/dev-login
  * 开发者后台登录：主开发者凭据（环境变量）或开发者子账号（dev_sub_accounts 数据集），
@@ -361,6 +536,7 @@ router.post('/dev-login', async (req: Request, res: Response) => {
     // 主开发者：必须已配置 DEV_ADMIN_PASS 且账号密码均匹配；未配置时 fail-closed 不放行（防空密码绕过）
     if (DEV_ADMIN_PASS && safeEqual(u, DEV_ADMIN_USER) && safeEqual(p, DEV_ADMIN_PASS)) {
       const token = signToken('dev', 'dev', 'dev');
+      setSessionCookie(req, res, token);
       res.json({ code: 200, data: { token, user: { username: 'dev', displayName: '主开发者', isSub: false, parentDev: 'dev' } }, message: '登录成功' });
       return;
     }
@@ -375,6 +551,7 @@ router.post('/dev-login', async (req: Request, res: Response) => {
     if (sub && sub.status === 'normal' && safeEqual(p, String(sub.password || ''))) {
       const parentDev = String(sub.parentDev || 'dev');
       const token = signToken(sub.username, 'dev', parentDev);
+      setSessionCookie(req, res, token);
       res.json({ code: 200, data: { token, user: { username: sub.username, displayName: sub.displayName || sub.username, isSub: true, parentDev } }, message: '登录成功' });
       return;
     }
@@ -409,12 +586,14 @@ router.post('/login', async (req: Request, res: Response) => {
       getTenantIdentity(u.username).catch(() => null),
     ]);
     const token = signToken(u.username, u.role, owner, tv, identity);
+    setSessionCookie(req, res, token);
     res.json({
       code: 200,
       data: {
         token,
         user: {
           ...u,
+          owner,
           ...(identity ? {
             tenantId: identity.tenantId,
             userId: identity.userId,
@@ -463,6 +642,12 @@ router.get('/me', verifyJWT, async (req: Request, res: Response) => {
       } : {}),
     },
   });
+});
+
+/** POST /api/auth/logout：清除网页 HttpOnly 会话 Cookie；Bearer 客户端仍需自行丢弃本地令牌。 */
+router.post('/logout', (req: Request, res: Response) => {
+  clearSessionCookie(req, res);
+  res.json({ code: 0, message: '已退出登录' });
 });
 
 export default router;

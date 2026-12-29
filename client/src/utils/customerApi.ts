@@ -19,6 +19,7 @@
  *   保护本地刚重算的新鲜值不被服务端陈旧快照覆盖（派生源头仍是本地优先账单/收款链）。
  */
 import { API_BASE } from './apiBase';
+import { hasBrowserSession } from './browserSession';
 import { saveDataset } from './dataStore';
 import { getOriginalSetItem } from './storageQuota';
 
@@ -157,7 +158,7 @@ function dispatchChanged(): void {
 let hydrating: Promise<boolean> | null = null;
 export async function hydrateCustomer(force = false): Promise<boolean> {
   // 登录页/退出态没有令牌时服务端必然 401，直接跳过，避免启动阶段刷错误请求。
-  try { if (!localStorage.getItem('token')) return false; } catch { return false; }
+  try { if (!hasBrowserSession() && !localStorage.getItem('token')) return false; } catch { return false; }
   if (!force && hydrating) return hydrating;
   const p = (async () => {
     try {

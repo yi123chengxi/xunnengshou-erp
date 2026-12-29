@@ -22,7 +22,9 @@ import { startBankSyncWatcher } from './utils/supplierBankSync';
 import { startInviteConsumeWatcher } from './utils/inviteRegistry';
 import { scheduleCooperationUpload, installCooperationSync } from './utils/cooperationApi';
 import { scheduleCustomerUpload, installCustomerSync } from './utils/customerApi';
+import { installLegacySessionMigration } from './utils/browserSession';
 
+installLegacySessionMigration();
 // 全局 localStorage 配额防护：任何 setItem 配额溢出时自动清理重试，杜绝未捕获 QuotaExceededError 崩溃
 installStorageQuotaGuard();
 // 写不进时必须当场告知：防护补丁放弃写入会广播 storage-write-failed，避免“提示保存成功但数据未落盘”

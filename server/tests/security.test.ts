@@ -61,13 +61,14 @@ let tokA = '', tokASub = '', tokB = '', tokC = '', tokDev = '';
 
 // HTTP 助手：用 node:http + agent:false + Connection:close，每请求即关连接，
 // 避免 fetch/undici 的 keep-alive 连接池挂留句柄阻止测试进程自然退出。
-function call(method: string, path: string, opts: { token?: string; body?: any } = {}): Promise<{ status: number; json: any; text: string; headers: { get: (k: string) => string } }> {
+function call(method: string, path: string, opts: { token?: string; body?: any; cookie?: string } = {}): Promise<{ status: number; json: any; text: string; headers: { get: (k: string) => string } }> {
   return new Promise((resolve, reject) => {
     const u = new URL(base + path);
     const bodyStr = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
     const headers: Record<string, string> = { Connection: 'close' };
     if (bodyStr !== undefined) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = String(Buffer.byteLength(bodyStr)); }
     if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
+    if (opts.cookie) headers['Cookie'] = opts.cookie;
     const req = http.request({ hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}`, method, headers, agent: false }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c));
@@ -112,9 +113,13 @@ before(async () => {
   }
   // registeredUsers 数据集：companyNo（合作/邀约）+ 父子链（子账号归属）
   await store.forceUpsertDataset('registeredUsers', JSON.stringify([
-    { username: A, passwordHash: hash, role: 'factory', companyName: 'A公司', companyNo: NO_A, status: 'active' },
+    { username: A, passwordHash: hash, role: 'factory', companyName: 'A公司', companyNo: NO_A, phone: '13800000001', status: 'active' },
     { username: A_SUB, passwordHash: hash, role: 'factory', companyName: 'A公司', companyNo: NO_A, isSubAccount: true, parentAccount: A, status: 'active' },
-    { username: B, passwordHash: hash, role: 'supplier', companyName: 'B公司', companyNo: NO_B, status: 'active' },
+    {
+      username: B, passwordHash: hash, role: 'supplier', companyName: 'B公司', companyNo: NO_B,
+      phone: '13800000002', email: 'b@example.test', taxpayerCode: '91330381B0000001',
+      bankName: '测试银行', bankAccountNo: '6222000000000002', status: 'active',
+    },
     { username: C, passwordHash: hash, role: 'purchaser', companyName: 'C公司', companyNo: 'NOC0003', status: 'active' },
     { username: D, passwordHash: hash, role: 'factory', companyName: 'D公司', companyNo: 'NOD0004', status: 'active' },
     { username: E, passwordHash: hash, role: 'factory', companyName: 'E公司', companyNo: 'NOE0005', status: 'active' },
@@ -777,19 +782,32 @@ test('cooperation integrity blocks one-sided mirrors and repairs unverified acti
 
 // ============ P0：身份与租户隔离 ============
 
-test('1. 匿名注册 role=dev 失败（清洗 + 登录角色兜底）', async () => {
+test('1. 匿名不能读取或整表写入账号库；公开注册接口清洗 role=dev', async () => {
   const hacker = 'hackerdev1';
+  assert.equal((await GET('/api/sync/dataset?key=registeredUsers')).status, 401);
+  assert.equal((await GET('/api/sync/meta')).json?.registeredUsers, undefined);
   const w = await putDataset('registeredUsers', [
     { username: A, companyNo: NO_A }, // 存量行（匿名不可改，仅新建行生效）
     { username: hacker, password: 'HackPass123', role: 'dev', companyName: '黑司' },
   ]);
-  assert.equal(w.status, 200, '匿名新建行应被受理（写入本身 200）');
-  // 回读：role 不得为 dev
-  const back = await GET('/api/sync/dataset?key=registeredUsers');
-  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
-  const row = (Array.isArray(rows) ? rows : []).find((u: any) => u.username === hacker);
-  assert.ok(row, '黑客行应已创建');
+  assert.equal(w.status, 401, '匿名整表写入账号库必须 401');
+  const registered = await POST('/api/auth/register', {
+    username: hacker,
+    password: 'HackPass123',
+    role: 'dev',
+    companyName: '黑司',
+    companyNo: 'NOHACK001',
+    orderPrefix: '901',
+    contactPerson: '测试员',
+    phone: '13900000001',
+  });
+  assert.equal(registered.status, 201);
+  const row = JSON.parse((await store.getDataset('registeredUsers'))!.dataset_json)
+    .find((u: any) => u.username === hacker);
+  assert.ok(row, '公开注册应创建账号');
   assert.notEqual(String(row.role), 'dev', 'role=dev 必须被清洗');
+  assert.match(String(row.passwordHash || ''), /^\$2[aby]\$/, '注册密码必须只在服务端以 bcrypt 保存');
+  assert.equal(Object.prototype.hasOwnProperty.call(row, 'password'), false);
   // 端到端：即便登录，也拿不到 dev 角色
   const lr = await POST('/api/auth/login', { username: hacker, password: 'HackPass123' });
   assert.equal(lr.status, 200);
@@ -801,14 +819,18 @@ test('1b. 新租户账号禁止用户名包含下划线（数据集与开发者�
   const w = await putDataset('registeredUsers', [
     { username: unsafe, password: 'HackPass123', role: 'factory', companyName: '串桶测试公司', companyNo: 'NOBAD001' },
   ]);
-  assert.equal(w.status, 200, '写入请求本身可返回 200，但危险行必须被准入层拒绝');
-  const back = await GET('/api/sync/dataset?key=registeredUsers');
-  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
-  assert.equal(
-    (Array.isArray(rows) ? rows : []).some((u: any) => u?.username === unsafe),
-    false,
-    '含下划线的数据集账号不得创建'
-  );
+  assert.equal(w.status, 401, '匿名写入账号库必须 401');
+  const unsafeRegister = await POST('/api/auth/register', {
+    username: unsafe,
+    password: 'HackPass123',
+    role: 'factory',
+    companyName: '串桶测试公司',
+    companyNo: 'NOBAD001',
+    orderPrefix: '902',
+    contactPerson: '测试员',
+    phone: '13900000002',
+  });
+  assert.equal(unsafeRegister.status, 400, '公开注册入口必须拒绝含下划线用户名');
 
   const created = await POST('/api/sync/users', {
     username: unsafe,
@@ -819,56 +841,125 @@ test('1b. 新租户账号禁止用户名包含下划线（数据集与开发者�
   assert.match(String(created.json?.error || ''), /下划线/);
 });
 
-test('2. 匿名注册 isSubAccount/parentAccount 失败', async () => {
+test('2. 公开注册不能自造 isSubAccount/parentAccount', async () => {
   const hacker = 'hackerdev2';
-  await putDataset('registeredUsers', [
+  const anonymousWrite = await putDataset('registeredUsers', [
     { username: hacker, password: 'HackPass123', role: 'user', isSubAccount: true, parentAccount: A },
   ]);
-  const back = await GET('/api/sync/dataset?key=registeredUsers');
-  const rows = JSON.parse(back.json?.json ?? back.text ?? '[]');
+  assert.equal(anonymousWrite.status, 401);
+  const registered = await POST('/api/auth/register', {
+    username: hacker,
+    password: 'HackPass123',
+    role: 'supplier',
+    companyName: '独立测试公司',
+    companyNo: 'NOHACK002',
+    orderPrefix: '903',
+    contactPerson: '测试员',
+    phone: '13900000003',
+    isSubAccount: true,
+    parentAccount: A,
+  });
+  assert.equal(registered.status, 201);
+  const rows = JSON.parse((await store.getDataset('registeredUsers'))!.dataset_json);
   const row = (Array.isArray(rows) ? rows : []).find((u: any) => u.username === hacker);
   assert.ok(row, '行应已创建');
-  assert.notEqual(row.parentAccount, A, '匿名不得把新账号挂到受害主账号下');
-  assert.notEqual(row.isSubAccount, true, '匿名不得自造子账号身份');
+  assert.notEqual(row.parentAccount, A, '公开注册不得把新账号挂到受害主账号下');
+  assert.notEqual(row.isSubAccount, true, '公开注册不得自造子账号身份');
   // 登录该账号，owner 不得解析为 A
   const tk = await login(hacker, 'HackPass123');
   const me = await GET('/api/auth/me', tk);
   assert.notEqual(me.json.data.owner, A, 'owner 不得被伪造成受害主账号');
 });
 
-test('1c. 同一营业执照/纳税人识别码不能重复创建公司主账号', async () => {
-  const taxId = '91330381TESTLEGAL0001';
+test('1c. 公开注册拒绝重复用户名与公司编号', async () => {
   const firstUser = 'legalfirst01';
   const secondUser = 'legalsecond01';
-  const first = await putDataset('registeredUsers', [{
+  const first = await POST('/api/auth/register', {
     username: firstUser,
     password: 'TestPass123',
     role: 'factory',
     companyName: '同一法律主体甲公司',
     companyNo: 'NOLEGAL001',
-    taxpayerCode: taxId,
-  }]);
-  assert.equal(first.status, 200);
+    orderPrefix: '904',
+    contactPerson: '甲联系人',
+    phone: '13900000004',
+  });
+  assert.equal(first.status, 201);
 
-  const second = await putDataset('registeredUsers', [{
+  const sameUsername = await POST('/api/auth/register', {
+    username: firstUser,
+    password: 'TestPass123',
+    role: 'factory',
+    companyName: '重复账号公司',
+    companyNo: 'NOLEGAL002',
+    orderPrefix: '905',
+    contactPerson: '乙联系人',
+    phone: '13900000005',
+  });
+  assert.equal(sameUsername.status, 409);
+  assert.equal(sameUsername.json?.codeText, 'USERNAME_TAKEN');
+
+  const sameCompanyNo = await POST('/api/auth/register', {
     username: secondUser,
     password: 'TestPass123',
     role: 'factory',
-    companyName: '同一法律主体换个名字',
-    companyNo: 'NOLEGAL002',
-    taxpayerCode: taxId.toLowerCase(),
-  }]);
-  assert.equal(second.status, 200);
-  assert.ok(
-    Array.isArray(second.json?.rejected)
-      && second.json.rejected.some((row: any) => row.username === secondUser),
-    '相同税号的法律主体必须拒绝第二个主账号',
-  );
+    companyName: '重复编号公司',
+    companyNo: 'NOLEGAL001',
+    orderPrefix: '906',
+    contactPerson: '丙联系人',
+    phone: '13900000006',
+  });
+  assert.equal(sameCompanyNo.status, 409);
+  assert.equal(sameCompanyNo.json?.codeText, 'COMPANY_NO_TAKEN');
 
-  const back = await GET('/api/sync/dataset?key=registeredUsers');
-  const rows = JSON.parse(back.json?.json || '[]');
+  const rows = JSON.parse((await store.getDataset('registeredUsers'))!.dataset_json);
   assert.equal(rows.some((row: any) => row.username === firstUser), true);
   assert.equal(rows.some((row: any) => row.username === secondUser), false);
+});
+
+test('1d. 登录后账号库按租户脱敏：无关租户只能看到最小企业目录', async () => {
+  const aView = await GET('/api/sync/dataset?key=registeredUsers', tokA);
+  assert.equal(aView.status, 200);
+  assert.match(aView.headers.get('cache-control'), /no-store/);
+  const aRows = JSON.parse(aView.json.json);
+  const self = aRows.find((row: any) => row.username === A);
+  const unrelated = aRows.find((row: any) => row.username === B);
+  assert.equal(self.phone, '13800000001', '本人租户应保留业务所需资料');
+  assert.equal(unrelated.companyName, 'B公司', '企业目录仍需提供合作方选择所需名称');
+  assert.equal(unrelated.phone, undefined, '无关租户不得看到手机号');
+  assert.equal(unrelated.email, undefined, '无关租户不得看到邮箱');
+  assert.equal(unrelated.taxpayerCode, undefined, '无关租户不得看到税号');
+  assert.equal(unrelated.bankAccountNo, undefined, '无关租户不得看到银行账号');
+  assert.equal(unrelated.passwordHash, undefined, '任何租户都不得看到密码哈希');
+
+  const bView = await GET('/api/sync/dataset?key=registeredUsers', tokB);
+  const bSelf = JSON.parse(bView.json.json).find((row: any) => row.username === B);
+  assert.equal(bSelf.phone, '13800000002', 'B 查看自己的租户仍应拿到完整业务资料');
+  assert.equal(bSelf.bankAccountNo, '6222000000000002');
+  const aMeta = await GET('/api/sync/meta', tokA);
+  assert.equal(typeof aMeta.json?.registeredUsers, 'number', '登录用户的同步清单应包含账号库版本');
+});
+
+test('1e. 网页登录签发 HttpOnly 会话 Cookie，无需把 JWT 暴露给 localStorage', async () => {
+  const loginRes = await POST('/api/auth/login', { username: A, password: PW });
+  assert.equal(loginRes.status, 200);
+  const setCookie = loginRes.headers.get('set-cookie');
+  assert.match(setCookie, /xns_session=/);
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Lax/i);
+  const cookieHeader = setCookie
+    .split(/,(?=\s*xns_)/)
+    .map(pair => pair.split(';')[0])
+    .join('; ');
+  const me = await call('GET', '/api/auth/me', { cookie: cookieHeader });
+  assert.equal(me.status, 200);
+  assert.equal(me.json.data.username, A);
+  const meta = await call('GET', '/api/sync/meta', { cookie: cookieHeader });
+  assert.equal(meta.status, 200);
+  assert.equal(typeof meta.json?.registeredUsers, 'number');
+  const logout = await call('POST', '/api/auth/logout', { cookie: cookieHeader, body: {} });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get('set-cookie'), /xns_session=;/);
 });
 
 test('3. 子账号不能修改主账号密码（403）', async () => {

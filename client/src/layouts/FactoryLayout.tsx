@@ -13,6 +13,7 @@ import RouteLoadBoundary from '../components/RouteLoadBoundary';
 import ServiceOrdersModal from '../components/ServiceOrdersModal';
 import WxBindModal, { fetchWxBound } from '../components/WxBindModal';
 import { useDevPermSet, isPermAllowed } from '../utils/devPerms';
+import { clearBrowserSession } from '../utils/browserSession';
 import { menuVisible, menuKeyFromPath, usePermTick } from '../utils/perm';
 import { Result as AntResult } from 'antd';
 import AccountManage from '../pages/AccountManage';
@@ -144,7 +145,7 @@ const FactoryLayout: React.FC = () => {
       localStorage.removeItem('username');
       localStorage.removeItem('isSubAccount');
       localStorage.removeItem('parentAccount');
-      localStorage.removeItem('token'); // 同步接口鉴权令牌
+      clearBrowserSession();
       navigate('/login');
     }
   }, [navigate]);

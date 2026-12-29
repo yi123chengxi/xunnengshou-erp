@@ -14,6 +14,7 @@ import crypto from 'crypto';
 import { getJwtSecret } from '../utils/jwtSecret';
 import { getTokenVersionSync } from '../services/authVersions';
 import { validateTenantUsername } from '../utils/tenantUsername';
+import { readSessionToken } from '../utils/sessionCookie';
 
 export interface SyncUser {
   username: string;
@@ -39,9 +40,7 @@ export interface SyncJWTPayload extends SyncUser {
 
 /** 解析 Authorization: Bearer <token>；无效/过期返回 null，不抛错 */
 export function readSyncUser(req: Request): SyncUser | null {
-  const header = String(req.headers.authorization || '');
-  if (!header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
+  const token = readSessionToken(req);
   if (!token) return null;
   try {
     const payload = jwt.verify(token, getJwtSecret()) as SyncJWTPayload;
@@ -86,9 +85,8 @@ export function currentSyncUser(req: Request): SyncUser | null {
 
 // ============ 键分类 ============
 
-/** 匿名可读写的键（访客分享页、公开市场数据、注册账号元数据） */
+/** 匿名可读写的键（访客分享页、公开市场数据）。账号注册表已迁到 /api/auth/register，不再匿名读写。 */
 const PUBLIC_EXACT = new Set([
-  'registeredUsers',
   'market_publish_orders', 'market_ratings', 'market_trade_orders',
   'market_visitor_cart_shares', 'market_mold_listings',
 ]);
@@ -205,7 +203,8 @@ export type SyncAction = 'read' | 'write' | 'delete';
 
 /**
  * 判定当前用户能否对该键执行动作：
- * - 公开键：匿名即可（market_* 访客下单/加购、registeredUsers 注册）
+ * - 公开键：匿名即可（market_* 访客下单/加购）
+ * - registeredUsers：必须登录；读取时按租户/合作关系脱敏
  * - 共享键：需要登录
  * - 严格私有键：需要登录且归属账号必须是自己/自己所在的父账号
  * - 其余租户协作键：需要登录（对方账号下的账单/对账/品牌授权等链路按既有业务语义放行）
@@ -251,7 +250,10 @@ export function isKeyAllowed(key: string, user: SyncUser | null, action: SyncAct
     if (suffix === user.username) return true;
     return user.username === user.owner; // 主账号：交异步门禁校验目标属本租户
   }
-  // 公开键：匿名可读写（market_* 访客下单、registeredUsers 注册），
+  // 账号注册表不再是公开键：匿名注册走 /api/auth/register，旧匿名 PUT 一律 401。
+  // 整表删除只允许开发者；普通登录用户不能借共享键语义删除全站账号。
+  if (key === 'registeredUsers' && action === 'delete') return user?.role === 'dev';
+  // 公开键：匿名可读写（market_* 访客下单等），
   // 但整表删除属破坏性操作：仅开发者后台允许（账号删除走 PUT 的 removedIds 墓碑机制，不依赖 DELETE 整表）
   if (isPublicKey(key)) {
     if (action === 'delete') return user?.role === 'dev';
@@ -326,6 +328,66 @@ export function sanitizeRegisteredUsersJson(json: string): string {
     return JSON.stringify(cleaned);
   } catch {
     return json;
+  }
+}
+
+/**
+ * 对其他租户可见的最小企业目录字段。
+ *
+ * 跨租户选择合作方只需要稳定的公司标识；联系人、手机号、邮箱、地址、税号、银行账户、
+ * 角色明细和权限配置都不属于公开目录。存在有效合作关系的租户由路由层放入 fullRoots，
+ * 仍可拿到双方协作所需的完整（已去密码）资料。
+ */
+const REGISTERED_DIRECTORY_FIELDS = [
+  'username', 'companyName', 'companyShortName', 'companyNo', 'companyId', 'role',
+] as const;
+
+/**
+ * registeredUsers 登录态读投影。
+ * - 本人/本企业/已确认合作方/dev：保留除密码凭据外的业务字段
+ * - 其他租户：仅保留最小企业目录字段
+ * 匿名读取在 isKeyAllowed 层已经拒绝，本函数仍按 fail-closed 返回空数组。
+ */
+export function projectRegisteredUsersForReader(
+  json: string,
+  user: SyncUser | null,
+  fullRoots: Iterable<string> = [],
+): string {
+  if (!user) return '[]';
+  try {
+    const list = JSON.parse(json);
+    if (!Array.isArray(list)) return '[]';
+    const byName = new Map<string, any>();
+    list.forEach((row: any) => {
+      if (row && row.username) byName.set(String(row.username), row);
+    });
+    const allowedRoots = new Set<string>();
+    allowedRoots.add(String(user.username || ''));
+    allowedRoots.add(String(user.owner || ''));
+    for (const root of fullRoots) {
+      const value = String(root || '').trim();
+      if (value) allowedRoots.add(value);
+    }
+    const projected = list.map((row: any) => {
+      if (!row || typeof row !== 'object') return row;
+      const name = String(row.username || '');
+      const root = name ? registryRootOf(byName, name) : '';
+      const full = user.role === 'dev' || !!root && allowedRoots.has(root);
+      if (full) {
+        const clone: any = { ...row };
+        delete clone.password;
+        delete clone.passwordHash;
+        return clone;
+      }
+      const safe: Record<string, any> = {};
+      for (const field of REGISTERED_DIRECTORY_FIELDS) {
+        if (row[field] !== undefined) safe[field] = row[field];
+      }
+      return safe;
+    });
+    return JSON.stringify(projected);
+  } catch {
+    return '[]';
   }
 }
 
