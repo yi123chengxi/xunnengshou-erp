@@ -11,6 +11,9 @@ import {
   getBusinessRecordsByKeys,
   findBusinessRecordStates,
   countBusinessRecords,
+  getProductRecordByUid,
+  countForeignProductContentHashes,
+  productContentHash,
 } from '../database/business-record-store';
 import {
   businessRecordSnapshot,
@@ -248,6 +251,22 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
       }));
     }
     const normalized = normalizeBusinessRows(kind, preparedUpserts);
+    const productMetaByKey = new Map<string, {
+      recordUid: string;
+      originTenant: string;
+      sourceRecordUid: string;
+    }>();
+    if (kind === 'products') {
+      for (const raw of rawUpserts) {
+        const key = recordKeyOf(kind, raw);
+        if (!key) continue;
+        productMetaByKey.set(key, {
+          recordUid: String(raw?._recordUid || '').trim(),
+          originTenant: String(raw?._originTenant || '').trim(),
+          sourceRecordUid: String(raw?._sourceRecordUid || '').trim(),
+        });
+      }
+    }
     const deletes: string[] = Array.isArray(req.body?.deletes)
       ? Array.from(new Set<string>(
           req.body.deletes.map((key: any) => String(key || '').trim()).filter(Boolean),
@@ -318,7 +337,15 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
       recordJson: string;
       updatedAt: number;
       sortOrder: number;
+      recordUid?: string;
+      originTenant?: string;
+      sourceRecordUid?: string | null;
+      contentHash?: string;
     }> = [];
+    const existingProductRows = kind === 'products'
+      ? await getBusinessRecordsByKeys('products', targetOwner, normalized.map(row => row.key))
+      : null;
+    const newProductHashes: string[] = [];
     for (const row of normalized) {
       if (tombstoned.has(row.key)) {
         resurrectBlocked.push(row.key);
@@ -351,13 +378,91 @@ router.post(['/:kind/batch', '/:kind/sync'], async (req: Request, res: Response)
           continue;
         }
       }
+      let recordUid: string | undefined;
+      let originTenant: string | undefined;
+      let sourceRecordUid: string | null | undefined;
+      let contentHash: string | undefined;
+      if (kind === 'products') {
+        const meta = productMetaByKey.get(row.key) || { recordUid: '', originTenant: '', sourceRecordUid: '' };
+        const existing = existingProductRows?.get(row.key);
+        if (existing) {
+          if (meta.recordUid && existing.recordUid && meta.recordUid !== existing.recordUid) {
+            rejected.push({ key: row.key, reason: '记录身份与服务器不一致，已拒绝覆盖' });
+            continue;
+          }
+          if (meta.originTenant && existing.originTenant && meta.originTenant !== existing.originTenant) {
+            rejected.push({ key: row.key, reason: '原始租户不可修改' });
+            continue;
+          }
+          recordUid = existing.recordUid;
+          originTenant = existing.originTenant || targetOwner;
+          sourceRecordUid = existing.sourceRecordUid || null;
+        } else {
+          // 已携带全局身份的旧缓存被误传到另一个租户：这是原记录，不能伪装成本租户新增。
+          if (meta.recordUid) {
+            const identity = await getProductRecordByUid(meta.recordUid);
+            if (identity && identity.owner !== targetOwner) {
+              rejected.push({ key: row.key, reason: '记录身份属于其他租户，已拒绝跨租户复写' });
+              continue;
+            }
+            if (identity && identity.rec_key !== row.key) {
+              rejected.push({ key: row.key, reason: '记录身份已被本租户另一条记录占用' });
+              continue;
+            }
+          }
+          if (meta.originTenant && meta.originTenant !== targetOwner && !meta.sourceRecordUid) {
+            rejected.push({ key: row.key, reason: '原始租户与目标租户不一致，且没有授权复制来源' });
+            continue;
+          }
+          if (meta.sourceRecordUid) {
+            const source = await getProductRecordByUid(meta.sourceRecordUid);
+            if (!source || Number(source.deleted) === 1) {
+              rejected.push({ key: row.key, reason: '复制来源记录不存在或已删除' });
+              continue;
+            }
+            const sourceOwner = String(source.origin_tenant || source.owner || '');
+            const authorized = source.owner === targetOwner
+              || await canReadTarget(req, 'products', sourceOwner, actorOwner);
+            if (!authorized) {
+              rejected.push({ key: row.key, reason: '无权复制该来源租户的商品记录' });
+              continue;
+            }
+            originTenant = targetOwner;
+            sourceRecordUid = String(source.record_uid || '');
+          } else {
+            originTenant = targetOwner;
+            sourceRecordUid = null;
+          }
+          contentHash = productContentHash(row.record);
+          newProductHashes.push(contentHash);
+        }
+      }
       const position = Number(positions[row.key]);
       authorizedWrites.push({
         recKey: row.key,
         recordJson: JSON.stringify(row.record),
         updatedAt: updatedAt + authorizedWrites.length,
         sortOrder: Number.isFinite(position) ? position : updatedAt + authorizedWrites.length,
+        ...(kind === 'products' ? {
+          recordUid,
+          originTenant,
+          sourceRecordUid,
+          contentHash,
+        } : {}),
       });
+    }
+    if (kind === 'products' && newProductHashes.length > 0) {
+      try {
+        const foreignHashes = await countForeignProductContentHashes(targetOwner, newProductHashes);
+        const matched = newProductHashes.filter(hash => (foreignHashes.get(hash) || 0) > 0).length;
+        if (newProductHashes.length >= 10 && matched >= 10 && matched / newProductHashes.length >= 0.8) {
+          console.warn('[bizdata-audit] 商品新增批次与他租户内容高度重合（仅审计，不拦截）', {
+            owner: targetOwner,
+            newRows: newProductHashes.length,
+            identicalToOtherTenant: matched,
+          });
+        }
+      } catch { /* 审计失败不影响写入 */ }
     }
     await upsertBusinessRecordsBulk(kind, targetOwner, authorizedWrites);
     const written = authorizedWrites.length;

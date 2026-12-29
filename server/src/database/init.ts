@@ -629,7 +629,14 @@ CREATE TABLE IF NOT EXISTS product_records (
   updated_at BIGINT NOT NULL DEFAULT 0 COMMENT '记录版本时间戳',
   sort_order DOUBLE NOT NULL DEFAULT 0 COMMENT '列表顺序',
   deleted TINYINT NOT NULL DEFAULT 0 COMMENT '删除墓碑',
+  record_uid VARCHAR(64) NULL COMMENT '服务器分配的全局唯一记录身份',
+  origin_tenant VARCHAR(191) NOT NULL DEFAULT '' COMMENT '不可变的原始租户',
+  source_record_uid VARCHAR(64) NULL COMMENT '经授权复制时的来源记录 UID',
+  content_hash CHAR(64) NOT NULL DEFAULT '' COMMENT '内容指纹，仅审计统计',
   PRIMARY KEY (owner, rec_key),
+  UNIQUE KEY uniq_product_records_uid (record_uid),
+  INDEX idx_product_records_source_uid (source_record_uid),
+  INDEX idx_product_records_content_hash (content_hash),
   INDEX idx_product_records_owner_list (owner, deleted, sort_order, rec_key),
   INDEX idx_product_records_owner_version (owner, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='商品清单（记录级权威表）';

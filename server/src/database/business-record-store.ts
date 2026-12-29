@@ -9,6 +9,7 @@ import { STORE_DRIVER } from './store';
 import sqliteDb from './sqlite';
 import pool from './init';
 import { mysqlPageClause } from './mysqlPaging';
+import crypto from 'crypto';
 
 export type BusinessRecordKind = 'products' | 'orders' | 'bills' | 'purchases';
 
@@ -19,6 +20,10 @@ export interface BusinessRecordRow {
   updated_at: number;
   sort_order: number;
   deleted: number;
+  record_uid?: string | null;
+  origin_tenant?: string;
+  source_record_uid?: string | null;
+  content_hash?: string;
 }
 
 export interface BusinessRecordMutation {
@@ -26,6 +31,10 @@ export interface BusinessRecordMutation {
   recordJson: string;
   updatedAt: number;
   sortOrder: number;
+  recordUid?: string;
+  originTenant?: string;
+  sourceRecordUid?: string | null;
+  contentHash?: string;
 }
 
 const TABLE: Record<BusinessRecordKind, string> = {
@@ -45,11 +54,152 @@ function tableOf(kind: BusinessRecordKind): string {
   return table;
 }
 
+function provenanceSelect(kind: BusinessRecordKind): string {
+  return kind === 'products' ? ', record_uid, origin_tenant, source_record_uid, content_hash' : '';
+}
+
 let mysqlReady = false;
 let mysqlInflight: Promise<void> | null = null;
+let productProvenanceReady = false;
+let productProvenanceInflight: Promise<void> | null = null;
+
+function stableContentValue(value: any): any {
+  if (Array.isArray(value)) return value.map(stableContentValue);
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(value).sort()) {
+    if (['_recordUid', '_originTenant', '_sourceRecordUid', 'key', 'productKey'].includes(key)) continue;
+    out[key] = stableContentValue(value[key]);
+  }
+  return out;
+}
+
+export function productContentHash(record: any): string {
+  try {
+    return crypto.createHash('sha256').update(JSON.stringify(stableContentValue(record))).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+async function ensureProductProvenanceSchema(): Promise<void> {
+  if (productProvenanceReady) return;
+  if (productProvenanceInflight) return productProvenanceInflight;
+  const task = (async () => {
+    if (STORE_DRIVER === 'mysql') {
+      const columns = await q(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product_records'`,
+      );
+      const names = new Set(columns.map((r: any) => String(r.COLUMN_NAME || r.column_name || '')));
+      const definitions: Array<[string, string]> = [
+        ['record_uid', 'VARCHAR(64) NULL'],
+        ['origin_tenant', "VARCHAR(191) NOT NULL DEFAULT ''"],
+        ['source_record_uid', 'VARCHAR(64) NULL'],
+        ['content_hash', "CHAR(64) NOT NULL DEFAULT ''"],
+      ];
+      for (const [name, definition] of definitions) {
+        if (!names.has(name)) await run(`ALTER TABLE product_records ADD COLUMN ${name} ${definition}`);
+      }
+      while (true) {
+        const missing = await q(
+          `SELECT owner, rec_key, record_json, deleted, record_uid, origin_tenant
+             FROM product_records
+            WHERE record_uid IS NULL OR record_uid = '' OR origin_tenant = '' OR (deleted = 0 AND content_hash = '')
+            LIMIT 1000`,
+        );
+        if (missing.length === 0) break;
+        const conn = await pool.getConnection();
+        try {
+          await conn.beginTransaction();
+          for (const row of missing) {
+            let hash = '';
+            if (Number(row.deleted) !== 1) {
+              try { hash = productContentHash(JSON.parse(row.record_json || '{}')); } catch { hash = ''; }
+            }
+            const uid = String(row.record_uid || '') || crypto.randomUUID();
+            await conn.execute(
+              `UPDATE product_records
+                  SET record_uid = ?, origin_tenant = ?, content_hash = ?
+                WHERE owner = ? AND rec_key = ?`,
+              [uid, String(row.origin_tenant || row.owner), hash, row.owner, row.rec_key],
+            );
+          }
+          await conn.commit();
+        } catch (err) {
+          try { await conn.rollback(); } catch { /* ignore */ }
+          throw err;
+        } finally {
+          conn.release();
+        }
+      }
+      const indexes = await q(
+        `SELECT DISTINCT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product_records'`,
+      );
+      const indexNames = new Set(indexes.map((r: any) => String(r.INDEX_NAME || r.index_name || '')));
+      if (!indexNames.has('uniq_product_records_uid')) {
+        await run('ALTER TABLE product_records ADD UNIQUE KEY uniq_product_records_uid (record_uid)');
+      }
+      if (!indexNames.has('idx_product_records_source_uid')) {
+        await run('ALTER TABLE product_records ADD INDEX idx_product_records_source_uid (source_record_uid)');
+      }
+      if (!indexNames.has('idx_product_records_content_hash')) {
+        await run('ALTER TABLE product_records ADD INDEX idx_product_records_content_hash (content_hash)');
+      }
+      return;
+    }
+    const cols = sqliteDb.prepare('PRAGMA table_info(product_records)').all() as Array<{ name: string }>;
+    const names = new Set(cols.map(c => String(c.name)));
+    const defs: Array<[string, string]> = [
+      ['record_uid', 'TEXT'],
+      ['origin_tenant', "TEXT NOT NULL DEFAULT ''"],
+      ['source_record_uid', 'TEXT'],
+      ['content_hash', "TEXT NOT NULL DEFAULT ''"],
+    ];
+    for (const [name, ddl] of defs) {
+      if (!names.has(name)) sqliteDb.exec(`ALTER TABLE product_records ADD COLUMN ${name} ${ddl}`);
+    }
+    const missing = sqliteDb.prepare(
+      `SELECT owner, rec_key, record_json, deleted, record_uid, origin_tenant
+         FROM product_records
+        WHERE record_uid IS NULL OR record_uid = '' OR origin_tenant = '' OR (deleted = 0 AND content_hash = '')`,
+    ).all() as Array<{ owner: string; rec_key: string; record_json: string; deleted: number; record_uid?: string; origin_tenant?: string }>;
+    const update = sqliteDb.prepare(
+      `UPDATE product_records SET record_uid = ?, origin_tenant = ?, content_hash = ?
+        WHERE owner = ? AND rec_key = ?`,
+    );
+    const tx = sqliteDb.transaction((rows: typeof missing) => {
+      for (const row of rows) {
+        let hash = '';
+        if (Number(row.deleted) !== 1) {
+          try { hash = productContentHash(JSON.parse(row.record_json || '{}')); } catch { hash = ''; }
+        }
+        update.run(String(row.record_uid || '') || crypto.randomUUID(), String(row.origin_tenant || '') || row.owner, hash, row.owner, row.rec_key);
+      }
+    });
+    tx(missing);
+    sqliteDb.exec('CREATE UNIQUE INDEX IF NOT EXISTS uniq_product_records_uid ON product_records(record_uid)');
+    sqliteDb.exec('CREATE INDEX IF NOT EXISTS idx_product_records_source_uid ON product_records(source_record_uid)');
+    sqliteDb.exec('CREATE INDEX IF NOT EXISTS idx_product_records_content_hash ON product_records(content_hash)');
+  })();
+  productProvenanceInflight = task.then(() => {
+    productProvenanceReady = true;
+  }).finally(() => {
+    productProvenanceInflight = null;
+  });
+  return productProvenanceInflight;
+}
 
 export async function ensureBusinessRecordTables(): Promise<void> {
-  if (STORE_DRIVER !== 'mysql' || mysqlReady) return;
+  if (STORE_DRIVER !== 'mysql') {
+    await ensureProductProvenanceSchema();
+    return;
+  }
+  if (mysqlReady) {
+    await ensureProductProvenanceSchema();
+    return;
+  }
   if (mysqlInflight) return mysqlInflight;
   mysqlInflight = (async () => {
     for (const table of Object.values(TABLE)) {
@@ -65,6 +215,7 @@ export async function ensureBusinessRecordTables(): Promise<void> {
         INDEX idx_${table}_owner_version (owner, updated_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
     }
+    await ensureProductProvenanceSchema();
     mysqlReady = true;
   })().finally(() => {
     mysqlInflight = null;
@@ -104,7 +255,7 @@ export async function listBusinessRecords(
   if (STORE_DRIVER === 'mysql') {
     await ensureBusinessRecordTables();
     return q(
-      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
        FROM ${table}
        WHERE owner = ?${active}
        ORDER BY sort_order ASC, rec_key ASC
@@ -113,7 +264,7 @@ export async function listBusinessRecords(
     ) as Promise<BusinessRecordRow[]>;
   }
   return sqliteStmt(
-    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
      FROM ${table}
      WHERE owner = ?${active}
      ORDER BY sort_order ASC, rec_key ASC
@@ -134,7 +285,7 @@ export async function listBusinessRecordsChangedSince(
   if (STORE_DRIVER === 'mysql') {
     await ensureBusinessRecordTables();
     return q(
-      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
        FROM ${table}
        WHERE owner = ? AND updated_at > ?
        ORDER BY updated_at ASC, rec_key ASC
@@ -143,7 +294,7 @@ export async function listBusinessRecordsChangedSince(
     ) as Promise<BusinessRecordRow[]>;
   }
   return sqliteStmt(
-    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
      FROM ${table}
      WHERE owner = ? AND updated_at > ?
      ORDER BY updated_at ASC, rec_key ASC
@@ -201,16 +352,68 @@ export async function getBusinessRecord(
   if (STORE_DRIVER === 'mysql') {
     await ensureBusinessRecordTables();
     const rows = await q(
-      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+      `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
        FROM ${table} WHERE owner = ? AND rec_key = ? LIMIT 1`,
       [owner, recKey],
     );
     return rows[0] as BusinessRecordRow | undefined;
   }
   return sqliteStmt(
-    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted
+    `SELECT owner, rec_key, record_json, updated_at, sort_order, deleted${provenanceSelect(kind)}
      FROM ${table} WHERE owner = ? AND rec_key = ? LIMIT 1`,
   ).get(owner, recKey) as BusinessRecordRow | undefined;
+}
+
+export interface ProductProvenanceRow {
+  owner: string;
+  rec_key: string;
+  record_uid: string;
+  origin_tenant: string;
+  source_record_uid: string | null;
+  deleted: number;
+}
+
+/** 商品全局记录身份查询：用于识别“携带别租户 record_uid 的误传缓存”。 */
+export async function getProductRecordByUid(uid: string): Promise<ProductProvenanceRow | undefined> {
+  const key = String(uid || '').trim();
+  if (!key) return undefined;
+  await ensureBusinessRecordTables();
+  if (STORE_DRIVER === 'mysql') {
+    const rows = await q(
+      `SELECT owner, rec_key, record_uid, origin_tenant, source_record_uid, deleted
+         FROM product_records WHERE record_uid = ? LIMIT 1`,
+      [key],
+    );
+    return rows[0] as ProductProvenanceRow | undefined;
+  }
+  return sqliteStmt(
+    `SELECT owner, rec_key, record_uid, origin_tenant, source_record_uid, deleted
+       FROM product_records WHERE record_uid = ? LIMIT 1`,
+  ).get(key) as ProductProvenanceRow | undefined;
+}
+
+/** 返回指定内容指纹在其他租户中的命中数，仅供异常审计，不参与硬拒绝。 */
+export async function countForeignProductContentHashes(
+  owner: string,
+  hashes: string[],
+): Promise<Map<string, number>> {
+  const list = Array.from(new Set((hashes || []).map(h => String(h || '').trim()).filter(Boolean)));
+  const out = new Map<string, number>();
+  if (list.length === 0) return out;
+  await ensureBusinessRecordTables();
+  for (let i = 0; i < list.length; i += 500) {
+    const part = list.slice(i, i + 500);
+    const placeholders = part.map(() => '?').join(',');
+    const sql = `SELECT content_hash, COUNT(*) AS n
+                   FROM product_records
+                  WHERE owner <> ? AND deleted = 0 AND content_hash IN (${placeholders})
+                  GROUP BY content_hash`;
+    const rows = STORE_DRIVER === 'mysql'
+      ? await q(sql, [owner, ...part])
+      : sqliteStmt(sql).all(owner, ...part) as any[];
+    for (const row of rows) out.set(String(row.content_hash), Number(row.n) || 0);
+  }
+  return out;
 }
 
 /**
@@ -256,17 +459,39 @@ export async function getBusinessRecordsByKeys(
   kind: BusinessRecordKind,
   owner: string,
   keys: string[],
-): Promise<Map<string, { recordJson: string; deleted: boolean; updatedAt: number }>> {
+): Promise<Map<string, {
+  recordJson: string;
+  deleted: boolean;
+  updatedAt: number;
+  recordUid?: string;
+  originTenant?: string;
+  sourceRecordUid?: string | null;
+}>> {
   const list = Array.from(new Set((keys || []).map(key => String(key || '')).filter(Boolean)));
-  const out = new Map<string, { recordJson: string; deleted: boolean; updatedAt: number }>();
+  const out = new Map<string, {
+    recordJson: string;
+    deleted: boolean;
+    updatedAt: number;
+    recordUid?: string;
+    originTenant?: string;
+    sourceRecordUid?: string | null;
+  }>();
   if (list.length === 0) return out;
   const table = tableOf(kind);
   const chunk = 500;
   for (let i = 0; i < list.length; i += chunk) {
     const part = list.slice(i, i + chunk);
     const placeholders = part.map(() => '?').join(',');
-    const sql = `SELECT rec_key, record_json, deleted, updated_at FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
-    let rows: Array<{ rec_key: string; record_json: string; deleted: number; updated_at: number }>;
+    const sql = `SELECT rec_key, record_json, deleted, updated_at${provenanceSelect(kind)} FROM ${table} WHERE owner = ? AND rec_key IN (${placeholders})`;
+    let rows: Array<{
+      rec_key: string;
+      record_json: string;
+      deleted: number;
+      updated_at: number;
+      record_uid?: string;
+      origin_tenant?: string;
+      source_record_uid?: string | null;
+    }>;
     if (STORE_DRIVER === 'mysql') {
       await ensureBusinessRecordTables();
       rows = await q(sql, [owner, ...part]);
@@ -278,6 +503,9 @@ export async function getBusinessRecordsByKeys(
         recordJson: String(row.record_json || ''),
         deleted: Number(row.deleted) === 1,
         updatedAt: Number(row.updated_at) || 0,
+        recordUid: row.record_uid ? String(row.record_uid) : undefined,
+        originTenant: row.origin_tenant ? String(row.origin_tenant) : undefined,
+        sourceRecordUid: row.source_record_uid ? String(row.source_record_uid) : null,
       });
     }
   }
@@ -292,22 +520,55 @@ export async function upsertBusinessRecordsBulk(
 ): Promise<void> {
   if (!rows.length) return;
   const table = tableOf(kind);
+  const prepared: BusinessRecordMutation[] = kind === 'products'
+    ? rows.map(row => {
+        let hash = String(row.contentHash || '');
+        if (!hash) {
+          try { hash = productContentHash(JSON.parse(row.recordJson || '{}')); } catch { hash = ''; }
+        }
+        return {
+          ...row,
+          recordUid: String(row.recordUid || '') || crypto.randomUUID(),
+          originTenant: String(row.originTenant || '') || owner,
+          sourceRecordUid: row.sourceRecordUid || null,
+          contentHash: hash,
+        };
+      })
+    : rows;
   if (STORE_DRIVER === 'mysql') {
     await ensureBusinessRecordTables();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      for (const row of rows) {
-        await conn.execute(
-          `INSERT INTO ${table} (owner, rec_key, record_json, updated_at, sort_order, deleted)
-           VALUES (?, ?, ?, ?, ?, 0)
-           ON DUPLICATE KEY UPDATE
-             record_json = IF(VALUES(updated_at) >= updated_at, VALUES(record_json), record_json),
-             sort_order = IF(VALUES(updated_at) >= updated_at, VALUES(sort_order), sort_order),
-             deleted = IF(VALUES(updated_at) >= updated_at, 0, deleted),
-             updated_at = GREATEST(updated_at, VALUES(updated_at))`,
-          [owner, row.recKey, row.recordJson, row.updatedAt, row.sortOrder],
-        );
+      for (const row of prepared) {
+        if (kind === 'products') {
+          const sql = `INSERT INTO product_records
+               (owner, rec_key, record_json, updated_at, sort_order, deleted,
+                record_uid, origin_tenant, source_record_uid, content_hash)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               record_json = IF(VALUES(updated_at) >= updated_at, VALUES(record_json), record_json),
+               sort_order = IF(VALUES(updated_at) >= updated_at, VALUES(sort_order), sort_order),
+               deleted = IF(VALUES(updated_at) >= updated_at, 0, deleted),
+               updated_at = GREATEST(updated_at, VALUES(updated_at)),
+               content_hash = IF(VALUES(updated_at) >= updated_at, VALUES(content_hash), content_hash)`;
+          const values: any[] = [
+            owner, row.recKey, row.recordJson, row.updatedAt, row.sortOrder,
+            row.recordUid, row.originTenant, row.sourceRecordUid, row.contentHash,
+          ];
+          await conn.execute(sql, values);
+        } else {
+          await conn.execute(
+            `INSERT INTO ${table} (owner, rec_key, record_json, updated_at, sort_order, deleted)
+             VALUES (?, ?, ?, ?, ?, 0)
+             ON DUPLICATE KEY UPDATE
+               record_json = IF(VALUES(updated_at) >= updated_at, VALUES(record_json), record_json),
+               sort_order = IF(VALUES(updated_at) >= updated_at, VALUES(sort_order), sort_order),
+               deleted = IF(VALUES(updated_at) >= updated_at, 0, deleted),
+               updated_at = GREATEST(updated_at, VALUES(updated_at))`,
+            [owner, row.recKey, row.recordJson, row.updatedAt, row.sortOrder],
+          );
+        }
       }
       await conn.commit();
     } catch (err) {
@@ -316,6 +577,30 @@ export async function upsertBusinessRecordsBulk(
     } finally {
       conn.release();
     }
+    return;
+  }
+  if (kind === 'products') {
+    const stmt = sqliteStmt(
+      `INSERT INTO product_records
+         (owner, rec_key, record_json, updated_at, sort_order, deleted,
+          record_uid, origin_tenant, source_record_uid, content_hash)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+       ON CONFLICT(owner, rec_key) DO UPDATE SET
+         record_json = CASE WHEN excluded.updated_at >= updated_at THEN excluded.record_json ELSE record_json END,
+         sort_order = CASE WHEN excluded.updated_at >= updated_at THEN excluded.sort_order ELSE sort_order END,
+         deleted = CASE WHEN excluded.updated_at >= updated_at THEN 0 ELSE deleted END,
+         updated_at = MAX(updated_at, excluded.updated_at),
+         content_hash = CASE WHEN excluded.updated_at >= updated_at THEN excluded.content_hash ELSE content_hash END`,
+    );
+    const tx = sqliteDb.transaction((items: BusinessRecordMutation[]) => {
+      for (const row of items) {
+        stmt.run(
+          owner, row.recKey, row.recordJson, row.updatedAt, row.sortOrder,
+          row.recordUid, row.originTenant, row.sourceRecordUid, row.contentHash,
+        );
+      }
+    });
+    tx(prepared);
     return;
   }
   const stmt = sqliteStmt(
@@ -330,7 +615,7 @@ export async function upsertBusinessRecordsBulk(
   const tx = sqliteDb.transaction((items: BusinessRecordMutation[]) => {
     for (const row of items) stmt.run(owner, row.recKey, row.recordJson, row.updatedAt, row.sortOrder);
   });
-  tx(rows);
+  tx(prepared);
 }
 
 /**

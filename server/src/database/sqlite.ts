@@ -303,8 +303,18 @@ db.exec(`
     updated_at INTEGER NOT NULL DEFAULT 0,
     sort_order REAL NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
+    record_uid TEXT,
+    origin_tenant TEXT NOT NULL DEFAULT '',
+    source_record_uid TEXT,
+    content_hash TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, rec_key)
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS uniq_product_records_uid
+    ON product_records(record_uid);
+  CREATE INDEX IF NOT EXISTS idx_product_records_source_uid
+    ON product_records(source_record_uid);
+  CREATE INDEX IF NOT EXISTS idx_product_records_content_hash
+    ON product_records(content_hash);
   CREATE INDEX IF NOT EXISTS idx_product_records_owner_list
     ON product_records(owner, deleted, sort_order, rec_key);
   CREATE INDEX IF NOT EXISTS idx_product_records_owner_version

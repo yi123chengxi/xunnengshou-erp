@@ -306,6 +306,10 @@ export function normalizeBusinessRows(kind: BusinessRecordKind, rows: any[]): Ar
     if (kind === 'orders') record = normalizeOrderRecord(record);
     if (kind === 'bills' || kind === 'purchases') record = normalizeLockedBillRecord(kind, record);
     if (kind === 'products') {
+      // 身份与来源字段只在接口响应中临时注入；数据库正文不保存客户端可伪造的副本。
+      delete record._recordUid;
+      delete record._originTenant;
+      delete record._sourceRecordUid;
       // 编码类字段按文本规范化：避免 Excel 数字单元格导致前导零丢失和前端搜索异常。
       ['styleCode', 'productCode', 'shortName', 'name', 'unit', 'supplierName'].forEach((field) => {
         if (record[field] !== undefined && record[field] !== null) {
@@ -409,18 +413,46 @@ export function reserveBusinessRecordVersion(
   });
 }
 
-function rowsToRecords(kind: BusinessRecordKind, rows: Array<{ rec_key?: string; record_json: string }>): any[] {
+function rowsToRecords(kind: BusinessRecordKind, rows: Array<{
+  rec_key?: string;
+  record_json: string;
+  record_uid?: string | null;
+  origin_tenant?: string;
+  source_record_uid?: string | null;
+}>): any[] {
   const out: any[] = [];
+  const provenance = new Map<string, {
+    recordUid: string;
+    originTenant: string;
+    sourceRecordUid: string;
+  }>();
   for (const row of rows) {
     try {
       const record = JSON.parse(row.record_json);
       if (record && typeof record === 'object') {
         if (!record.key && row.rec_key) record.key = row.rec_key;
+        if (kind === 'products' && row.record_uid && row.rec_key) {
+          provenance.set(String(row.rec_key), {
+            recordUid: String(row.record_uid),
+            originTenant: String(row.origin_tenant || ''),
+            sourceRecordUid: String(row.source_record_uid || ''),
+          });
+        }
         out.push(record);
       }
     } catch { /* 坏行不阻断整表 */ }
   }
-  return normalizeBusinessRows(kind, out).map(row => row.record);
+  return normalizeBusinessRows(kind, out).map(row => {
+    if (kind !== 'products') return row.record;
+    const meta = provenance.get(String(recordKeyOf(kind, row.record) || row.key || ''));
+    if (!meta) return row.record;
+    return {
+      ...row.record,
+      _recordUid: meta.recordUid,
+      _originTenant: meta.originTenant,
+      ...(meta.sourceRecordUid ? { _sourceRecordUid: meta.sourceRecordUid } : {}),
+    };
+  });
 }
 
 export async function businessRecordSnapshot(

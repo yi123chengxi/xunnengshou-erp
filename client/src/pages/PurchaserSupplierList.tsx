@@ -1102,6 +1102,9 @@ const PurchaserSupplierList: React.FC = () => {
         supplierName: productListSupplier,
         creator,
         createdAt: now,
+        // 显式复制：服务端据此验证来源租户权限并生成新的全局记录身份；
+        // 不复用来源 _recordUid，避免被误判为把原租户记录冒充成本租户新增。
+        ...(p._recordUid ? { _sourceRecordUid: String(p._recordUid) } : {}),
       });
       added += 1;
     });
