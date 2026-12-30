@@ -499,14 +499,24 @@ const ReimbursementPage: React.FC = () => {
   // 计算表格体滚动高度：使横向滚动条固定在窗口底部
   const calcTableScrollY = useCallback(() => {
     if (!tableWrapRef.current) return;
-    const tableBody = tableWrapRef.current.querySelector('.ant-table-body') as HTMLElement | null;
+    const bodies = Array.from(tableWrapRef.current.querySelectorAll('.ant-table-body')) as HTMLElement[];
+    bodies.forEach(body => {
+      body.style.minHeight = '';
+      body.style.height = '';
+    });
+    // Tabs 会保留其它标签页的 DOM；必须只测量当前激活页，否则会拿到隐藏表格的 0 高度。
+    const activePane = tableWrapRef.current.querySelector('.ant-tabs-tabpane-active');
+    const tableBody = (activePane?.querySelector('.ant-table-body')
+      || tableWrapRef.current.querySelector('.ant-table-body')) as HTMLElement | null;
     if (!tableBody) return;
     const rect = tableBody.getBoundingClientRect();
-    const paginationH = 56;
-    const y = Math.max(220, window.innerHeight - rect.top - paginationH);
-    setTableScrollY(y);
+    // 分页器、卡片底部内边距和页面底部留白都计入，避免最下方分页被窗口裁切。
+    const paginationH = 96;
+    const y = Math.max(140, Math.floor(window.innerHeight - rect.top - paginationH));
+    setTableScrollY(prev => (typeof prev === 'number' && Math.abs(prev - y) <= 1 ? prev : y));
+    tableBody.style.height = `${y}px`;
     tableBody.style.minHeight = `${y}px`;
-  }, []);
+  }, [activeTab]);
   useEffect(() => {
     const t1 = setTimeout(calcTableScrollY, 200);
     const t2 = setTimeout(calcTableScrollY, 600);
@@ -514,6 +524,21 @@ const ReimbursementPage: React.FC = () => {
     window.addEventListener('resize', onResize);
     return () => { clearTimeout(t1); clearTimeout(t2); window.removeEventListener('resize', onResize); };
   }, [calcTableScrollY]);
+
+  // 已报销清单数据加载、分页尺寸或窗口变化后重新铺满剩余高度，确保分页条贴住窗口底部。
+  useEffect(() => {
+    if (activeTab !== 'paid') return;
+    const run = () => requestAnimationFrame(calcTableScrollY);
+    run();
+    const t1 = window.setTimeout(run, 120);
+    const t2 = window.setTimeout(run, 500);
+    window.addEventListener('resize', run);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener('resize', run);
+    };
+  }, [activeTab, recordsLoading, records.length, pageSizePaid, calcTableScrollY]);
 
   /** 只提交本次变化的报销行；不再序列化并整表覆盖浏览器缓存。 */
   const saveRecords = useCallback(async (list: ReimbursementRecord[], deletedKeys?: string[]): Promise<boolean> => {
@@ -1975,7 +2000,7 @@ const ReimbursementPage: React.FC = () => {
   ];
 
   return (
-    <div ref={tableWrapRef} style={{ padding: 16, height: '100%', overflowY: 'auto', overflowX: 'hidden' }}>
+    <div ref={tableWrapRef} style={{ padding: 16, height: '100%', overflowY: activeTab === 'paid' ? 'hidden' : 'auto', overflowX: 'hidden' }}>
       <Card style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }} styles={{ body: { flex: 1, overflow: 'visible', display: 'flex', flexDirection: 'column' } }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
           <Title level={4} style={{ margin: 0, color: PRIMARY }}><FileTextOutlined style={{ marginRight: 8 }} />报销管理</Title>
@@ -2211,6 +2236,7 @@ const ReimbursementPage: React.FC = () => {
                     </Space>
                   </div>
                   <Table
+                    className="reimbursement-paid-table"
                     loading={recordsLoading}
                     bordered
                     size="small"
