@@ -1229,12 +1229,15 @@ const MainLayout: React.FC = () => {
     'shop-management/check': '月末盘点',
     'shop-management/withdrawal': '提现/充值',
     'shop-management/phone-list': '手机号列表',
+    'shop-management/broadband-list': '宽带账号列表',
     'finance/shop-management/check': '月末盘点',
     'finance/shop-management/withdrawal': '提现/充值',
     'finance/shop-management/phone-list': '手机号列表',
+    'finance/shop-management/broadband-list': '宽带账号列表',
     'ecommerce/shop-management/check': '月末盘点',
     'ecommerce/shop-management/withdrawal': '提现/充值',
     'ecommerce/shop-management/phone-list': '手机号列表',
+    'ecommerce/shop-management/broadband-list': '宽带账号列表',
   };
 
   const getMenuTitle = (key: string): string => {

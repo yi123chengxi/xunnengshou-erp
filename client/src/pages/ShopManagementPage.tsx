@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import { Layout, Menu } from 'antd';
 import {
   ShopOutlined, CalculatorOutlined, DollarOutlined, FileTextOutlined, ProfileOutlined,
-  BarChartOutlined, TeamOutlined, TrophyOutlined, GiftOutlined, AuditOutlined, PictureOutlined, MobileOutlined,
+  BarChartOutlined, TeamOutlined, TrophyOutlined, GiftOutlined, AuditOutlined, PictureOutlined, MobileOutlined, WifiOutlined,
 } from '@ant-design/icons';
 import ShopListPage from './ShopListPage';
 import MonthEndCheckPage from './MonthEndCheckPage';
@@ -10,6 +10,7 @@ import ShopProfitPage from './ShopProfitPage';
 import WithdrawalRecordPage from './WithdrawalRecordPage';
 import BusinessLicensePage from './BusinessLicensePage';
 import ShopPhoneListPage from './ShopPhoneListPage';
+import ShopBroadbandListPage from './ShopBroadbandListPage';
 import { DevStaffPaymentPage } from './dev/DevPaymentPages';
 import DevGroupStatsPage from './dev/DevGroupStatsPage';
 import DevActionPointsPage from './dev/DevActionPointsPage';
@@ -35,6 +36,7 @@ const shopPages: SubPageItem[] = [
   { key: 'withdrawal', label: '提现/充值', icon: <DollarOutlined />, component: WithdrawalRecordPage },
   { key: 'business-license', label: '营业执照列表', icon: <ProfileOutlined />, component: BusinessLicensePage },
   { key: 'phone-list', label: '手机号列表', icon: <MobileOutlined />, component: ShopPhoneListPage },
+  { key: 'broadband-list', label: '宽带账号列表', icon: <WifiOutlined />, component: ShopBroadbandListPage },
 ];
 
 const ShopManagementPage: React.FC = () => {
@@ -97,9 +99,17 @@ const ShopManagementPage: React.FC = () => {
   useEffect(() => {
     const basePath = String(window.location.pathname || '/finance/shop-management').replace(/\/+$/, '');
     const licensePath = `${basePath}/business-license`;
+    const broadbandPath = `${basePath}/broadband-list`;
     if (effectiveActiveKey === 'business-license') setEmbeddedSyncPath(licensePath);
-    else clearEmbeddedSyncPath(licensePath);
-    return () => clearEmbeddedSyncPath(licensePath);
+    else if (effectiveActiveKey === 'broadband-list') setEmbeddedSyncPath(broadbandPath);
+    else {
+      clearEmbeddedSyncPath(licensePath);
+      clearEmbeddedSyncPath(broadbandPath);
+    }
+    return () => {
+      clearEmbeddedSyncPath(licensePath);
+      clearEmbeddedSyncPath(broadbandPath);
+    };
   }, [effectiveActiveKey]);
   const ActiveComponent = useMemo(() => {
     const shopMatch = shopPages.find(p => p.key === effectiveActiveKey);
@@ -111,6 +121,7 @@ const ShopManagementPage: React.FC = () => {
   const fillContent = effectiveActiveKey === 'list'
     || effectiveActiveKey === 'business-license'
     || effectiveActiveKey === 'phone-list'
+    || effectiveActiveKey === 'broadband-list'
     || effectiveActiveKey === 'withdrawal';
 
   // 构建菜单项（店铺管理 + 业绩分析分组；子页全被禁止时隐藏整个分组）

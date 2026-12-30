@@ -80,6 +80,19 @@ describe('syncScope', () => {
     expect(isKeyInPathScope('platform_labor_pricing_main001', path)).toBe(true);
   });
 
+  it('电商入口的宽带账号列表同步付款申请，保证充值明细跨电脑实时更新', () => {
+    const path = '/ecommerce/shop-management/broadband-list';
+    expect(isKeyInPathScope('broadband_accounts_main001', path)).toBe(true);
+    expect(isKeyInPathScope('payment_requests_main001', path)).toBe(true);
+    expect(isKeyInPathScope('pageData_basic-data_product-list_main001', path)).toBe(false);
+
+    // 从店铺管理外壳内部切换到该页时，地址栏不变，也必须按真实子页收窄同步范围。
+    setEmbeddedSyncPath(path);
+    const outerPath = '/ecommerce/shop-management';
+    expect(isKeyInPathScope('broadband_accounts_main001', outerPath)).toBe(true);
+    expect(isKeyInPathScope('payment_requests_main001', outerPath)).toBe(true);
+  });
+
   it('营业执照页关闭定时/回焦自动轮询，其他页面保持自动轮询', () => {
     expect(shouldAutoPollPath('/finance/shop-management/business-license')).toBe(false);
     expect(shouldAutoPollPath('/ecommerce/shop-management/business-license/')).toBe(false);

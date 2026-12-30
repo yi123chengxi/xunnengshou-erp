@@ -368,6 +368,11 @@ export function syncScopeForPath(rawPath: string): string[] {
   if (/(?:^|\/)shop-management\/business-license$/.test(path)) {
     return merged(BUSINESS_LICENSE_PREFIXES);
   }
+  // 宽带账号列表的充值明细来自收/付申请真表；电商入口没有 finance 路由前缀，
+  // 必须显式把付款申请纳入本页同步范围，否则其他电脑支付成功的广播会被过滤。
+  if (/(?:^|\/)shop-management\/broadband-list$/.test(path)) {
+    return merged([...ECOMMERCE_PREFIXES, 'payment_requests_']);
+  }
   if (path === '/ecommerce/warehouse-stats') {
     return merged(WAREHOUSE_STATS_PREFIXES);
   }

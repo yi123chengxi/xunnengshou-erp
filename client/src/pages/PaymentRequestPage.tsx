@@ -34,6 +34,8 @@ import {
   revokePendingPaymentRequest,
 } from '../utils/paymentRequestRevoke';
 import { rejectReceiptRequest } from '../utils/receiptReject';
+import { generatePaymentRequestNo } from '../utils/broadbandRecharge';
+import { sortPaymentRequestsByPaidTimeDesc } from '../utils/paymentRequestTime';
 
 const { Text, Title } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -41,7 +43,7 @@ const PRIMARY = '#1e4a7e';
 // 支出主分类/子分类（与日常记账预设口径一致）
 const EXPENSE_MAIN = [
   { name: '销售费用', subs: ['采购支出', '差旅费', '运输费', '广告推广费'] },
-  { name: '管理费用', subs: ['办公费用', '水电费', '工资社保', '税费'] },
+  { name: '管理费用', subs: ['办公费用', '水电费', '宽带费', '工资社保', '税费'] },
   { name: '财务费用', subs: ['报销', '其他支出'] },
 ];
 
@@ -70,9 +72,13 @@ interface PaymentRequestRec {
   recvBranchName?: string;     // 支行名称
   recvBankAccount?: string;    // 银行账户
   recvQrcode?: string;         // 收款码图片
-  source: 'manual' | 'supplier' | 'order-installment' | 'order-bank-transfer';
+  source: 'manual' | 'supplier' | 'order-installment' | 'order-bank-transfer' | 'broadband';
   supplierName?: string;
   supplierUsername?: string;   // 供应商账号（申请时落库，支付成功后据此投递待登记收件箱）
+  broadbandRecordKey?: string; // 宽带账号列表记录键（编辑账号后充值明细仍稳定关联）
+  broadbandAccount?: string;
+  broadbandName?: string;
+  broadbandRemark?: string;
   status: 'pending_review' | 'approved' | 'rejected' | 'paid' | 'pending_confirm' | 'confirmed' | 'revoked';
   rejectReason?: string;
   applicant: string;
@@ -111,20 +117,19 @@ interface PaymentRequestRec {
   restorationHistory?: any[];
 }
 
-// 生成申请编号：FK + 日期 + 序号
-const generateRequestNo = (list: PaymentRequestRec[]): string => {
-  const prefix = `FK${dayjs().format('YYYYMMDD')}`;
-  const seqs = list.filter(r => r.requestNo && r.requestNo.startsWith(prefix))
-    .map(r => parseInt(r.requestNo.slice(-3), 10) || 0);
-  return `${prefix}${String((seqs.length ? Math.max(...seqs) : 0) + 1).padStart(3, '0')}`;
-};
-
 const getDisplayName = (): string => {
   try {
     const username = localStorage.getItem('username') || '';
     const u = (JSON.parse(localStorage.getItem('registeredUsers') || '[]') as any[]).find(x => x.username === username);
     return u?.displayName || u?.contactPerson || u?.name || username || '—';
   } catch { return '—'; }
+};
+
+const formatPaymentTime = (record: PaymentRequestRec): string => {
+  const raw = record.paidAt || (record.status === 'paid' ? record.updatedAt : '');
+  if (!raw) return '—';
+  const parsed = dayjs(raw);
+  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm:ss') : raw;
 };
 
 /** 付款申请页面：申请→财务审核→出纳支付→写入日常记账/银行明细/供应商已付货款 */
@@ -423,6 +428,11 @@ const PaymentRequestPage: React.FC = () => {
   const save = (list: PaymentRequestRec[]) => {
     setRecords(list);
     safeSetItem(storageKey, JSON.stringify(list));
+    try {
+      window.dispatchEvent(new CustomEvent('payment-requests-updated', {
+        detail: { owner: getDataOwner(), key: storageKey },
+      }));
+    } catch { /* ignore */ }
   };
 
   // ========== 负责人权限 ==========
@@ -505,7 +515,7 @@ const PaymentRequestPage: React.FC = () => {
     if (formRecvType === 'qrcode' && !formRecvQrcode) { message.warning('请上传收款码图片'); return; }
     const rec: PaymentRequestRec = {
       key: `payreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      requestNo: generateRequestNo(records),
+      requestNo: generatePaymentRequestNo(records),
       amount: Number(formAmount),
       category: `${formMainCat}-${formSubCat}`,
       description: formDesc.trim(),
@@ -735,7 +745,11 @@ const PaymentRequestPage: React.FC = () => {
         cashier: getDisplayName(),
       });
     }
-    message.success(`已支付 ¥${Number(payTarget.amount).toFixed(2)}，已写入日常记账与银行账户明细${payTarget.source === 'supplier' ? '与供应商已付货款明细' : ''}`);
+    const ledgerLabel = isAccountingMode(owner) ? '会计分录' : '日常记账';
+    const linkedLabel = payTarget.source === 'broadband'
+      ? `，宽带账号 ${payTarget.broadbandAccount || '—'} 的充值明细已更新`
+      : payTarget.source === 'supplier' ? '与供应商已付货款明细' : '';
+    message.success(`已支付 ¥${Number(payTarget.amount).toFixed(2)}，已写入${ledgerLabel}与银行账户明细${linkedLabel}`);
 
     // 品牌保证金退回联动：付款申请支付成功后更新退回申请状态
     if (payTarget.brandRefundReqKey) {
@@ -1427,7 +1441,12 @@ const PaymentRequestPage: React.FC = () => {
   const myRecords = useMemo(() => records.filter(r => r.applicant === username), [records, username]);
   const reviewRecords = useMemo(() => records.filter(r => r.status === 'pending_review'), [records]);
   const payRecords = useMemo(() => records.filter(r => r.status === 'approved'), [records]);
-  const paidRecords = useMemo(() => records.filter(r => r.status === 'paid' && (r as any).recordType !== 'receipt'), [records]);
+  const paidRecords = useMemo(
+    () => sortPaymentRequestsByPaidTimeDesc(
+      records.filter(r => r.status === 'paid' && (r as any).recordType !== 'receipt'),
+    ),
+    [records],
+  );
   const revokedRecords = useMemo(() => records.filter(r => r.status === 'revoked' && (r as any).recordType !== 'receipt'), [records]);
   const canManagePayTab = isTabManager('pay');
 
@@ -1464,20 +1483,33 @@ const PaymentRequestPage: React.FC = () => {
     },
   ];
 
-  const recvSummary = (r: PaymentRequestRec) => r.recvType === 'bank'
-    ? `${r.recvAccountName} ${r.recvBankAccount || ''}${r.recvBankName ? ` (${r.recvBankName})` : ''}`
-    : `收款码 ${r.recvAccountName}`;
+  const recvSummary = (r: PaymentRequestRec) => {
+    if (r.source === 'broadband') {
+      return `宽带账号 ${r.broadbandAccount || '—'}${r.broadbandName ? `（${r.broadbandName}）` : ''}`;
+    }
+    return r.recvType === 'bank'
+      ? `${r.recvAccountName} ${r.recvBankAccount || ''}${r.recvBankName ? ` (${r.recvBankName})` : ''}`
+      : `收款码 ${r.recvAccountName}`;
+  };
 
   const columns: ColumnsType<PaymentRequestRec> = [
     { title: '序号', key: 'idx', width: 50, align: 'center', render: (_v, _r, idx) => idx + 1 },
     { title: '申请编号', dataIndex: 'requestNo', key: 'requestNo', width: 130, align: 'center', render: v => <span style={{ fontFamily: 'monospace', fontSize: 11 }}>{v}</span> },
     { title: '申请日期', dataIndex: 'applyDate', key: 'applyDate', width: 100, align: 'center' },
+    {
+      title: '支付时间', dataIndex: 'paidAt', key: 'paidAt', width: 170, align: 'center',
+      render: (_v, record) => formatPaymentTime(record),
+    },
     { title: '分类', dataIndex: 'category', key: 'category', width: 140, align: 'center', render: v => <Tag color="orange">{v}</Tag> },
     { title: '申请金额', dataIndex: 'amount', key: 'amount', width: 110, align: 'right', render: v => <Text strong style={{ color: PRIMARY }}>¥{Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}</Text> },
     { title: '收款方', key: 'recv', width: 200, render: (_v, r) => (
       <div>
         {/* 公司名可点击 → 弹窗查看收款账户详情（含支行名称，字段带复制按钮） */}
-        <div>{r.supplierName ? <Tag color="blue" style={{ cursor: 'pointer' }} onClick={() => setAccountDetailTarget(r)}>{r.supplierName}</Tag> : r.recvAccountName}</div>
+        <div>{r.supplierName
+          ? <Tag color="blue" style={{ cursor: 'pointer' }} onClick={() => setAccountDetailTarget(r)}>{r.supplierName}</Tag>
+          : r.source === 'broadband'
+            ? <Tag color="cyan">宽带充值</Tag>
+            : r.recvAccountName}</div>
         <div style={{ fontSize: 11, color: '#999' }}>{recvSummary(r)}</div>
       </div>
     ) },
@@ -1523,7 +1555,7 @@ const PaymentRequestPage: React.FC = () => {
     size: 'small' as const,
     bordered: true,
     pagination: { pageSize: 15, showTotal: (t: number) => `共 ${t} 条` },
-    scroll: { x: 1400 },
+    scroll: { x: 1570 },
     loading: recordsLoading,
     locale: {
       emptyText: recordsLoading
@@ -1772,7 +1804,11 @@ const PaymentRequestPage: React.FC = () => {
             <Descriptions bordered column={1} size="small" labelStyle={{ width: 100, fontWeight: 600 }}>
               <Descriptions.Item label="申请编号">{revokePendingTarget.requestNo}</Descriptions.Item>
               <Descriptions.Item label="申请金额"><Text strong type="danger">¥{Number(revokePendingTarget.amount || 0).toFixed(2)}</Text></Descriptions.Item>
-              <Descriptions.Item label="收款方">{revokePendingTarget.supplierName || revokePendingTarget.recvAccountName || '—'}</Descriptions.Item>
+              <Descriptions.Item label="收款方">
+                {revokePendingTarget.source === 'broadband'
+                  ? `宽带账号 ${revokePendingTarget.broadbandAccount || '—'}${revokePendingTarget.broadbandName ? `（${revokePendingTarget.broadbandName}）` : ''}`
+                  : revokePendingTarget.supplierName || revokePendingTarget.recvAccountName || '—'}
+              </Descriptions.Item>
               <Descriptions.Item label="付款说明">{revokePendingTarget.description || '—'}</Descriptions.Item>
             </Descriptions>
             <div style={{ marginTop: 14 }}>
@@ -1814,7 +1850,15 @@ const PaymentRequestPage: React.FC = () => {
               <Descriptions.Item label="分类">{approveTarget.category}</Descriptions.Item>
               <Descriptions.Item label="申请人">{approveTarget.applicantName}</Descriptions.Item>
               <Descriptions.Item label="付款说明" span={2}>{approveTarget.description}</Descriptions.Item>
-              <Descriptions.Item label="收款方" span={2}>{approveTarget.recvAccountName}{approveTarget.recvBankAccount ? ` ${approveTarget.recvBankAccount}` : ''}</Descriptions.Item>
+              {approveTarget.source === 'broadband' ? (
+                <>
+                  <Descriptions.Item label="宽带账号">{approveTarget.broadbandAccount || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="宽带户名">{approveTarget.broadbandName || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="充值备注" span={2}>{approveTarget.broadbandRemark || '—'}</Descriptions.Item>
+                </>
+              ) : (
+                <Descriptions.Item label="收款方" span={2}>{approveTarget.recvAccountName}{approveTarget.recvBankAccount ? ` ${approveTarget.recvBankAccount}` : ''}</Descriptions.Item>
+              )}
             </Descriptions>
             {isAccountingMode(getDataOwner()) && (
               <>
@@ -1856,14 +1900,24 @@ const PaymentRequestPage: React.FC = () => {
               <Descriptions.Item label="支出分类" span={2}><Tag color="orange">{payTarget.category}</Tag></Descriptions.Item>
               <Descriptions.Item label="付款说明" span={2}>{payTarget.description}</Descriptions.Item>
               {payTarget.supplierName && <Descriptions.Item label="供应商" span={2}><Tag color="blue">{payTarget.supplierName}</Tag></Descriptions.Item>}
-              <Descriptions.Item label="收款方式">{payTarget.recvType === 'bank' ? '银行账户' : '收款码'}</Descriptions.Item>
-              <Descriptions.Item label="账户名称">{payTarget.recvAccountName}</Descriptions.Item>
-              {payTarget.recvType === 'bank' ? (<>
-                <Descriptions.Item label="开户银行">{payTarget.recvBankName || '—'}</Descriptions.Item>
-                <Descriptions.Item label="支行名称">{payTarget.recvBranchName || '—'}</Descriptions.Item>
-                <Descriptions.Item label="银行账户" span={2}><span style={{ fontFamily: 'monospace' }}>{payTarget.recvBankAccount || '—'}</span></Descriptions.Item>
-              </>) : (
-                <Descriptions.Item label="收款码" span={2}>{payTarget.recvQrcode ? <Image src={payTarget.recvQrcode} width={90} height={90} style={{ objectFit: 'cover' }} /> : '—'}</Descriptions.Item>
+              {payTarget.source === 'broadband' ? (
+                <>
+                  <Descriptions.Item label="宽带账号">{payTarget.broadbandAccount || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="宽带户名">{payTarget.broadbandName || '—'}</Descriptions.Item>
+                  <Descriptions.Item label="充值备注" span={2}>{payTarget.broadbandRemark || '—'}</Descriptions.Item>
+                </>
+              ) : (
+                <>
+                  <Descriptions.Item label="收款方式">{payTarget.recvType === 'bank' ? '银行账户' : '收款码'}</Descriptions.Item>
+                  <Descriptions.Item label="账户名称">{payTarget.recvAccountName}</Descriptions.Item>
+                  {payTarget.recvType === 'bank' ? (<>
+                    <Descriptions.Item label="开户银行">{payTarget.recvBankName || '—'}</Descriptions.Item>
+                    <Descriptions.Item label="支行名称">{payTarget.recvBranchName || '—'}</Descriptions.Item>
+                    <Descriptions.Item label="银行账户" span={2}><span style={{ fontFamily: 'monospace' }}>{payTarget.recvBankAccount || '—'}</span></Descriptions.Item>
+                  </>) : (
+                    <Descriptions.Item label="收款码" span={2}>{payTarget.recvQrcode ? <Image src={payTarget.recvQrcode} width={90} height={90} style={{ objectFit: 'cover' }} /> : '—'}</Descriptions.Item>
+                  )}
+                </>
               )}
             </Descriptions>
             <div style={{ marginBottom: 12 }}>
@@ -1907,7 +1961,11 @@ const PaymentRequestPage: React.FC = () => {
                 </div>
               )}
             </div>
-            <div style={{ marginTop: 12, fontSize: 11, color: '#999' }}>支付后将写入日常记账（{payTarget.category}）、付款账户银行明细{payTarget.source === 'supplier' ? '与供应商已付货款明细' : ''}</div>
+            <div style={{ marginTop: 12, fontSize: 11, color: '#999' }}>
+              支付后将写入{isAccountingMode(getDataOwner()) ? '会计分录' : '日常记账'}（{payTarget.category}）、付款账户银行明细
+              {payTarget.source === 'supplier' ? '与供应商已付货款明细' : ''}
+              {payTarget.source === 'broadband' ? '，并同步更新该宽带账号的充值明细' : ''}
+            </div>
           </div>
         )}
       </Modal>
