@@ -58,8 +58,11 @@ import {
   matchPurchaserInitiatedRecon as matchPurchaserRecon,
   matchSupplierInitiatedRecon as matchSupplierRecon,
 } from '../utils/reconciliationBillMatch';
+import { isBillInDateRange } from '../utils/billDate';
+import { summarizePurchaseBills } from '../utils/purchaseBillSummary';
 
 const { Text } = Typography;
+const { RangePicker } = DatePicker;
 const PRIMARY = '#1890ff';
 
 // 明细行是否有效（有编码/数量/单价任一即保留，避免负数的退货行被误过滤）
@@ -355,6 +358,23 @@ const PurchaserBillPage: React.FC = () => {
   const emptyPSearch = { no: '', date: '', style: '', code: '', supplier: '', qty: '', amount: '', recon: '', source: '' };
   const [pSearch, setPSearch] = useState({ ...emptyPSearch });
   const [pSearchApplied, setPSearchApplied] = useState({ ...emptyPSearch });
+  // 统计时间范围：与供应商平台“账单明细”同口径，按账单日期筛选，默认本月，改动后立即生效
+  const [billRangeQuick, setBillRangeQuick] = useState<'thisMonth' | 'lastMonth' | 'halfYear' | 'year' | 'custom'>('thisMonth');
+  const [billRange, setBillRange] = useState<[string, string]>(() => [
+    dayjs().startOf('month').format('YYYY-MM-DD'),
+    dayjs().endOf('month').format('YYYY-MM-DD'),
+  ]);
+  const applyBillRangeQuick = useCallback((key: 'thisMonth' | 'lastMonth' | 'halfYear' | 'year') => {
+    const today = dayjs();
+    let from: dayjs.Dayjs;
+    let to: dayjs.Dayjs;
+    if (key === 'thisMonth') { from = today.startOf('month'); to = today.endOf('month'); }
+    else if (key === 'lastMonth') { from = today.subtract(1, 'month').startOf('month'); to = today.subtract(1, 'month').endOf('month'); }
+    else if (key === 'halfYear') { from = today.subtract(6, 'month').startOf('day'); to = today.endOf('day'); }
+    else { from = today.subtract(1, 'year').startOf('day'); to = today.endOf('day'); }
+    setBillRangeQuick(key);
+    setBillRange([from.format('YYYY-MM-DD'), to.format('YYYY-MM-DD')]);
+  }, []);
 
   // 新建单据弹窗
   const [createVisible, setCreateVisible] = useState(false);
@@ -1782,6 +1802,8 @@ const PurchaserBillPage: React.FC = () => {
   // 搜索过滤后的账单列表（点击查询后按已应用的搜索条件过滤，最新创建的账单排在最上面）
   // 若仅按账单日期排序，同一天的多条会受存储/同步顺序影响，刚新增的不一定在首位，故以创建时间倒序为主
   const filteredBills = useMemo(() => bills.filter(b => {
+    // 统计时间范围与供应商“账单明细”同口径：按账单日期筛选，范围变化立即生效。
+    if (!isBillInDateRange((b as any).outboundDate || b.date, billRange)) return false;
     const s = pSearchApplied;
     if (s.no.trim() && !String(b.outboundNo || '').includes(s.no.trim())) return false;
     if (s.date.trim() && !String(b.date || '').includes(s.date.trim())) return false;
@@ -1806,7 +1828,12 @@ const PurchaserBillPage: React.FC = () => {
     if (!numInRange(b.totalQty, s.qty)) return false;
     if (!numInRange(b.totalAmount, s.amount)) return false;
     return true;
-  }).sort((a, b) => billCreatedMs(b) - billCreatedMs(a)), [bills, pSearchApplied]);
+  }).sort((a, b) => billCreatedMs(b) - billCreatedMs(a)), [bills, pSearchApplied, billRange]);
+
+  const filteredPurchaseTotals = useMemo(
+    () => summarizePurchaseBills(filteredBills),
+    [filteredBills],
+  );
 
   // 导出明细：按商品编码（逐行）/ 按款式编码（款式汇总，单价取平均价）
   const handleBillExport = useCallback((mode: 'product' | 'style') => {
@@ -2291,10 +2318,53 @@ const PurchaserBillPage: React.FC = () => {
           <Col xs={8} sm={3}>
             <Space size={4}>
               <Button size="small" type="primary" icon={<SearchOutlined />} onClick={() => { reloadAfterPull(reload); setPSearchApplied({ ...pSearch }); }}>查询</Button>
-              <Button size="small" icon={<ReloadOutlined />} onClick={() => { setPSearch({ ...emptyPSearch }); setPSearchApplied({ ...emptyPSearch }); }}>重置</Button>
+              <Button size="small" icon={<ReloadOutlined />} onClick={() => {
+                setPSearch({ ...emptyPSearch });
+                setPSearchApplied({ ...emptyPSearch });
+                applyBillRangeQuick('thisMonth');
+              }}>重置</Button>
             </Space>
           </Col>
         </Row>
+        {/* 统计时间范围：与供应商平台“账单明细”一致，筛选列表及下方采购金额合计 */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 10 }}>
+          <span style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}>统计时间范围：</span>
+          {([
+            ['thisMonth', '本月'],
+            ['lastMonth', '上月'],
+            ['halfYear', '最近半年'],
+            ['year', '最近一年'],
+          ] as const).map(([key, label]) => (
+            <Button
+              key={key}
+              size="small"
+              type={billRangeQuick === key ? 'primary' : 'default'}
+              onClick={() => applyBillRangeQuick(key)}
+            >
+              {label}
+            </Button>
+          ))}
+          <RangePicker
+            size="small"
+            style={{ width: 240 }}
+            allowClear={false}
+            format="YYYY-MM-DD"
+            value={[dayjs(billRange[0]), dayjs(billRange[1])]}
+            onChange={value => {
+              if (value && value[0] && value[1]) {
+                setBillRangeQuick('custom');
+                setBillRange([
+                  value[0].format('YYYY-MM-DD'),
+                  value[1].format('YYYY-MM-DD'),
+                ]);
+              }
+            }}
+          />
+          {billRangeQuick === 'custom' && <Tag color="blue">自定义区间</Tag>}
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            按采购账单日期筛选，起止日期均包含
+          </Text>
+        </div>
         {/* 批量发起对账（靠左对齐）+ 新建单据/显示字段 */}
         <div style={{ padding: '10px 0 12px', display: 'flex', justifyContent: 'flex-start', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <Button type="primary" icon={<SwapOutlined />} style={{ color: '#fff' }} disabled={selectedRowKeys.length === 0}
@@ -2321,11 +2391,26 @@ const PurchaserBillPage: React.FC = () => {
           )}
           {acctMode && <Text style={{ fontSize: 12, color: '#8c8c8c' }}>当前借方科目：<Text strong style={{ color: PRIMARY }}>{acctDebitSubject}</Text></Text>}
         </div>
-        <div style={{ marginBottom: 10, fontSize: 12, color: '#5a6d85' }}>
-          服务端采购账单总额：<Text strong style={{ color: '#cf1322' }}>¥{formatBillDecimal(serverPurchaseTotals.totalAmount)}</Text>
-          <span style={{ marginLeft: 12 }}>有效单据 {serverPurchaseTotals.count} 张</span>
-          <span style={{ marginLeft: 12 }}>采购数量 {serverPurchaseTotals.totalQty}</span>
-          {serverPurchaseTotals.voidedCount > 0 && <span style={{ marginLeft: 12 }}>作废 {serverPurchaseTotals.voidedCount} 张（未计入）</span>}
+        <div style={{ marginBottom: 10, fontSize: 12, color: '#5a6d85', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px 14px' }}>
+          <span>
+            筛选结果采购金额总和：
+            <Text strong style={{ color: '#cf1322' }}>¥{formatBillDecimal(filteredPurchaseTotals.totalAmount)}</Text>
+          </span>
+          <span>有效单据 {filteredPurchaseTotals.count} 张</span>
+          <span>采购数量 {filteredPurchaseTotals.totalQty}</span>
+          {filteredPurchaseTotals.voidedCount > 0 && (
+            <span>作废 {filteredPurchaseTotals.voidedCount} 张（未计入）</span>
+          )}
+          <span style={{ width: 1, height: 14, background: '#d9d9d9' }} />
+          <span>
+            服务端采购账单总额：
+            <Text strong style={{ color: '#8c8c8c' }}>¥{formatBillDecimal(serverPurchaseTotals.totalAmount)}</Text>
+          </span>
+          <span>有效单据 {serverPurchaseTotals.count} 张</span>
+          <span>采购数量 {serverPurchaseTotals.totalQty}</span>
+          {serverPurchaseTotals.voidedCount > 0 && (
+            <span>作废 {serverPurchaseTotals.voidedCount} 张（未计入）</span>
+          )}
         </div>
         {acctMode && (
           <Alert type="info" showIcon style={{ marginBottom: 12 }}

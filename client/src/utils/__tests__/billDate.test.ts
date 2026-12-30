@@ -1,5 +1,5 @@
 // 账单日期归一单测：回归护栏是「列表汇总与页面可见行口径一致」这一修复
-import { normBillDay } from '../billDate';
+import { isBillInDateRange, normBillDay } from '../billDate';
 
 describe('normBillDay 账单日期归一', () => {
   it('斜杠日期归一为横线 YYYY-MM-DD', () => {
@@ -27,5 +27,17 @@ describe('normBillDay 账单日期归一', () => {
     expect(normBillDay('未发货')).toBe('未发货');
     expect(normBillDay('N/A')).toBe('N/A');
     expect(normBillDay('暂无')).toBe('暂无');
+  });
+
+  it('统计时间范围按账单日期筛选，起止日期均包含', () => {
+    const range: [string, string] = ['2026-12-01', '2026-12-31'];
+    expect(isBillInDateRange('2026-12-01', range)).toBe(true);
+    expect(isBillInDateRange('2026/12/15 18:30:00', range)).toBe(true);
+    expect(isBillInDateRange('2026-12-31', range)).toBe(true);
+    expect(isBillInDateRange('2026-11-30', range)).toBe(false);
+    expect(isBillInDateRange('2027-01-01', range)).toBe(false);
+    expect(isBillInDateRange('', range)).toBe(false);
+    expect(isBillInDateRange('无效日期', range)).toBe(false);
+    expect(isBillInDateRange('', null)).toBe(true);
   });
 });

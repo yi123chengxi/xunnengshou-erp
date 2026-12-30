@@ -10,3 +10,12 @@ export const normBillDay = (v: any): string => {
   const d = dayjs(s.replace(/\//g, '-'));
   return d.isValid() ? d.format('YYYY-MM-DD') : s;
 };
+
+/** 账单日期是否落在统计时间范围内（起止日期均包含）；与供应商账单明细口径一致。 */
+export const isBillInDateRange = (rawDate: any, range?: readonly [string, string] | null): boolean => {
+  if (!range || !range[0] || !range[1]) return true;
+  const day = normBillDay(rawDate);
+  const date = dayjs(day);
+  if (!day || !date.isValid()) return false;
+  return !date.isBefore(dayjs(range[0]), 'day') && !date.isAfter(dayjs(range[1]), 'day');
+};
