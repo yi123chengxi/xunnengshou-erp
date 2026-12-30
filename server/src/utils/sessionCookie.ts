@@ -58,9 +58,31 @@ function maxAgeMs(): number {
   return n * 24 * 60 * 60 * 1000;
 }
 
+/**
+ * Cookie 的 Secure 只能由「本次请求实际是否走 HTTPS」决定，绝不能用 NODE_ENV 判定。
+ * 两台服务器的 NODE_ENV 都是 production（实测：测试机 /send-device-code 返回的是「生产回退」文案），
+ * 而测试机只有 HTTP 入口（IP 直连，Nginx 仅 listen 80，不做 301→HTTPS）。网页端会话已改为
+ * Cookie-only（生产构建下不再把 JWT 写入 localStorage），此时若下发带 Secure 的 Cookie，
+ * 浏览器会直接丢弃它：登录接口本身返回成功，但紧接着的每一个鉴权请求都没有凭证，
+ * 服务端 401 → 前端拦截器清会话跳 /login，表现为「登录后立马被弹回登录页」。
+ * app.set('trust proxy', 1) 已开启，req.secure 会正确反映 Nginx 透传的 X-Forwarded-Proto，
+ * 因此生产走 HTTPS 时仍为 Secure，行为不变。需要强制约束时可用 COOKIE_SECURE=true/false 覆盖。
+ */
+export function resolveCookieSecure(env: NodeJS.ProcessEnv, secureRequest: boolean): boolean {
+  const override = String(env.COOKIE_SECURE || '').trim().toLowerCase();
+  if (override === 'true') return true;
+  if (override === 'false') return false;
+  return !!secureRequest;
+}
+
+/** 本次请求是否为 HTTPS（含 Nginx 反代透传的 X-Forwarded-Proto，依赖 trust proxy 设置）。 */
+function isSecureRequest(req: Request): boolean {
+  try { return !!req.secure; } catch { return false; }
+}
+
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   if (!token) return;
-  const secure = process.env.NODE_ENV === 'production' || req.secure;
+  const secure = resolveCookieSecure(process.env, isSecureRequest(req));
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     secure,
@@ -79,7 +101,7 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const secure = process.env.NODE_ENV === 'production' || req.secure;
+  const secure = resolveCookieSecure(process.env, isSecureRequest(req));
   const base = { path: '/', secure, sameSite: 'lax' as const };
   res.clearCookie(SESSION_COOKIE, { ...base, httpOnly: true });
   res.clearCookie(SESSION_HINT_COOKIE, { ...base, httpOnly: false });
