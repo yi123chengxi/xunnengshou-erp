@@ -17138,6 +17138,10 @@ const handleBatchAttrsConfirm = () => {
       rowSelection={{
         type: 'checkbox',
         selectedRowKeys,
+        // 勾选列必须显式定宽：数据列都带 width，而本表除打单拣货/账单明细外 tableLayout 为 auto，
+        // 唯一没有宽度的列会吸收容器剩余空间，导致勾选列被撑到几百像素、首列数据被推远。
+        columnWidth: 44,
+        align: 'center',
         onChange: (keys) => {
           setSelectedRowKeys(keys);
         },
