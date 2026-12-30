@@ -4,10 +4,13 @@ import { API_BASE } from './apiBase';
  * 网页端只保存“已登录”非敏感标记；真正的 JWT 放在 HttpOnly Cookie 中，JavaScript 不可读取。
  * Bearer/localStorage 仅保留给小程序和打印客户端，不再写入浏览器 localStorage。
  */
-export function markBrowserSession(): void {
+export function markBrowserSession(token?: string): void {
   try {
     localStorage.setItem('authSession', '1');
-    localStorage.removeItem('token');
+    // 本地预览是 localhost:3005 → localhost:3000 的跨端口请求，浏览器默认不会发送 Cookie。
+    // 仅开发模式保留 Bearer 回退；生产构建 NODE_ENV=production，始终只使用 HttpOnly Cookie。
+    if (process.env.NODE_ENV === 'development' && token) localStorage.setItem('token', token);
+    else localStorage.removeItem('token');
   } catch { /* ignore */ }
 }
 

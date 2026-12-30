@@ -1071,7 +1071,7 @@ const Auth: React.FC = () => {
             serverUser = verdict.user;
             if (verdict.token) {
               // JWT 已由服务端写入 HttpOnly Cookie；网页不再把令牌暴露给 localStorage。
-              markBrowserSession();
+              markBrowserSession(verdict.token);
             }
             try {
               if (verdict.user?.tenantId) localStorage.setItem('tenantId', String(verdict.user.tenantId));
@@ -1198,7 +1198,7 @@ const Auth: React.FC = () => {
               serverAuthed = true;
               serverUser = phoneVerdict.user;
               if (phoneVerdict.token) {
-                markBrowserSession();
+                markBrowserSession(phoneVerdict.token);
               }
             }
           }
@@ -1323,7 +1323,7 @@ const Auth: React.FC = () => {
       if (j.code !== 0) { message.error(j.message || '登录失败'); setSmsLoading(false); return; }
       // 短信登录服务端直接签发 JWT（验证码已证明手机号归属）
       if (j.data?.token) {
-        markBrowserSession();
+        markBrowserSession(String(j.data.token));
       }
       const username = j.data?.username;
       // 短信登录已完成手机号校验：落盘服务端下发的设备凭证，下次换 IP 也不再弹验证

@@ -39,7 +39,7 @@ const DevLogin: React.FC = () => {
         }
         const u = data.data.user || {};
         // JWT 由服务端写入 HttpOnly Cookie；localStorage 仅记录非敏感登录标记。
-        markBrowserSession();
+        markBrowserSession(data.data.token);
         localStorage.setItem('devLoggedIn', 'true');
         localStorage.setItem('devUser', u.username || 'dev');
         localStorage.setItem('devUserName', u.displayName || u.username || '主开发者');
