@@ -12,7 +12,7 @@ const FINANCE_KEYS = [
   'ledger_summary_sources_owner1', 'ledger_auto_subjects_owner1', 'ledger_mode_owner1', 'ledger_period_amounts_owner1',
   'other_payables_owner1', 'other_receivables_owner1', 'customer_statements_owner1', 'autoReconSettings_owner1',
   'invoice_apply_requests_owner1', 'invoice_apply_settings_owner1', 'bank_reconciliation_owner1', 'installment_posted_owner1',
-  'pageData_finance_bank-account_owner1', 'recharge_finance_manager_owner1',
+  'pageData_finance_bank-account_owner1', 'bank_access_log_owner1', 'recharge_finance_manager_owner1',
 ];
 
 describe('财务域同步白名单', () => {
@@ -61,6 +61,16 @@ describe('财务域同步白名单', () => {
     expect(isSyncKey(key)).toBe(true);
     expect(isNeverShrinkKey(key)).toBe(true);
     expect(isGenericRecordKey(key)).toBe(false);
+  });
+
+  it('银行账户操作记录走记录级真表并随财务域实时同步', () => {
+    localStorage.clear();
+    localStorage.setItem('username', 'owner1');
+    const key = 'bank_access_log_owner1';
+    expect(isSyncKey(key)).toBe(true);
+    expect(isGenericRecordKey(key)).toBe(true);
+    expect(canUploadKey(key)).toBe(true);
+    expect(isTodoNotifyKey(key)).toBe(true);
   });
 
   it('本地派生快照键仍禁止跨端同步（防 0 快照覆盖他端正确值）', () => {

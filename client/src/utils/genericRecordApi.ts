@@ -23,6 +23,7 @@ const GENERIC_PREFIXES = [
   'pageData_production_purchase-requisition_',
   'pageData_production_production-schedule_',
   'pageData_finance_bank-account_',
+  'bank_access_log_',
   'business_license_',
   'shop_info_',
   'shop_profit_',

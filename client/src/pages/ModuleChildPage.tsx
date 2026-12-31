@@ -129,6 +129,12 @@ import { pushMarketRecords, deleteMarketRecords, fetchMarketListings, writeMarke
 import { buildBankAccountOptions, filterBankAccountOption, bankAccountUniqueValue, resolveBankAccountValue, bankAccountSelectionOf, findBankAccountByKey } from '../utils/bankAccountDisplay';
 import { bankAccountKey, readLocalBankAccounts, loadBankAccountsAsync } from '../utils/bankAccountSource';
 import {
+  appendBankOperationLog,
+  bankOperationLogKey,
+  loadBankOperationLogs,
+  readLocalBankOperationLogs,
+} from '../utils/bankOperationLog';
+import {
   BANK_PASSWORD_MASK,
   bankPasswordFieldLabel,
   bankPasswordViewLogAction,
@@ -2594,6 +2600,8 @@ const ModuleChildPage: React.FC = () => {
   const [bankLogVisible, setBankLogVisible] = useState(false);
   const [bankLogTitle, setBankLogTitle] = useState('');
   const [bankLogData, setBankLogData] = useState<any[]>([]);
+  const [bankLogRecordKey, setBankLogRecordKey] = useState('');
+  const bankLogRequestSeqRef = useRef(0);
   // 银行账户余额体检（比对账面余额与按明细重算的余额）弹窗
   const [bankAuditVisible, setBankAuditVisible] = useState(false);
   const [bankAuditRows, setBankAuditRows] = useState<BankBalanceAuditRow[]>([]);
@@ -2609,53 +2617,23 @@ const ModuleChildPage: React.FC = () => {
     if (t.length <= 6) return `${t.slice(0, 2)}****`;
     return `${t.slice(0, 4)} **** ${t.slice(-4)}`;
   };
-  const bankLogKey = () => `bank_access_log_${getDataOwner()}`;
-  const loadBankLog = (): any[] => {
-    try {
-      const raw = localStorage.getItem(bankLogKey());
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          let migrated = false;
-          const safe = parsed.map((row: any) => {
-            if (!row || typeof row !== 'object') return row;
-            if (row.bankAccountTail) return row;
-            const full = String(row.bankAccountNo || '').replace(/\s/g, '');
-            const next = { ...row, bankAccountTail: full.slice(-4) };
-            delete next.bankAccountNo;
-            migrated = true;
-            return next;
-          });
-          // 旧版本日志曾复制完整银行账号；读取时原地迁移为尾号并覆盖旧值。
-          if (migrated) {
-            try { localStorage.setItem(bankLogKey(), JSON.stringify(safe)); } catch { /* ignore */ }
-          }
-          return safe;
-        }
-      }
-    } catch { /* ignore */ }
-    return [];
-  };
   const appendBankLog = (rec: Record<string, any> | null, action: string, detail = '') => {
-    if (!rec) return;
-    // 本机操作记录只保存尾号。完整账号本来就在银行账户业务记录里，
-    // 不再复制到日志键，避免遮罩后的敏感信息在 localStorage 多存一份。
-    const bankAccountTail = String(rec.bankAccountNo || '').replace(/\s/g, '').slice(-4);
-    const entry = {
-      key: `blog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      time: new Date().toLocaleString('zh-CN', { hour12: false }),
-      operator: getCurrentUserDisplayName(),
-      recordKey: rec.key || '',
-      accountName: rec.name || '',
-      bankAccountTail,
-      action, detail,
-    };
-    try { localStorage.setItem(bankLogKey(), JSON.stringify([entry, ...loadBankLog()].slice(0, 500))); } catch { /* ignore */ }
+    // 仅保存银行账号尾号；日志先写本机并立即同步到记录级真表，离线时自动续传。
+    void appendBankOperationLog(getDataOwner(), rec, action, detail, getCurrentUserDisplayName());
   };
   const openBankLog = (rec: Record<string, any>) => {
-    setBankLogTitle(`本机操作记录 - ${rec.name || '—'}`);
-    setBankLogData(loadBankLog().filter(x => x.recordKey === rec.key));
+    const owner = getDataOwner();
+    const recordKey = String(rec.key || '');
+    const seq = ++bankLogRequestSeqRef.current;
+    const filterForRecord = (rows: any[]) => rows.filter(x => String(x.recordKey || '') === recordKey);
+    setBankLogRecordKey(recordKey);
+    setBankLogTitle(`操作记录 - ${rec.name || '—'}`);
+    setBankLogData(filterForRecord(readLocalBankOperationLogs(owner)));
     setBankLogVisible(true);
+    // 弹窗先用本机镜像首帧显示，再回源服务器合并其他电脑写入的日志并刷新。
+    void loadBankOperationLogs(owner).then(rows => {
+      if (bankLogRequestSeqRef.current === seq) setBankLogData(filterForRecord(rows));
+    }).catch(() => { /* 保留本机镜像 */ });
   };
   // 银行账户新增入口：银行账号已存在时弹窗提醒并提供「强制添加」，否则直接走通用新增
   const handleAddConfirmEntry = () => {
@@ -2718,6 +2696,33 @@ const ModuleChildPage: React.FC = () => {
       window.removeEventListener('storage', onStorage);
     };
   }, [reconcileKey, pageConfig?.title]);
+
+  // 银行账户操作记录：进入页面即合并本机旧日志与服务器记录，保证升级前只存本机的历史也能上传。
+  useEffect(() => {
+    if (pageConfig?.title !== '银行账户') return;
+    const owner = getDataOwner();
+    if (!owner) return;
+    void loadBankOperationLogs(owner).catch(() => { /* 离线时保留本机日志 */ });
+  }, [pageConfig?.title]);
+
+  // 操作记录弹窗打开期间，其他电脑新写入的日志经记录级同步落地后立即刷新当前列表。
+  useEffect(() => {
+    if (pageConfig?.title !== '银行账户' || !bankLogVisible || !bankLogRecordKey) return;
+    const owner = getDataOwner();
+    const logKey = bankOperationLogKey(owner);
+    const refresh = () => {
+      setBankLogData(readLocalBankOperationLogs(owner).filter(x => String(x.recordKey || '') === bankLogRecordKey));
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === logKey) refresh();
+    };
+    window.addEventListener('sync-data-updated', refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('sync-data-updated', refresh);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [pageConfig?.title, bankLogVisible, bankLogRecordKey]);
 
   // 账单明细查看弹窗状态
   const [billDetailVisible, setBillDetailVisible] = useState(false);
@@ -15446,7 +15451,7 @@ const handleBatchAttrsConfirm = () => {
                 items: [
                   { key: 'view', icon: <EyeOutlined />, label: '查看' },
                   { key: 'reconcile', icon: <AuditOutlined />, label: '对账' },
-                  { key: 'log', icon: <FileTextOutlined />, label: '本机操作记录' },
+                  { key: 'log', icon: <FileTextOutlined />, label: '操作记录' },
                   { type: 'divider' as const },
                   {
                     key: 'delete', icon: <DeleteOutlined />, danger: true, disabled: bankDelDisabled,
@@ -15471,7 +15476,7 @@ const handleBatchAttrsConfirm = () => {
                   }
                 },
               }}>
-                <Tooltip title="更多操作（查看/对账/删除）">
+              <Tooltip title="更多操作（查看/对账/操作记录/删除）">
                   <Button type="link" size="small" icon={<MoreOutlined />} />
                 </Tooltip>
               </Dropdown>
@@ -20039,7 +20044,7 @@ const handleBatchAttrsConfirm = () => {
         <Table
           size="small" bordered rowKey="key" dataSource={bankLogData}
           pagination={{ pageSize: 10, showTotal: (t: number) => `共 ${t} 条` }}
-          locale={{ emptyText: '暂无本机操作记录' }}
+          locale={{ emptyText: '暂无操作记录' }}
           columns={[
             { title: '时间', dataIndex: 'time', key: 'time', width: 160 },
             { title: '操作人', dataIndex: 'operator', key: 'operator', width: 120 },

@@ -101,6 +101,7 @@ describe('genericRecordApi 记录级同步', () => {
     expect(api.isGenericRecordKey(`other_receivables_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`general_ledger_entries_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`payment_requests_${OWNER}`)).toBe(true);
+    expect(api.isGenericRecordKey(`bank_access_log_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`pageData_production_production-order_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`pageData_production_processing-order_${OWNER}`)).toBe(true);
     expect(api.isGenericRecordKey(`pageData_production_purchase-requisition_${OWNER}`)).toBe(true);

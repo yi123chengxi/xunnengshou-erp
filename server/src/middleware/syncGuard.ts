@@ -150,6 +150,8 @@ const STRICT_PRIVATE_PREFIXES = [
   'reimbursement_', 'daily_bookkeeping_', 'daily_book_categories_', 'daily_book_main_categories_',
   'general_ledger_subjects_', 'general_ledger_entries_', 'general_ledger_closed_periods_',
   'ledger_summary_sources_', 'ledger_auto_subjects_', 'ledger_mode_', 'ledger_period_amounts_',
+  // 银行账户操作记录（查看账号/密码、复制、编辑等审计日志）：仅本租户可读写。
+  'bank_access_log_',
   'other_payables_', 'other_receivables_', 'customer_statements_', 'autoReconSettings_',
   'invoice_apply_settings_', 'bank_reconciliation_', 'installment_posted_',
   'batchAddTemplates_', 'orderQtyTemplates_', 'billQtyTemplates_', 'addColorSpecTemplates_',

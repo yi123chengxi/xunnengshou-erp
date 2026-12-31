@@ -2217,6 +2217,47 @@ test('23. 通用记录同步：迁移、事务写入、幂等重试、删除墓�
   );
   assert.equal(bankCrossRead.status, 403, '非严格私有前缀的通用记录也必须按租户收口');
 
+  // 银行账户操作记录已迁记录级真表：同租户主/子账号可见，其他租户不可读写。
+  const bankLogKey = `bank_access_log_${A}`;
+  const bankLogWrite = await POST('/api/records/sync', {
+    key: bankLogKey,
+    operationId: `test-bank-log-${Date.now()}`,
+    upserts: [{
+      key: 'blog-server-test-1',
+      ts: Date.now(),
+      time: '2026/12/31 10:00:00',
+      operator: 'A公司操作员',
+      operatorAccount: A,
+      recordKey: 'bank-1',
+      accountName: '测试账户',
+      bankAccountTail: '0001',
+      action: '查看银行账号',
+      detail: '点击小眼睛',
+    }],
+    deletes: [],
+  }, tokA);
+  assert.equal(bankLogWrite.status, 200, JSON.stringify(bankLogWrite.json));
+  const bankLogSubRead = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(bankLogKey)}&limit=50`,
+    tokASub,
+  );
+  assert.equal(bankLogSubRead.status, 200, '同租户子账号应能查看银行账户操作记录');
+  assert.equal(
+    bankLogSubRead.json.data.list.some((row: any) => row.key === 'blog-server-test-1' && row.bankAccountTail === '0001'),
+    true,
+  );
+  const bankLogCrossRead = await GET(
+    `/api/records/snapshot?key=${encodeURIComponent(bankLogKey)}&limit=50`,
+    tokC,
+  );
+  assert.equal(bankLogCrossRead.status, 403, '其他租户不得查看银行账户操作记录');
+  const bankLogCrossWrite = await POST('/api/records/sync', {
+    key: bankLogKey,
+    operationId: `test-bank-log-cross-${Date.now()}`,
+    upserts: [{ key: 'blog-cross-tenant', action: '越权写入' }],
+  }, tokC);
+  assert.equal(bankLogCrossWrite.status, 403, '其他租户不得伪造银行账户操作记录');
+
   const operationId = `test-generic-op-${Date.now()}`;
   const payload = {
     key,

@@ -67,6 +67,7 @@ const SYNC_PREFIXES = [
   'auto_order_bill_sync_',     // 账单明细：余额支付推送单发货后自动同步采购账单
   'shopmgr_',                  // 店铺管理负责人设置（shopmgr_managers_<主账号>）：店铺列表/月末盘点/提现充值可见性过滤须在负责人电脑也生效，此前只存本机导致换电脑即丢
   'bank_reconciliation_',      // 银行对账记录
+  'bank_access_log_',          // 银行账户操作记录（记录级真表；跨设备查看）
   'installment_posted_',       // 分期收款入记账标记（跨端须一致，否则重复入账）
   // ==== 业务配置/模版（用户反馈换电脑后模版丢失）====
   'batchAddTemplates_',        // 批量新增产品模版

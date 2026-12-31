@@ -139,6 +139,7 @@ const FINANCE_PREFIXES = [
   'other_payables_',
   'other_receivables_',
   'bank_reconciliation_',
+  'bank_access_log_',
   'installment_posted_',
   'tax_rate_templates_',
   'invoice_apply_settings_',
