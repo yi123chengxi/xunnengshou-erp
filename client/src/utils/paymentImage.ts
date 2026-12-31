@@ -81,3 +81,51 @@ export async function uploadPaymentScreenshot(input: {
   }
   throw new Error('付款截图格式不正确，请重新选择图片');
 }
+
+/**
+ * 付款申请收款码统一进入图片空间「收付申请」目录。
+ * 申请单只保存地址与图片 ID，避免 Base64 进入记录快照后拖慢整页加载。
+ */
+export async function uploadPaymentQrcode(input: {
+  qrcode?: string;
+  recordKey: string;
+  recordName?: string;
+}): Promise<UploadedPaymentScreenshot> {
+  const raw = String(input.qrcode || '').trim();
+  if (!raw) return { url: '', imageId: '' };
+  if (/^data:image\//i.test(raw)) {
+    if (raw.length > MAX_SCREENSHOT_DATAURL_CHARS) {
+      throw new Error('收款码体积过大，请重新选择或压缩后再试');
+    }
+    const asset = await uploadImage({
+      dataUrl: raw,
+      thumbDataUrl: '',
+      width: 0,
+      height: 0,
+      name: `收款码-${(input.recordName || input.recordKey || '付款申请').slice(0, 100)}`,
+      tags: ['收款码', '付款申请'],
+      folder: '收付申请',
+      ref: {
+        module: 'finance',
+        moduleLabel: '收付申请',
+        childKey: 'payment-requests',
+        childLabel: '收/付申请',
+        recordKey: input.recordKey,
+        recordName: input.recordName || '',
+        field: 'recvQrcode',
+      },
+      public: false,
+    });
+    const url = absoluteImageUrl(asset?.url || '');
+    if (!asset?.id || !url || !/(?:^|\/)(?:api\/images\/file|uploads\/images)\//i.test(url)) {
+      throw new Error('收款码未写入图片空间，请重试后再提交');
+    }
+    return { url, imageId: asset.id };
+  }
+  if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('/')) {
+    const url = isRenderableImageValue(raw) ? raw : absoluteImageUrl(raw);
+    if (!url) throw new Error('收款码地址无效，请重新选择图片');
+    return { url, imageId: imageIdFromUrl(url) || imageIdFromUrl(raw) };
+  }
+  throw new Error('收款码格式不正确，请重新选择图片');
+}

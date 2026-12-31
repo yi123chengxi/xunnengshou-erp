@@ -2818,3 +2818,47 @@ test('银行对账对象经服务器同步接口落库，陈旧电脑分别确�
   assert.equal(saved['acctA_2026-12'].endBalance, 100, '第一台电脑的确认不能丢失');
   assert.equal(saved['acctB_2026-12'].endBalance, 200, '第二台电脑的确认必须落库');
 });
+
+test('付款申请列表投影隐藏历史 Base64 收款码，单条详情可读取且审核写回不会丢图', async () => {
+  const key = `payment_requests_${A}`;
+  const recKey = 'payreq-fast-load-qr';
+  const qrData = 'data:image/jpeg;base64,QUJDRA==';
+  const created = await POST('/api/records/sync', {
+    key,
+    operationId: 'payment-fast-load-qr-create-001',
+    upserts: [{
+      key: recKey, requestNo: 'FK-DIAG-QR', amount: 1, status: 'pending_review',
+      recvQrcode: qrData, recvAccountName: '测试收款码',
+      createdAt: '2026-12-31T01:00:00.000Z', updatedAt: '2026-12-31T01:00:00.000Z',
+    }],
+    deletes: [], positions: { [recKey]: 0 }, rowVersions: { [recKey]: 0 }, baseVersion: 0,
+  }, tokA);
+  assert.equal(created.status, 200);
+
+  const list = await GET(`/api/records/snapshot?key=${encodeURIComponent(key)}&limit=2000&offset=0`, tokA);
+  assert.equal(list.status, 200);
+  const lightRow = (list.json.data.list || []).find((row: any) => row.key === recKey);
+  assert.ok(lightRow, '列表应包含付款申请');
+  assert.equal(lightRow.recvQrcode, undefined, '列表不得下发 Base64 收款码正文');
+  assert.equal(lightRow._recvQrcodeOmitted, true);
+
+  const item = await GET(`/api/records/item?key=${encodeURIComponent(key)}&recKey=${encodeURIComponent(recKey)}`, tokA);
+  assert.equal(item.status, 200);
+  assert.equal(item.json.data.item.recvQrcode, qrData, '详情接口按需返回完整收款码');
+
+  const updated = await POST('/api/records/sync', {
+    key,
+    operationId: 'payment-fast-load-qr-approve-002',
+    upserts: [{
+      ...lightRow, status: 'approved', updatedAt: '2026-12-31T01:00:01.000Z',
+    }],
+    deletes: [], positions: { [recKey]: 0 },
+    rowVersions: created.json.data.recordVersions || {},
+    baseVersion: Number(created.json.data.updatedAt) || 0,
+  }, tokA);
+  assert.equal(updated.status, 200);
+  const after = await GET(`/api/records/item?key=${encodeURIComponent(key)}&recKey=${encodeURIComponent(recKey)}`, tokA);
+  assert.equal(after.json.data.item.status, 'approved');
+  assert.equal(after.json.data.item.recvQrcode, qrData, '审核精简行写回时服务端必须保留原收款码');
+  assert.equal(after.json.data.item._recvQrcodeOmitted, undefined, '内部投影标记不得落库');
+});

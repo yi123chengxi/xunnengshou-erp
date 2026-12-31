@@ -1070,6 +1070,26 @@ export async function fetchGenericRecordDataset(
   }
 }
 
+/** 按单条 key 读取完整记录，供列表已投影隐藏大字段（如历史 Base64 收款码）的详情弹窗使用。 */
+export async function fetchGenericRecordItem(key: string, recKey: string): Promise<any | null> {
+  if (!isGenericRecordKey(key) || !belongsToCurrentAccount(key) || !recKey) return null;
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/records/item?key=${encodeURIComponent(key)}&recKey=${encodeURIComponent(recKey)}`,
+      { headers: authHeaders() },
+      30000,
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`records item ${res.status}`);
+    const body = await res.json();
+    return body?.code === 200 && body?.data?.item && typeof body.data.item === 'object'
+      ? body.data.item
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function genericRecordVersion(key: string): Promise<number> {
   const current = recent.get(key);
   if (current) return current.serverVersion;

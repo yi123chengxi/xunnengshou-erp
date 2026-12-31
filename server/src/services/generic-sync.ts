@@ -534,7 +534,27 @@ async function filterTombstoneResurrections(
         continue;
       }
     }
-    allowed.push(write);
+    let nextWrite = write;
+    // 付款申请列表投影可能隐藏了历史 Base64 收款码。客户端随后审核/支付该行时，
+    // 写回的是带 _recvQrcodeOmitted 的精简行；服务端必须继承原图，不能把图片静默删掉。
+    if (
+      datasetKey.startsWith('payment_requests_')
+      && write.record?._recvQrcodeOmitted === true
+    ) {
+      const merged = { ...write.record };
+      delete merged._recvQrcodeOmitted;
+      if (current && !current.deleted && merged.recvQrcode === undefined) {
+        const currentRecord = parseRow(current);
+        if (typeof currentRecord?.recvQrcode === 'string' && currentRecord.recvQrcode) {
+          merged.recvQrcode = currentRecord.recvQrcode;
+        }
+        if (!merged.recvQrcodeImageId && currentRecord?.recvQrcodeImageId) {
+          merged.recvQrcodeImageId = currentRecord.recvQrcodeImageId;
+        }
+      }
+      nextWrite = { ...write, record: merged, json: JSON.stringify(merged) };
+    }
+    allowed.push(nextWrite);
   }
   return { allowed, rejected };
 }

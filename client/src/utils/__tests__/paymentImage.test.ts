@@ -8,7 +8,7 @@ jest.mock('../imageSpace', () => ({
   isRenderableImageValue: (value: string) => /^(data:image\/|https?:\/\/|\/)/i.test(String(value || '')),
 }));
 
-import { uploadPaymentScreenshot } from '../paymentImage';
+import { uploadPaymentQrcode, uploadPaymentScreenshot } from '../paymentImage';
 
 describe('paymentImage 付款截图统一上传图片空间', () => {
   beforeEach(() => {
@@ -93,5 +93,32 @@ describe('paymentImage 付款截图统一上传图片空间', () => {
       caught = err;
     }
     expect(String(caught?.message || '')).toContain('未写入图片空间');
+  });
+
+  it('付款申请收款码上传图片空间，只返回地址和图片 ID', async () => {
+    const dataUrl = 'data:image/jpeg;base64,AAAA';
+    const result = await uploadPaymentQrcode({
+      qrcode: dataUrl,
+      recordKey: 'payreq-88',
+      recordName: '测试公司付款申请',
+    });
+    expect(result).toEqual({
+      url: 'https://xns114.com/api/images/file/buyer_123/img_pay_1',
+      imageId: 'img_pay_1',
+    });
+    expect(mockUploadImage).toHaveBeenCalledTimes(1);
+    expect(mockUploadImage.mock.calls[0][0]).toMatchObject({
+      dataUrl,
+      folder: '收付申请',
+      public: false,
+      tags: ['收款码', '付款申请'],
+      ref: {
+        module: 'finance',
+        moduleLabel: '收付申请',
+        childKey: 'payment-requests',
+        recordKey: 'payreq-88',
+        field: 'recvQrcode',
+      },
+    });
   });
 });

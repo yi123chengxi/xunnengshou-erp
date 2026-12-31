@@ -10,6 +10,7 @@ import { SyncUser, isKeyAllowed } from '../middleware/syncGuard';
 import { resolveCompanyRoot } from '../services/storageUsage';
 import {
   canonicalGenericTarget,
+  ensureGenericRecordsMigrated,
   genericRecordChanges,
   genericRecordSnapshot,
   isCrossTenantGenericRecordKey,
@@ -43,6 +44,20 @@ router.use((_req: Request, res: Response, next) => {
 
 function userOf(req: Request): SyncUser {
   return (req as any).user as SyncUser;
+}
+
+/** 付款申请列表无需携带历史 Base64 收款码；预览时再按单条记录读取完整内容。 */
+function compactPaymentRequestRow(key: string, row: any): any {
+  if (!key.startsWith('payment_requests_') || !row || typeof row !== 'object' || Array.isArray(row)) return row;
+  const recvQrcode = typeof row.recvQrcode === 'string' ? row.recvQrcode : '';
+  if (!/^data:image\//i.test(recvQrcode)) return row;
+  const compact = { ...row, _recvQrcodeOmitted: true };
+  delete compact.recvQrcode;
+  return compact;
+}
+
+function compactPaymentRequestRows(key: string, rows: any[]): any[] {
+  return Array.isArray(rows) ? rows.map(row => compactPaymentRequestRow(key, row)) : [];
 }
 
 async function authorizeGenericKey(
@@ -92,6 +107,7 @@ router.get('/snapshot', async (req: Request, res: Response) => {
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
+    data.list = compactPaymentRequestRows(access.key, data.list);
     touchMetaCache(access.key, data.updatedAt);
     res.json({ code: 200, data });
   } catch (err: any) {
@@ -115,11 +131,48 @@ router.get('/changes', async (req: Request, res: Response) => {
       limit: Number(req.query.limit) || 200,
       offset: Number(req.query.offset) || 0,
     });
+    data.list = compactPaymentRequestRows(access.key, data.list);
     touchMetaCache(access.key, data.updatedAt);
     res.json({ code: 200, data });
   } catch (err: any) {
     console.error('[records] changes error:', err?.message || err);
     res.status(err?.status || 500).json({ code: err?.status || 500, message: '增量读取失败' });
+  }
+});
+
+/** 单条完整记录：付款申请打开支付窗口时用于按需读取被列表投影隐藏的旧收款码。 */
+router.get('/item', async (req: Request, res: Response) => {
+  try {
+    const key = String(req.query.key || '').trim();
+    const recKey = String(req.query.recKey || '').trim();
+    if (!recKey) {
+      res.status(400).json({ code: 400, message: '缺少记录编号' });
+      return;
+    }
+    const access = await authorizeGenericKey(req, key, 'read');
+    if (!access.ok) {
+      res.status(access.status).json({
+        code: access.status,
+        message: access.status === 403 ? '无权读取该数据' : '数据键不合法',
+      });
+      return;
+    }
+    await ensureGenericRecordsMigrated(access.key);
+    const target = await canonicalGenericTarget(access.key);
+    const row = target ? await getGenericRecord(target.key, target.owner, recKey) : undefined;
+    if (!row || row.deleted) {
+      res.status(404).json({ code: 404, message: '记录不存在或已删除' });
+      return;
+    }
+    const record = JSON.parse(row.record_json || 'null');
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      res.status(500).json({ code: 500, message: '记录内容格式错误' });
+      return;
+    }
+    res.json({ code: 200, data: { item: record, updatedAt: Number(row.updated_at) || 0 } });
+  } catch (err: any) {
+    console.error('[records] item error:', err?.message || err);
+    res.status(err?.status || 500).json({ code: err?.status || 500, message: '记录读取失败' });
   }
 });
 

@@ -16,7 +16,7 @@ import { recordSupplierPayment, incrementCustomerReceived } from '../utils/paySu
 import { resolveCompanyCred } from '../utils/nameSync';
 import { pushPaidToSupplier } from '../utils/supplierReceiptInbox';
 import { compressImageFile } from '../utils/imageCompress';
-import { uploadPaymentScreenshot } from '../utils/paymentImage';
+import { uploadPaymentQrcode, uploadPaymentScreenshot } from '../utils/paymentImage';
 import { absoluteImageUrl } from '../utils/imageSpace';
 import { readClipboardImage, imageFileFromPasteEvent, clipboardImageFailureText } from '../utils/clipboard';
 import { accountRootOf } from '../utils/dataOwner';
@@ -26,7 +26,12 @@ import { safeJson, buildAuthNo, defaultAuthFmt, authFmtKey, baKeys, publishAppMi
 import type { BrandApplication, BrandRefundReq } from '../utils/brandAuth';
 import { buildBankAccountOptions, filterBankAccountOption } from '../utils/bankAccountDisplay';
 import { loadBankAccountsAsync, readLocalBankAccounts } from '../utils/bankAccountSource';
-import { hydrateGenericRecord, peekGenericRecordSnapshot } from '../utils/genericRecordApi';
+import {
+  fetchGenericRecordItem,
+  hydrateGenericRecord,
+  mutateGenericRecordsAtomic,
+  peekGenericRecordSnapshot,
+} from '../utils/genericRecordApi';
 import {
   isRevocationSettled,
   migrateLegacyRevivedPaymentRequests,
@@ -72,6 +77,8 @@ interface PaymentRequestRec {
   recvBranchName?: string;     // 支行名称
   recvBankAccount?: string;    // 银行账户
   recvQrcode?: string;         // 收款码图片
+  recvQrcodeImageId?: string;
+  _recvQrcodeOmitted?: boolean; // 列表投影隐藏历史 Base64 收款码，打开支付窗口时再按需读取
   source: 'manual' | 'supplier' | 'order-installment' | 'order-bank-transfer' | 'broadband';
   supplierName?: string;
   supplierUsername?: string;   // 供应商账号（申请时落库，支付成功后据此投递待登记收件箱）
@@ -125,6 +132,15 @@ const getDisplayName = (): string => {
   } catch { return '—'; }
 };
 
+/** 列表/本地状态只保留轻量记录；历史 Base64 收款码仅在打开支付详情时按单条读取。 */
+const stripInlinePaymentQrcode = (rows: PaymentRequestRec[]): PaymentRequestRec[] =>
+  (Array.isArray(rows) ? rows : []).map(row => {
+    const qr = typeof row?.recvQrcode === 'string' ? row.recvQrcode : '';
+    if (!/^data:image\//i.test(qr)) return row;
+    const { recvQrcode: _inline, ...rest } = row;
+    return { ...rest, _recvQrcodeOmitted: true };
+  });
+
 const formatPaymentTime = (record: PaymentRequestRec): string => {
   const raw = record.paidAt || (record.status === 'paid' ? record.updatedAt : '');
   if (!raw) return '—';
@@ -175,6 +191,12 @@ const PaymentRequestPage: React.FC = () => {
   const [payTarget, setPayTarget] = useState<PaymentRequestRec | null>(null);
   const [payBankKey, setPayBankKey] = useState('');
   const [payShot, setPayShot] = useState('');
+  const [payDetailLoading, setPayDetailLoading] = useState(false);
+  const [qrcodeMigrationTick, setQrcodeMigrationTick] = useState(0);
+  const payDetailSeqRef = useRef(0);
+  const qrcodeHydrateInFlightRef = useRef(new Map<string, Promise<PaymentRequestRec | null>>());
+  const qrcodeMigrationRunningRef = useRef(false);
+  const qrcodeMigrationAttemptedRef = useRef(new Set<string>());
   // 会计账薄版本：审核弹窗（申请详情 + 借/贷科目）与申请弹窗借/贷科目
   const [approveTarget, setApproveTarget] = useState<PaymentRequestRec | null>(null);
   const [approveDebit, setApproveDebit] = useState('');
@@ -254,7 +276,7 @@ const PaymentRequestPage: React.FC = () => {
       const raw = localStorage.getItem(storageKey);
       if (raw !== null && raw !== '') {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) localRows = parsed as PaymentRequestRec[];
+        if (Array.isArray(parsed)) localRows = stripInlinePaymentQrcode(parsed as PaymentRequestRec[]);
       }
       localTs = Number(localStorage.getItem(`${storageKey}_ts`) || 0) || 0;
     } catch { /* localStorage 镜像损坏时继续使用内存或 IndexedDB */ }
@@ -263,13 +285,48 @@ const PaymentRequestPage: React.FC = () => {
       // 真表同步后的内存快照优先于可能因配额失败而没有写入的 localStorage 镜像。
       // 只有本机存在更新且尚未同步完的本地改动时，才临时优先本地镜像。
       if (localRows && localRows.length > 0 && localTs > Number(memory.updatedAt || 0)) return localRows;
-      return memory.list as PaymentRequestRec[];
+      return stripInlinePaymentQrcode(memory.list as PaymentRequestRec[]);
     }
     return localRows;
   }, [storageKey]);
 
+  const loadManagers = useCallback(() => {
+    try {
+      const mgrs = JSON.parse(localStorage.getItem(managersKey) || '{}');
+      setTabManagers({ receipt: mgrs.receipt || [], review: mgrs.review || [], pay: mgrs.pay || [] });
+    } catch { /* ignore */ }
+  }, [managersKey]);
+
+  /** 只有打开支付窗口时才读取银行账户，避免首屏同时水合两张表。 */
+  const loadPaymentBanks = useCallback(() => {
+    const bankOwner = getDataOwner();
+    const applyBanks = (list: any[]) => {
+      setBankAccounts((Array.isArray(list) ? list : []).filter((b: any) => b.status !== 'disabled' || !b.status));
+    };
+    applyBanks(readLocalBankAccounts(bankOwner));
+    void loadBankAccountsAsync(bankOwner).then(applyBanks).catch(() => { /* 保留本地候选 */ });
+  }, []);
+
+  /** 客户与合作采购商数据仅在“新增收款”窗口打开时解析。 */
+  const loadCustomerOptions = useCallback(() => {
+    try {
+      const owner = getDataOwner();
+      const custs: any[] = JSON.parse(localStorage.getItem(`customers_${owner}`) || '[]');
+      const bp: any[] = JSON.parse(localStorage.getItem(`bound_purchasers_${owner}`) || '[]');
+      const ip: any[] = JSON.parse(localStorage.getItem(`independent_purchasers_${owner}`) || '[]');
+      const opts: { id: string; name: string }[] = [];
+      const seen = new Set<string>();
+      custs.forEach((c: any) => { if (c.name && !seen.has(c.name)) { seen.add(c.name); opts.push({ id: c.id || '', name: c.name }); } });
+      bp.forEach((p: any) => { if (p.purchaserName && !seen.has(p.purchaserName)) { seen.add(p.purchaserName); opts.push({ id: p.id || '', name: p.purchaserName }); } });
+      ip.forEach((p: any) => { if (p.purchaserName && !seen.has(p.purchaserName)) { seen.add(p.purchaserName); opts.push({ id: p.id || '', name: p.purchaserName }); } });
+      setCustomerOptions(opts);
+    } catch { setCustomerOptions([]); }
+  }, []);
+
   const load = useCallback((sourceRecords?: PaymentRequestRec[]) => {
-    const nextRecords = Array.isArray(sourceRecords) ? sourceRecords : readRecordsForDisplay();
+    const nextRecords = Array.isArray(sourceRecords)
+      ? stripInlinePaymentQrcode(sourceRecords)
+      : readRecordsForDisplay();
     if (nextRecords) {
       setRecords(nextRecords);
     } else {
@@ -278,37 +335,13 @@ const PaymentRequestPage: React.FC = () => {
         if (!stored || peekGenericRecordSnapshot(storageKey)) return;
         try {
           const rows = JSON.parse(stored.json || '[]');
-          if (Array.isArray(rows)) setRecords(rows as PaymentRequestRec[]);
+          if (Array.isArray(rows)) setRecords(stripInlinePaymentQrcode(rows as PaymentRequestRec[]));
         } catch { /* 保留当前页面状态 */ }
       }).catch(() => { /* 等待服务端同步或手动重试 */ });
     }
-    const bankOwner = getDataOwner();
-    const applyBanks = (list: any[]) => {
-      setBankAccounts((Array.isArray(list) ? list : []).filter((b: any) => b.status !== 'disabled' || !b.status));
-    };
-    // 先用本地镜像立即渲染，随后从服务器记录表补全；未打开过「银行账户」页也能显示付款账户。
-    applyBanks(readLocalBankAccounts(bankOwner));
-    void loadBankAccountsAsync(bankOwner).then(applyBanks).catch(() => { /* 保留本地候选 */ });
-    // 加载负责人设置
-    try {
-      const mgrs = JSON.parse(localStorage.getItem(managersKey) || '{}');
-      setTabManagers({ receipt: mgrs.receipt || [], review: mgrs.review || [], pay: mgrs.pay || [] });
-    } catch { /* ignore */ }
-    // 加载客户列表（直接客户 + 合作采购商）
-    try {
-      const custs: any[] = JSON.parse(localStorage.getItem(`customers_${getDataOwner()}`) || '[]');
-      const bp: any[] = JSON.parse(localStorage.getItem(`bound_purchasers_${getDataOwner()}`) || '[]');
-      const ip: any[] = JSON.parse(localStorage.getItem(`independent_purchasers_${getDataOwner()}`) || '[]');
-      const opts: { id: string; name: string }[] = [];
-      const seen = new Set<string>();
-      custs.forEach((c: any) => { if (c.name && !seen.has(c.name)) { seen.add(c.name); opts.push({ id: c.id || '', name: c.name }); } });
-      bp.forEach((p: any) => { if (p.purchaserName && !seen.has(p.purchaserName)) { seen.add(p.purchaserName); opts.push({ id: p.id || '', name: p.purchaserName }); } });
-      ip.forEach((p: any) => { if (p.purchaserName && !seen.has(p.purchaserName)) { seen.add(p.purchaserName); opts.push({ id: p.id || '', name: p.purchaserName }); } });
-      setCustomerOptions(opts);
-    } catch { setCustomerOptions([]); }
   }, [storageKey, readRecordsForDisplay]);
-  const hydrateFromServer = useCallback(async (force = true) => {
-    if (force) setRecordsLoading(true);
+  const hydrateFromServer = useCallback(async (force = false, showLoading = force) => {
+    if (showLoading) setRecordsLoading(true);
     setSyncError('');
     try {
       let snapshot = await hydrateGenericRecord(storageKey, force);
@@ -329,39 +362,136 @@ const PaymentRequestPage: React.FC = () => {
       load(); // 同步失败时仍然展示本机已有记录，但不能把空缓存当“暂无数据”
       setSyncError(error?.message || '收/付申请同步失败，请检查网络后重试');
     } finally {
-      if (force) setRecordsLoading(false);
+      if (showLoading) setRecordsLoading(false);
     }
   }, [storageKey, load]);
+
+  /** 按需读取单条完整付款申请，并把历史 Base64 收款码安全迁移到图片空间。 */
+  const hydrateFullPaymentQrcode = useCallback((recordKey: string, recordName = ''): Promise<PaymentRequestRec | null> => {
+    const key = String(recordKey || '');
+    if (!key) return Promise.resolve(null);
+    const existing = qrcodeHydrateInFlightRef.current.get(key);
+    if (existing) return existing;
+    const task = (async (): Promise<PaymentRequestRec | null> => {
+      const full = await fetchGenericRecordItem(storageKey, key);
+      if (!full || typeof full !== 'object') return null;
+      const raw = typeof full.recvQrcode === 'string' ? full.recvQrcode : '';
+      if (!/^data:image\//i.test(raw)) return full as PaymentRequestRec;
+      try {
+        const uploaded = await uploadPaymentQrcode({
+          qrcode: raw,
+          recordKey: key,
+          recordName: recordName || full.recvAccountName || full.requestNo || key,
+        });
+        const migrated = await mutateGenericRecordsAtomic<{ migrated: boolean }>(storageKey, rows => {
+          const idx = rows.findIndex((row: any) => String(row?.key || row?.id || '') === key);
+          if (idx < 0) return { rows, changed: false, result: { migrated: false } };
+          const nextRow = {
+            ...rows[idx],
+            recvQrcode: uploaded.url,
+            recvQrcodeImageId: uploaded.imageId,
+          } as any;
+          delete nextRow._recvQrcodeOmitted;
+          const next = rows.map((row: any, i: number) => i === idx ? nextRow : row);
+          return { rows: next, changed: true, result: { migrated: true } };
+        });
+        if (migrated.ok && migrated.result?.migrated) {
+          setRecords(current => current.map(row => row.key === key ? {
+            ...row,
+            recvQrcode: uploaded.url,
+            recvQrcodeImageId: uploaded.imageId,
+            _recvQrcodeOmitted: undefined,
+          } : row));
+          return { ...full, recvQrcode: uploaded.url, recvQrcodeImageId: uploaded.imageId, _recvQrcodeOmitted: undefined };
+        }
+      } catch { /* 迁移失败仍把原图返回当前详情，不改服务器记录 */ }
+      return full as PaymentRequestRec;
+    })().finally(() => {
+      qrcodeHydrateInFlightRef.current.delete(key);
+    });
+    qrcodeHydrateInFlightRef.current.set(key, task);
+    return task;
+  }, [storageKey]);
+
+  const closePayTarget = useCallback(() => {
+    payDetailSeqRef.current += 1;
+    setPayDetailLoading(false);
+    setPayTarget(null);
+    setPayBankKey('');
+    setPayShot('');
+  }, []);
+
+  const openPayTarget = useCallback((record: PaymentRequestRec) => {
+    const seq = ++payDetailSeqRef.current;
+    setPayTarget(record);
+    setPayBankKey('');
+    setPayShot('');
+    loadPaymentBanks();
+    if (!record._recvQrcodeOmitted) {
+      setPayDetailLoading(false);
+      return;
+    }
+    setPayDetailLoading(true);
+    void hydrateFullPaymentQrcode(record.key, record.recvAccountName)
+      .then(full => {
+        if (seq !== payDetailSeqRef.current) return;
+        if (full) {
+          setPayTarget(current => current && current.key === record.key ? { ...current, ...full } : current);
+        } else {
+          message.warning('历史收款码读取失败，请刷新页面后重试');
+        }
+      })
+      .finally(() => {
+        if (seq === payDetailSeqRef.current) setPayDetailLoading(false);
+      });
+  }, [hydrateFullPaymentQrcode, loadPaymentBanks]);
+
   useEffect(() => {
-    load();
-    // 页面代码继续使用 localStorage 兼容镜像，但该键已是服务端记录级真表。
-    // 挂载时必须主动水合一次，不能只等 60 秒轮询，否则新电脑/清缓存后会长时间空表。
-    void hydrateFromServer(true);
+    // 缓存优先：有本地记录立即展示，后台做增量同步，不再用整表 loading 遮住已有数据。
+    const cachedRows = readRecordsForDisplay();
+    const hasCachedRows = Array.isArray(cachedRows) && cachedRows.length > 0;
+    if (cachedRows) setRecords(stripInlinePaymentQrcode(cachedRows));
+    else load();
+    loadManagers();
+    void hydrateFromServer(false, !hasCachedRows);
     const ownerOfKey = storageKey.replace(/^payment_requests_/, '');
-    const onStorage = (e: StorageEvent) => { if (e.key === storageKey || (e.key || '').includes('pageData_finance_bank-account_') || e.key === managersKey) load(); };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === storageKey) load();
+      else if (e.key === managersKey) loadManagers();
+    };
     // 同标签页其他页面（如订单分期登记）写入收款确认单后即时刷新（本页被保活，不会重新挂载）
     const onLocalUpdate = (e: Event) => {
       const detail = (e as CustomEvent).detail || {};
       if (detail.owner && detail.owner !== ownerOfKey) return;
-      if (detail.key && !String(detail.key).includes('payment_requests_')) return;
+      if (detail.key && detail.key !== storageKey) return;
       load();
     };
-    // 服务端同步完成 / 窗口重新聚焦 / 标签页切回时刷新，避免保活页面展示旧数据
-    const onResume = () => load();
-    const onVisibility = () => { if (document.visibilityState === 'visible') load(); };
+    // 远端同步只接受明确包含本页面数据键的事件，不能被全站其他数据集写入拖着重载。
+    const onSyncKeys = (e: Event) => {
+      const keys = (e as CustomEvent).detail?.keys;
+      if (Array.isArray(keys) && keys.includes(storageKey)) load();
+    };
+    let lastResumeAt = Date.now();
+    const onResume = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastResumeAt < 30000) return;
+      lastResumeAt = now;
+      void hydrateFromServer(false, false);
+    };
     window.addEventListener('storage', onStorage);
     window.addEventListener('payment-requests-updated', onLocalUpdate);
-    window.addEventListener('sync-data-updated', onResume);
+    window.addEventListener('sync-keys-updated', onSyncKeys);
     window.addEventListener('focus', onResume);
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onResume);
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('payment-requests-updated', onLocalUpdate);
-      window.removeEventListener('sync-data-updated', onResume);
+      window.removeEventListener('sync-keys-updated', onSyncKeys);
       window.removeEventListener('focus', onResume);
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onResume);
     };
-  }, [load, hydrateFromServer, storageKey, managersKey]);
+  }, [load, loadManagers, readRecordsForDisplay, hydrateFromServer, storageKey, managersKey]);
 
   // 保活页面需要主动做低频增量回源；sync-data-updated 只能覆盖“别端刚写入”的场景。
   useEffect(() => {
@@ -369,7 +499,7 @@ const PaymentRequestPage: React.FC = () => {
     return () => clearInterval(timer);
   }, [hydrateFromServer]);
 
-  // 兜底刷新：其他页面（品牌保证金等）写入收/付款申请时若未派发事件，定时比对存储原文自动重载
+  // 低频兜底：极少数旧页面写入未派发事件时，15 秒比对一次本地原文；正常情况由精确事件驱动。
   const lastRawRef = useRef<string>('');
   useEffect(() => {
     try { lastRawRef.current = localStorage.getItem(storageKey) || ''; } catch { /* ignore */ }
@@ -380,9 +510,31 @@ const PaymentRequestPage: React.FC = () => {
         lastRawRef.current = raw;
         load();
       }
-    }, 3000);
+    }, 15000);
     return () => clearInterval(timer);
   }, [load, storageKey]);
+
+  // 历史 Base64 收款码后台分批迁移到图片空间；每轮最多 3 条，不阻塞首屏和支付操作。
+  useEffect(() => {
+    const candidates = records
+      .filter(row => row._recvQrcodeOmitted && !qrcodeMigrationAttemptedRef.current.has(row.key))
+      .slice(0, 3);
+    if (candidates.length === 0 || qrcodeMigrationRunningRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (qrcodeMigrationRunningRef.current) return;
+      qrcodeMigrationRunningRef.current = true;
+      candidates.forEach(row => qrcodeMigrationAttemptedRef.current.add(row.key));
+      void (async () => {
+        for (const row of candidates) {
+          await hydrateFullPaymentQrcode(row.key, row.recvAccountName || row.requestNo);
+        }
+      })().finally(() => {
+        qrcodeMigrationRunningRef.current = false;
+        setQrcodeMigrationTick(tick => tick + 1);
+      });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [records, hydrateFullPaymentQrcode, qrcodeMigrationTick]);
 
   // ========== 通知点击深链：打开详情弹窗并可直接处理 ==========
   const openProcessRef = useRef<string | null>(null);
@@ -394,6 +546,7 @@ const PaymentRequestPage: React.FC = () => {
     openProcessRef.current = null;
     if ((rec as any).recordType === 'receipt' && rec.status === 'pending_confirm') {
       setActiveTab('receipt');
+      loadPaymentBanks();
       setConfirmReceiptBankKey('');
       setConfirmReceiptVoucher('');
       setConfirmReceiptTarget(rec);
@@ -404,15 +557,13 @@ const PaymentRequestPage: React.FC = () => {
       setApproveTarget(rec);
     } else if (rec.status === 'approved') {
       setActiveTab('pay');
-      setPayTarget(rec);
-      setPayBankKey('');
-      setPayShot('');
+      openPayTarget(rec);
     } else if (rec.status === 'revoked') {
       setActiveTab('revoked');
     } else {
       setActiveTab((rec as any).recordType === 'receipt' ? 'receipt' : 'pay');
     }
-  }, [records]);
+  }, [records, openPayTarget, loadPaymentBanks]);
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -506,15 +657,32 @@ const PaymentRequestPage: React.FC = () => {
   }, [tabManagers]);
 
   // ========== 提交申请 ==========
-  const handleApplySave = () => {
+  const handleApplySave = async () => {
     if (formAmount === null || !(formAmount > 0)) { message.warning('请输入大于0的申请金额'); return; }
     if (!formMainCat || !formSubCat) { message.warning('请选择支出主分类与子分类'); return; }
     if (!formDesc.trim()) { message.warning('请输入付款说明'); return; }
     if (!formRecvName.trim()) { message.warning('请输入收款账户名称'); return; }
     if (formRecvType === 'bank' && !formRecvAccount.trim()) { message.warning('请输入收款银行账户'); return; }
     if (formRecvType === 'qrcode' && !formRecvQrcode) { message.warning('请上传收款码图片'); return; }
+    const recordKey = `payreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let recvQrcode = '';
+    let recvQrcodeImageId = '';
+    if (formRecvType === 'qrcode' && formRecvQrcode) {
+      try {
+        const uploaded = await uploadPaymentQrcode({
+          qrcode: formRecvQrcode,
+          recordKey,
+          recordName: `${formRecvName.trim()}付款申请`,
+        });
+        recvQrcode = uploaded.url;
+        recvQrcodeImageId = uploaded.imageId;
+      } catch (err: any) {
+        message.error(`收款码上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      }
+    }
     const rec: PaymentRequestRec = {
-      key: `payreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      key: recordKey,
       requestNo: generatePaymentRequestNo(records),
       amount: Number(formAmount),
       category: `${formMainCat}-${formSubCat}`,
@@ -526,7 +694,8 @@ const PaymentRequestPage: React.FC = () => {
       recvBankName: formRecvType === 'bank' ? formRecvBank.trim() : undefined,
       recvBranchName: formRecvType === 'bank' ? formRecvBranch.trim() : undefined,
       recvBankAccount: formRecvType === 'bank' ? formRecvAccount.trim() : undefined,
-      recvQrcode: formRecvType === 'qrcode' ? formRecvQrcode : undefined,
+      recvQrcode: formRecvType === 'qrcode' ? recvQrcode : undefined,
+      recvQrcodeImageId: formRecvType === 'qrcode' ? recvQrcodeImageId : undefined,
       source: 'manual',
       status: 'pending_review',
       applicant: username,
@@ -729,7 +898,7 @@ const PaymentRequestPage: React.FC = () => {
         });
       })().catch(() => { /* 待登记投递失败不影响本方付款/记账结果 */ });
     }
-    setPayTarget(null); setPayBankKey(''); setPayShot('');
+    closePayTarget();
     // 会计账薄版本：支付后自动生成借贷两条会计分录（摘要=付款说明；保证金退回默认借方=其他应付款）
     if (isAccountingMode(getDataOwner())) {
       const isDepositRefund = payTarget.category === '保证金退回' || !!payTarget.brandAppKey || !!payTarget.brandAuthKey;
@@ -1473,7 +1642,7 @@ const PaymentRequestPage: React.FC = () => {
       render: (_v, r) => r.status === 'pending_confirm' ? (
         <Space size={2}>
           <Button type="link" size="small" icon={<CheckCircleOutlined />} style={{ color: '#52c41a' }}
-            onClick={() => { setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); setConfirmReceiptVoucher(''); }}>确认到账</Button>
+            onClick={() => { loadPaymentBanks(); setConfirmReceiptTarget(r); setConfirmReceiptBankKey(r.recvBankKey || ''); setConfirmReceiptVoucher(''); }}>确认到账</Button>
           <Button type="link" size="small" danger icon={<CloseOutlined />}
             onClick={() => { setReceiptRejectTarget(r); setReceiptRejectReason(''); }}>驳回</Button>
         </Space>
@@ -1533,7 +1702,7 @@ const PaymentRequestPage: React.FC = () => {
           </>)}
           {activeTab === 'pay' && r.status === 'approved' && (
             <>
-              <Button type="link" size="small" icon={<DollarOutlined />} onClick={() => { setPayTarget(r); setPayBankKey(''); setPayShot(''); load(); }}>支付</Button>
+              <Button type="link" size="small" icon={<DollarOutlined />} onClick={() => openPayTarget(r)}>支付</Button>
               <Button type="link" size="small" danger icon={<RollbackOutlined />} onClick={() => { setRevokePendingTarget(r); setRevokePendingReason(''); }}>撤销付款</Button>
             </>
           )}
@@ -1582,9 +1751,9 @@ const PaymentRequestPage: React.FC = () => {
             style={{ marginBottom: 12 }}
           />
         )}
-        <Tabs activeKey={activeTab} onChange={setActiveTab} tabBarExtraContent={activeTab === 'my' ? (
+        <Tabs activeKey={activeTab} onChange={setActiveTab} destroyInactiveTabPane tabBarExtraContent={activeTab === 'my' ? (
           <Space>
-            <Button type="primary" icon={<PlusOutlined />} style={{ backgroundColor: '#52c41a', borderColor: '#52c41a' }} onClick={() => { setReceiptFormAmount(null); setReceiptFormPayer(''); setReceiptFormDesc(''); setReceiptFormCustomerName(''); setReceiptFormCustomerId(''); setReceiptFormBankKey(''); setReceiptFormDebit('银行存款'); setReceiptFormCredit('其他应收款'); setReceiptModalVisible(true); }}>新增收款</Button>
+            <Button type="primary" icon={<PlusOutlined />} style={{ backgroundColor: '#52c41a', borderColor: '#52c41a' }} onClick={() => { setReceiptFormAmount(null); setReceiptFormPayer(''); setReceiptFormDesc(''); setReceiptFormCustomerName(''); setReceiptFormCustomerId(''); setReceiptFormBankKey(''); setReceiptFormDebit('银行存款'); setReceiptFormCredit('其他应收款'); setReceiptModalVisible(true); window.setTimeout(loadCustomerOptions, 0); }}>新增收款</Button>
             <Button type="primary" icon={<PlusOutlined />} style={{ backgroundColor: '#fa8c16', borderColor: '#fa8c16' }} onClick={() => { resetApplyForm(); setApplyVisible(true); }}>申请付款</Button>
           </Space>
         ) : null} items={[
@@ -1886,10 +2055,11 @@ const PaymentRequestPage: React.FC = () => {
       <Modal
         title={<span style={{ color: PRIMARY }}><DollarOutlined style={{ marginRight: 8 }} />出纳支付</span>}
         open={!!payTarget}
-        onCancel={() => setPayTarget(null)}
+        onCancel={closePayTarget}
         onOk={handlePayConfirm}
         okText="确认支付"
         cancelText="取消"
+        okButtonProps={{ disabled: payDetailLoading }}
         width={560}
       >
         {payTarget && (
@@ -1915,7 +2085,13 @@ const PaymentRequestPage: React.FC = () => {
                     <Descriptions.Item label="支行名称">{payTarget.recvBranchName || '—'}</Descriptions.Item>
                     <Descriptions.Item label="银行账户" span={2}><span style={{ fontFamily: 'monospace' }}>{payTarget.recvBankAccount || '—'}</span></Descriptions.Item>
                   </>) : (
-                    <Descriptions.Item label="收款码" span={2}>{payTarget.recvQrcode ? <Image src={payTarget.recvQrcode} width={90} height={90} style={{ objectFit: 'cover' }} /> : '—'}</Descriptions.Item>
+                    <Descriptions.Item label="收款码" span={2}>
+                      {payDetailLoading
+                        ? <Text type="secondary">收款码读取中…</Text>
+                        : payTarget.recvQrcode
+                          ? <Image src={absoluteImageUrl(payTarget.recvQrcode)} width={90} height={90} style={{ objectFit: 'cover' }} />
+                          : '—'}
+                    </Descriptions.Item>
                   )}
                 </>
               )}
