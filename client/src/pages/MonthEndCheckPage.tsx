@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, DatePicker,
-  Row, Col, Select, Popconfirm, Tag, Image, Checkbox, Upload, Progress, Tooltip,
+  Row, Col, Select, Popconfirm, Tag, Image, Checkbox, Upload, Progress, Tooltip, Popover,
 } from 'antd';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, ReloadOutlined,
@@ -62,12 +62,30 @@ interface MonthEndRecord {
   deposit: number;            // 保证金
   image?: string;             // 图片
   imageId?: string;           // 图片空间图片 ID
+  images?: string[];          // 多张图片 URL（最多 5 张）
+  imageIds?: string[];        // 对应的图片空间 ID
   chargePerson?: string;       // 负责人（根据店铺名称匹配店铺列表中的负责人）
   createdAt: string;
   updatedAt: string;
   updatedAtTs?: number;
   inputBy: string;
 }
+
+const monthEndRecordImages = (record: MonthEndRecord | null | undefined): string[] => {
+  if (!record) return [];
+  const fromArray = Array.isArray(record.images)
+    ? record.images.map(value => String(value || '').trim()).filter(Boolean)
+    : [];
+  if (fromArray.length > 0) return fromArray.slice(0, 5);
+  return record.image ? [String(record.image).trim()].filter(Boolean) : [];
+};
+
+const monthEndRecordImageIds = (record: MonthEndRecord | null | undefined): string[] => {
+  if (!record) return [];
+  const images = monthEndRecordImages(record);
+  const source = Array.isArray(record.imageIds) ? record.imageIds : [];
+  return images.map((_, index) => String(source[index] || (index === 0 ? record.imageId : '') || '').trim());
+};
 
 type MonthEndAmountField = 'currentBalance' | 'pendingAmount' | 'adFunds' | 'deposit';
 const MONTH_END_AMOUNT_OPTIONS: Array<{ value: MonthEndAmountField; label: string }> = [
@@ -1165,13 +1183,26 @@ const MonthEndCheckPage: React.FC = () => {
       return;
     }
 
-    // 兼容历史 Base64 图片：编辑保存时先迁入图片空间，记录里只写入 URL 和图片 ID。
+    // 兼容历史 Base64 图片：编辑保存时先迁入图片空间，记录里只写入 URL 和图片 ID 数组。
     let recordToSave = editRecord;
-    if (/^data:image\//i.test(String(recordToSave.image || ''))) {
+    const imagesToSave = monthEndRecordImages(recordToSave);
+    const imageIdsToSave = monthEndRecordImageIds(recordToSave);
+    if (imagesToSave.some(image => /^data:image\//i.test(image))) {
       setImageUploading(true);
       try {
-        const uploaded = await uploadMonthEndImage(recordToSave, recordToSave.image!);
-        recordToSave = { ...recordToSave, image: uploaded.url, imageId: uploaded.imageId };
+        for (let index = 0; index < imagesToSave.length; index += 1) {
+          if (!/^data:image\//i.test(imagesToSave[index])) continue;
+          const uploaded = await uploadMonthEndImage(recordToSave, imagesToSave[index], 'images', index + 1);
+          imagesToSave[index] = uploaded.url;
+          imageIdsToSave[index] = uploaded.imageId;
+        }
+        recordToSave = {
+          ...recordToSave,
+          images: imagesToSave,
+          imageIds: imageIdsToSave,
+          image: imagesToSave[0] || undefined,
+          imageId: imageIdsToSave[0] || undefined,
+        };
         setEditRecord(recordToSave);
       } catch (err: any) {
         message.error(`历史图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
@@ -1179,6 +1210,14 @@ const MonthEndCheckPage: React.FC = () => {
       } finally {
         setImageUploading(false);
       }
+    } else {
+      recordToSave = {
+        ...recordToSave,
+        images: imagesToSave,
+        imageIds: imageIdsToSave,
+        image: imagesToSave[0] || undefined,
+        imageId: imageIdsToSave[0] || undefined,
+      };
     }
 
     const nowTs = Date.now();
@@ -1197,8 +1236,12 @@ const MonthEndCheckPage: React.FC = () => {
 
   const handleDelete = async (key: string) => {
     const record = records.find(r => r.key === key);
-    if (record?.imageId) {
-      await unregisterImageRef(record.imageId, monthEndImageRef(record)).catch(() => false);
+    if (record) {
+      const ids = Array.from(new Set(monthEndRecordImageIds(record).filter(Boolean)));
+      for (const imageId of ids) {
+        await unregisterImageRef(imageId, monthEndImageRef(record, 'images')).catch(() => false);
+        await unregisterImageRef(imageId, monthEndImageRef(record, 'image')).catch(() => false);
+      }
     }
     declareShrink(checkKey, [key]);
     const uploaded = await saveRecords(records.filter(r => r.key !== key));
@@ -1208,57 +1251,106 @@ const MonthEndCheckPage: React.FC = () => {
 
   // 图片上传处理
   const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const monthEndImageRef = (record: MonthEndRecord) => ({
+  const monthEndImageRef = (record: MonthEndRecord, field = 'images') => ({
     module: 'shop-management',
     moduleLabel: '店铺管理',
     childKey: 'check',
     childLabel: '月末盘点',
     recordKey: record.key,
     recordName: `${record.shopName || '店铺'}-${record.calcMonth || ''}`.replace(/-$/, ''),
-    field: 'image',
+    field,
   });
-  const uploadMonthEndImage = async (record: MonthEndRecord, source: File | string) => {
-    const ref = monthEndImageRef(record);
-    const uploaded = await attachImageToRecord(source, {
+  const uploadMonthEndImage = async (
+    record: MonthEndRecord,
+    source: File | string,
+    field = 'images',
+    imageNumber = 1,
+  ) => {
+    const ref = monthEndImageRef(record, field);
+    return attachImageToRecord(source, {
       ...ref,
-      name: `月末盘点-${ref.recordName}`,
+      name: `月末盘点-${ref.recordName}-${imageNumber}`,
       tags: ['月末盘点', '店铺管理'],
       folder: '店铺管理',
     });
-    if (record.imageId && record.imageId !== uploaded.imageId) {
-      await unregisterImageRef(record.imageId, ref).catch(() => false);
-    }
-    return uploaded;
   };
-  const handleImageFile = async (file: File) => {
-    if (!file.type.startsWith('image/')) { message.warning('请上传图片文件'); return; }
-    if (file.size > 2 * 1024 * 1024) { message.warning('图片不能超过 2MB'); return; }
+  const handleImageFiles = async (files: File[]) => {
     if (!editRecord) return;
     const targetKey = editRecord.key;
+    const existingImages = monthEndRecordImages(editRecord);
+    const remaining = Math.max(0, 5 - existingImages.length);
+    if (remaining === 0) {
+      message.warning('最多上传 5 张图片');
+      return;
+    }
+    const validFiles = files.filter(file => {
+      if (!file.type.startsWith('image/')) {
+        message.warning(`“${file.name || '文件'}”不是图片文件`);
+        return false;
+      }
+      if (file.size > 2 * 1024 * 1024) {
+        message.warning(`“${file.name || '图片'}”超过 2MB`);
+        return false;
+      }
+      return true;
+    });
+    if (validFiles.length === 0) return;
+    if (validFiles.length > remaining) message.warning(`最多还能上传 ${remaining} 张，超出部分已忽略`);
+    const selectedFiles = validFiles.slice(0, remaining);
     setImageUploading(true);
     try {
-      const uploaded = await uploadMonthEndImage(editRecord, file);
-      setEditRecord(prev => (
-        prev && prev.key === targetKey
-          ? { ...prev, image: uploaded.url, imageId: uploaded.imageId }
-          : prev
-      ));
-      message.success('图片已上传到图片空间');
+      const settled = await Promise.allSettled(selectedFiles.map((file, index) => (
+        uploadMonthEndImage(editRecord, file, 'images', existingImages.length + index + 1)
+      )));
+      const uploaded = settled
+        .filter((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof attachImageToRecord>>> => item.status === 'fulfilled')
+        .map(item => item.value);
+      const failed = settled.length - uploaded.length;
+      if (uploaded.length > 0) {
+        setEditRecord(prev => {
+          if (!prev || prev.key !== targetKey) return prev;
+          const currentImages = monthEndRecordImages(prev);
+          const currentIds = monthEndRecordImageIds(prev);
+          const nextImages = [...currentImages, ...uploaded.map(item => item.url)].slice(0, 5);
+          const nextIds = [...currentIds, ...uploaded.map(item => item.imageId)].slice(0, nextImages.length);
+          return {
+            ...prev,
+            images: nextImages,
+            imageIds: nextIds,
+            image: nextImages[0] || undefined,
+            imageId: nextIds[0] || undefined,
+          };
+        });
+        message.success(`已上传 ${uploaded.length} 张图片到图片空间`);
+      }
+      if (failed > 0) message.error(`${failed} 张图片上传失败，请检查网络后重试`);
     } catch (err: any) {
       message.error(`图片上传失败：${String(err?.message || '请检查网络后重试')}`);
     } finally {
       setImageUploading(false);
     }
   };
-  const handleRemoveImage = async () => {
+  const handleRemoveImageAt = async (index: number) => {
     const record = editRecord;
     if (!record) return;
-    if (record.imageId) {
-      await unregisterImageRef(record.imageId, monthEndImageRef(record)).catch(() => false);
+    const ids = monthEndRecordImageIds(record);
+    const imageId = ids[index];
+    if (imageId) {
+      await unregisterImageRef(imageId, monthEndImageRef(record, 'images')).catch(() => false);
+      await unregisterImageRef(imageId, monthEndImageRef(record, 'image')).catch(() => false);
     }
-    setEditRecord(prev => (
-      prev && prev.key === record.key ? { ...prev, image: undefined, imageId: undefined } : prev
-    ));
+    setEditRecord(prev => {
+      if (!prev || prev.key !== record.key) return prev;
+      const nextImages = monthEndRecordImages(prev).filter((_, i) => i !== index);
+      const nextIds = monthEndRecordImageIds(prev).filter((_, i) => i !== index);
+      return {
+        ...prev,
+        images: nextImages,
+        imageIds: nextIds,
+        image: nextImages[0] || undefined,
+        imageId: nextIds[0] || undefined,
+      };
+    });
   };
 
   // ===================== 过滤 =====================
@@ -1331,8 +1423,42 @@ const MonthEndCheckPage: React.FC = () => {
       sorter: (a: MonthEndRecord, b: MonthEndRecord) => (Number(a.deposit) || 0) - (Number(b.deposit) || 0),
       sortDirections: ['ascend', 'descend'],
       render: (v: number) => <Text style={{ color: '#722ed1' }}>{fmt(v)}</Text> },
-    { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center',
-      render: (img: string) => img ? <Image src={absoluteImageUrl(img)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <Text type="secondary">—</Text> },
+    { title: '图片', dataIndex: 'image', key: 'image', width: 90, align: 'center',
+      render: (_: string, r: MonthEndRecord) => {
+        const images = monthEndRecordImages(r);
+        if (images.length === 0) return <Text type="secondary">—</Text>;
+        return (
+          <Popover
+            trigger="click"
+            placement="bottom"
+            title={`${r.shopName || '店铺'} ${r.calcMonth || ''} — 图片（${images.length} 张）`}
+            content={(
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, maxWidth: 430 }}>
+                {images.map((image, index) => (
+                  <Image
+                    key={`${image}-${index}`}
+                    src={absoluteImageUrl(image)}
+                    width={125}
+                    height={125}
+                    style={{ objectFit: 'cover', borderRadius: 6, border: '1px solid #eee' }}
+                  />
+                ))}
+              </div>
+            )}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }} title="点击展开查看全部图片">
+              <Image
+                src={absoluteImageUrl(images[0])}
+                width={40}
+                height={40}
+                preview={false}
+                style={{ objectFit: 'cover', borderRadius: 4 }}
+              />
+              {images.length > 1 && <Tag color="blue" style={{ margin: 0 }}>+{images.length - 1}</Tag>}
+            </span>
+          </Popover>
+        );
+      } },
     { title: '录入人', dataIndex: 'inputBy', key: 'inputBy', width: 90,
       render: (v: string) => getDisplayName(v) },
     { title: '更新时间', dataIndex: 'updatedAt', key: 'updatedAt', width: 160,
@@ -1490,39 +1616,71 @@ const MonthEndCheckPage: React.FC = () => {
             </Row>
             {/* 图片上传 */}
             <div style={{ marginTop: 16 }}>
-              <Text style={{ display: 'block', marginBottom: 4 }}>图片</Text>
-              <input ref={fileInputRef} type="file" accept="image/*" disabled={imageUploading} style={{ display: 'none' }}
-                onChange={e => { const f = e.target.files?.[0]; if (f) handleImageFile(f); e.target.value = ''; }} />
-              <div
-                onClick={() => { if (!imageUploading) fileInputRef.current?.click(); }}
-                onPaste={(e) => {
-                  e.preventDefault();
-                  if (imageUploading) return;
-                  const cd = (e as any).clipboardData as DataTransfer | undefined;
-                  const items = Array.from(cd?.items || []);
-                  for (const it of items) {
-                    if (it.type.startsWith('image/')) {
-                      const f = it.getAsFile();
-                      if (f) handleImageFile(f);
-                      break;
-                    }
-                  }
-                }}
-                tabIndex={0}
-                style={{ width: 100, height: 100, border: '2px dashed #d9d9d9', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', background: '#fafafa' }}>
-                {editRecord.image ? (
-                  <img src={absoluteImageUrl(editRecord.image)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                ) : (
-                  <div style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
-                    <UploadOutlined style={{ fontSize: 20, display: 'block', marginBottom: 4 }} />
-                    点击/粘贴
-                  </div>
-                )}
-              </div>
-              {editRecord.image && (
-                <Button type="link" size="small" danger disabled={imageUploading} onClick={() => void handleRemoveImage()} style={{ padding: 0, marginTop: 4 }}>删除图片</Button>
-              )}
-              {imageUploading && <div style={{ marginTop: 4, fontSize: 12, color: '#1677ff' }}>图片正在上传到图片空间…</div>}
+              {(() => {
+                const images = monthEndRecordImages(editRecord);
+                return (
+                  <>
+                    <Text style={{ display: 'block', marginBottom: 6 }}>
+                      图片（最多 5 张，当前 {images.length}/5）
+                    </Text>
+                    <input ref={fileInputRef} type="file" accept="image/*" multiple disabled={imageUploading} style={{ display: 'none' }}
+                      onChange={e => {
+                        const files = Array.from(e.target.files || []);
+                        if (files.length > 0) void handleImageFiles(files);
+                        e.target.value = '';
+                      }} />
+                    <div
+                      onPaste={(e) => {
+                        e.preventDefault();
+                        if (imageUploading) return;
+                        const cd = (e as any).clipboardData as DataTransfer | undefined;
+                        const files = Array.from(cd?.items || [])
+                          .filter(item => item.type.startsWith('image/'))
+                          .map(item => item.getAsFile())
+                          .filter((file): file is File => !!file);
+                        if (files.length > 0) void handleImageFiles(files);
+                      }}
+                      tabIndex={0}
+                      style={{ display: 'flex', flexWrap: 'wrap', gap: 10, padding: 2 }}
+                    >
+                      {images.map((image, index) => (
+                        <div key={`${image}-${index}`} style={{ position: 'relative', width: 100, height: 100 }}>
+                          <img
+                            src={absoluteImageUrl(image)}
+                            alt={`盘点图片 ${index + 1}`}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8, border: '1px solid #d9d9d9' }}
+                          />
+                          <Button
+                            size="small"
+                            danger
+                            disabled={imageUploading}
+                            onClick={() => void handleRemoveImageAt(index)}
+                            style={{ position: 'absolute', top: 3, right: 3, width: 22, height: 22, minWidth: 22, padding: 0, lineHeight: '20px' }}
+                            aria-label={`删除第 ${index + 1} 张图片`}
+                          >
+                            ×
+                          </Button>
+                        </div>
+                      ))}
+                      {images.length < 5 && (
+                        <div
+                          onClick={() => { if (!imageUploading) fileInputRef.current?.click(); }}
+                          style={{ width: 100, height: 100, border: '2px dashed #d9d9d9', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: imageUploading ? 'wait' : 'pointer', overflow: 'hidden', background: '#fafafa' }}
+                        >
+                          <div style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
+                            <UploadOutlined style={{ fontSize: 20, display: 'block', marginBottom: 4 }} />
+                            {imageUploading ? '上传中…' : '点击/粘贴'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ marginTop: 6, color: '#999', fontSize: 12 }}>
+                      支持一次选择多张、连续上传或直接粘贴多张截图，单张不超过 2MB。
+                    </div>
+                    {imageUploading && <div style={{ marginTop: 4, fontSize: 12, color: '#1677ff' }}>图片正在上传到图片空间…</div>}
+                  </>
+                );
+              })()}
             </div>
             {!isCreating && editRecord.createdAt && (
               <div style={{ marginTop: 12, color: '#888', fontSize: 12 }}>
