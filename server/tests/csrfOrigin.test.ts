@@ -9,11 +9,12 @@
  * 关键回归边界（四条放行进路都在生产真实在用）：
  *   - 小程序 / 打印客户端 / curl 不发 Origin，必须照常放行（否则全站写接口瘫痪）；
  *   - 携带 Bearer 的请求无法被跨站自动附加，不必再按 Origin 拒绝；
- *   - Cookie 不按端口隔离，所以同主机不同端口必须算同源（本地 3000 页面调 3001 接口）。
+ *   - Cookie 不按端口隔离，所以同主机不同端口必须算同源（本地 3000 页面调 3001 接口）；
+ *   - localhost 豁免只在本站自己被回环地址访问时成立，生产域名下必须走 CORS_ORIGINS 声明。
  */
 const test = require('node:test');
 const assert = require('node:assert');
-const { isCsrfAllowed } = require('../src/middleware/security');
+const { isCsrfAllowed, isAllowedOrigin } = require('../src/middleware/security');
 
 const PROD: NodeJS.ProcessEnv = { NODE_ENV: 'production' };
 const HOST = 'www.xns114.com';
@@ -61,6 +62,40 @@ test('Origin: null 只放行打印与安装包路径，其余一律拒绝', () =
 
 test('localhost 开发豁免，避免本地调试被拦', () => {
   assert.equal(isCsrfAllowed(PROD, { method: 'POST', path: '/api/orders', host: '127.0.0.1:3000', origin: 'http://localhost:3005' }).ok, true);
+  // 裸 Host 头带尾随端口时必须只按主机名比对，否则拿不到 req.hostname 的兜底路径会误判跨站
+  assert.equal(isCsrfAllowed(PROD, { method: 'POST', path: '/api/orders', host: 'www.xns114.com:3000', origin: 'https://www.xns114.com' }).ok, true);
+  assert.equal(isCsrfAllowed(PROD, { method: 'POST', path: '/api/orders', host: '[::1]:3000', origin: 'http://localhost:3005' }).ok, true,
+    '中括号 IPv6 不能被当成端口切坏');
+});
+
+test('生产域名下 localhost 不再无条件豁免：防本机其它页面借用会话', () => {
+  const r = isCsrfAllowed(PROD, { method: 'POST', path: '/api/sync/dataset', host: HOST, origin: 'http://localhost:3005' });
+  assert.equal(r.ok, false, '本站不是回环地址时，受害者机器上任一本地页面都能拿 localhost 当来源发起写操作');
+  assert.equal(r.reason, 'cross-site-origin');
+  // 确实需要这种调试入口时，必须显式写进白名单
+  const env: NodeJS.ProcessEnv = { NODE_ENV: 'production', CORS_ORIGINS: 'http://localhost:3005' };
+  assert.equal(isCsrfAllowed(env, { method: 'POST', path: '/api/sync/dataset', host: HOST, origin: 'http://localhost:3005' }).ok, true);
+});
+
+test('CORS 侧同口径：不得向本机页面反射生产域名的 Allow-Origin', () => {
+  const prev = { env: process.env.NODE_ENV, any: process.env.CORS_ALLOW_ANY, list: process.env.CORS_ORIGINS };
+  process.env.NODE_ENV = 'production';
+  delete process.env.CORS_ALLOW_ANY;
+  delete process.env.CORS_ORIGINS;
+  try {
+    const req = (host: string, path = '/api/orders'): any => ({ path, hostname: host, headers: { host } });
+    assert.equal(isAllowedOrigin('http://localhost:3005', req('www.xns114.com')), false,
+      '公网域名下不得把 Access-Control-Allow-Origin 反射给本机页面');
+    assert.equal(isAllowedOrigin('http://localhost:3005', req('127.0.0.1')), true,
+      '本地/自建实例仍按开发豁免放行');
+    assert.equal(isAllowedOrigin('https://evil.example', req('www.xns114.com')), false);
+    assert.equal(isAllowedOrigin('https://app.example', { path: '/api/orders', hostname: 'www.xns114.com', headers: { host: 'www.xns114.com' } } as any), false,
+      '未配白名单的第三方域名一律不反射');
+  } finally {
+    if (prev.env === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev.env;
+    if (prev.any === undefined) delete process.env.CORS_ALLOW_ANY; else process.env.CORS_ALLOW_ANY = prev.any;
+    if (prev.list === undefined) delete process.env.CORS_ORIGINS; else process.env.CORS_ORIGINS = prev.list;
+  }
 });
 
 test('CORS_ORIGINS 白名单命中即放行', () => {

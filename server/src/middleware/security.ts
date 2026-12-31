@@ -1,7 +1,8 @@
 /**
  * 基础安全中间件（不引入额外 npm 依赖，避免 CI 的 npm ci 因 lockfile 未更新失败）：
  * - securityHeaders：通用安全响应头（禁止 MIME 嗅探、禁止被第三方 iframe 嵌入等）
- * - corsGuard：CORS 白名单（同源请求不受影响；跨域仅放行 localhost 开发端口 / file:// 打印客户端 / 环境变量白名单）
+ * - corsGuard：CORS 白名单（同源请求不受影响；跨域仅放行 file:// 打印客户端 / 环境变量白名单，
+ *   localhost 只在服务端本身走回环地址时豁免）
  * - csrfGuard：状态变更请求的来源校验（网页端会话改为 HttpOnly Cookie 后新增）
  * - rateLimit：进程内固定窗口限流（单实例部署足够；多实例需换共享存储）
  */
@@ -45,7 +46,23 @@ function isLocalDevOrigin(origin: string): boolean {
   }
 }
 
-function isAllowedOrigin(origin: string, req: Request): boolean {
+/** 服务端自身是否正被回环地址访问（本地/自建实例）；生产公网域名或公网 IP 下为 false。 */
+function isLoopbackHost(host: string): boolean {
+  const h = hostOf(host);
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+/**
+ * localhost 豁免的必要条件：服务端本身也被回环地址访问。
+ * 只看 Origin 是否为 localhost 是不够的 —— 那等于允许受害者机器上任一本地页面（其它开发服务、
+ * 桌面应用起的 http 服务、被劫持的本地端口）拿它当来源，对生产站点的登录会话发起写操作并读到
+ * CORS 响应。生产站点下的 localhost 来源必须写进 CORS_ORIGINS 显式声明才放行。
+ */
+function isLocalDevExempt(origin: string, selfHost: string): boolean {
+  return isLoopbackHost(selfHost) && isLocalDevOrigin(origin);
+}
+
+export function isAllowedOrigin(origin: string, req: Request): boolean {
   if (process.env.NODE_ENV !== 'production') return true; // 开发/自建环境保持宽松，避免本地调试被拦
   if (process.env.CORS_ALLOW_ANY === '1') return true; // 应急开关：白名单配错时可临时放开
   // Origin: null 只放行打印客户端（Electron file://）与更新器实际调用的路径：
@@ -53,7 +70,7 @@ function isAllowedOrigin(origin: string, req: Request): boolean {
   if (origin === 'null') {
     return isOpaqueOriginPath(req.path);
   }
-  if (isLocalDevOrigin(origin)) return true;
+  if (isLocalDevExempt(origin, req.hostname || String(req.headers.host || ''))) return true;
   return envOrigins().includes(origin.replace(/\/$/, ''));
 }
 
@@ -71,12 +88,27 @@ function isOpaqueOriginPath(path: string): boolean {
 function hostOf(value: string): string {
   const raw = String(value || '').trim().toLowerCase();
   if (!raw) return '';
-  if (!raw.includes('://')) return raw.replace(/^\[?([^\]]*)\]?(:\d+)?$/, (_m, h) => h);
+  if (!raw.includes('://')) return stripPort(raw);
   try {
     return new URL(raw).hostname;
   } catch {
     return '';
   }
+}
+
+/**
+ * 去掉裸 host（无协议）的尾随端口：中括号 IPv6（[::1]:3000）取括号内内容；
+ * 非中括号形式只在“整串只有一个冒号且后段纯数字”时才当端口，避免把裸 IPv6（::1）切坏。
+ * 不做这一步会把 '127.0.0.1:3000' 当成主机名，与 Origin 的主机名永远对不上。
+ */
+function stripPort(raw: string): string {
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    return end > 0 ? raw.slice(1, end) : raw;
+  }
+  const i = raw.lastIndexOf(':');
+  if (i > 0 && raw.indexOf(':') === i && /^\d+$/.test(raw.slice(i + 1))) return raw.slice(0, i);
+  return raw;
 }
 
 /**
@@ -139,7 +171,11 @@ export interface CsrfProbe {
  *   2) 携带 Bearer 则放行 —— Bearer 不由浏览器跨站自动附加（HttpOnly Cookie 才是），无法被 CSRF 利用；
  *   3) 无 Origin 头则放行 —— 微信小程序、Electron 主进程、curl/健康检查均不发 Origin，强校等于断业务；
  *   4) 非生产环境与 CORS_ALLOW_ANY=1 保持宽松，与 isAllowedOrigin 同口径，避免本地调试被拦。
- * 其余情况：主机名必须与本站一致，或命中 localhost 开发豁免 / CORS_ORIGINS 白名单，否则 403。
+ * 其余情况：主机名必须与本站一致，或命中 CORS_ORIGINS 白名单；localhost 来源只在本站自己
+ * 被回环地址访问时才豁免（与 isAllowedOrigin 同口径），否则一律 403。
+ *
+ * 同主机但端口/协议不同仍算同源是有意的取舍：Cookie 既不按端口隔离也不按协议隔离，端口差异
+ * 不构成 CSRF 攻击面，而强校端口会把「同机 3000 页面调 3001 接口」这类合法入口打掉。
  */
 export function isCsrfAllowed(env: NodeJS.ProcessEnv, p: CsrfProbe): { ok: boolean; reason: string } {
   const method = String(p.method || '').toUpperCase();
@@ -159,7 +195,7 @@ export function isCsrfAllowed(env: NodeJS.ProcessEnv, p: CsrfProbe): { ok: boole
   const from = hostOf(origin);
   if (!from) return { ok: false, reason: 'malformed-origin' };
   if (self && from === self) return { ok: true, reason: 'same-site' };
-  if (isLocalDevOrigin(origin)) return { ok: true, reason: 'local-dev' };
+  if (isLocalDevExempt(origin, self)) return { ok: true, reason: 'local-dev' };
   const allow = String(env.CORS_ORIGINS || '')
     .split(',')
     .map((s) => s.trim().replace(/\/$/, ''))
