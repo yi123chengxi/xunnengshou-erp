@@ -19,6 +19,7 @@ import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { getSessionOwner } from '../utils/dataOwner';
+import { absoluteImageUrl, attachImageToRecord, unregisterImageRef } from '../utils/imageSpace';
 
 const { Text } = Typography;
 const PRIMARY = '#1e4a7e';
@@ -59,6 +60,7 @@ interface MonthEndRecord {
   adFunds: number;            // 剩余推广费
   deposit: number;            // 保证金
   image?: string;             // 图片
+  imageId?: string;           // 图片空间图片 ID
   chargePerson?: string;       // 负责人（根据店铺名称匹配店铺列表中的负责人）
   createdAt: string;
   updatedAt: string;
@@ -187,17 +189,6 @@ const MonthEndCheckPage: React.FC = () => {
     setPlatformPricing(config);
     localStorage.setItem(pricingKey, JSON.stringify(config));
   };
-  useEffect(() => {
-    const reloadPricing = () => {
-      try {
-        const saved = localStorage.getItem(pricingKey);
-        setPlatformPricing(saved ? JSON.parse(saved) : { ...DEFAULT_PLATFORM_PRICING });
-      } catch { setPlatformPricing({ ...DEFAULT_PLATFORM_PRICING }); }
-    };
-    window.addEventListener('sync-data-updated', reloadPricing);
-    return () => window.removeEventListener('sync-data-updated', reloadPricing);
-  }, [pricingKey]);
-
   // 根据 shopId 获取平台
   const getShopPlatform = useCallback((shopId: string, shopName: string): string => {
     const shop = shops.find(s => s.key === shopId) || shops.find(s => s.shopName === shopName);
@@ -239,6 +230,7 @@ const MonthEndCheckPage: React.FC = () => {
   const [editVisible, setEditVisible] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [editRecord, setEditRecord] = useState<MonthEndRecord | null>(null);
+  const [imageUploading, setImageUploading] = useState(false);
 
   // ===================== 发布盘点任务 =====================
   // 任务状态键前缀 month_end_check_ 已入同步白名单（双端成对登记），负责人电脑拉取后由布局层全局弹窗恢复
@@ -317,6 +309,10 @@ const MonthEndCheckPage: React.FC = () => {
     applyIfChanged(setRecords, parse(checkKey));
     applyIfChanged(setShipRecords, parse(shipKey));
     applyIfChanged(setReturnRecords, parse(returnKey));
+    try {
+      const savedPricing = localStorage.getItem(pricingKey);
+      applyIfChanged(setPlatformPricing, savedPricing ? JSON.parse(savedPricing) : { ...DEFAULT_PLATFORM_PRICING });
+    } catch { applyIfChanged(setPlatformPricing, { ...DEFAULT_PLATFORM_PRICING }); }
     setMgrPermSig(localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
     // localStorage 只是小缓存；盘点含图片时经常只有 IndexedDB 主存和服务器有完整记录。
     // readFreshDataset 会按时间戳选择 LS/IDB 中较新且完整的副本，避免“昨天录入、今天打开为空”。
@@ -331,21 +327,22 @@ const MonthEndCheckPage: React.FC = () => {
       applyIfChanged(setShipRecords, parseFresh(raws[2]));
       applyIfChanged(setReturnRecords, parseFresh(raws[3]));
     }).catch(() => { /* 保留同步缓存显示 */ });
-  }, [shopKey, checkKey, shipKey, returnKey, owner]);
-  useEffect(() => { reload(); }, [reload]);
-  // 同步落地/窗口重新可见时重载：避免长期挂载页面拿陈旧统计整表回写，抹掉别端刚新增的数据
+  }, [shopKey, checkKey, shipKey, returnKey, pricingKey, owner]);
+  // 浏览器刷新/首次进入时直接从服务器拉取；手工刷新按钮也使用同一入口。
+  useEffect(() => { void reloadAfterPull(reload, refreshKeys); }, [reload, refreshKeys]);
+  // 去掉定时/聚焦自动刷新，避免页面周期性闪烁；只在跨端真实新增/修改广播落地后更新。
   useEffect(() => {
-    const onSync = () => reload();
-    const onVisible = () => { if (document.visibilityState === 'visible') reload(); };
-    window.addEventListener('sync-data-updated', onSync);
-    window.addEventListener('focus', onSync);
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.removeEventListener('sync-data-updated', onSync);
-      window.removeEventListener('focus', onSync);
-      document.removeEventListener('visibilitychange', onVisible);
+    const onRemoteKeys = (event: Event) => {
+      const keys = Array.isArray((event as CustomEvent)?.detail?.keys)
+        ? (event as CustomEvent).detail.keys as string[]
+        : [];
+      if (keys.some(key => refreshKeys.some(prefix => key.startsWith(prefix)))) {
+        void reloadAfterPull(reload, refreshKeys);
+      }
     };
-  }, [reload]);
+    window.addEventListener('sync-keys-updated', onRemoteKeys);
+    return () => window.removeEventListener('sync-keys-updated', onRemoteKeys);
+  }, [reload, refreshKeys]);
 
   const saveShipRecords = (list: ShipRecord[]) => {
     reloadSeqRef.current++;
@@ -1134,7 +1131,7 @@ const MonthEndCheckPage: React.FC = () => {
   };
 
   const handleSave = async () => {
-    if (!editRecord) return;
+    if (!editRecord || imageUploading) return;
     if (!editRecord.shopId) { message.warning('请选择店铺'); return; }
     if (!editRecord.calcMonth) { message.warning('请选择月份'); return; }
 
@@ -1147,8 +1144,24 @@ const MonthEndCheckPage: React.FC = () => {
       return;
     }
 
+    // 兼容历史 Base64 图片：编辑保存时先迁入图片空间，记录里只写入 URL 和图片 ID。
+    let recordToSave = editRecord;
+    if (/^data:image\//i.test(String(recordToSave.image || ''))) {
+      setImageUploading(true);
+      try {
+        const uploaded = await uploadMonthEndImage(recordToSave, recordToSave.image!);
+        recordToSave = { ...recordToSave, image: uploaded.url, imageId: uploaded.imageId };
+        setEditRecord(recordToSave);
+      } catch (err: any) {
+        message.error(`历史图片上传图片空间失败：${String(err?.message || '请检查网络后重试')}`);
+        return;
+      } finally {
+        setImageUploading(false);
+      }
+    }
+
     const nowTs = Date.now();
-    const updated = { ...editRecord, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: nowTs };
+    const updated = { ...recordToSave, updatedAt: new Date().toLocaleString('zh-CN'), updatedAtTs: nowTs };
     let list: MonthEndRecord[];
     if (isCreating) {
       list = [updated, ...records];
@@ -1162,6 +1175,10 @@ const MonthEndCheckPage: React.FC = () => {
   };
 
   const handleDelete = async (key: string) => {
+    const record = records.find(r => r.key === key);
+    if (record?.imageId) {
+      await unregisterImageRef(record.imageId, monthEndImageRef(record)).catch(() => false);
+    }
     declareShrink(checkKey, [key]);
     const uploaded = await saveRecords(records.filter(r => r.key !== key));
     if (uploaded) message.success('记录已删除并同步到服务器');
@@ -1170,15 +1187,57 @@ const MonthEndCheckPage: React.FC = () => {
 
   // 图片上传处理
   const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const handleImageFile = (file: File) => {
+  const monthEndImageRef = (record: MonthEndRecord) => ({
+    module: 'shop-management',
+    moduleLabel: '店铺管理',
+    childKey: 'check',
+    childLabel: '月末盘点',
+    recordKey: record.key,
+    recordName: `${record.shopName || '店铺'}-${record.calcMonth || ''}`.replace(/-$/, ''),
+    field: 'image',
+  });
+  const uploadMonthEndImage = async (record: MonthEndRecord, source: File | string) => {
+    const ref = monthEndImageRef(record);
+    const uploaded = await attachImageToRecord(source, {
+      ...ref,
+      name: `月末盘点-${ref.recordName}`,
+      tags: ['月末盘点', '店铺管理'],
+      folder: '店铺管理',
+    });
+    if (record.imageId && record.imageId !== uploaded.imageId) {
+      await unregisterImageRef(record.imageId, ref).catch(() => false);
+    }
+    return uploaded;
+  };
+  const handleImageFile = async (file: File) => {
     if (!file.type.startsWith('image/')) { message.warning('请上传图片文件'); return; }
     if (file.size > 2 * 1024 * 1024) { message.warning('图片不能超过 2MB'); return; }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      if (editRecord) setEditRecord({ ...editRecord, image: dataUrl });
-    };
-    reader.readAsDataURL(file);
+    if (!editRecord) return;
+    const targetKey = editRecord.key;
+    setImageUploading(true);
+    try {
+      const uploaded = await uploadMonthEndImage(editRecord, file);
+      setEditRecord(prev => (
+        prev && prev.key === targetKey
+          ? { ...prev, image: uploaded.url, imageId: uploaded.imageId }
+          : prev
+      ));
+      message.success('图片已上传到图片空间');
+    } catch (err: any) {
+      message.error(`图片上传失败：${String(err?.message || '请检查网络后重试')}`);
+    } finally {
+      setImageUploading(false);
+    }
+  };
+  const handleRemoveImage = async () => {
+    const record = editRecord;
+    if (!record) return;
+    if (record.imageId) {
+      await unregisterImageRef(record.imageId, monthEndImageRef(record)).catch(() => false);
+    }
+    setEditRecord(prev => (
+      prev && prev.key === record.key ? { ...prev, image: undefined, imageId: undefined } : prev
+    ));
   };
 
   // ===================== 过滤 =====================
@@ -1228,7 +1287,7 @@ const MonthEndCheckPage: React.FC = () => {
     { title: '保证金', dataIndex: 'deposit', key: 'deposit', width: 120, align: 'right',
       render: (v: number) => <Text style={{ color: '#722ed1' }}>{fmt(v)}</Text> },
     { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center',
-      render: (img: string) => img ? <Image src={img} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <Text type="secondary">—</Text> },
+      render: (img: string) => img ? <Image src={absoluteImageUrl(img)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <Text type="secondary">—</Text> },
     { title: '录入人', dataIndex: 'inputBy', key: 'inputBy', width: 90,
       render: (v: string) => getDisplayName(v) },
     { title: '更新时间', dataIndex: 'updatedAt', key: 'updatedAt', width: 160,
@@ -1318,8 +1377,10 @@ const MonthEndCheckPage: React.FC = () => {
 
       {/* 新增/编辑弹窗 */}
       <Modal title={isCreating ? '新增月末盘点记录' : '编辑月末盘点记录'} open={editVisible}
-        onCancel={() => setEditVisible(false)} onOk={handleSave}
-        okText="保存" cancelText="取消" width={600}>
+        onCancel={() => { if (!imageUploading) setEditVisible(false); }} onOk={handleSave}
+        okText="保存" cancelText="取消" width={600}
+        confirmLoading={imageUploading}
+        okButtonProps={{ disabled: imageUploading }}>
         {editRecord && (
           <div>
             <Row gutter={16} style={{ marginBottom: 16 }}>
@@ -1367,12 +1428,13 @@ const MonthEndCheckPage: React.FC = () => {
             {/* 图片上传 */}
             <div style={{ marginTop: 16 }}>
               <Text style={{ display: 'block', marginBottom: 4 }}>图片</Text>
-              <input ref={fileInputRef} type="file" accept="image/*" style={{ display: 'none' }}
+              <input ref={fileInputRef} type="file" accept="image/*" disabled={imageUploading} style={{ display: 'none' }}
                 onChange={e => { const f = e.target.files?.[0]; if (f) handleImageFile(f); e.target.value = ''; }} />
               <div
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => { if (!imageUploading) fileInputRef.current?.click(); }}
                 onPaste={(e) => {
                   e.preventDefault();
+                  if (imageUploading) return;
                   const cd = (e as any).clipboardData as DataTransfer | undefined;
                   const items = Array.from(cd?.items || []);
                   for (const it of items) {
@@ -1386,7 +1448,7 @@ const MonthEndCheckPage: React.FC = () => {
                 tabIndex={0}
                 style={{ width: 100, height: 100, border: '2px dashed #d9d9d9', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', background: '#fafafa' }}>
                 {editRecord.image ? (
-                  <img src={editRecord.image} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  <img src={absoluteImageUrl(editRecord.image)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                 ) : (
                   <div style={{ textAlign: 'center', color: '#999', fontSize: 12 }}>
                     <UploadOutlined style={{ fontSize: 20, display: 'block', marginBottom: 4 }} />
@@ -1395,8 +1457,9 @@ const MonthEndCheckPage: React.FC = () => {
                 )}
               </div>
               {editRecord.image && (
-                <Button type="link" size="small" danger onClick={() => setEditRecord(prev => prev ? { ...prev, image: '' } : prev)} style={{ padding: 0, marginTop: 4 }}>删除图片</Button>
+                <Button type="link" size="small" danger disabled={imageUploading} onClick={() => void handleRemoveImage()} style={{ padding: 0, marginTop: 4 }}>删除图片</Button>
               )}
+              {imageUploading && <div style={{ marginTop: 4, fontSize: 12, color: '#1677ff' }}>图片正在上传到图片空间…</div>}
             </div>
             {!isCreating && editRecord.createdAt && (
               <div style={{ marginTop: 12, color: '#888', fontSize: 12 }}>
