@@ -2,6 +2,7 @@
  * 基础安全中间件（不引入额外 npm 依赖，避免 CI 的 npm ci 因 lockfile 未更新失败）：
  * - securityHeaders：通用安全响应头（禁止 MIME 嗅探、禁止被第三方 iframe 嵌入等）
  * - corsGuard：CORS 白名单（同源请求不受影响；跨域仅放行 localhost 开发端口 / file:// 打印客户端 / 环境变量白名单）
+ * - csrfGuard：状态变更请求的来源校验（网页端会话改为 HttpOnly Cookie 后新增）
  * - rateLimit：进程内固定窗口限流（单实例部署足够；多实例需换共享存储）
  */
 import { Request, Response, NextFunction } from 'express';
@@ -50,10 +51,32 @@ function isAllowedOrigin(origin: string, req: Request): boolean {
   // Origin: null 只放行打印客户端（Electron file://）与更新器实际调用的路径：
   // 无条件放行 null 等于向任意 sandboxed iframe 开放跨域读权（P2 收紧）
   if (origin === 'null') {
-    return req.path.startsWith('/print/') || req.path.startsWith('/api/print/') || req.path.startsWith('/downloads/');
+    return isOpaqueOriginPath(req.path);
   }
   if (isLocalDevOrigin(origin)) return true;
   return envOrigins().includes(origin.replace(/\/$/, ''));
+}
+
+/** Origin 为不透明值（file:// / sandboxed iframe）时仍应放行的路径，与 corsGuard 共用同一份口径 */
+function isOpaqueOriginPath(path: string): boolean {
+  return path.startsWith('/print/') || path.startsWith('/api/print/') || path.startsWith('/downloads/');
+}
+
+/**
+ * 取来源标识的「主机名」而不是整条 origin：Cookie 不按端口隔离（同一主机的 80/3000/8443
+ * 共享同一份 xns_session），因此 CSRF 的有效边界是主机名相同与否，端口差异不构成攻击面，
+ * 强校端口只会把「开发机 3000 页面调 3001 接口」这类正常同源用法打掉。
+ * 同时兼容传入裸 Host 头（无协议）。
+ */
+function hostOf(value: string): string {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (!raw.includes('://')) return raw.replace(/^\[?([^\]]*)\]?(:\d+)?$/, (_m, h) => h);
+  try {
+    return new URL(raw).hostname;
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -83,6 +106,92 @@ export function corsGuard(req: Request, res: Response, next: NextFunction): void
   }
   if (req.method === 'OPTIONS') { res.status(403).end(); return; }
   next();
+}
+
+// ============ CSRF 来源校验 ============
+
+export interface CsrfProbe {
+  method: string;
+  path: string;
+  /** 服务端看到的本站主机名（req.hostname，已按 trust proxy 取 X-Forwarded-Host） */
+  host: string;
+  /** Origin 头原值，可能为空 */
+  origin?: string;
+  /** 是否携带 Authorization: Bearer（小程序 / 打印客户端 / 本地客户端） */
+  hasBearer?: boolean;
+}
+
+/**
+ * 「本次状态变更请求是否可信任其来源」的唯一裁决点（抽成纯函数，便于对全部客户端形态做回归断言）。
+ *
+ * 为何需要它：网页端会话已从 localStorage 里的 Bearer 改为 HttpOnly Cookie（xns_session）后，
+ * verifyJWT 经 readSessionToken() 开始接受浏览器会自动携带的凭证，于是 CSRF 从「不适用」变成一个需要
+ * 主动封住的类别。现有防线并不等价：corsGuard 只决定响应能否被跨域读到，并不阻止请求被服务端执行
+ * （未白名单的来源照样 next()，仅 OPTIONS 预检被拒）；sameSite:'lax' 挡住了跨站 POST 携带 Cookie，
+ * 但挡不住“一旦新增会写的 GET”或未来浏览器 SameSite 语义变化。
+ *
+ * 只校 Origin、不引入 Referer 作为补充判定的理由：现代浏览器对所有 POST（含同源）都发 Origin，
+ * 而 Referer 受 Referrer-Policy 裁剪，小程序（servicewechat.com）与部分客户端的 Referer 必然跨站，
+ * 拿 Referer 做判定会直接误杀存量业务，属于不可接受的回归。
+ *
+ * 四条放行进路都是实测在用、不能被破的形态，因此采「默认严格、只对确实无法判定的形态回退」：
+ *   1) 安全方法（GET/HEAD/OPTIONS）不校验 —— CSRF 的破坏面只存在于状态变更；
+ *   2) 携带 Bearer 则放行 —— Bearer 不由浏览器跨站自动附加（HttpOnly Cookie 才是），无法被 CSRF 利用；
+ *   3) 无 Origin 头则放行 —— 微信小程序、Electron 主进程、curl/健康检查均不发 Origin，强校等于断业务；
+ *   4) 非生产环境与 CORS_ALLOW_ANY=1 保持宽松，与 isAllowedOrigin 同口径，避免本地调试被拦。
+ * 其余情况：主机名必须与本站一致，或命中 localhost 开发豁免 / CORS_ORIGINS 白名单，否则 403。
+ */
+export function isCsrfAllowed(env: NodeJS.ProcessEnv, p: CsrfProbe): { ok: boolean; reason: string } {
+  const method = String(p.method || '').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return { ok: true, reason: 'safe-method' };
+  if (String(env.NODE_ENV || '') !== 'production') return { ok: true, reason: 'non-production' };
+  if (String(env.CORS_ALLOW_ANY || '') === '1') return { ok: true, reason: 'cors-allow-any' };
+  if (p.hasBearer) return { ok: true, reason: 'bearer-not-auto-attached' };
+
+  const origin = String(p.origin || '').trim();
+  if (!origin) return { ok: true, reason: 'no-origin-non-browser' };
+  if (origin === 'null') {
+    return isOpaqueOriginPath(String(p.path || ''))
+      ? { ok: true, reason: 'opaque-origin-print-path' }
+      : { ok: false, reason: 'opaque-origin' };
+  }
+  const self = hostOf(p.host);
+  const from = hostOf(origin);
+  if (!from) return { ok: false, reason: 'malformed-origin' };
+  if (self && from === self) return { ok: true, reason: 'same-site' };
+  if (isLocalDevOrigin(origin)) return { ok: true, reason: 'local-dev' };
+  const allow = String(env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  if (allow.includes(origin.replace(/\/$/, ''))) return { ok: true, reason: 'cors-allowlist' };
+  return { ok: false, reason: 'cross-site-origin' };
+}
+
+const csrfBlockedAt = new Map<string, number>();
+
+/**
+ * 状态变更请求的 CSRF 闸。挂在 corsGuard 之后、业务路由之前；
+ * 拒绝时只回 403 与原因码，不回显任何站点配置或白名单内容。
+ */
+export function csrfGuard(req: Request, res: Response, next: NextFunction): void {
+  const verdict = isCsrfAllowed(process.env, {
+    method: req.method,
+    path: req.path,
+    host: req.hostname || String(req.headers.host || ''),
+    origin: String(req.headers.origin || ''),
+    hasBearer: /^Bearer\s+\S/i.test(String(req.headers.authorization || '')),
+  });
+  if (verdict.ok) { next(); return; }
+
+  // 同一来源 5 分钟最多一条，避免被刷日志
+  const tag = `${verdict.reason}|${String(req.headers.origin || '')}`;
+  const now = Date.now();
+  if (now - (csrfBlockedAt.get(tag) || 0) > 5 * 60_000) {
+    csrfBlockedAt.set(tag, now);
+    console.warn(`[security] 已拦截来源异常的 ${req.method} ${req.path}（${verdict.reason}）`);
+  }
+  res.status(403).json({ code: 403, message: '请求来源不被允许，请从本系统页面内操作' });
 }
 
 // ============ 进程内限流 ============

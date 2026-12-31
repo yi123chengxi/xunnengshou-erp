@@ -10,7 +10,7 @@ import { initAuthVersions } from './services/authVersions';
 import { pruneGenericOperations } from './database/generic-record-store';
 import { STORE_DRIVER, store, storeBase } from './database/store';
 import { startWriteBehindReplay, wbAll } from './database/writeBehind';
-import { securityHeaders, corsGuard, rateLimit } from './middleware/security';
+import { securityHeaders, corsGuard, csrfGuard, rateLimit } from './middleware/security';
 import { adoptBearerSession } from './utils/sessionCookie';
 import { upgradePlaintextUserTable, hashRegisteredUsersJson } from './middleware/syncGuard';
 import { migrateStrandedOwnerDatasets, startStrandedMigrationLoop } from './services/strandedRebucket';
@@ -69,6 +69,9 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1); // Nginx 反代：取真实客户端 IP 用于限流
 app.use(securityHeaders);
 app.use(corsGuard);
+// 网页端会话已改为 HttpOnly Cookie，跨站请求会被浏览器自动带上凭证，故状态变更须校验来源。
+// 必须紧跟 corsGuard：corsGuard 只决定响应能否被跨域读到，不阻止请求被执行，两者不构成重复防御。
+app.use(csrfGuard);
 app.use(adoptBearerSession);
 // P2 任务16：请求体上限与 Nginx client_max_body_size 对齐，取消此前全局 60mb（远超 Nginx 20m，代理链路永不可达且徒增 DoS 面）。
 // 分级：/api/print/render 打印 HTML 收紧到 <2m；/api/images 图片 base64（原图+缩略图）放宽到 24m；其余普通 API 20m。
