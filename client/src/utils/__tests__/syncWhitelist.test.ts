@@ -3,6 +3,7 @@
 // invoice_apply_settings_ / bank_reconciliation_ / installment_posted_ 曾漏入 SYNC_PREFIXES，
 // 这些键只存本机——在 A 电脑录入的会计账簿分录/开票设置，B 电脑登录同账号永远看不到。
 import { canUploadKey, isNeverShrinkKey, isSyncKey, isSyncKeyForCurrentAccount, isTodoNotifyKey } from '../serverSync';
+import { isGenericRecordKey } from '../genericRecordApi';
 
 const FINANCE_KEYS = [
   'reimbursement_owner1', 'receiving_accounts_owner1',
@@ -53,6 +54,13 @@ describe('财务域同步白名单', () => {
 
   it('财务菜单全部存储键都纳入跨端同步白名单', () => {
     FINANCE_KEYS.forEach(k => expect(isSyncKey(k)).toBe(true));
+  });
+
+  it('银行对账按账户月份对象同步，不能被记录数组通道当作空表', () => {
+    const key = 'bank_reconciliation_owner1';
+    expect(isSyncKey(key)).toBe(true);
+    expect(isNeverShrinkKey(key)).toBe(true);
+    expect(isGenericRecordKey(key)).toBe(false);
   });
 
   it('本地派生快照键仍禁止跨端同步（防 0 快照覆盖他端正确值）', () => {

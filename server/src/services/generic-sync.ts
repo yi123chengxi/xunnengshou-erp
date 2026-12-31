@@ -51,7 +51,6 @@ export const GENERIC_RECORD_PREFIXES = [
   'general_ledger_entries_',
   'customerReceipts_',
   'supplier_payments_',
-  'bank_reconciliation_',
   'reimbursement_payments_',
   'reimbursement_',
   'inventory_check_',

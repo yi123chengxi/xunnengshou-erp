@@ -38,6 +38,7 @@ import {
 import { listBoundPurchasers, upsertBoundPurchaserRow } from '../src/database/cooperation-store';
 import { refreshTenantIdentities } from '../src/services/tenantIdentity';
 import { normalizeBusinessRows } from '../src/services/business-records';
+import { mergeBankReconciliationJson } from '../src/services/bankReconciliationMerge';
 
 // ---- 测试账号（用户名一律不含下划线：数据集键归属按最后一个下划线切分）----
 const PW = 'TestPass123';
@@ -2770,4 +2771,50 @@ test('bind-device 自报的 deviceToken 不属于本人时不得借他人网络�
   assert.equal(r.status, 200);
   assert.equal(r.json?.data?.bound, false, '凭证归属由 JWT 账号决定，陌生网络仍不得补绑');
   assert.ok(!r.json?.data?.deviceToken);
+});
+
+test('银行对账对象按账户月份并集合并，旧副本不得覆盖较新的确认结果', () => {
+  const existing = {
+    'acctA_2026-12': { reconciledAt: '2026-12-31T02:00:00.000Z', endBalance: 200 },
+    'acctB_2026-12': { reconciledAt: '2026-12-31T01:00:00.000Z', endBalance: 300 },
+  };
+  const incoming = {
+    'acctA_2026-12': { reconciledAt: '2026-12-30T02:00:00.000Z', endBalance: 100 },
+    'acctC_2026-12': { reconciledAt: '2026-12-31T03:00:00.000Z', endBalance: 400 },
+  };
+  const merged = JSON.parse(mergeBankReconciliationJson(JSON.stringify(existing), JSON.stringify(incoming)));
+  assert.equal(merged['acctA_2026-12'].endBalance, 200, '同一账户旧确认不能覆盖新结果');
+  assert.equal(merged['acctB_2026-12'].endBalance, 300, '其他电脑确认的账户必须保留');
+  assert.equal(merged['acctC_2026-12'].endBalance, 400, '本次确认的新账户必须加入');
+});
+
+test('银行对账对象经服务器同步接口落库，陈旧电脑分别确认不同银行也能合并', async () => {
+  const key = `bank_reconciliation_${A}`;
+  await store.deleteDataset(key).catch(() => undefined);
+  const acctA = {
+    month: '2026-12', accountKey: 'acctA', accountName: '甲银行',
+    reconciledAt: '2026-12-31T01:00:00.000Z', endBalance: 100,
+  };
+  const acctB = {
+    month: '2026-12', accountKey: 'acctB', accountName: '乙银行',
+    reconciledAt: '2026-12-31T02:00:00.000Z', endBalance: 200,
+  };
+  const first = await PUT('/api/sync/dataset', {
+    key, json: JSON.stringify({ 'acctA_2026-12': acctA }), baseTs: 0, updatedAt: Date.now(),
+  }, tokA);
+  assert.equal(first.status, 200);
+  assert.equal(first.json.saved, true);
+
+  // 第二台电脑仍拿着空的旧副本（baseTs=0）确认另一家银行。
+  const second = await PUT('/api/sync/dataset', {
+    key, json: JSON.stringify({ 'acctB_2026-12': acctB }), baseTs: 0, updatedAt: Date.now() + 1,
+  }, tokA);
+  assert.equal(second.status, 200);
+  assert.equal(second.json.saved, true);
+
+  const read = await GET(`/api/sync/dataset?key=${encodeURIComponent(key)}`, tokA);
+  assert.equal(read.status, 200);
+  const saved = JSON.parse(read.json.json || '{}');
+  assert.equal(saved['acctA_2026-12'].endBalance, 100, '第一台电脑的确认不能丢失');
+  assert.equal(saved['acctB_2026-12'].endBalance, 200, '第二台电脑的确认必须落库');
 });

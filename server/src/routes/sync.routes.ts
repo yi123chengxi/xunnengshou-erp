@@ -144,6 +144,10 @@ const isVersionedRowKey = (key: string): boolean => {
 const CROSS_TENANT_DRAIN_GUARDED = ['pageData_sales_order-manage_'];
 // 跨端删除收敛账本：删除事实持久化到服务端，杜绝未删除端并集回传复活已删行（详见 services/deleteLedger）
 import { applyNeverShrinkLedgerToSaved, ledgerIdsOf, filterLedgerRowsJson } from '../services/deleteLedger';
+import {
+  isBankReconciliationKey,
+  mergeBankReconciliationJson,
+} from '../services/bankReconciliationMerge';
 import { validateTenantUsername } from '../utils/tenantUsername';
 // 带「已处理」墓碑语义的跨租户键（采购商已付款待登记收件箱）：采购商追加行、供应商打 handled 墓碑，
 // 供应商端已处理的行不得被采购商端的陈旧副本（离线期间缓存的 handled=false）复活。
@@ -803,6 +807,24 @@ router.put('/dataset', async (req: Request, res: Response) => {
         console.warn('[sync] 报销通知发送失败:', err?.message || err);
       }
     };
+
+    // 银行对账按“账户_月份”对象保存，不是记录数组。每台电脑可能确认不同账户，
+    // 必须按键合并；不能走通用记录层，否则对象会被当成空数组导致确认结果丢失。
+    if (isBankReconciliationKey(key)) {
+      let merged: string;
+      try {
+        merged = mergeBankReconciliationJson(row?.dataset_json, json);
+      } catch (err: any) {
+        res.status(400).json({ error: err?.message || '银行对账数据格式错误' });
+        return;
+      }
+      const finalTs = Math.max(ts, row?.updated_at || 0);
+      await store.forceUpsertDataset(key, merged, owner, finalTs);
+      await applyUsageDeltaForWrite(key, row?.dataset_json || null, merged);
+      touchMetaCache(key, finalTs);
+      savedJson({ saved: true, merged: !!row, newTs: finalTs });
+      return;
+    }
 
     if (!row) {
       await syncGenericLegacyWrite(key, json, req.body.removedIds || [], ts);

@@ -2699,10 +2699,24 @@ const ModuleChildPage: React.FC = () => {
   // 加载对账结果
   useEffect(() => {
     if (pageConfig?.title !== '银行账户') return;
-    try {
-      const data = JSON.parse(localStorage.getItem(reconcileKey) || '{}');
-      setReconcileResults(data);
-    } catch { setReconcileResults({}); }
+    const load = () => {
+      try {
+        const data = JSON.parse(localStorage.getItem(reconcileKey) || '{}');
+        setReconcileResults(data && typeof data === 'object' && !Array.isArray(data) ? data : {});
+      } catch { setReconcileResults({}); }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === reconcileKey) load();
+    };
+    load();
+    window.addEventListener('sync-data-updated', load);
+    window.addEventListener('focus', load);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('sync-data-updated', load);
+      window.removeEventListener('focus', load);
+      window.removeEventListener('storage', onStorage);
+    };
   }, [reconcileKey, pageConfig?.title]);
 
   // 账单明细查看弹窗状态
@@ -9439,8 +9453,10 @@ const ModuleChildPage: React.FC = () => {
   const activeBankTxns = (list: any[]) => (list || []).filter((t: any) => !t?.voided);
 
   // 执行对账
-  const handleReconcile = useCallback(() => {
+  const handleReconcile = useCallback(async () => {
     if (!reconcileTarget || !reconcileMonth) { message.warning('请选择对账月份'); return; }
+    const targetName = reconcileTarget.name || '';
+    const targetKey = String(reconcileTarget.key || '');
     const monthStr = reconcileMonth.format('YYYY-MM');
     const txns = normalizeBankTxns(reconcileTarget);
     const monthTxns = txns.filter((t: any) => {
@@ -9454,17 +9470,21 @@ const ModuleChildPage: React.FC = () => {
     const currentBalance = Number(reconcileTarget.balance) || 0;
     const startBalance = currentBalance - netChange;
     const result = {
-      month: monthStr, accountKey: reconcileTarget.key, accountName: reconcileTarget.name || '',
+      month: monthStr, accountKey: targetKey, accountName: targetName,
       txnCount, totalIn, totalOut, netChange, startBalance, endBalance: currentBalance,
       reconciledAt: new Date().toISOString(), reconciledBy: getCurrentUserDisplayName(),
     };
-    const updated = { ...reconcileResults, [`${reconcileTarget.key}_${monthStr}`]: result };
+    const updated = { ...reconcileResults, [`${targetKey}_${monthStr}`]: result };
+    const json = JSON.stringify(updated);
     setReconcileResults(updated);
-    safeSetItem(reconcileKey, JSON.stringify(updated));
+    safeSetItem(reconcileKey, json);
+    const synced = await flushDatasetUploadAsync(reconcileKey, json).catch(() => false);
     setReconcileModalVisible(false);
     setReconcileTarget(null);
     setReconcileMonth(null);
-    message.success(`${reconcileTarget.name} ${monthStr} 对账完成：共 ${txnCount} 笔交易，收入 ¥${totalIn.toFixed(2)}，支出 ¥${totalOut.toFixed(2)}`);
+    const detail = `${targetName} ${monthStr} 对账完成：共 ${txnCount} 笔交易，收入 ¥${totalIn.toFixed(2)}，支出 ¥${totalOut.toFixed(2)}`;
+    if (synced) message.success(detail);
+    else message.warning(`${detail}；服务器暂未确认，已进入自动重试队列，请稍后刷新核对`, 6);
   }, [reconcileTarget, reconcileMonth, reconcileResults, reconcileKey, normalizeBankTxns]);
 
   // ============ 银行账户余额体检（按明细重算余额，差异一键纠正） ============
