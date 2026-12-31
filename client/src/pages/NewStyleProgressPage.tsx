@@ -2,9 +2,10 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Card, Table, Button, Space, message, Typography, Modal, Input, InputNumber, Select, Alert,
   Row, Col, Tag, Statistic, Form, Tabs, Checkbox, Tooltip, Empty, AutoComplete, Image as AntdImage, DatePicker, Descriptions,
+  Spin,
 } from 'antd';
 import { reloadAfterPull } from '../utils/serverSync';
-import { loadNewStyle, saveNewStyle, NewStyleDataset } from '../utils/newStyleApi';
+import { fetchNewStyle, loadNewStyle, saveNewStyle, NewStyleDataset } from '../utils/newStyleApi';
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, ReloadOutlined,
@@ -14,9 +15,8 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import * as XLSX from 'xlsx-js-style';
-import { safeSetItem } from '../utils/storageQuota';
-import { compressImageFile } from '../utils/imageCompress';
-import { absoluteImageUrl } from '../utils/imageSpace';
+import { safeSetItem, tryCacheDataset } from '../utils/storageQuota';
+import { absoluteImageUrl, attachImageToRecord } from '../utils/imageSpace';
 import { getCurrentUserDisplayName } from '../utils/billLog';
 import { loadNonExclusiveBrands, isBrandMatch } from '../utils/listingStats';
 import { loadTenantUsers, tenantUserDisplayName } from '../utils/tenantUsers';
@@ -68,6 +68,112 @@ interface ListingRec {
 }
 
 const PLATFORM_OPTIONS = ['聚水潭', '1688', '网盘归档'];
+const NEWSTYLE_DATASET_LABEL: Record<NewStyleDataset, string> = {
+  progress: '新款进度',
+  photo: '回传图片',
+  arrival: '到货款式',
+  listing: '商品属性',
+};
+
+interface NewStyleImageTarget {
+  dataset: NewStyleDataset;
+  recordKey: string;
+  recordName?: string;
+  field?: string;
+}
+
+const uploadNewStyleImage = async (source: File | Blob | string, target: NewStyleImageTarget): Promise<string> => {
+  const file = typeof source === 'string'
+    ? source
+    : source instanceof File
+      ? source
+      : new File([source], `新款图片-${Date.now()}.${source.type === 'image/png' ? 'png' : 'jpg'}`, { type: source.type || 'image/jpeg' });
+  const asset = await attachImageToRecord(file, {
+    module: 'ecommerce',
+    moduleLabel: '新款进度',
+    childKey: target.dataset,
+    childLabel: NEWSTYLE_DATASET_LABEL[target.dataset],
+    recordKey: target.recordKey || `newstyle-${target.dataset}-draft`,
+    recordName: target.recordName || NEWSTYLE_DATASET_LABEL[target.dataset],
+    field: target.field || 'image',
+    folder: '新品研发',
+    tags: ['新款进度', NEWSTYLE_DATASET_LABEL[target.dataset]],
+    public: false,
+  });
+  if (!asset.url) throw new Error('图片空间未返回地址');
+  return asset.url;
+};
+
+const isInlineImage = (value: unknown): value is string =>
+  typeof value === 'string' && /^data:image\//i.test(value);
+
+/** 把新款进度各数据集中的历史 Base64 图片迁到图片空间；只替换成功上传的字段。 */
+const migrateNewStyleRecordImages = async (
+  owner: string,
+  dataset: NewStyleDataset,
+  source: any[],
+  sharedUploaded?: Map<string, string>,
+): Promise<{ records: any[]; changed: boolean; uploaded: number }> => {
+  let changed = false;
+  let uploaded = 0;
+  const uploadedByValue = sharedUploaded || new Map<string, string>();
+  const putInline = async (raw: unknown, target: NewStyleImageTarget): Promise<string | undefined> => {
+    if (!isInlineImage(raw)) return undefined;
+    const cached = uploadedByValue.get(raw);
+    if (cached) return cached;
+    const url = await uploadNewStyleImage(raw, target);
+    uploadedByValue.set(raw, url);
+    uploaded += 1;
+    return url;
+  };
+  const records: any[] = [];
+  for (const original of source) {
+    const row = { ...original };
+    const key = String(row.key || '');
+    const name = String(row.styleCode || NEWSTYLE_DATASET_LABEL[dataset]);
+    let rowChanged = false;
+    const single = await putInline(row.image, { dataset, recordKey: key || `${dataset}-${owner}`, recordName: name, field: 'image' });
+    if (single) { row.image = single; rowChanged = true; }
+
+    for (const arrayField of dataset === 'photo' ? ['listingScreenshots'] : dataset === 'listing' ? ['images'] : []) {
+      if (!Array.isArray(row[arrayField])) continue;
+      const next: any[] = [];
+      for (let i = 0; i < row[arrayField].length; i++) {
+        const uploadedUrl = await putInline(row[arrayField][i], {
+          dataset, recordKey: key || `${dataset}-${owner}`, recordName: name, field: `${arrayField}-${i + 1}`,
+        });
+        next.push(uploadedUrl || row[arrayField][i]);
+        if (uploadedUrl) rowChanged = true;
+      }
+      row[arrayField] = next;
+    }
+
+    if (dataset === 'photo' && row.listingDetails && typeof row.listingDetails === 'object') {
+      const details: Record<string, any> = { ...row.listingDetails };
+      for (const [shopName, detail] of Object.entries(details)) {
+        if (!detail || typeof detail !== 'object' || !Array.isArray((detail as any).images)) continue;
+        const nextImages: any[] = [];
+        let shopChanged = false;
+        for (let i = 0; i < (detail as any).images.length; i++) {
+          const uploadedUrl = await putInline((detail as any).images[i], {
+            dataset, recordKey: key || `${dataset}-${owner}`, recordName: `${name}-${shopName}`,
+            field: `listingDetails.${shopName}.${i + 1}`,
+          });
+          nextImages.push(uploadedUrl || (detail as any).images[i]);
+          if (uploadedUrl) shopChanged = true;
+        }
+        if (shopChanged) {
+          details[shopName] = { ...(detail as any), images: nextImages };
+          rowChanged = true;
+        }
+      }
+      row.listingDetails = details;
+    }
+    if (rowChanged) changed = true;
+    records.push(rowChanged ? row : original);
+  }
+  return { records, changed, uploaded };
+};
 // 上架进度「资料已完善」检测字段：全部有内容才判定已完善
 const LISTING_CHECK_FIELDS = ['soleThickness', 'boxWeight', 'boxVolume', 'bagWeight', 'upperHeight', 'upperMaterial', 'insoleMaterial', 'liningMaterial'];
 const BUILTIN_LABELS: Record<string, string> = { soleThickness: '鞋底厚度', boxWeight: '盒装重量', boxVolume: '盒装体积', bagWeight: '袋装重量', upperHeight: '鞋帮高度', upperMaterial: '鞋面材质', insoleMaterial: '鞋垫材质', liningMaterial: '鞋子内里' };
@@ -183,9 +289,15 @@ const listOverdueOf = (r: ProgressRec): boolean => {
 };
 
 // ===================== 图片上传槽（点击/ Ctrl+V / 粘贴剪切板按键） =====================
-const ImgSlot: React.FC<{ value: string; onChange: (v: string) => void; size?: number }> = ({ value, onChange, size = 84 }) => {
+const ImgSlot: React.FC<{
+  value: string;
+  onChange: (v: string) => void;
+  upload: NewStyleImageTarget;
+  size?: number;
+}> = ({ value, onChange, upload, size = 84 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [camVisible, setCamVisible] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const openCam = useCallback(async () => {
@@ -201,26 +313,48 @@ const ImgSlot: React.FC<{ value: string; onChange: (v: string) => void; size?: n
     streamRef.current = null;
     setCamVisible(false);
   }, []);
-  const shoot = useCallback(() => {
+  const shoot = useCallback(async () => {
     const v = videoRef.current;
     if (!v || !v.videoWidth) { message.warning('摄像头未就绪'); return; }
     const canvas = document.createElement('canvas');
     canvas.width = v.videoWidth; canvas.height = v.videoHeight;
     canvas.getContext('2d')?.drawImage(v, 0, 0);
-    onChange(canvas.toDataURL('image/jpeg', 0.85));
-    closeCam();
-    message.success('已拍照上传');
-  }, [onChange, closeCam]);
+    setUploading(true);
+    try {
+      const url = await uploadNewStyleImage(canvas.toDataURL('image/jpeg', 0.85), upload);
+      onChange(url);
+      closeCam();
+      message.success('已拍照并上传图片空间');
+    } catch (err: any) {
+      message.error(`图片上传失败：${String(err?.message || '请检查网络后重试')}`);
+    } finally {
+      setUploading(false);
+    }
+  }, [onChange, closeCam, upload]);
   const handleFile = useCallback(async (f: File) => {
-    const data = await compressImageFile(f);
-    if (data) onChange(data); else message.warning('图片处理失败');
-  }, [onChange]);
+    setUploading(true);
+    try {
+      const url = await uploadNewStyleImage(f, upload);
+      onChange(url);
+      message.success('图片已上传图片空间');
+      return true;
+    } catch (err: any) {
+      message.error(`图片上传失败：${String(err?.message || '请检查网络后重试')}`);
+      return false;
+    } finally {
+      setUploading(false);
+    }
+  }, [onChange, upload]);
   const handlePasteClipboard = useCallback(async () => {
     try {
       const items = await (navigator as any).clipboard.read();
       for (const it of items) {
         const type = it.types.find((t: string) => t.startsWith('image/'));
-        if (type) { const blob = await it.getType(type); await handleFile(new File([blob], 'paste.png', { type })); return; }
+        if (type) {
+          const blob = await it.getType(type);
+          await handleFile(new File([blob], 'paste.png', { type }));
+          return;
+        }
       }
       message.warning('剪切板中没有图片');
     } catch { message.warning('无法读取剪切板，请检查浏览器权限'); }
@@ -236,18 +370,17 @@ const ImgSlot: React.FC<{ value: string; onChange: (v: string) => void; size?: n
         <div tabIndex={0} onPaste={e => { const f = Array.from(e.clipboardData.files)[0]; if (f) handleFile(f); }}
           onClick={() => fileRef.current?.click()}
           style={{ width: size, height: size, border: '1px dashed #d9d9d9', borderRadius: 6, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#999', fontSize: 11, lineHeight: '16px', textAlign: 'center', outline: 'none' }}>
-          <PictureOutlined style={{ fontSize: 18, marginBottom: 2 }} />
-          点击上传
-          （可Ctrl+V）
+          {uploading ? <Spin size="small" /> : <PictureOutlined style={{ fontSize: 18, marginBottom: 2 }} />}
+          {uploading ? '上传中…' : '点击上传（可Ctrl+V）'}
         </div>
       )}
       <Space size={4}>
-        <Button size="small" icon={<SnippetsOutlined />} onClick={handlePasteClipboard}>粘贴剪切板</Button>
-        <Button size="small" icon={<CameraOutlined />} onClick={openCam}>拍照</Button>
+        <Button size="small" icon={<SnippetsOutlined />} onClick={handlePasteClipboard} loading={uploading}>粘贴剪切板</Button>
+        <Button size="small" icon={<CameraOutlined />} onClick={openCam} disabled={uploading}>拍照</Button>
       </Space>
-      <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => { const f = e.target.files?.[0]; if (f) handleFile(f); e.target.value = ''; }} />
+      <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => { const f = e.target.files?.[0]; if (f) void handleFile(f); e.target.value = ''; }} />
       <Modal title="拍照上传" open={camVisible} onCancel={closeCam} zIndex={1300} width={480}
-        footer={<Space><Button onClick={closeCam}>取消</Button><Button type="primary" icon={<CameraOutlined />} onClick={shoot}>拍照</Button></Space>}>
+        footer={<Space><Button onClick={closeCam} disabled={uploading}>取消</Button><Button type="primary" icon={<CameraOutlined />} onClick={() => { void shoot(); }} loading={uploading}>拍照上传</Button></Space>}>
         <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', borderRadius: 6, background: '#000' }} />
       </Modal>
     </Space>
@@ -255,47 +388,74 @@ const ImgSlot: React.FC<{ value: string; onChange: (v: string) => void; size?: n
 };
 
 // 多图上传槽：最多 max 张（点击/Ctrl+V/粘贴剪切板/多选文件）
-const ImgMultiSlot: React.FC<{ value: string[]; onChange: (v: string[]) => void; max?: number; size?: number }> = ({ value, onChange, max = 5, size = 64 }) => {
+const ImgMultiSlot: React.FC<{
+  value: string[];
+  onChange: (v: string[]) => void;
+  upload: NewStyleImageTarget;
+  max?: number;
+  size?: number;
+}> = ({ value, onChange, upload, max = 5, size = 64 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
-  const addFile = useCallback(async (f: File) => {
-    if (value.length >= max) { message.warning(`最多上传 ${max} 张图片`); return; }
-    const d = await compressImageFile(f);
-    onChange([...value, d]);
-  }, [value, onChange, max]);
+  const [uploading, setUploading] = useState(false);
+  const addFiles = useCallback(async (files: File[]) => {
+    const remain = Math.max(0, max - value.length);
+    const picked = files.slice(0, remain);
+    if (files.length > remain) message.warning(`最多上传 ${max} 张图片`);
+    if (picked.length === 0) return;
+    setUploading(true);
+    try {
+      const urls: string[] = [];
+      for (let i = 0; i < picked.length; i++) {
+        urls.push(await uploadNewStyleImage(picked[i], {
+          ...upload,
+          field: `${upload.field || 'image'}-${value.length + i + 1}`,
+        }));
+      }
+      onChange([...value, ...urls]);
+      message.success(`已上传 ${urls.length} 张图片到图片空间`);
+    } catch (err: any) {
+      message.error(`图片上传失败：${String(err?.message || '请检查网络后重试')}`);
+    } finally {
+      setUploading(false);
+    }
+  }, [value, onChange, max, upload]);
   const handlePasteClipboard = useCallback(async () => {
     try {
       const items = await (navigator as any).clipboard.read();
       for (const it of items) {
         const type = it.types.find((t: string) => t.startsWith('image/'));
-        if (type) { const blob = await it.getType(type); await addFile(new File([blob], 'paste.png', { type })); return; }
+        if (type) {
+          const blob = await it.getType(type);
+          await addFiles([new File([blob], 'paste.png', { type })]);
+          return;
+        }
       }
       message.warning('剪切板中没有图片');
     } catch { message.warning('无法读取剪切板，请检查浏览器权限'); }
-  }, [addFile]);
+  }, [addFiles]);
   return (
     <Space direction="vertical" size={4} align="start">
       <Space wrap size={6}>
         {value.map((src, i) => (
           <div key={i} style={{ position: 'relative', width: size, height: size }}>
-            <AntdImage src={src} width={size} height={size} style={{ objectFit: 'cover', borderRadius: 6, border: '1px solid #eee' }} />
+            <AntdImage src={absoluteImageUrl(src)} width={size} height={size} style={{ objectFit: 'cover', borderRadius: 6, border: '1px solid #eee' }} />
             <Button size="small" danger type="text" style={{ position: 'absolute', top: -8, right: -8 }} icon={<DeleteOutlined />} onClick={() => onChange(value.filter((_x, j) => j !== i))} />
           </div>
         ))}
         {value.length < max && (
-          <div tabIndex={0} onPaste={e => { const f = Array.from(e.clipboardData.files)[0]; if (f) addFile(f); }}
+          <div tabIndex={0} onPaste={e => { const f = Array.from(e.clipboardData.files)[0]; if (f) void addFiles([f]); }}
             onClick={() => fileRef.current?.click()}
             style={{ width: size, height: size, border: '1px dashed #d9d9d9', borderRadius: 6, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#999', fontSize: 11, lineHeight: '16px', textAlign: 'center', outline: 'none' }}>
-            <PictureOutlined style={{ fontSize: 18, marginBottom: 2 }} />
-            点击上传
-            （可Ctrl+V）
+            {uploading ? <Spin size="small" /> : <PictureOutlined style={{ fontSize: 18, marginBottom: 2 }} />}
+            {uploading ? '上传中…' : '点击上传（可Ctrl+V）'}
           </div>
         )}
       </Space>
       <Space size={6}>
-        <Button size="small" icon={<SnippetsOutlined />} onClick={handlePasteClipboard}>粘贴剪切板</Button>
+        <Button size="small" icon={<SnippetsOutlined />} onClick={handlePasteClipboard} loading={uploading}>粘贴剪切板</Button>
         <span style={{ fontSize: 12, color: '#999' }}>{value.length}/{max}</span>
       </Space>
-      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => { const fs = Array.from(e.target.files || []); fs.slice(0, max - value.length).forEach(addFile); e.target.value = ''; }} />
+      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => { const fs = Array.from(e.target.files || []); void addFiles(fs); e.target.value = ''; }} />
     </Space>
   );
 };
@@ -342,6 +502,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
   const [search, setSearch] = useState('');
   const [visible, setVisible] = useState(false);
   const [editing, setEditing] = useState<PhotoRec | null>(null);
+  const [uploadRecordKey, setUploadRecordKey] = useState('');
   const [form] = Form.useForm();
   const [image, setImage] = useState('');
   // 设置：图片回传接收后到上架的时间期限（天）+ 到货后到上架的时间期限（天）
@@ -403,7 +564,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
   const modeOf = (r: PhotoRec) => photoModeOf(progress, r.styleCode);
   const planOf = (r: PhotoRec) => planDateOfPhoto(r, modeOf(r), latestArrivalDateOf(arrivals, r.styleCode), deadline, arrivalDeadline);
   const listOverdueOfPhoto = (r: PhotoRec) => !(r.platforms || []).length && !r.listedAt && modeOf(r) !== '只拍不上架' && !!planOf(r) && todayTs() > parseDate(planOf(r));
-  const openAdd = () => { setEditing(null); form.resetFields(); setImage(''); setVisible(true); };
+  const openAdd = () => { setEditing(null); setUploadRecordKey(genKey('nsp')); form.resetFields(); setImage(''); setVisible(true); };
   const handleSave = async () => {
     const v = await form.validateFields().catch(() => null);
     if (!v) return;
@@ -414,7 +575,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
       save(photos.map(x => (x.key === editing.key ? rec : x)));
     } else {
       // 新增：图片接收状态默认已收到；预计上架完成按「何时上架」模式自动计算
-      const base: PhotoRec = { key: genKey('nsp'), styleCode: String(v.styleCode || '').trim(), image, remark: '', creator: getCurrentUserDisplayName(), recvStatus: '已收到', planListDate: '', createdAt: today, platforms: [], listedAt: '' };
+      const base: PhotoRec = { key: uploadRecordKey || genKey('nsp'), styleCode: String(v.styleCode || '').trim(), image, remark: '', creator: getCurrentUserDisplayName(), recvStatus: '已收到', planListDate: '', createdAt: today, platforms: [], listedAt: '' };
       const rec: PhotoRec = { ...base, planListDate: planDateOfPhoto(base, photoModeOf(progress, base.styleCode), latestArrivalDateOf(arrivals, base.styleCode), deadline, arrivalDeadline) };
       save([rec, ...photos]);
     }
@@ -452,16 +613,22 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
   };
   const handleScreenshotUploadForShop = async (shopName: string, file: File) => {
     try {
-      const dataUrl = await compressImageFile(file);
+      const url = await uploadNewStyleImage(file, {
+        dataset: 'photo',
+        recordKey: shopListTarget?.key || uploadRecordKey || `newstyle-photo-${owner}`,
+        recordName: `${shopName}上架截图`,
+        field: `listingDetails.${shopName}`,
+      });
       setShopListDetails(prev => ({
         ...prev,
         [shopName]: {
-          images: [...(prev[shopName]?.images || []), dataUrl],
+          images: [...(prev[shopName]?.images || []), url],
           listedAt: prev[shopName]?.listedAt || dayjs().format('YYYY-MM-DD HH:mm'),
         },
       }));
+      message.success('上架截图已上传图片空间');
     } catch {
-      message.error('图片压缩失败');
+      message.error('上架截图上传失败，请检查网络后重试');
     }
   };
   const addPlatform = () => {
@@ -552,7 +719,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
       title: '操作', key: 'op', width: 180, align: 'center' as const,
       render: (_v: any, r: PhotoRec) => (<Space size={2}>
         <Button type="link" size="small" style={{ color: '#52c41a' }} onClick={() => openList(r)}>上架</Button>
-        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); form.setFieldsValue(r); setImage(r.image || ''); setVisible(true); }}>编辑</Button>
+        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); setUploadRecordKey(r.key); form.setFieldsValue(r); setImage(r.image || ''); setVisible(true); }}>编辑</Button>
         <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => save(photos.filter(x => x.key !== r.key))}>删除</Button>
       </Space>),
     }] : []),
@@ -580,7 +747,7 @@ const PhotoTab: React.FC<{ photos: PhotoRec[]; save: (l: PhotoRec[]) => void; st
             {editing && (<Col span={12}><Form.Item name="recvStatus" label="图片接收状态"><Select options={[{ value: '未收到' }, { value: '已收到' }]} /></Form.Item></Col>)}
             {editing && (<Col span={12}><Form.Item name="createdAt" label="创建时间"><Input placeholder="YYYY-MM-DD" /></Form.Item></Col>)}
             {editing && (<Col span={12}><Form.Item name="remark" label="备注"><Input placeholder="选填" /></Form.Item></Col>)}
-            <Col span={12}><Form.Item label="图片"><ImgSlot value={image} onChange={setImage} /></Form.Item></Col>
+            <Col span={12}><Form.Item label="图片"><ImgSlot value={image} onChange={setImage} upload={{ dataset: 'photo', recordKey: editing?.key || uploadRecordKey || `newstyle-photo-${owner}`, recordName: `${String(form.getFieldValue('styleCode') || '')}回传图片`, field: 'image' }} /></Form.Item></Col>
           </Row>
           {!editing && <div style={{ fontSize: 12, color: '#999' }}>新增默认：图片接收状态=已收到；预计上架完成按主表单「何时上架」自动计算：拍完上架=回传日+{deadline}天，到货上架=到货日+{arrivalDeadline}天（可在「设置」中调整）</div>}
         </Form>
@@ -761,6 +928,7 @@ const ArrivalTab: React.FC<{ arrivals: ArrivalRec[]; save: (l: ArrivalRec[]) => 
   const [search, setSearch] = useState('');
   const [visible, setVisible] = useState(false);
   const [editing, setEditing] = useState<ArrivalRec | null>(null);
+  const [uploadRecordKey, setUploadRecordKey] = useState('');
   const [form] = Form.useForm();
   const [image, setImage] = useState('');
   // 设置：新增新款后多少天未到货则主表显示到货逾期
@@ -770,11 +938,11 @@ const ArrivalTab: React.FC<{ arrivals: ArrivalRec[]; save: (l: ArrivalRec[]) => 
   const list = useMemo(() => arrivals.filter(r => !search.trim() || `${r.styleCode} ${r.creator}`.toLowerCase().includes(search.trim().toLowerCase())), [arrivals, search]);
   const { wrapColumns } = useResizableColumns<any>('newstyle_colw_arrival');
   const { ref: areaRef, y: scrollY } = useFixedTableScroll(list.length);
-  const openAdd = () => { setEditing(null); form.resetFields(); form.setFieldsValue({ date: dayjs().format('YYYY-MM-DD'), arrivalStatus: '已到货' }); setImage(''); setVisible(true); };
+  const openAdd = () => { setEditing(null); setUploadRecordKey(genKey('nsa')); form.resetFields(); form.setFieldsValue({ date: dayjs().format('YYYY-MM-DD'), arrivalStatus: '已到货' }); setImage(''); setVisible(true); };
   const handleSave = async () => {
     const v = await form.validateFields().catch(() => null);
     if (!v) return;
-    const rec: ArrivalRec = { key: editing?.key || genKey('nsa'), styleCode: String(v.styleCode || '').trim(), image, date: v.date || dayjs().format('YYYY-MM-DD'), creator: editing?.creator || getCurrentUserDisplayName(), arrivalStatus: v.arrivalStatus || '已到货', overdueDate: v.overdueDate || '' };
+    const rec: ArrivalRec = { key: editing?.key || uploadRecordKey || genKey('nsa'), styleCode: String(v.styleCode || '').trim(), image, date: v.date || dayjs().format('YYYY-MM-DD'), creator: editing?.creator || getCurrentUserDisplayName(), arrivalStatus: v.arrivalStatus || '已到货', overdueDate: v.overdueDate || '' };
     if (!rec.styleCode) { message.warning('请填写关联货号'); return; }
     save(editing ? arrivals.map(x => (x.key === editing.key ? rec : x)) : [rec, ...arrivals]);
     setVisible(false); message.success('已保存');
@@ -790,7 +958,7 @@ const ArrivalTab: React.FC<{ arrivals: ArrivalRec[]; save: (l: ArrivalRec[]) => 
     {
       title: '操作', key: 'op', width: 120, align: 'center',
       render: (_v, r) => (<Space size={2}>
-        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); form.setFieldsValue(r); setImage(r.image || ''); setVisible(true); }}>编辑</Button>
+        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); setUploadRecordKey(r.key); form.setFieldsValue(r); setImage(r.image || ''); setVisible(true); }}>编辑</Button>
         <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => save(arrivals.filter(x => x.key !== r.key))}>删除</Button>
       </Space>),
     },
@@ -816,7 +984,7 @@ const ArrivalTab: React.FC<{ arrivals: ArrivalRec[]; save: (l: ArrivalRec[]) => 
             {editing && (<Col span={12}><Form.Item name="date" label="日期"><Input placeholder="YYYY-MM-DD" /></Form.Item></Col>)}
             {editing && (<Col span={12}><Form.Item name="arrivalStatus" label="到货情况"><Select options={[{ value: '未到货' }, { value: '已到货' }]} /></Form.Item></Col>)}
             {editing && (<Col span={12}><Form.Item name="overdueDate" label="上架超时日期"><Input placeholder="YYYY-MM-DD" /></Form.Item></Col>)}
-            <Col span={12}><Form.Item label="图片"><ImgSlot value={image} onChange={setImage} /></Form.Item></Col>
+            <Col span={12}><Form.Item label="图片"><ImgSlot value={image} onChange={setImage} upload={{ dataset: 'arrival', recordKey: editing?.key || uploadRecordKey || `newstyle-arrival-${owner}`, recordName: `${String(form.getFieldValue('styleCode') || '')}到货图片`, field: 'image' }} /></Form.Item></Col>
           </Row>
           {!editing && <div style={{ fontSize: 12, color: '#999' }}>新增默认：日期=今天，到货情况=已到货</div>}
         </Form>
@@ -838,6 +1006,7 @@ const ListingTab: React.FC<{ listings: ListingRec[]; save: (l: ListingRec[]) => 
   const [editing, setEditing] = useState<ListingRec | null>(null);
   const [form] = Form.useForm();
   const [images, setImages] = useState<string[]>([]);
+  const [uploadRecordKey, setUploadRecordKey] = useState('');
   const list = useMemo(() => listings.filter(r => {
     if (search.trim() && !`${r.styleCode} ${r.creator}`.toLowerCase().includes(search.trim().toLowerCase())) return false;
     if (filterComplete && r.dataComplete !== filterComplete) return false;
@@ -859,12 +1028,12 @@ const ListingTab: React.FC<{ listings: ListingRec[]; save: (l: ListingRec[]) => 
     setExtraFields(next); safeSetItem(`newstyle_listing_extra_${owner}`, JSON.stringify(next)); setNewField(''); onConfigChange?.();
     message.success(`已新增字段「${f}」`);
   };
-  const openAdd = () => { setEditing(null); form.resetFields(); form.setFieldsValue({ dataComplete: '资料未完善' }); setImages([]); setVisible(true); };
+  const openAdd = () => { setEditing(null); setUploadRecordKey(genKey('nsl')); form.resetFields(); form.setFieldsValue({ dataComplete: '资料未完善' }); setImages([]); setVisible(true); };
   const handleSave = async () => {
     const v = await form.validateFields().catch(() => null);
     if (!v) return;
     const rec: ListingRec = {
-      key: editing?.key || genKey('nsl'), styleCode: String(v.styleCode || '').trim(), platforms: editing?.platforms || [], dataComplete: completeOf(v),
+      key: editing?.key || uploadRecordKey || genKey('nsl'), styleCode: String(v.styleCode || '').trim(), platforms: editing?.platforms || [], dataComplete: completeOf(v),
       image: images[0] || '', images, soleThickness: v.soleThickness || '', boxWeight: v.boxWeight || '', boxVolume: v.boxVolume || '', bagWeight: v.bagWeight || '',
       upperHeight: v.upperHeight || '', upperMaterial: v.upperMaterial || '', insoleMaterial: v.insoleMaterial || '', liningMaterial: v.liningMaterial || '',
       extra: Object.fromEntries(extraFields.map(f => [f, String(v[f] || '')])),
@@ -887,7 +1056,7 @@ const ListingTab: React.FC<{ listings: ListingRec[]; save: (l: ListingRec[]) => 
     {
       title: '操作', key: 'op', width: 120, align: 'center',
       render: (_v, r) => (<Space size={2}>
-        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); form.setFieldsValue({ ...r, ...(r.extra || {}), dataComplete: completeOf({ ...r, ...(r.extra || {}) }) }); setImages(r.images?.length ? r.images : (r.image ? [r.image] : [])); setVisible(true); }}>编辑</Button>
+        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(r); setUploadRecordKey(r.key); form.setFieldsValue({ ...r, ...(r.extra || {}), dataComplete: completeOf({ ...r, ...(r.extra || {}) }) }); setImages(r.images?.length ? r.images : (r.image ? [r.image] : [])); setVisible(true); }}>编辑</Button>
         <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => save(listings.filter(x => x.key !== r.key))}>删除</Button>
       </Space>),
     },
@@ -919,7 +1088,7 @@ const ListingTab: React.FC<{ listings: ListingRec[]; save: (l: ListingRec[]) => 
                 <Button block icon={<PlusOutlined />} onClick={addExtraField}>新增字段</Button>
               </Form.Item>
             </Col>
-            <Col span={24}><Form.Item label="图片（最多5张）"><ImgMultiSlot value={images} onChange={setImages} max={5} /></Form.Item></Col>
+            <Col span={24}><Form.Item label="图片（最多5张）"><ImgMultiSlot value={images} onChange={setImages} max={5} upload={{ dataset: 'listing', recordKey: editing?.key || uploadRecordKey || `newstyle-listing-${owner}`, recordName: `${String(form.getFieldValue('styleCode') || '')}商品属性图片`, field: 'images' }} /></Form.Item></Col>
           </Row>
         </Form>
       </Modal>
@@ -966,7 +1135,12 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
   // 服务端权威真表：加载优先 /api/newstyle/list（失败回退 IndexedDB 离线缓存）；
   // localStorage 镜像键仅供开发统计页同步读（已退出全局同步，不作权威）
   const [nsOffline, setNsOffline] = useState(false);
-  const mirror = (key: string, list: any[]) => { safeSetItem(key, JSON.stringify(list)); };
+  const [imageMigrationTick, setImageMigrationTick] = useState(0);
+  const imageMigrationRunningRef = useRef(false);
+  const imageMigrationAttemptedRef = useRef(new Set<NewStyleDataset>());
+  const imageMigrationCacheRef = useRef(new Map<string, string>());
+  // 镜像仅是开发统计页的加速缓存：装不下时静默跳过，不再把“缓存失败”误报成业务数据未保存。
+  const mirror = (key: string, list: any[]) => { try { tryCacheDataset(key, JSON.stringify(list)); } catch { /* 服务端/IndexedDB 已有权威副本 */ } };
   const loadAll = useCallback(async () => {
     const [p, ph, ar, li] = await Promise.all([
       loadNewStyle(owner, 'progress'), loadNewStyle(owner, 'photo'), loadNewStyle(owner, 'arrival'), loadNewStyle(owner, 'listing'),
@@ -989,6 +1163,66 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
     setNsOffline(p2.offline || ph2.offline || ar2.offline || li2.offline);
   }, [owner, K_PROGRESS, K_PHOTO, K_ARRIVAL, K_LISTING]);
   useEffect(() => { loadAll(); }, [loadAll, refreshTick]);
+
+  // 历史 Base64 图片后台迁移到图片空间；成功后用 URL 列表覆盖服务器真表与本地缓存。
+  useEffect(() => {
+    if (nsOffline || imageMigrationRunningRef.current) return;
+    const specs: Array<{
+      dataset: NewStyleDataset;
+      records: any[];
+      setter: (value: any) => void;
+      mirrorKey: string;
+    }> = [
+      { dataset: 'progress', records: progress, setter: setProgress, mirrorKey: K_PROGRESS },
+      { dataset: 'photo', records: photos, setter: setPhotos, mirrorKey: K_PHOTO },
+      { dataset: 'arrival', records: arrivals, setter: setArrivals, mirrorKey: K_ARRIVAL },
+      { dataset: 'listing', records: listings, setter: setListings, mirrorKey: K_LISTING },
+    ];
+    const pending = specs.filter(spec =>
+      spec.records.length > 0
+      && !imageMigrationAttemptedRef.current.has(spec.dataset)
+      && spec.records.some(row => JSON.stringify(row).includes('"data:image/')),
+    );
+    if (pending.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (imageMigrationRunningRef.current) return;
+      imageMigrationRunningRef.current = true;
+      pending.forEach(spec => imageMigrationAttemptedRef.current.add(spec.dataset));
+      void (async () => {
+        let totalUploaded = 0;
+        for (const spec of pending) {
+          try {
+            // 先上传当前快照里的图片并缓存“原图 → URL”；再取服务器最新列表应用替换，
+            // 避免迁移等待期间其他电脑/本页刚改过的文字字段被旧快照覆盖。
+            const uploadedResult = await migrateNewStyleRecordImages(
+              owner, spec.dataset, spec.records, imageMigrationCacheRef.current,
+            );
+            if (!uploadedResult.changed) continue;
+            const fresh = await fetchNewStyle(owner, spec.dataset);
+            if (!fresh) continue;
+            const migrated = await migrateNewStyleRecordImages(
+              owner, spec.dataset, fresh, imageMigrationCacheRef.current,
+            );
+            if (!migrated.changed) continue;
+            const saved = await saveNewStyle(owner, spec.dataset, migrated.records);
+            if (saved) {
+              spec.setter(saved);
+              mirror(spec.mirrorKey, saved);
+              totalUploaded += uploadedResult.uploaded + migrated.uploaded;
+            }
+          } catch { /* 单数据集失败保持原记录，下次进入页面继续重试 */ }
+        }
+        if (totalUploaded > 0) {
+          setRefreshTick(t => t + 1);
+          message.success(`已将 ${totalUploaded} 张历史图片迁移到图片空间`);
+        }
+      })().finally(() => {
+        imageMigrationRunningRef.current = false;
+        setImageMigrationTick(t => t + 1);
+      });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [owner, progress, photos, arrivals, listings, nsOffline, K_PROGRESS, K_PHOTO, K_ARRIVAL, K_LISTING, imageMigrationTick]);
 
   // 权威提交：内存先回显再写服务端；成功用服务端最新列表回写页面与镜像键，
   // 失败保留内存副本并提示（本地不作权威，刷新后回服务端真表）
@@ -1205,15 +1439,18 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
   // ---------- 主表新增/编辑 ----------
   const [editVisible, setEditVisible] = useState(false);
   const [editing, setEditing] = useState<ProgressRec | null>(null);
+  const [progressUploadKey, setProgressUploadKey] = useState('');
   const [form] = Form.useForm();
   const openAdd = () => {
     setEditing(null);
+    setProgressUploadKey(genKey('ns'));
     form.resetFields();
     form.setFieldsValue({ photoThenList: '拍完上架', sizeRange: PRESET_SIZES.join(',') });
     setEditVisible(true);
   };
   const openEdit = (r: ProgressRec) => {
     setEditing(r);
+    setProgressUploadKey(r.key);
     form.setFieldsValue({ ...r, productTags: String(r.productTags || '').split(',').filter(Boolean), createdAt: r.createdAt ? dayjs(r.createdAt) : null });
     setEditVisible(true);
   };
@@ -1234,7 +1471,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
     const v = await form.validateFields().catch(() => null);
     if (!v) return;
     const rec: ProgressRec = {
-      key: editing?.key || genKey('ns'),
+      key: editing?.key || progressUploadKey || genKey('ns'),
       styleCode: String(v.styleCode || '').trim(),
       image: v.image || '', costPrice: Number(v.costPrice) || 0, craft: v.craft || '', color: v.color || '',
       sizeRange: v.sizeRange || '', factory: v.factory || '', brand: v.brand || '',
@@ -1263,16 +1500,17 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
   const [relAddVisible, setRelAddVisible] = useState(false);
   const [relForm] = Form.useForm();
   const [relImage, setRelImage] = useState('');
-  const openRel = (styleCode: string, type: 'photo' | 'arrival') => { setRelStyle(styleCode); setRelType(type); };
+  const [relUploadKey, setRelUploadKey] = useState('');
+  const openRel = (styleCode: string, type: 'photo' | 'arrival') => { setRelStyle(styleCode); setRelType(type); setRelUploadKey(genKey(type === 'photo' ? 'nsp' : 'nsa')); };
   const handleRelAdd = async () => {
     const v = await relForm.validateFields().catch(() => null);
     if (!v) return;
     const now = dayjs().format('YYYY-MM-DD');
     if (relType === 'photo') {
-      const rec: PhotoRec = { key: genKey('nsp'), styleCode: relStyle, image: relImage, remark: v.remark || '', creator: getCurrentUserDisplayName(), recvStatus: v.recvStatus || '未收到', planListDate: v.planListDate || '', createdAt: now, platforms: [], listedAt: '' };
+      const rec: PhotoRec = { key: relUploadKey || genKey('nsp'), styleCode: relStyle, image: relImage, remark: v.remark || '', creator: getCurrentUserDisplayName(), recvStatus: v.recvStatus || '未收到', planListDate: v.planListDate || '', createdAt: now, platforms: [], listedAt: '' };
       savePhotos([rec, ...photos]);
     } else {
-      const rec: ArrivalRec = { key: genKey('nsa'), styleCode: relStyle, image: relImage, date: v.date || now, creator: getCurrentUserDisplayName(), arrivalStatus: v.arrivalStatus || '已到货', overdueDate: v.overdueDate || '' };
+      const rec: ArrivalRec = { key: relUploadKey || genKey('nsa'), styleCode: relStyle, image: relImage, date: v.date || now, creator: getCurrentUserDisplayName(), arrivalStatus: v.arrivalStatus || '已到货', overdueDate: v.overdueDate || '' };
       saveArrivals([rec, ...arrivals]);
     }
     setRelAddVisible(false); setRelImage(''); relForm.resetFields();
@@ -1289,6 +1527,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
   const [listForm] = Form.useForm();
   const [listImages, setListImages] = useState<string[]>([]);
   const [listStyle, setListStyle] = useState('');
+  const [listUploadKey, setListUploadKey] = useState('');
   // 自定义属性字段（租户级持久化，与上架进度表页签共享）
   const [extraFields, setExtraFields] = useState<string[]>(() => readExtraFields(owner));
   const [listNewField, setListNewField] = useState('');
@@ -1361,6 +1600,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
   const openListing = (styleCode: string) => {
     const exist = listings.find(l => l.styleCode === styleCode);
     setListStyle(styleCode);
+    setListUploadKey(exist?.key || genKey('nsl'));
     const base = exist ? { ...exist, ...(exist.extra || {}) } : { styleCode };
     listForm.setFieldsValue({ ...base, dataComplete: completeListOf(base), date: exist?.date || dayjs().format('YYYY-MM-DD') });
     setListImages(exist?.images?.length ? exist.images : (exist?.image ? [exist.image] : []));
@@ -1372,7 +1612,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
     const now = dayjs().format('YYYY-MM-DD');
     const exist = listings.find(l => l.styleCode === listStyle);
     const rec: ListingRec = {
-      key: exist?.key || genKey('nsl'), styleCode: listStyle, platforms: exist?.platforms || [], dataComplete: completeListOf(v),
+      key: exist?.key || listUploadKey || genKey('nsl'), styleCode: listStyle, platforms: exist?.platforms || [], dataComplete: completeListOf(v),
       image: listImages[0] || '', images: listImages, soleThickness: v.soleThickness || '', boxWeight: v.boxWeight || '', boxVolume: v.boxVolume || '',
       bagWeight: v.bagWeight || '', upperHeight: v.upperHeight || '', upperMaterial: v.upperMaterial || '',
       insoleMaterial: v.insoleMaterial || '', liningMaterial: v.liningMaterial || '',
@@ -1685,7 +1925,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
                         </>)} />
                       </Form.Item></Col>
             <Col span={12}><Form.Item name="remark" label="备注"><Input.TextArea rows={1} placeholder="选填" /></Form.Item></Col>
-            <Col span={6}><Form.Item name="image" label="款式图片"><ImgSlot value={form.getFieldValue('image') || ''} onChange={v => form.setFieldsValue({ image: v })} /></Form.Item></Col>
+            <Col span={6}><Form.Item name="image" label="款式图片"><ImgSlot value={form.getFieldValue('image') || ''} onChange={v => form.setFieldsValue({ image: v })} upload={{ dataset: 'progress', recordKey: editing?.key || progressUploadKey || `newstyle-progress-${owner}`, recordName: `${String(form.getFieldValue('styleCode') || '')}款式图片`, field: 'image' }} /></Form.Item></Col>
           </Row>
         </Form>
       </Modal>
@@ -1761,7 +2001,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
                 <Col span={8}><Form.Item name="overdueDate" label="上架超时日期"><Input placeholder="YYYY-MM-DD" /></Form.Item></Col>
               </>
             )}
-            <Col span={12}><Form.Item label="图片"><ImgSlot value={relImage} onChange={setRelImage} /></Form.Item></Col>
+            <Col span={12}><Form.Item label="图片"><ImgSlot value={relImage} onChange={setRelImage} upload={{ dataset: relType, recordKey: relUploadKey || `newstyle-${relType}-${owner}`, recordName: `${relStyle}${relType === 'photo' ? '回传图片' : '到货图片'}`, field: 'image' }} /></Form.Item></Col>
           </Row>
         </Form>
       </Modal>
@@ -1781,7 +2021,7 @@ const NewStyleProgressPage: React.FC<{ photoOnly?: boolean }> = ({ photoOnly = f
                 <Button block icon={<SettingOutlined />} onClick={() => { setMgrDraft(Object.fromEntries([...activeBuiltins.map(k => [k, labelOf(k)] as [string, string]), ...extraFields.map(f => [f, f] as [string, string])])); setFieldMgrVisible(true); }}>字段管理</Button>
               </Form.Item>
             </Col>
-            <Col span={24}><Form.Item label="图片（最多5张）"><ImgMultiSlot value={listImages} onChange={setListImages} max={5} /></Form.Item></Col>
+            <Col span={24}><Form.Item label="图片（最多5张）"><ImgMultiSlot value={listImages} onChange={setListImages} max={5} upload={{ dataset: 'listing', recordKey: listUploadKey || `newstyle-listing-${owner}`, recordName: `${listStyle}商品属性图片`, field: 'images' }} /></Form.Item></Col>
           </Row>
         </Form>
       </Modal>

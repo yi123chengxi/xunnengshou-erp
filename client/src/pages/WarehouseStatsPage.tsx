@@ -30,7 +30,7 @@ import {
 import { subscribeRemoteDataset } from '../utils/remoteRefresh';
 import { fetchAnalyticsSources, fetchAnalyticsSummary } from '../utils/analyticsApi';
 import { canViewAllWarehouseData, scopeWarehouseRowsToUser } from '../utils/warehousePermission';
-import { absoluteImageUrl, isRenderableImageValue } from '../utils/imageSpace';
+import { absoluteImageUrl, attachImageToRecord, isRenderableImageValue } from '../utils/imageSpace';
 
 // 表格贴底样式注入
 const STICKY_BOTTOM_STYLE = `
@@ -284,6 +284,44 @@ const warehouseImageSrc = (value: unknown): string => {
   return raw && isRenderableImageValue(raw) ? absoluteImageUrl(raw) : '';
 };
 
+/** 把仓库统计历史记录中的 Base64 图片迁移到图片空间，仅成功上传的行才替换地址。 */
+const migrateWarehouseImages = async <T extends { key: string; image: string; orderNo?: string }>(
+  owner: string,
+  kind: 'stock' | 'urgent',
+  rows: T[],
+  keys: string[],
+): Promise<{ rows: T[]; uploaded: number }> => {
+  const target = new Set(keys);
+  let uploaded = 0;
+  const next: T[] = [];
+  for (const row of rows) {
+    if (!target.has(row.key) || !/^data:image\//i.test(String(row.image || ''))) {
+      next.push(row);
+      continue;
+    }
+    try {
+      const asset = await attachImageToRecord(row.image, {
+        module: 'ecommerce',
+        moduleLabel: '仓库统计',
+        childKey: kind,
+        childLabel: kind === 'stock' ? '备货单统计' : '急采统计',
+        recordKey: row.key,
+        recordName: row.orderNo || `${kind === 'stock' ? '备货单' : '急采单'}-${row.key}`,
+        field: 'image',
+        folder: '仓库统计',
+        tags: ['仓库统计', kind === 'stock' ? '备货单' : '急采'],
+        public: false,
+      });
+      if (!asset.url) throw new Error('图片空间未返回地址');
+      next.push({ ...row, image: asset.url });
+      uploaded += 1;
+    } catch {
+      next.push(row);
+    }
+  }
+  return { rows: next, uploaded };
+};
+
 // ============ 备货单统计 ============
 const emptyStock = (): StockRecord => ({
   key: genKey('WS'), month: dayjs().format('YYYY-MM'), date: todayIso(), orderNo: '', productCode: '',
@@ -323,6 +361,7 @@ const StockTab: React.FC = () => {
   const [appliedFUrgent, setAppliedFUrgent] = useState('');
   const [visible, setVisible] = useState(false);
   const [editing, setEditing] = useState<StockRecord | null>(null);
+  const [imageRecordKey, setImageRecordKey] = useState('');
   const [form] = Form.useForm();
   const [wageRates, setWageRates] = useState<StockWageRate[]>(() => safeJson<StockWageRate[]>(sk.wage, []));
   const [packGroups, setPackGroups] = useState<PackGroup[]>(() => safeJson<PackGroup[]>(sk.group, []));
@@ -331,6 +370,11 @@ const StockTab: React.FC = () => {
   const [wagePreview, setWagePreview] = useState<{ rate: number; packRate: number; teamRate: number } | null>(null);
   const [compareOrderNo, setCompareOrderNo] = useState<string | null>(null);
   const [urgentTick, setUrgentTick] = useState(0);
+  const [imageMigrationTick, setImageMigrationTick] = useState(0);
+  const imageMigrationRunningRef = React.useRef(false);
+  const imageMigrationAttemptedRef = React.useRef(new Set<string>());
+  const recordsRef = React.useRef<StockRecord[]>(records);
+  recordsRef.current = records;
   const [olRecords, setOlRecords] = useState<OrderLabelRecord[]>([]);
   const [fieldCfgVisible, setFieldCfgVisible] = useState(false);
   const [fieldOrder, setFieldOrder] = useState<string[]>(() => {
@@ -472,6 +516,43 @@ const StockTab: React.FC = () => {
   const save = (list: StockRecord[]) => { setRecords(list); writeJson(sk.stock, list); };
   const reload = () => { setRecords(safeJson<StockRecord[]>(sk.stock, [])); setWageRates(safeJson<StockWageRate[]>(sk.wage, [])); setPackGroups(safeJson<PackGroup[]>(sk.group, [])); };
   useEffect(() => { reload(); }, [owner]);
+  // 历史 Base64 图片后台分批迁入图片空间；每次最多3条，失败留待下次进入页面重试。
+  useEffect(() => {
+    if (imageMigrationRunningRef.current) return;
+    const keys = records
+      .filter(row => /^data:image\//i.test(String(row.image || '')) && !imageMigrationAttemptedRef.current.has(row.key))
+      .slice(0, 3)
+      .map(row => row.key);
+    if (keys.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (imageMigrationRunningRef.current) return;
+      imageMigrationRunningRef.current = true;
+      keys.forEach(key => imageMigrationAttemptedRef.current.add(key));
+      const originalImages = new Map(records.map(row => [row.key, row.image]));
+      void migrateWarehouseImages(owner, 'stock', records, keys)
+        .then(result => {
+          if (result.uploaded > 0) {
+            const uploadedByKey = new Map(result.rows.map(row => [row.key, row.image]));
+            let applied = 0;
+            const merged = recordsRef.current.map(row => {
+              const nextImage = uploadedByKey.get(row.key);
+              if (!nextImage || nextImage === row.image || row.image !== originalImages.get(row.key)) return row;
+              applied += 1;
+              return { ...row, image: nextImage };
+            });
+            if (applied > 0) {
+              save(merged);
+              message.success(`已将 ${applied} 张备货单图片迁移到图片空间`);
+            }
+          }
+        })
+        .finally(() => {
+          imageMigrationRunningRef.current = false;
+          setImageMigrationTick(tick => tick + 1);
+        });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [records, owner, imageMigrationTick]);
   // 原生 storage 事件不因同页自身写入触发：工价管理页签保存后广播 wage-changed 重读，
   // sync-data-updated 覆盖他端浏览器同步落地的工价，否则材质下拉须刷新浏览器才更新
   useEffect(() => {
@@ -612,6 +693,7 @@ const StockTab: React.FC = () => {
     const rec = emptyStock();
     const firstGroup = packGroups[0];
     setEditing(null);
+    setImageRecordKey(rec.key);
     form.setFieldsValue({
       orderNo: rec.orderNo, productCode: rec.productCode, quantity: rec.quantity, material: rec.material, image: rec.image,
       qcInspector: getDisplayName(),
@@ -622,6 +704,7 @@ const StockTab: React.FC = () => {
   };
   const openEdit = (r: StockRecord) => {
     setEditing(r);
+    setImageRecordKey(r.key);
     form.setFieldsValue({ orderNo: r.orderNo, productCode: r.productCode, quantity: r.quantity, material: r.material, image: r.image || '', qcInspector: r.qcInspector || '', packer: r.packer || '', foreignTeam: r.foreignTeam || '' });
     // 编辑时自动显示当前材质的工价预览
     if (r.material) {
@@ -642,7 +725,7 @@ const StockTab: React.FC = () => {
       const commission = qty * (teamRateMap[v.material] || 0);
       const rec: StockRecord = {
         ...(editing || emptyStock()), ...v,
-        key: editing?.key || genKey('WS'), date: dateVal, month,
+        key: editing?.key || imageRecordKey || genKey('WS'), date: dateVal, month,
         createdTime: editing ? editing.createdTime : nowCreatedTime(),
         priceRate: rate, qcWage, packWage, commission, quantity: qty,
         lastEditor: getDisplayName(), lastEditTime: new Date().toISOString(),
@@ -929,7 +1012,23 @@ const StockTab: React.FC = () => {
           )}
           <Form.Item name="packer" hidden><Input /></Form.Item>
           <Form.Item name="foreignTeam" hidden><Input /></Form.Item>
-          <Form.Item name="image" label="图片"><ImageSlot size={120} tip="上传图片" /></Form.Item>
+          <Form.Item name="image" label="图片">
+            <ImageSlot
+              size={120}
+              tip="上传图片"
+              upload={{
+                module: 'ecommerce',
+                moduleLabel: '仓库统计',
+                childKey: 'stock',
+                childLabel: '备货单统计',
+                recordKey: editing?.key || imageRecordKey || `warehouse-stock-${owner}`,
+                recordName: '备货单图片',
+                field: 'image',
+                folder: '仓库统计',
+                tags: ['仓库统计', '备货单'],
+              }}
+            />
+          </Form.Item>
         </Form>
       </Modal>
       <Modal title={`比对详情 - ${compareOrderNo || ''}`} open={!!compareOrderNo} onCancel={() => setCompareOrderNo(null)} footer={null} width={860}>
@@ -1110,7 +1209,7 @@ const UrgentTab: React.FC = () => {
   const [appliedFInspector, setAppliedFInspector] = useState('');
   const [fMaterial, setFMaterial] = useState('');
   const [appliedFMaterial, setAppliedFMaterial] = useState('');
-  const [visible, setVisible] = useState(false); const [editing, setEditing] = useState<UrgentRecord | null>(null); const [form] = Form.useForm();
+  const [visible, setVisible] = useState(false); const [editing, setEditing] = useState<UrgentRecord | null>(null); const [imageRecordKey, setImageRecordKey] = useState(''); const [imageMigrationTick, setImageMigrationTick] = useState(0); const imageMigrationRunningRef = React.useRef(false); const imageMigrationAttemptedRef = React.useRef(new Set<string>()); const recordsRef = React.useRef<UrgentRecord[]>(records); recordsRef.current = records; const [form] = Form.useForm();
   const [wageRates, setWageRates] = useState<UrgentWageRate[]>(() => safeJson<UrgentWageRate[]>(sk.urgentWage, []));
   const [packGroups, setPackGroups] = useState<PackGroup[]>(() => safeJson<PackGroup[]>(sk.group, []));
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -1223,6 +1322,43 @@ const UrgentTab: React.FC = () => {
   const save = (l: UrgentRecord[]) => { setRecords(l); writeJson(sk.urgent, l); };
   const reload = () => { setRecords(safeJson<UrgentRecord[]>(sk.urgent, [])); setWageRates(safeJson<UrgentWageRate[]>(sk.urgentWage, [])); setPackGroups(safeJson<PackGroup[]>(sk.group, [])); };
   useEffect(() => { reload(); }, [owner]);
+  // 历史 Base64 图片后台分批迁入图片空间；每次最多3条，失败留待下次进入页面重试。
+  useEffect(() => {
+    if (imageMigrationRunningRef.current) return;
+    const keys = records
+      .filter(row => /^data:image\//i.test(String(row.image || '')) && !imageMigrationAttemptedRef.current.has(row.key))
+      .slice(0, 3)
+      .map(row => row.key);
+    if (keys.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (imageMigrationRunningRef.current) return;
+      imageMigrationRunningRef.current = true;
+      keys.forEach(key => imageMigrationAttemptedRef.current.add(key));
+      const originalImages = new Map(records.map(row => [row.key, row.image]));
+      void migrateWarehouseImages(owner, 'urgent', records, keys)
+        .then(result => {
+          if (result.uploaded > 0) {
+            const uploadedByKey = new Map(result.rows.map(row => [row.key, row.image]));
+            let applied = 0;
+            const merged = recordsRef.current.map(row => {
+              const nextImage = uploadedByKey.get(row.key);
+              if (!nextImage || nextImage === row.image || row.image !== originalImages.get(row.key)) return row;
+              applied += 1;
+              return { ...row, image: nextImage };
+            });
+            if (applied > 0) {
+              save(merged);
+              message.success(`已将 ${applied} 张急采单图片迁移到图片空间`);
+            }
+          }
+        })
+        .finally(() => {
+          imageMigrationRunningRef.current = false;
+          setImageMigrationTick(tick => tick + 1);
+        });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [records, owner, imageMigrationTick]);
   // 同备货单统计：工价管理同页写入不触发 storage 事件，凭 wage-changed/sync-data-updated 重读急采工价
   useEffect(() => {
     const fn = () => reload();
@@ -1287,13 +1423,16 @@ const UrgentTab: React.FC = () => {
   const openAdd = () => {
     const cur = getDisplayName();
     const g = packGroups.find(g => g.inspector === cur) || packGroups[0];
+    const draft = emptyUrgent();
     setEditing(null);
-    form.setFieldsValue({ ...emptyUrgent(), inspector: cur, packer: g?.packer || '', foreignTeam: g?.foreignTeam || '' });
+    setImageRecordKey(draft.key);
+    form.setFieldsValue({ ...draft, inspector: cur, packer: g?.packer || '', foreignTeam: g?.foreignTeam || '' });
     setWagePreview(null);
     setVisible(true);
   };
   const openEdit = (r: UrgentRecord) => {
     setEditing(r);
+    setImageRecordKey(r.key);
     form.setFieldsValue(r);
     // 编辑时自动显示当前材质的工价预览
     if (r.material) {
@@ -1322,7 +1461,7 @@ const UrgentTab: React.FC = () => {
       const rate = fRM[v.material] || 0; const qty = Number(v.quantity) || 0;
       const rec: UrgentRecord = {
         ...(editing || emptyUrgent()), ...v, packer, foreignTeam,
-        key: editing?.key || genKey('UG'), date: dateVal, month, qcDate: dateVal,
+        key: editing?.key || imageRecordKey || genKey('UG'), date: dateVal, month, qcDate: dateVal,
         createdTime: editing ? editing.createdTime : nowCreatedTime(),
         priceRate: rate, wage: qty * rate, packWage: qty * (fPRM[v.material] || 0), commission: qty * (fTRM[v.material] || 0),
         lastEditor: getDisplayName(), lastEditTime: new Date().toISOString(),
@@ -1538,7 +1677,23 @@ const UrgentTab: React.FC = () => {
           )}
           <Form.Item name="packer" hidden><Input /></Form.Item>
           <Form.Item name="foreignTeam" hidden><Input /></Form.Item>
-          <Form.Item name="image" label="图片"><ImageSlot size={120} tip="上传图片" /></Form.Item>
+          <Form.Item name="image" label="图片">
+            <ImageSlot
+              size={120}
+              tip="上传图片"
+              upload={{
+                module: 'ecommerce',
+                moduleLabel: '仓库统计',
+                childKey: 'urgent',
+                childLabel: '急采统计',
+                recordKey: editing?.key || imageRecordKey || `warehouse-urgent-${owner}`,
+                recordName: '急采单图片',
+                field: 'image',
+                folder: '仓库统计',
+                tags: ['仓库统计', '急采'],
+              }}
+            />
+          </Form.Item>
         </Form>
       </Modal>
     </div>
