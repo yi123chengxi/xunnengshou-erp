@@ -14,9 +14,10 @@ import dayjs from 'dayjs';
 import useResizableColumns from '../hooks/useResizableColumns';
 import useDataOwner from '../hooks/useDataOwner';
 import FieldConfigModal from '../components/FieldConfigModal';
-import { safeSetItem } from '../utils/storageQuota';
+import { invalidateDatasetCache, safeSetItem } from '../utils/storageQuota';
 import { saveDataset, readFreshDataset } from '../utils/dataStore';
 import { declareShrink, flushDatasetUploadAsync, reloadAfterPull } from '../utils/serverSync';
+import { flushGenericRecordUploadAsync } from '../utils/genericRecordApi';
 import { applyIfChanged, broadcastLocalDataChange } from '../utils/useDatasetSyncReload';
 import { getSessionOwner } from '../utils/dataOwner';
 import { absoluteImageUrl, attachImageToRecord, unregisterImageRef } from '../utils/imageSpace';
@@ -67,6 +68,14 @@ interface MonthEndRecord {
   updatedAtTs?: number;
   inputBy: string;
 }
+
+type MonthEndAmountField = 'currentBalance' | 'pendingAmount' | 'adFunds' | 'deposit';
+const MONTH_END_AMOUNT_OPTIONS: Array<{ value: MonthEndAmountField; label: string }> = [
+  { value: 'currentBalance', label: '已到账金额' },
+  { value: 'pendingAmount', label: '待到账金额' },
+  { value: 'adFunds', label: '剩余推广费' },
+  { value: 'deposit', label: '保证金' },
+];
 
 interface ShipRecord {
   key: string;
@@ -164,7 +173,11 @@ const MonthEndCheckPage: React.FC = () => {
   const [returnRecords, setReturnRecords] = useState<ReturnRecord[]>([]);
   const [filterShop, setFilterShop] = useState<string>('');
   const [filterMonth, setFilterMonth] = useState<string>('');
+  const [filterPerson, setFilterPerson] = useState<string>('');
   const [searchText, setSearchText] = useState('');
+  const [amountFilterField, setAmountFilterField] = useState<MonthEndAmountField>('currentBalance');
+  const [amountMin, setAmountMin] = useState<number | null>(null);
+  const [amountMax, setAmountMax] = useState<number | null>(null);
   // 负责人设置（shopmgr_managers_）变更签名：名单改动后重算店铺下拉的可选项，不必等店铺列表引用变化
   const [mgrPermSig, setMgrPermSig] = useState<string>(() => localStorage.getItem(`shopmgr_managers_${owner}`) || '[]');
   // 店铺下拉与列表同一口径：有查看权限（主账号/勾选查看/未设置负责人）→ 全部；否则仅本人与本组组员的店铺
@@ -305,10 +318,17 @@ const MonthEndCheckPage: React.FC = () => {
     // applyIfChanged：同步轮询/窗口聚焦都会跑 reload，内容未变时保持原引用，
     // 避免“每次聚焦都产生新数组 → 下游 effect 反复触发 → 陈旧整表回写”抹掉别端新增。
     const parse = (k: string): any[] => { try { const v = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
-    applyIfChanged(setShops, parse(shopKey));
-    applyIfChanged(setRecords, parse(checkKey));
-    applyIfChanged(setShipRecords, parse(shipKey));
-    applyIfChanged(setReturnRecords, parse(returnKey));
+    // localStorage 可能因含历史图片的超大表被主动失效；键不存在时保留当前状态，等待 IndexedDB 新鲜副本。
+    if (localStorage.getItem(shopKey) !== null) applyIfChanged(setShops, parse(shopKey));
+    const cachedChecks = localStorage.getItem(checkKey);
+    if (cachedChecks && cachedChecks.length > 1_500_000) {
+      // 历史 Base64 版本超预算时直接淘汰缓存，完整数据仍保存在 IndexedDB/服务器记录表。
+      invalidateDatasetCache(checkKey);
+    } else if (cachedChecks !== null) {
+      applyIfChanged(setRecords, parse(checkKey));
+    }
+    if (localStorage.getItem(shipKey) !== null) applyIfChanged(setShipRecords, parse(shipKey));
+    if (localStorage.getItem(returnKey) !== null) applyIfChanged(setReturnRecords, parse(returnKey));
     try {
       const savedPricing = localStorage.getItem(pricingKey);
       applyIfChanged(setPlatformPricing, savedPricing ? JSON.parse(savedPricing) : { ...DEFAULT_PLATFORM_PRICING });
@@ -1081,12 +1101,13 @@ const MonthEndCheckPage: React.FC = () => {
   const saveRecords = async (list: MonthEndRecord[]): Promise<boolean> => {
     reloadSeqRef.current++;
     const json = JSON.stringify(list);
-    safeSetItem(checkKey, json);
-    safeSetItem(`${checkKey}_ts`, String(Date.now()));
-    saveDataset(checkKey, json);
     setRecords(list);
-    // 盘点是跨电脑共用数据：保存后立即推送到服务器，在线端由 WebSocket 通知后马上拉取。
-    const uploaded = await flushDatasetUploadAsync(checkKey, json).catch(() => false);
+    // month_end_check_ 已是通用记录级表：只写 IndexedDB/服务端并做行级 diff，不能再整表写 localStorage。
+    const uploadTask = flushGenericRecordUploadAsync(checkKey, json).catch(() => false);
+    // 历史记录含 Base64 时旧 localStorage 副本可能占满配额；及时移除，后续读取走 IndexedDB/服务器。
+    invalidateDatasetCache(checkKey);
+    const uploaded = await uploadTask;
+    if (json.length > 1_500_000) invalidateDatasetCache(checkKey);
     // 同文档内其他保活页不会因 localStorage 写入收到 storage 事件，主动广播一下，
     // 否则“本端刚录的盘点记录”要手动切回页面才能看到
     broadcastLocalDataChange();
@@ -1098,14 +1119,14 @@ const MonthEndCheckPage: React.FC = () => {
     if (shops.length === 0) { message.warning('请先在"店铺列表"中添加店铺'); return; }
     setEditRecord({
       key: `check-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      shopId: shops[0].key,
-      shopName: shops[0].shopName,
+      shopId: '',
+      shopName: '',
       // 默认沿用当前筛选月份（包括盘点任务提醒跳转带进来的任务月份）：
       // 若默认写当前月，新记录会落在筛选条件之外——列表看不到、盘点状况不转绿、弹窗不自动撤下，
       // 必须重新进入页面清空筛选才能看到刚录的数据
       calcMonth: filterMonth || dayjs().format('YYYY-MM'),
       currentBalance: 0, pendingAmount: 0, adFunds: 0, deposit: 0,
-      chargePerson: shops[0].person || '',
+      chargePerson: '',
       createdAt: new Date().toLocaleString('zh-CN'), updatedAt: '', updatedAtTs: Date.now(),
       inputBy: localStorage.getItem('username') || '',
     });
@@ -1242,16 +1263,32 @@ const MonthEndCheckPage: React.FC = () => {
 
   // ===================== 过滤 =====================
   const filteredRecords = useMemo(() => {
+    const recTime = (r: MonthEndRecord): number => {
+      const ts = Number(r.updatedAtTs);
+      if (Number.isFinite(ts) && ts > 0) return ts;
+      const parsed = Date.parse(String(r.updatedAt || '').replace(/\//g, '-'));
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
     return scopeShopRecords(owner, shops, records).filter(r => {
       if (filterShop && r.shopId !== filterShop) return false;
       if (filterMonth && r.calcMonth !== filterMonth) return false;
+      if (filterPerson.trim()) {
+        const q = filterPerson.trim().toLowerCase();
+        const rawPerson = String(r.chargePerson || getShopPerson(r.shopId, r.shopName) || '').toLowerCase();
+        const displayPerson = resolveShopPersonDisplayName(owner, rawPerson).toLowerCase();
+        if (!rawPerson.includes(q) && !displayPerson.includes(q)) return false;
+      }
       if (searchText.trim()) {
         const q = searchText.toLowerCase();
         if (!r.shopName.toLowerCase().includes(q) && !r.calcMonth.includes(q)) return false;
       }
+      const amountValue = Number(r[amountFilterField]) || 0;
+      if (amountMin !== null && amountValue < amountMin) return false;
+      if (amountMax !== null && amountValue > amountMax) return false;
       return true;
-    });
-  }, [owner, shops, records, filterShop, filterMonth, searchText]);
+    }).sort((a, b) => recTime(b) - recTime(a));
+  }, [owner, shops, records, filterShop, filterMonth, filterPerson, searchText,
+    amountFilterField, amountMin, amountMax]);
 
   // 汇总统计
   const summary = useMemo(() => {
@@ -1279,12 +1316,20 @@ const MonthEndCheckPage: React.FC = () => {
     { title: '月份', dataIndex: 'calcMonth', key: 'calcMonth', width: 100, fixed: 'left',
       render: (v: string) => <Tag color="blue">{v}</Tag> },
     { title: '已到账金额', dataIndex: 'currentBalance', key: 'currentBalance', width: 130, align: 'right',
+      sorter: (a: MonthEndRecord, b: MonthEndRecord) => (Number(a.currentBalance) || 0) - (Number(b.currentBalance) || 0),
+      sortDirections: ['ascend', 'descend'],
       render: (v: number) => <Text style={{ color: '#1e4a7e' }}>{fmt(v)}</Text> },
     { title: '待到账金额', dataIndex: 'pendingAmount', key: 'pendingAmount', width: 130, align: 'right',
+      sorter: (a: MonthEndRecord, b: MonthEndRecord) => (Number(a.pendingAmount) || 0) - (Number(b.pendingAmount) || 0),
+      sortDirections: ['ascend', 'descend'],
       render: (v: number) => <Text style={{ color: '#52c41a' }}>{fmt(v)}</Text> },
     { title: '剩余推广费', dataIndex: 'adFunds', key: 'adFunds', width: 130, align: 'right',
+      sorter: (a: MonthEndRecord, b: MonthEndRecord) => (Number(a.adFunds) || 0) - (Number(b.adFunds) || 0),
+      sortDirections: ['ascend', 'descend'],
       render: (v: number) => <Text style={{ color: '#fa8c16' }}>{fmt(v)}</Text> },
     { title: '保证金', dataIndex: 'deposit', key: 'deposit', width: 120, align: 'right',
+      sorter: (a: MonthEndRecord, b: MonthEndRecord) => (Number(a.deposit) || 0) - (Number(b.deposit) || 0),
+      sortDirections: ['ascend', 'descend'],
       render: (v: number) => <Text style={{ color: '#722ed1' }}>{fmt(v)}</Text> },
     { title: '图片', dataIndex: 'image', key: 'image', width: 80, align: 'center',
       render: (img: string) => img ? <Image src={absoluteImageUrl(img)} width={40} height={40} style={{ objectFit: 'cover', borderRadius: 4 }} /> : <Text type="secondary">—</Text> },
@@ -1340,6 +1385,24 @@ const MonthEndCheckPage: React.FC = () => {
                 onChange={v => setFilterMonth(v ? v.format('YYYY-MM') : '')} style={{ width: 130 }} />
               <Input.Search placeholder="搜索" value={searchText} onChange={e => setSearchText(e.target.value)}
                 allowClear style={{ width: 160 }} prefix={<SearchOutlined />} />
+              <Input allowClear placeholder="负责人" value={filterPerson}
+                onChange={e => setFilterPerson(e.target.value)} style={{ width: 120 }} />
+              <Select value={amountFilterField} onChange={setAmountFilterField}
+                options={MONTH_END_AMOUNT_OPTIONS} style={{ width: 125 }} />
+              <InputNumber controls={false} placeholder="金额最小" value={amountMin} style={{ width: 105 }}
+                prefix="¥" onChange={v => setAmountMin(v === null ? null : Number(v))} />
+              <Text type="secondary">~</Text>
+              <InputNumber controls={false} placeholder="金额最大" value={amountMax} style={{ width: 105 }}
+                prefix="¥" onChange={v => setAmountMax(v === null ? null : Number(v))} />
+              <Button onClick={() => {
+                setFilterShop('');
+                setFilterMonth('');
+                setFilterPerson('');
+                setSearchText('');
+                setAmountFilterField('currentBalance');
+                setAmountMin(null);
+                setAmountMax(null);
+              }}>重置</Button>
               <Button icon={<ReloadOutlined />} onClick={() => reloadAfterPull(reload, refreshKeys)}>刷新</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增记录</Button>
               <Button icon={<SendOutlined />} onClick={() => { reload(); setTaskSelected([]); setTaskSearchText(''); setTaskVisible(true); }}>发布盘点任务</Button>
