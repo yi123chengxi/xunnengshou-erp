@@ -151,6 +151,43 @@ const hydrateOL = async (owner: string): Promise<OrderLabelRecord[]> => {
 const genKey = (p: string) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const todayIso = () => dayjs().format('YYYY-MM-DD');
 
+/** 统一创建时间口径：本地时间 YYYY-MM-DD HH:mm:ss，与仅日期的历史记录字典序可比 */
+const nowCreatedTime = () => dayjs().format('YYYY-MM-DD HH:mm:ss');
+const normalizeCreatedKey = (value: unknown): string => {
+  const m = String(value || '').trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (!m) return '';
+  const p = (n?: string) => String(Number(n || 0)).padStart(2, '0');
+  return `${m[1]}-${p(m[2])}-${p(m[3])} ${p(m[4])}:${p(m[5])}:${p(m[6])}`;
+};
+/** 取记录的创建时间排序键：只用真正的创建时间字段，不使用 lastEditTime（编辑时间≠创建时间） */
+const createdTimeKeyOf = (r: any): string => {
+  if (!r) return '';
+  const candidates = [r.createdTime, r.createTime, r.createdAt, r.createDate, r.date, r.qcDate, r.month];
+  for (const c of candidates) {
+    const s = normalizeCreatedKey(c);
+    if (s) return s;
+  }
+  return '';
+};
+/** 从 genKey 生成的 key（如 WS-1767000000000-abcd）中还原创建毫秒时间戳，用于同一天的精确排序 */
+const keyTimestampOf = (r: any): number => {
+  const m = String(r?.key || r?.id || '').match(/-(\d{10,13})(?:-|$)/);
+  return m ? Number(m[1]) : 0;
+};
+/** 统一按创建时间倒序（最近创建的排最上面）；历史记录无精确时间时回退日期 + key 内嵌时间戳 */
+const sortByCreatedDesc = <T,>(rows: T[]): T[] => {
+  if (!Array.isArray(rows) || rows.length < 2) return rows || [];
+  return rows.slice().sort((a, b) => {
+    const ta = createdTimeKeyOf(a);
+    const tb = createdTimeKeyOf(b);
+    if (ta !== tb) return ta > tb ? -1 : 1;
+    const ka = keyTimestampOf(a);
+    const kb = keyTimestampOf(b);
+    if (ka !== kb) return kb - ka;
+    return 0;
+  });
+};
+
 // ============ 权限与时间范围 ============
 const isAdmin = localStorage.getItem('isSubAccount') !== 'true';
 const curUsername = localStorage.getItem('username') || '';
@@ -194,11 +231,13 @@ interface StockRecord {
   image: string; creator: string; priceRate: number; qcWage: number;
   packer: string; packWage: number; lastEditor: string; lastEditTime: string;
   commission: number; person: string; foreignTeam: string;
+  createdTime?: string;
   voided?: boolean; voidedAt?: string;
 }
 interface PickRecord {
   key: string; orderNo: string; quantity: number; wage: number;
   image: string; createdAt: string; creator: string; month: string; material: string; priceRate: number; picker: string;
+  createdTime?: string;
   voided?: boolean; voidedAt?: string;
 }
 interface UrgentRecord {
@@ -208,14 +247,15 @@ interface UrgentRecord {
   packWage: number; packer: string; commission: number; foreignTeam: string;
   productCode: string; remark: string; image: string; creator: string;
   date: string; lastEditor: string;
+  createdTime?: string;
   voided?: boolean; voidedAt?: string;
 }
-interface StockWageRate { key: string; material: string; rate: number; packRate: number; teamRate: number; }
-interface UrgentWageRate { key: string; material: string; rate: number; packRate: number; teamRate: number; }
-interface PickWageRate { key: string; rate: number; }
-interface PackGroup { key: string; id: string; inspector: string; inspectorId: string; packer: string; foreignTeam: string; }
-interface NoteItem { key: string; note: string; person: string; amount: number; date: string; month: string; type?: 'reward' | 'punishment'; }
-interface OrderLabelRecord { key: string; orderNo: string; label: string; styleNo: string; quantity: number; material: string; createdAt: string; creator: string; }
+interface StockWageRate { key: string; material: string; rate: number; packRate: number; teamRate: number; createdTime?: string; }
+interface UrgentWageRate { key: string; material: string; rate: number; packRate: number; teamRate: number; createdTime?: string; }
+interface PickWageRate { key: string; rate: number; createdTime?: string; }
+interface PackGroup { key: string; id: string; inspector: string; inspectorId: string; packer: string; foreignTeam: string; createdTime?: string; }
+interface NoteItem { key: string; note: string; person: string; amount: number; date: string; month: string; type?: 'reward' | 'punishment'; createdTime?: string; }
+interface OrderLabelRecord { key: string; orderNo: string; label: string; styleNo: string; quantity: number; material: string; createdAt: string; creator: string; createdTime?: string; }
 
 // ============ 存储键 ============
 const SK = (owner: string) => ({
@@ -500,7 +540,7 @@ const StockTab: React.FC = () => {
     records.forEach(r => { if (r.orderNo && !r.voided) map[r.orderNo] = (map[r.orderNo] || 0) + (r.quantity || 0); });
     return map;
   }, [records]);
-  const compareRecords = useMemo(() => compareOrderNo ? records.filter(r => r.orderNo === compareOrderNo && !r.voided) : [], [records, compareOrderNo]);
+  const compareRecords = useMemo(() => sortByCreatedDesc(compareOrderNo ? records.filter(r => r.orderNo === compareOrderNo && !r.voided) : []), [records, compareOrderNo]);
   const urgentOrderSet = useMemo(() => {
     const urgentRecs: { orderNo?: string; voided?: boolean }[] = safeJson<{ orderNo?: string; voided?: boolean }[]>(sk.urgent, []);
     const set = new Set<string>();
@@ -518,7 +558,7 @@ const StockTab: React.FC = () => {
   }, [editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
 
-  const filtered = useMemo(() => records.filter(r => {
+  const filtered = useMemo(() => sortByCreatedDesc(records.filter(r => {
     // 负责人过滤：非负责人只能看自己创建的记录
     if (!canViewAll && r.creator !== myDisplayName) return false;
     // 快捷时间范围过滤
@@ -554,7 +594,7 @@ const StockTab: React.FC = () => {
       if (isUrgent !== appliedFUrgent) return false;
     }
     return true;
-  }), [records, appliedSearch, appliedFMonth, appliedFInspector, appliedFMaterial, appliedDateRange, appliedFCompare, appliedFUrgent, stockQtyMap, labelQtyMap, urgentOrderSet, canViewAll, myDisplayName, quickRange]);
+  })), [records, appliedSearch, appliedFMonth, appliedFInspector, appliedFMaterial, appliedDateRange, appliedFCompare, appliedFUrgent, stockQtyMap, labelQtyMap, urgentOrderSet, canViewAll, myDisplayName, quickRange]);
 
   // 作废行仍在列表中展示（划置灰），但不计入统计卡与比对合计
   const counted = useMemo(() => filtered.filter(r => !r.voided), [filtered]);
@@ -603,6 +643,7 @@ const StockTab: React.FC = () => {
       const rec: StockRecord = {
         ...(editing || emptyStock()), ...v,
         key: editing?.key || genKey('WS'), date: dateVal, month,
+        createdTime: editing ? editing.createdTime : nowCreatedTime(),
         priceRate: rate, qcWage, packWage, commission, quantity: qty,
         lastEditor: getDisplayName(), lastEditTime: new Date().toISOString(),
       };
@@ -624,6 +665,7 @@ const StockTab: React.FC = () => {
         const rows: any[] = XLSX.utils.sheet_to_json(ws, { defval: '' });
         const added: StockRecord[] = rows.map(r => ({
           ...emptyStock(),
+          createdTime: nowCreatedTime(),
           month: String(r['月份'] || ''), date: String(r['日期'] || todayIso()),
           orderNo: String(r['内部单号'] || ''), productCode: String(r['货号'] || ''),
           quantity: Number(r['数量']) || 0, qcInspector: String(r['质检员'] || ''),
@@ -985,13 +1027,13 @@ const PickTab: React.FC = () => {
   }), [viewManagers, editManagers]);
   const canEditAll = useMemo(() => { if (isAdmin) return true; return editManagers.includes(curUsername); }, [editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
-  const filtered = useMemo(() => records.filter(r => {
+  const filtered = useMemo(() => sortByCreatedDesc(records.filter(r => {
     if (!canViewAll && r.creator !== myDisplayName) return false;
     if (quickRange) { const [start, end] = getQuickRange(quickRange); const d = r.createdAt || ''; if (d < start || d > end) return false; }
     if (fMonth && r.month !== fMonth) return false;
     if (search.trim() && ![r.orderNo, r.creator, r.picker].join(' ').toLowerCase().includes(search.trim().toLowerCase())) return false;
     return true;
-  }), [records, search, fMonth, canViewAll, myDisplayName, quickRange]);
+  })), [records, search, fMonth, canViewAll, myDisplayName, quickRange]);
   const counted = useMemo(() => filtered.filter(r => !r.voided), [filtered]);
   const stats = useMemo(() => ({ total: counted.length, qty: counted.reduce((s, r) => s + r.quantity, 0), wage: counted.reduce((s, r) => s + r.wage, 0), voidedCount: filtered.length - counted.length }), [counted, filtered]);
   // 删行会被服务端并集同步回灌“复活”，改为打作废标记不删行
@@ -999,8 +1041,8 @@ const PickTab: React.FC = () => {
   const months = useMemo(() => Array.from(new Set(records.map(r => r.month).filter(Boolean))).sort().reverse(), [records]);
   const openAdd = () => { setEditing(null); form.setFieldsValue({ ...emptyPick() }); setVisible(true); };
   const openEdit = (r: PickRecord) => { setEditing(r); form.setFieldsValue(r); setVisible(true); };
-  const handleSave = () => { form.validateFields().then(v => { const qty = Number(v.quantity) || 0; const latestWages: PickWageRate[] = safeJson<PickWageRate[]>(sk.pickWage, []); const unifiedRate = latestWages[0]?.rate || 0; const rec: PickRecord = { ...(editing || emptyPick()), ...v, key: editing?.key || genKey('PK'), material: '', priceRate: unifiedRate, wage: qty * unifiedRate }; const list = editing ? records.map(x => x.key === editing.key ? rec : x) : [rec, ...records]; save(list); setVisible(false); message.success(editing ? '已更新' : '已新增'); }).catch(() => {}); };
-  const handleImport = (file: File) => { const reader = new FileReader(); reader.onload = e => { try { const wb = XLSX.read(e.target?.result, { type: 'array' }); const rows: any[] = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' }); const added: PickRecord[] = rows.map(r => ({ ...emptyPick(), orderNo: String(r['内部单号'] || ''), quantity: Number(r['数量']) || 0, wage: Number(r['计件工资']) || 0, creator: String(r['创建人'] || getDisplayName()), picker: String(r['配货员'] || r['创建人'] || getDisplayName()), month: String(r['月份'] || '') })); save([...added, ...records]); message.success(`已导入 ${added.length} 条`); } catch { message.error('导入失败'); } }; reader.readAsArrayBuffer(file); return false; };
+  const handleSave = () => { form.validateFields().then(v => { const qty = Number(v.quantity) || 0; const latestWages: PickWageRate[] = safeJson<PickWageRate[]>(sk.pickWage, []); const unifiedRate = latestWages[0]?.rate || 0; const rec: PickRecord = { ...(editing || emptyPick()), ...v, key: editing?.key || genKey('PK'), createdTime: editing ? editing.createdTime : nowCreatedTime(), material: '', priceRate: unifiedRate, wage: qty * unifiedRate }; const list = editing ? records.map(x => x.key === editing.key ? rec : x) : [rec, ...records]; save(list); setVisible(false); message.success(editing ? '已更新' : '已新增'); }).catch(() => {}); };
+  const handleImport = (file: File) => { const reader = new FileReader(); reader.onload = e => { try { const wb = XLSX.read(e.target?.result, { type: 'array' }); const rows: any[] = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' }); const added: PickRecord[] = rows.map(r => ({ ...emptyPick(), createdTime: nowCreatedTime(), orderNo: String(r['内部单号'] || ''), quantity: Number(r['数量']) || 0, wage: Number(r['计件工资']) || 0, creator: String(r['创建人'] || getDisplayName()), picker: String(r['配货员'] || r['创建人'] || getDisplayName()), month: String(r['月份'] || '') })); save([...added, ...records]); message.success(`已导入 ${added.length} 条`); } catch { message.error('导入失败'); } }; reader.readAsArrayBuffer(file); return false; };
   const handleExport = () => { const rows = filtered.map(r => ({ '内部单号': r.orderNo, '数量': r.quantity, '计件工资': r.wage, '创建时间': r.createdAt, '创建人': r.creator, '配货员': r.picker, '月份': r.month, '状态': r.voided ? '已作废' : '' })); const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), '配货统计'); XLSX.writeFile(wb, `配货统计_${todayIso()}.xlsx`); message.success('已导出'); };
   const cols: ColumnsType<PickRecord> = [
     { title: '月份', dataIndex: 'month', key: 'month', width: 90, align: 'center', render: v => v ? <Tag>{v}</Tag> : '—' },
@@ -1209,7 +1251,7 @@ const UrgentTab: React.FC = () => {
   }), [viewManagers, editManagers]);
   const canEditAll = useMemo(() => { if (isAdmin) return true; return editManagers.includes(curUsername); }, [editManagers]);
   const myDisplayName = useMemo(() => getDisplayName(), []);
-  const filtered = useMemo(() => records.filter(r => {
+  const filtered = useMemo(() => sortByCreatedDesc(records.filter(r => {
     // 负责人过滤：非负责人只能看自己创建的记录
     if (!canViewAll && r.creator !== myDisplayName) return false;
     // 快捷时间范围过滤
@@ -1220,7 +1262,7 @@ const UrgentTab: React.FC = () => {
     if (appliedDateRange) { const [start, end] = appliedDateRange; if (r.qcDate < start || r.qcDate > end) return false; }
     if (appliedSearch) { const kw = appliedSearch.toLowerCase(); const hay = [r.orderNo, r.productCode, r.inspector, r.material, r.remark, r.packer, r.foreignTeam].join(' ').toLowerCase(); if (!hay.includes(kw)) return false; }
     return true;
-  }), [records, appliedSearch, appliedFMonth, appliedFInspector, appliedFMaterial, appliedDateRange, canViewAll, myDisplayName, quickRange]);
+  })), [records, appliedSearch, appliedFMonth, appliedFInspector, appliedFMaterial, appliedDateRange, canViewAll, myDisplayName, quickRange]);
   const counted = useMemo(() => filtered.filter(r => !r.voided), [filtered]);
   const stats = useMemo(() => ({ total: counted.length, qty: counted.reduce((s, r) => s + r.quantity, 0), wage: counted.reduce((s, r) => s + r.wage, 0), packWage: counted.reduce((s, r) => s + r.packWage, 0), commission: counted.reduce((s, r) => s + r.commission, 0), voidedCount: filtered.length - counted.length }), [counted, filtered]);
   const months = useMemo(() => Array.from(new Set(records.map(r => r.month).filter(Boolean))).sort().reverse(), [records]);
@@ -1237,7 +1279,7 @@ const UrgentTab: React.FC = () => {
     const packer = matched?.packer || '';
     const foreignTeam = matched?.foreignTeam || '';
     const dateVal = todayIso(); const month = dateVal.slice(0, 7);
-    const rec: UrgentRecord = { ...emptyUrgent(), orderNo, quantity: defaultQuantity || 1, inspectorId: defaultInspectorId.trim(), inspector, packer, foreignTeam, date: dateVal, month, qcDate: dateVal, creator: getDisplayName(), lastEditor: getDisplayName(), lastEditTime: new Date().toISOString() };
+    const rec: UrgentRecord = { ...emptyUrgent(), createdTime: nowCreatedTime(), orderNo, quantity: defaultQuantity || 1, inspectorId: defaultInspectorId.trim(), inspector, packer, foreignTeam, date: dateVal, month, qcDate: dateVal, creator: getDisplayName(), lastEditor: getDisplayName(), lastEditTime: new Date().toISOString() };
     save([rec, ...records]);
     setScanInput('');
     message.success(`扫码新增: ${orderNo}（质检员: ${inspector || '—'}）`);
@@ -1281,6 +1323,7 @@ const UrgentTab: React.FC = () => {
       const rec: UrgentRecord = {
         ...(editing || emptyUrgent()), ...v, packer, foreignTeam,
         key: editing?.key || genKey('UG'), date: dateVal, month, qcDate: dateVal,
+        createdTime: editing ? editing.createdTime : nowCreatedTime(),
         priceRate: rate, wage: qty * rate, packWage: qty * (fPRM[v.material] || 0), commission: qty * (fTRM[v.material] || 0),
         lastEditor: getDisplayName(), lastEditTime: new Date().toISOString(),
       };
@@ -1297,6 +1340,7 @@ const UrgentTab: React.FC = () => {
         const rows: any[] = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
         const added: UrgentRecord[] = rows.map(r => ({
           ...emptyUrgent(),
+          createdTime: nowCreatedTime(),
           month: String(r['月份'] || ''), date: String(r['日期'] || todayIso()), qcDate: String(r['质检日期'] || todayIso()),
           orderNo: String(r['内部单号'] || ''), productCode: String(r['货号'] || ''),
           quantity: Number(r['数量']) || 0, inspector: String(r['质检员'] || ''),
@@ -1514,7 +1558,7 @@ const WageTab: React.FC = () => {
   const stockSave = (l: StockWageRate[]) => { setStockRates(l); writeJson(sk.wage, l); window.dispatchEvent(new Event('wage-changed')); };
   const stockOpenAdd = () => { setStockEditing(null); stockForm.setFieldsValue({ material: '', rate: 0, packRate: 0, teamRate: 0 }); setStockVisible(true); };
   const stockOpenEdit = (r: StockWageRate) => { setStockEditing(r); stockForm.setFieldsValue({ material: r.material, rate: r.rate, packRate: r.packRate || 0, teamRate: r.teamRate || 0 }); setStockVisible(true); };
-  const stockHandleSave = () => { stockForm.validateFields().then(v => { const rec: StockWageRate = { key: stockEditing?.key || genKey('SWR'), material: v.material, rate: v.rate, packRate: Number(v.packRate) || 0, teamRate: Number(v.teamRate) || 0 }; const list = stockEditing ? stockRates.map(x => x.key === stockEditing.key ? rec : x) : [rec, ...stockRates]; stockSave(list); setStockVisible(false); message.success(stockEditing ? '已更新' : '已新增'); }).catch(() => {}); };
+  const stockHandleSave = () => { stockForm.validateFields().then(v => { const rec: StockWageRate = { key: stockEditing?.key || genKey('SWR'), material: v.material, rate: v.rate, packRate: Number(v.packRate) || 0, teamRate: Number(v.teamRate) || 0, createdTime: stockEditing ? stockEditing.createdTime : nowCreatedTime() }; const list = stockEditing ? stockRates.map(x => x.key === stockEditing.key ? rec : x) : [rec, ...stockRates]; stockSave(list); setStockVisible(false); message.success(stockEditing ? '已更新' : '已新增'); }).catch(() => {}); };
   const stockCols: ColumnsType<StockWageRate> = [
     { title: '材质', dataIndex: 'material', key: 'material', render: v => v ? <Tag color="cyan" style={{ fontSize: 14, padding: '2px 12px' }}>{v}</Tag> : '—' },
     { title: '质检工价（元/双）', dataIndex: 'rate', key: 'rate', width: 140, align: 'right', render: v => <span style={{ fontSize: 15, fontWeight: 700, color: '#52c41a' }}>¥{v}</span> },
@@ -1528,7 +1572,7 @@ const WageTab: React.FC = () => {
   const urgentSave = (l: UrgentWageRate[]) => { setUrgentRates(l); writeJson(sk.urgentWage, l); window.dispatchEvent(new Event('wage-changed')); };
   const urgentOpenAdd = () => { setUrgentEditing(null); urgentForm.setFieldsValue({ material: '', rate: 0, packRate: 0, teamRate: 0 }); setUrgentVisible(true); };
   const urgentOpenEdit = (r: UrgentWageRate) => { setUrgentEditing(r); urgentForm.setFieldsValue({ material: r.material, rate: r.rate, packRate: r.packRate || 0, teamRate: r.teamRate || 0 }); setUrgentVisible(true); };
-  const urgentHandleSave = () => { urgentForm.validateFields().then(v => { const rec: UrgentWageRate = { key: urgentEditing?.key || genKey('UWR'), material: v.material, rate: v.rate, packRate: Number(v.packRate) || 0, teamRate: Number(v.teamRate) || 0 }; const list = urgentEditing ? urgentRates.map(x => x.key === urgentEditing.key ? rec : x) : [rec, ...urgentRates]; urgentSave(list); setUrgentVisible(false); message.success(urgentEditing ? '已更新' : '已新增'); }).catch(() => {}); };
+  const urgentHandleSave = () => { urgentForm.validateFields().then(v => { const rec: UrgentWageRate = { key: urgentEditing?.key || genKey('UWR'), material: v.material, rate: v.rate, packRate: Number(v.packRate) || 0, teamRate: Number(v.teamRate) || 0, createdTime: urgentEditing ? urgentEditing.createdTime : nowCreatedTime() }; const list = urgentEditing ? urgentRates.map(x => x.key === urgentEditing.key ? rec : x) : [rec, ...urgentRates]; urgentSave(list); setUrgentVisible(false); message.success(urgentEditing ? '已更新' : '已新增'); }).catch(() => {}); };
   const urgentCols: ColumnsType<UrgentWageRate> = [
     { title: '材质', dataIndex: 'material', key: 'material', render: v => v ? <Tag color="cyan" style={{ fontSize: 14, padding: '2px 12px' }}>{v}</Tag> : '—' },
     { title: '质检工价（元/双）', dataIndex: 'rate', key: 'rate', width: 140, align: 'right', render: v => <span style={{ fontSize: 15, fontWeight: 700, color: '#52c41a' }}>¥{v}</span> },
@@ -1542,7 +1586,7 @@ const WageTab: React.FC = () => {
   const pickSave = (l: PickWageRate[]) => { setPickRates(l); writeJson(sk.pickWage, l); window.dispatchEvent(new Event('wage-changed')); };
   const pickOpenAdd = () => { setPickEditing(null); pickForm.setFieldsValue({ rate: 0 }); setPickVisible(true); };
   const pickOpenEdit = (r: PickWageRate) => { setPickEditing(r); pickForm.setFieldsValue({ rate: r.rate }); setPickVisible(true); };
-  const pickHandleSave = () => { pickForm.validateFields().then(v => { const rec: PickWageRate = { key: pickEditing?.key || genKey('PWR'), rate: v.rate }; const list = pickEditing ? pickRates.map(x => x.key === pickEditing.key ? rec : x) : [rec, ...pickRates]; pickSave(list); setPickVisible(false); message.success(pickEditing ? '已更新' : '已新增'); }).catch(() => {}); };
+  const pickHandleSave = () => { pickForm.validateFields().then(v => { const rec: PickWageRate = { key: pickEditing?.key || genKey('PWR'), rate: v.rate, createdTime: pickEditing ? pickEditing.createdTime : nowCreatedTime() }; const list = pickEditing ? pickRates.map(x => x.key === pickEditing.key ? rec : x) : [rec, ...pickRates]; pickSave(list); setPickVisible(false); message.success(pickEditing ? '已更新' : '已新增'); }).catch(() => {}); };
   const pickCols: ColumnsType<PickWageRate> = [
     { title: '配货员工价（元/双）', dataIndex: 'rate', key: 'rate', align: 'right', render: v => <span style={{ fontSize: 15, fontWeight: 700, color: '#1890ff' }}>¥{v}</span> },
     { title: '操作', key: 'action', width: 120, align: 'center', render: (_v, r) => (<Space size={0}><Button type="link" icon={<EditOutlined />} onClick={() => pickOpenEdit(r)}>编辑</Button><Popconfirm title="确定删除？" onConfirm={() => pickSave(pickRates.filter(x => x.key !== r.key))}><Button type="link" danger icon={<DeleteOutlined />}>删除</Button></Popconfirm></Space>) },
@@ -1558,7 +1602,7 @@ const WageTab: React.FC = () => {
               <Button type="primary" size="small" icon={<PlusOutlined />} onClick={stockOpenAdd}>新增</Button>
             </div>
           </Card>
-          <Table rowKey="key" size="small" bordered columns={wrapWageStockCols(stockCols)} dataSource={stockRates} pagination={false} />
+          <Table rowKey="key" size="small" bordered columns={wrapWageStockCols(stockCols)} dataSource={sortByCreatedDesc(stockRates)} pagination={false} />
         </Col>
         <Col flex={1}>
           {/* 急采工价 */}
@@ -1568,7 +1612,7 @@ const WageTab: React.FC = () => {
               <Button type="primary" size="small" icon={<PlusOutlined />} onClick={urgentOpenAdd}>新增</Button>
             </div>
           </Card>
-          <Table rowKey="key" size="small" bordered columns={wrapWageUrgentCols(urgentCols)} dataSource={urgentRates} pagination={false} />
+          <Table rowKey="key" size="small" bordered columns={wrapWageUrgentCols(urgentCols)} dataSource={sortByCreatedDesc(urgentRates)} pagination={false} />
         </Col>
         <Col flex={1}>
           {/* 配货员工价 */}
@@ -1578,7 +1622,7 @@ const WageTab: React.FC = () => {
               {pickRates.length === 0 && <Button type="primary" size="small" icon={<PlusOutlined />} onClick={pickOpenAdd}>设置</Button>}
             </div>
           </Card>
-          <Table rowKey="key" size="small" bordered columns={wrapWagePickCols(pickCols)} dataSource={pickRates} pagination={false} />
+          <Table rowKey="key" size="small" bordered columns={wrapWagePickCols(pickCols)} dataSource={sortByCreatedDesc(pickRates)} pagination={false} />
         </Col>
       </Row>
       <Modal title={stockEditing ? '编辑备货单工价' : '新增备货单工价'} open={stockVisible} onOk={stockHandleSave} onCancel={() => setStockVisible(false)} okText="保存" width={480} destroyOnClose>
@@ -1618,7 +1662,7 @@ const GroupTab: React.FC = () => {
   const save = (l: PackGroup[]) => { setGroups(l); writeJson(sk.group, l); };
   const openAdd = () => { setEditing(null); form.setFieldsValue({ inspector: '', inspectorId: '', packer: '', foreignTeam: '' }); setVisible(true); };
   const openEdit = (r: PackGroup) => { setEditing(r); form.setFieldsValue(r); setVisible(true); };
-  const handleSave = () => { form.validateFields().then(v => { const rec: PackGroup = { key: editing?.key || genKey('PG'), ...v }; const list = editing ? groups.map(x => x.key === editing.key ? rec : x) : [rec, ...groups]; save(list); setVisible(false); message.success(editing ? '已更新' : '已添加'); }).catch(() => {}); };
+  const handleSave = () => { form.validateFields().then(v => { const rec: PackGroup = { key: editing?.key || genKey('PG'), ...v, createdTime: editing ? editing.createdTime : nowCreatedTime() }; const list = editing ? groups.map(x => x.key === editing.key ? rec : x) : [rec, ...groups]; save(list); setVisible(false); message.success(editing ? '已更新' : '已添加'); }).catch(() => {}); };
   const cols: ColumnsType<PackGroup> = [
     { title: '质检员', dataIndex: 'inspector', key: 'inspector', render: v => v ? <Tag color="blue">{v}</Tag> : '—' },
     { title: '质检员编号', dataIndex: 'inspectorId', key: 'inspectorId', width: 120, align: 'center' },
@@ -1634,7 +1678,7 @@ const GroupTab: React.FC = () => {
           <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>添加成员</Button>
         </div>
       </Card>
-      <Table rowKey="key" size="middle" bordered columns={wrapGroupCols(cols)} dataSource={groups} pagination={false} />
+      <Table rowKey="key" size="middle" bordered columns={wrapGroupCols(cols)} dataSource={sortByCreatedDesc(groups)} pagination={false} />
       <Modal title={editing ? '编辑成员' : '添加成员'} open={visible} onOk={handleSave} onCancel={() => setVisible(false)} okText="保存" width={480} destroyOnClose>
         <Form autoComplete="off" form={form} layout="vertical">
           <Row gutter={12}>
@@ -1666,7 +1710,7 @@ const NoteTab: React.FC = () => {
   }, []);
   const openAdd = () => { setEditing(null); form.setFieldsValue({ note: '', person: undefined, amount: null, date: todayIso(), month: dayjs().format('YYYY-MM'), type: 'reward' }); setVisible(true); };
   const openEdit = (r: NoteItem) => { setEditing(r); form.setFieldsValue({ ...r, type: r.type || 'reward' }); setVisible(true); };
-  const handleSave = () => { form.validateFields().then(v => { const rec: NoteItem = { key: editing?.key || genKey('NT'), ...v }; const list = editing ? notes.map(x => x.key === editing.key ? rec : x) : [rec, ...notes]; save(list); setVisible(false); message.success(editing ? '已更新' : '已新增'); }).catch(() => {}); };
+  const handleSave = () => { form.validateFields().then(v => { const rec: NoteItem = { key: editing?.key || genKey('NT'), ...v, createdTime: editing ? editing.createdTime : nowCreatedTime() }; const list = editing ? notes.map(x => x.key === editing.key ? rec : x) : [rec, ...notes]; save(list); setVisible(false); message.success(editing ? '已更新' : '已新增'); }).catch(() => {}); };
   const cols: ColumnsType<NoteItem> = [
     { title: '类型', dataIndex: 'type', key: 'type', width: 70, align: 'center', render: v => v === 'punishment' ? <Tag color="red">罚款</Tag> : <Tag color="green">奖励</Tag> },
     { title: '备注', dataIndex: 'note', key: 'note', ellipsis: true },
@@ -1679,7 +1723,7 @@ const NoteTab: React.FC = () => {
   return (
     <div>
       <Button type="primary" icon={<PlusOutlined />} onClick={openAdd} style={{ marginBottom: 12 }}>新增奖惩</Button>
-      <Table rowKey="key" size="middle" bordered columns={wrapNoteCols(cols)} dataSource={notes} pagination={{ pageSize: 20, showTotal: t => `共 ${t} 条` }} />
+      <Table rowKey="key" size="middle" bordered columns={wrapNoteCols(cols)} dataSource={sortByCreatedDesc(notes)} pagination={{ pageSize: 20, showTotal: t => `共 ${t} 条` }} />
       <Modal title={editing ? '编辑奖惩' : '新增奖惩'} open={visible} onOk={handleSave} onCancel={() => setVisible(false)} okText="保存" width={480} destroyOnClose>
         <Form autoComplete="off" form={form} layout="vertical">
           <Form.Item name="type" label="类型" rules={[{ required: true }]}>
@@ -1713,7 +1757,7 @@ const SalaryTab: React.FC = () => {
   const [fMonth, setFMonth] = useState(dayjs().format('YYYY-MM'));
   const [serverSalaryReport, setServerSalaryReport] = useState<any>(null);
   const [noteDetailPerson, setNoteDetailPerson] = useState<string | null>(null);
-  const personNotes = useMemo(() => noteDetailPerson ? noteItems.filter(n => n.person === noteDetailPerson && n.month === fMonth) : [], [noteItems, noteDetailPerson, fMonth]);
+  const personNotes = useMemo(() => sortByCreatedDesc(noteDetailPerson ? noteItems.filter(n => n.person === noteDetailPerson && n.month === fMonth) : []), [noteItems, noteDetailPerson, fMonth]);
   useEffect(() => {
     void fetchAnalyticsSources<{
       warehouseStockStats: StockRecord[]; warehouseUrgentStats: UrgentRecord[];
@@ -1952,7 +1996,7 @@ const OrderLabelTab: React.FC = () => {
   const openEdit = (r: OrderLabelRecord) => { setEditing(r); form.setFieldsValue(r); setVisible(true); };
   const handleSave = () => {
     form.validateFields().then(v => {
-      const rec: OrderLabelRecord = { ...(editing || emptyRec()), ...v, key: editing?.key || genKey('OL'), createdAt: editing?.createdAt || todayIso(), creator: editing?.creator || getDisplayName() };
+      const rec: OrderLabelRecord = { ...(editing || emptyRec()), ...v, key: editing?.key || genKey('OL'), createdAt: editing?.createdAt || todayIso(), createdTime: editing ? editing.createdTime : nowCreatedTime(), creator: editing?.creator || getDisplayName() };
       const list = editing ? records.map(x => x.key === editing.key ? rec : x) : [rec, ...records];
       save(list); setVisible(false); message.success(editing ? '已更新' : '已新增');
     }).catch(() => {});
@@ -2014,7 +2058,7 @@ const OrderLabelTab: React.FC = () => {
             const i = updatedRecords.findIndex(r => r.orderNo === orderNo);
             if (i >= 0) { updatedRecords[i] = { ...existing, label, styleNo, quantity: totalQty, material: mat }; updated++; }
           } else {
-            newRecords.push({ key: genKey('OL'), orderNo, label, styleNo, quantity: totalQty, material: mat, createdAt: todayIso(), creator: getDisplayName() });
+            newRecords.push({ key: genKey('OL'), orderNo, label, styleNo, quantity: totalQty, material: mat, createdAt: todayIso(), createdTime: nowCreatedTime(), creator: getDisplayName() });
             added++;
           }
           if (idx % 100 === 0) setImportProgress(Math.round((idx / entries.length) * 100));
@@ -2064,7 +2108,7 @@ const OrderLabelTab: React.FC = () => {
     records.forEach(r => { if (r.material) set.add(r.material); });
     return Array.from(set).sort();
   }, [records]);
-  const filtered = useMemo(() => records.filter(r => {
+  const filtered = useMemo(() => sortByCreatedDesc(records.filter(r => {
     // 内部单号筛选
     if (appliedOrderNo && !r.orderNo.toLowerCase().includes(appliedOrderNo.toLowerCase())) return false;
     // 标签筛选
@@ -2084,7 +2128,7 @@ const OrderLabelTab: React.FC = () => {
       if (d < start || d > end) return false;
     }
     return true;
-  }), [records, appliedOrderNo, appliedLabel, appliedStyleNo, appliedMaterial, appliedDateRange]);
+  })), [records, appliedOrderNo, appliedLabel, appliedStyleNo, appliedMaterial, appliedDateRange]);
   const stats = useMemo(() => ({ total: filtered.length, qty: filtered.reduce((s, r) => s + r.quantity, 0) }), [filtered]);
   const cols: ColumnsType<OrderLabelRecord> = [
     { title: '内部订单号', dataIndex: 'orderNo', key: 'orderNo', width: 150, ellipsis: true, render: v => v ? <span style={{ fontWeight: 500, color: '#1e4a7e' }}>{v}</span> : '—' },

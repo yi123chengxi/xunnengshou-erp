@@ -2104,6 +2104,41 @@ router.post('/market/:id/quote', verifyJWT, async (req: Request, res: Response) 
 
 // ============ 仓库统计手机录入（与 Web WarehouseStatsPage 同口径） ============
 
+/** 仓库统计记录统一按创建时间倒序（与 Web WarehouseStatsPage 的 sortByCreatedDesc 同口径） */
+const wsNormalizeCreatedKey = (value: unknown): string => {
+  const m = String(value || '').trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (!m) return '';
+  const p = (n?: string) => String(Number(n || 0)).padStart(2, '0');
+  return `${m[1]}-${p(m[2])}-${p(m[3])} ${p(m[4])}:${p(m[5])}:${p(m[6])}`;
+};
+/** 只取真正的创建时间字段，不用 lastEditTime（编辑时间≠创建时间） */
+const wsCreatedTimeKeyOf = (r: any): string => {
+  if (!r) return '';
+  const candidates = [r.createdTime, r.createTime, r.createdAt, r.createDate, r.date, r.qcDate, r.month];
+  for (const c of candidates) {
+    const s = wsNormalizeCreatedKey(c);
+    if (s) return s;
+  }
+  return '';
+};
+/** 从 key 内嵌毫秒时间戳（如 WS-1767000000000-abcd）还原先后，用于同日精确排序 */
+const wsKeyTimestampOf = (r: any): number => {
+  const m = String(r?.key || r?.id || '').match(/-(\d{10,13})(?:-|$)/);
+  return m ? Number(m[1]) : 0;
+};
+const wsSortByCreatedDesc = <T,>(rows: T[]): T[] => {
+  if (!Array.isArray(rows) || rows.length < 2) return rows || [];
+  return rows.slice().sort((a: any, b: any) => {
+    const ta = wsCreatedTimeKeyOf(a);
+    const tb = wsCreatedTimeKeyOf(b);
+    if (ta !== tb) return ta > tb ? -1 : 1;
+    const ka = wsKeyTimestampOf(a);
+    const kb = wsKeyTimestampOf(b);
+    if (ka !== kb) return kb - ka;
+    return 0;
+  });
+};
+
 /** POST /api/wx/ws/:kind —— kind=stock|pick|urgent|note；工资派生与 Web 保存同公式（数量×材质工价） */
 router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
   try {
@@ -2127,7 +2162,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
       const date = dateOf(req.body.date);
       const dsKey = `ws_note_${owner}`;
       const rows = await readRows(dsKey);
-      const rec: any = { key: `NT-${suffix}`, note, person, amount, date, month: date.slice(0, 7), type };
+      const rec: any = { key: `NT-${suffix}`, note, person, amount, date, month: date.slice(0, 7), type, createdTime: businessDateTimeSec() };
       await writeRows(dsKey, [rec, ...rows], owner);
       notifyWebReload([dsKey], owner);
       res.json({ code: 200, data: { saved: true, record: rec } });
@@ -2149,7 +2184,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
       const rec: any = {
         key: `PK-${suffix}`, orderNo, quantity: qty,
         priceRate: unifiedRate, wage: qty * unifiedRate, material: '', image: '',
-        createdAt: ymd, creator: name,
+        createdAt: ymd, createdTime: businessDateTimeSec(), creator: name,
         picker: String(req.body.picker || '').trim() || name,
         month,
       };
@@ -2194,7 +2229,7 @@ router.post('/ws/:kind', verifyJWT, async (req: Request, res: Response) => {
         packer, foreignTeam,
         remark: String(req.body.remark || '').trim(),
         image: String(req.body.image || '').trim(),
-        creator: name, lastEditor: name, lastEditTime: new Date().toISOString(),
+        creator: name, lastEditor: name, lastEditTime: new Date().toISOString(), createdTime: businessDateTimeSec(),
         date, month: date.slice(0, 7),
       };
       if (kind === 'stock') {
@@ -4034,7 +4069,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
         sub: [r.brand, r.person && `负责人:${r.person}`, r.status].filter(Boolean) as string[],
       }));
     } else if (page === 'warehouseStats' || page === 'warehouseStock') {
-      const all = (await readRows(`ws_stock_${owner}`)).filter((r: any) => inRange(day10(r.date)) && (wsViewAll || String(r.creator || '') === wsMyName));
+      const all = wsSortByCreatedDesc((await readRows(`ws_stock_${owner}`)).filter((r: any) => inRange(day10(r.date)) && (wsViewAll || String(r.creator || '') === wsMyName)));
       // 已作废记录保留展示但不再计入合计（与 Web 端作废口径一致）
       const rows = all.filter((r: any) => !r.voided);
       sums = ['', String(rows.reduce((s: number, r: any) => s + (Number(r.quantity) || 0), 0)), '',
@@ -4049,7 +4084,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
           r.material, r.person, r.packer].filter(Boolean) as string[],
       }));
     } else if (page === 'warehousePick') {
-      const all = (await readRows(`ws_pick_${owner}`)).filter((r: any) => inRange(day10(r.createdAt)) && (wsViewAll || String(r.creator || '') === wsMyName));
+      const all = wsSortByCreatedDesc((await readRows(`ws_pick_${owner}`)).filter((r: any) => inRange(day10(r.createdAt)) && (wsViewAll || String(r.creator || '') === wsMyName)));
       const rows = all.filter((r: any) => !r.voided);
       sums = ['', String(rows.reduce((s: number, r: any) => s + (Number(r.quantity) || 0), 0)),
         money(rows.reduce((s: number, r: any) => s + (Number(r.wage) || 0), 0))];
@@ -4063,7 +4098,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
           r.creator, day10(r.createdAt)].filter(Boolean) as string[],
       }));
     } else if (page === 'warehouseUrgent') {
-      const all = (await readRows(`ws_urgent_${owner}`)).filter((r: any) => inRange(day10(pick(r.date, r.qcDate))) && (wsViewAll || String(r.creator || '') === wsMyName));
+      const all = wsSortByCreatedDesc((await readRows(`ws_urgent_${owner}`)).filter((r: any) => inRange(day10(pick(r.date, r.qcDate))) && (wsViewAll || String(r.creator || '') === wsMyName)));
       const rows = all.filter((r: any) => !r.voided);
       sums = ['', String(rows.reduce((s: number, r: any) => s + (Number(r.quantity) || 0), 0)), '',
         money(rows.reduce((s: number, r: any) => s + (Number(r.wage) || 0), 0))];
@@ -4079,7 +4114,7 @@ router.get('/lists/:page', verifyJWT, async (req: Request, res: Response) => {
           r.packer && `打包:${r.packer}`, r.foreignTeam && `外贸组长:${r.foreignTeam}`].filter(Boolean) as string[],
       }));
     } else if (page === 'warehouseNote') {
-      const rows = await readRows(`ws_note_${owner}`);
+      const rows = wsSortByCreatedDesc(await readRows(`ws_note_${owner}`));
       items = rows.map((r: any) => ({
         key: r.key, title: pick(r.note) || '奖惩记录',
         tag: r.type === 'punishment' ? '罚款' : '奖励', tone: r.type === 'punishment' ? 'red' : 'green',

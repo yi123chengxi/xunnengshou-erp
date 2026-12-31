@@ -11,6 +11,7 @@ export interface WarehouseOrderLabelRecord {
   quantity: number;
   material: string;
   createdAt: string;
+  createdTime?: string;
   creator: string;
 }
 
